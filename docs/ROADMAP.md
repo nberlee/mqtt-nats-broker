@@ -1014,6 +1014,16 @@ reproduced yet.
   placeholder account `$G`. Done 2026-11-27
   ([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)).
 
+- [ ] In embedded mode, reload the nats-server configuration when its file changes, through
+  the same prerequisite checks as at start, keeping the running configuration on a bad file,
+  and decide what a reload does to connected passthrough clients' snapshots
+  ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)).
+
+- [ ] Determine whether `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent
+  failure (about 1.5% under `-race`, also before issue #191) is an admission-ordering defect
+  or a fixture race, and fix it
+  ([issue #197](https://github.com/nberlee/mqtt-nats-broker/issues/197)).
+
 ## P. Shared-subscription QoS 2 (post-alpha / maybe someday)
 
 This chapter is the **only active roadmap home** for session-affine shared-subscription
