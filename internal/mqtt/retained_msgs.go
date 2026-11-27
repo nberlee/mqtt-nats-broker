@@ -226,7 +226,7 @@ func (as *mqttAccountSessionManager) serializeRetainedMsgsForSub(rms map[string]
 		// Both non-allow verdicts return, and here they need no other disposal:
 		// nothing has been allocated yet (the packet identifier is taken below), so
 		// there is nothing to release and no JetStream delivery to acknowledge.
-		if c.checkDenySubVerdict(string(subj), string(sub.queue)) != mqttSubDeliverAllow {
+		if c.checkRetainedServeVerdict(string(subj), string(sub.queue)) != mqttSubDeliverAllow {
 			return
 		}
 		var pi uint16

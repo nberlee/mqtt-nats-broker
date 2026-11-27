@@ -131,3 +131,129 @@ func TestRefusedSubscribeDeliveryInFlightIsSkipped(t *testing.T) {
 		t.Fatalf("a refused subscription delivered %d message(s) to the client", n)
 	}
 }
+
+// authzConfNarrowSubscribeAllow scopes alice's subscribe ALLOW to foo.> (plus the inbox her
+// identity request replies on), so a subject outside it is refused by NATS without being in
+// any deny list.
+const authzConfNarrowSubscribeAllow = `
+port: -1
+host: "127.0.0.1"
+jetstream: enabled
+accounts {
+  APP: {
+    jetstream: enabled
+    users: [
+      { user: svc, password: svcpw, permissions: { publish: ">", subscribe: ">" } }
+      { user: alice, password: pw, permissions: {
+          publish:   { allow: [">"], deny: ["$MQTT.>"] }
+          subscribe: { allow: ["foo.>", "_INBOX.>"] }
+      } }
+    ]
+  }
+}
+`
+
+// TestAWronglyGrantedSubscribeNeverReachesTheServiceRoute: a different asynchronous error on
+// the same connection (a slow consumer on another subscription) landing after NATS refused a
+// SUB overwrites the one-slot LastError, so the verdict read back after the flush grants the
+// SUBSCRIBE (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict").
+// The seam stages exactly that. Whatever the SUBACK says, the QoS 1 deliveries ride the
+// service connection, and the broker's per-message check of both sides of the subscribe
+// permissions must keep a subject outside the ALLOW from the client.
+func TestAWronglyGrantedSubscribeNeverReachesTheServiceRoute(t *testing.T) {
+	broker, _ := authzBroker(t, authzConfNarrowSubscribeAllow)
+	const id = "sub-refusal-overwritten"
+	staged := make(chan error, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var fired atomic.Bool
+	// processSub also runs for the QoS 1 deliver subject on the service connection; stage
+	// the overwrite once, on the first SUB, which is the client's own.
+	hook := func(hc *client) {
+		if hc.mqtt == nil || hc.mqtt.cid != id || !hc.ownNRC || !fired.CompareAndSwap(false, true) {
+			return
+		}
+		staged <- func() error {
+			if err := hc.nrc.Flush(); err != nil {
+				return err
+			}
+			if le := hc.nrc.LastError(); !errors.Is(le, nats.ErrPermissionViolation) {
+				return errors.New("NATS did not refuse the SUB before the overwrite was staged")
+			}
+			slow, err := hc.nrc.Subscribe("foo.slow", func(*nats.Msg) { <-release })
+			if err != nil {
+				return err
+			}
+			if err := slow.SetPendingLimits(1, -1); err != nil {
+				return err
+			}
+			for range 4 {
+				if err := hc.nrc.Publish("foo.slow", []byte("x")); err != nil {
+					return err
+				}
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for hc.nrc.LastError() != nats.ErrSlowConsumer {
+				if time.Now().After(deadline) {
+					return errors.New("the slow consumer never overwrote LastError")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			return nil
+		}()
+	}
+	mqttTestProcessSubAfterNATSSubscribeV.Store(&hook)
+	t.Cleanup(func() { mqttTestProcessSubAfterNATSSubscribeV.Store(nil) })
+	// Observes, without deciding, that the offer for bar.x reached the delivery verdict.
+	judged := make(chan struct{}, 1)
+	mqttTestDenySubVerdictHook.Set(func(hc *client, subject string) (mqttSubDeliveryVerdict, bool) {
+		if hc.mqtt != nil && hc.mqtt.cid == id && subject == "bar.x" {
+			select {
+			case judged <- struct{}{}:
+			default:
+			}
+		}
+		return 0, false
+	})
+	t.Cleanup(func() { mqttTestDenySubVerdictHook.Set(nil) })
+
+	c, err := authzClient(t, broker, id, "alice", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delivered atomic.Int32
+	tok := c.Subscribe("bar/x", 1, func(pmqtt.Client, pmqtt.Message) { delivered.Add(1) })
+	if !tok.WaitTimeout(15 * time.Second) {
+		t.Fatal("SUBACK never arrived")
+	}
+	select {
+	case err := <-staged:
+		if err != nil {
+			t.Fatalf("the fixture did not stage the overwrite: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the SUB was never issued: the fixture proves nothing")
+	}
+	if rc := tok.(*pmqtt.SubscribeToken).Result()["bar/x"]; rc != 1 {
+		t.Fatalf("SUBACK return code %#x, want 0x01: the overwrite must have granted the SUB for the fixture to prove anything", rc)
+	}
+
+	pub, err := authzClient(t, broker, id+"-pub", "alice", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok := pub.Publish("bar/x", 1, false, "outside the allow"); !tok.WaitTimeout(10*time.Second) || tok.Error() != nil {
+		t.Fatalf("publish: %v", tok.Error())
+	}
+	select {
+	case <-judged:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the QoS 1 offer for bar/x never reached the delivery verdict: the fixture proves nothing")
+	}
+	// The verdict is followed by the send or the withhold on the same goroutine; give a
+	// send that the verdict allowed time to reach the client.
+	time.Sleep(500 * time.Millisecond)
+	if n := delivered.Load(); n != 0 {
+		t.Fatalf("a subject outside the client's subscribe ALLOW reached it %d time(s)", n)
+	}
+}

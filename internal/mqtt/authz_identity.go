@@ -386,7 +386,7 @@ func mqttCompilePermFilters(in []string, queueScoped bool) ([]mqttPermFilter, er
 	return out, nil
 }
 
-// mqttIsValidSubjectFilter rejects what SubjectMatchesFilter would silently
+// mqttIsValidSubjectFilter rejects what mqttPermissionMatches would silently
 // never match: an empty filter, an empty token, whitespace, or a ">" anywhere
 // but the final token.
 func mqttIsValidSubjectFilter(f string) bool {
@@ -415,7 +415,7 @@ func (p *mqttSubjectPermissions) allows(subject string) bool {
 	for _, d := range p.deny {
 		// A queue-scoped deny does not deny the subject outright; it denies it
 		// for one queue group, which only the delivery side can evaluate.
-		if d.queue == _EMPTY_ && server.SubjectMatchesFilter(subject, d.subject) {
+		if d.queue == _EMPTY_ && mqttPermissionMatches(subject, d.subject) {
 			return false
 		}
 	}
@@ -423,21 +423,73 @@ func (p *mqttSubjectPermissions) allows(subject string) bool {
 		return true
 	}
 	for _, a := range p.allow {
-		if server.SubjectMatchesFilter(subject, a.subject) {
+		if mqttPermissionMatches(subject, a.subject) {
 			return true
 		}
 	}
 	return false
 }
 
-// deniesSub reports whether a delivery of subject to a subscription in queue
-// group queue is denied. Only the DENY side is evaluated: the allow side was
-// already enforced by NATS when it accepted the subscription, and re-checking it
-// here would refuse deliveries NATS admitted.
+// admitsDelivery reports whether these permissions admit a delivery of the concrete subject
+// to a subscription in queue group queue on a service-owned route (checkSubDeliveryVerdict).
 //
-// A queue name of exactly "*" or ">" is compared LITERALLY before being treated
-// as a wildcard, matching nats-server's own queue matching.
-func (p *mqttSubjectPermissions) deniesSub(subject, queue string) bool {
+// The DENY side is nats-server's own delivery rule: a deny entry matching the subject
+// refuses it for every queue and for none, and a queue-scoped deny refuses it for the queues
+// it names. The ALLOW side is the broker's: the subject must be inside some allow entry, of
+// either kind. nats-server applies the ALLOW side only when it admits a SUB, and a delivery
+// on these routes may have no SUB of this identity behind it (a resumed session's restored
+// drains and affine copies), or one the broker granted although NATS refused it, since the
+// verdict is read back from one LastError slot that another error can overwrite
+// (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict"). Which
+// queue an allow entry names is not judged here: that is SUB admission, which these routes
+// do not repeat, so a subject only a queue-scoped allow entry covers passes even for a
+// subscription NATS refused on that ground.
+//
+// A nil receiver is unrestricted (see mqttSubjectPermissions).
+func (p *mqttSubjectPermissions) admitsDelivery(subject, queue string) bool {
+	return p.allowsDeliverySubject(subject) && !p.deniesDelivery(subject, queue)
+}
+
+// allowsDeliverySubject is admitsDelivery's ALLOW side: true without an allow list.
+func (p *mqttSubjectPermissions) allowsDeliverySubject(subject string) bool {
+	if p == nil || len(p.allow) == 0 {
+		return true
+	}
+	for _, a := range p.allow {
+		if mqttPermissionMatches(subject, a.subject) {
+			return true
+		}
+	}
+	return false
+}
+
+// deniesDelivery is admitsDelivery's DENY side.
+func (p *mqttSubjectPermissions) deniesDelivery(subject, queue string) bool {
+	if p == nil {
+		return false
+	}
+	for _, d := range p.deny {
+		if !mqttPermissionMatches(subject, d.subject) {
+			continue
+		}
+		if d.queue == _EMPTY_ {
+			return true
+		}
+		if queue != _EMPTY_ && mqttQueueMatches(queue, d.queue) {
+			return true
+		}
+	}
+	return false
+}
+
+// deniesOnRetainedRoute is the retained route's DENY rule, unchanged by the entry-token
+// matching admitsDelivery applies elsewhere: a deny entry's subject, and a queue-scoped
+// entry's queue pattern, matched with SubjectMatchesFilter. The serve judges a copy's real
+// subject with it (checkRetainedServeVerdict) and the transmission the subject rebuilt from
+// the copy's topic (checkRetainedTopicDenyVerdict); keeping one rule on both keeps which
+// copies a serve admits, and so which take an in-flight slot, as it was. A nil receiver
+// denies nothing.
+func (p *mqttSubjectPermissions) deniesOnRetainedRoute(subject, queue string) bool {
 	if p == nil {
 		return false
 	}
@@ -446,26 +498,55 @@ func (p *mqttSubjectPermissions) deniesSub(subject, queue string) bool {
 			continue
 		}
 		if d.queue == _EMPTY_ {
-			return true // denies the subject for every queue, and for no queue
+			return true
 		}
-		if queue == _EMPTY_ {
-			continue // a queue-scoped deny says nothing about a plain subscription
-		}
-		if mqttQueueMatches(queue, d.queue) {
+		if queue != _EMPTY_ && (queue == d.queue || server.SubjectMatchesFilter(queue, d.queue)) {
 			return true
 		}
 	}
 	return false
 }
 
+// mqttPermissionMatches reports whether the permission entry filter matches the concrete
+// subject as nats-server reads the entry: a token is a wildcard only when it is a whole "*"
+// (one token) or ">" (one or more), so an entry token that merely begins with "*" is
+// literal, which SubjectMatchesFilter does not honor.
+func mqttPermissionMatches(subject, filter string) bool {
+	st := strings.Split(subject, ".")
+	ft := strings.Split(filter, ".")
+	for i, f := range ft {
+		if f == ">" {
+			return len(st) > i
+		}
+		if i >= len(st) {
+			return false
+		}
+		if f != "*" && f != st[i] {
+			return false
+		}
+	}
+	return len(st) == len(ft)
+}
+
 // mqttQueueMatches compares a subscription's queue group against a permission's
-// queue pattern. An exact match wins first, so a group literally named "*" or
-// ">" is not treated as a wildcard against itself.
+// queue pattern as the pinned nats-server does. An exact match wins first, so a group
+// literally named "*" or ">" is not treated as a wildcard against itself.
 func mqttQueueMatches(queue, pattern string) bool {
 	if queue == pattern {
 		return true
 	}
-	return server.SubjectMatchesFilter(queue, pattern)
+	// nats-server reads the pattern as a wildcard only when a whole token is "*" or ">";
+	// SubjectMatchesFilter would also take a token that merely begins with "*".
+	return mqttHasWildcardToken(pattern) && server.SubjectMatchesFilter(queue, pattern)
+}
+
+func mqttHasWildcardToken(s string) bool {
+	for _, t := range strings.Split(s, ".") {
+		if t == "*" || t == ">" {
+			return true
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

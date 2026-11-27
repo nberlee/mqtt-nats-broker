@@ -57,8 +57,9 @@ func (cc *client) retainedReplayVerdict(f mqttRetainedFrame, m *mqttRetainedMani
 	if err != nil {
 		return mqttRetainedReplayIndeterminate, _EMPTY_
 	}
-	// Retained replay never rides a shared subscription (Spec5 [4.8.2]), so there is no queue.
-	switch cc.checkDenySubVerdict(string(subj), _EMPTY_) {
+	// Retained replay never rides a shared subscription (Spec5 [4.8.2]), so there is no queue,
+	// and the subject is rebuilt from the topic (checkRetainedTopicDenyVerdict).
+	switch cc.checkRetainedTopicDenyVerdict(string(subj)) {
 	case mqttSubDeliverAllow:
 	case mqttSubDeliverDenied:
 		return mqttRetainedReplayRefused, mqttAbandonReasonACLDeny

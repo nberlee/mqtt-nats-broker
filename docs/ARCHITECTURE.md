@@ -16138,9 +16138,29 @@ What the answer yields is a **snapshot**, taken once and never refreshed:
 - **the bound account**, compared for exact equality with the service account. A mismatch
   refuses the CONNECT. This is the v1 same-account constraint below.
 - **the publish permissions**, which gate every MQTT-originated publication.
-- **the subscribe permissions**, whose DENY side is evaluated per message on the
-  service-owned delivery routes. The ALLOW side is not re-evaluated: NATS
-  already applied it when it accepted the subscription.
+- **the subscribe permissions**, both sides of which are evaluated per message on the
+  service-owned delivery routes (`admitsDelivery`): the DENY side as nats-server applies
+  it to a delivery (a deny entry for every queue and for none, a queue-scoped deny for the
+  queues it names, a queue pattern as the pinned nats-server reads it), and the ALLOW side
+  as the subject inside some allow entry, whatever queue the entry names; an entry's
+  subject token is a wildcard only when it is a whole `*` or `>`. nats-server applies the
+  ALLOW side only when it admits a SUB, which these routes do not repeat, but a resumed
+  session's restored drains and affine copies have no SUB of the current identity behind
+  them, and a SUBSCRIBE the broker granted although NATS refused it
+  (`docs/CONFORMANCE.md`, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict") must
+  not open these routes to a subject outside every allow entry or one a deny entry names;
+  a subject only a queue-scoped allow entry covers still passes, since which queue may
+  hold the subscription is NATS's decision at the SUB. The retained route keeps its DENY
+  rule (`deniesOnRetainedRoute`: deny entries and queue patterns matched with
+  `SubjectMatchesFilter`), at the serve on the copy's real subject and at the transmission
+  (a replay at resume, and the send that follows a serve) on a subject rebuilt from the
+  MQTT topic (`checkRetainedTopicDenyVerdict`), so the two agree and which copies a serve
+  admits, and so which take an in-flight slot, is what it was. The serve adds the ALLOW
+  side on the real subject (`checkRetainedServeVerdict`), which only ever skips a copy.
+  The transmission does not: a topic does not keep a subject token's `/`, so the rebuilt
+  subject is not always the one the copy was admitted under, and the ALLOW side could
+  refuse a copy the identity is allowed. A copy an earlier broker version admitted was
+  judged on its DENY side only, and a resume does not add its ALLOW side.
 
 **Every unknown refuses the CONNECT**, and the list is exhaustive rather than
 illustrative: a request that times out or errors, an undecodable body, an API
@@ -16705,7 +16725,8 @@ writes a value of the property it already carries).
 
 QoS 1/2 delivery and retained replay ride the service connection, so a wildcard
 subscription overlapping a narrower subscribe deny is not filtered by NATS.
-Three guards evaluate the snapshot's deny side per message:
+Three guards evaluate both sides of the snapshot's subscribe permissions per message
+(`checkSubDeliveryVerdict`, see "The identity snapshot"):
 
 | route | where | queue |
 |---|---|---|

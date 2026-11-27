@@ -50,7 +50,7 @@ func testUnitCRecoverySuccessor(t *testing.T, f *testAbandonFix, deny bool) stri
 	if deny {
 		want = mqttSubDeliverDenied
 	}
-	if got := f.e.c.checkDenySubVerdict("foo.bar", _EMPTY_); got != want {
+	if got := f.e.c.checkSubDeliveryVerdict("foo.bar", _EMPTY_); got != want {
 		t.Fatalf("successor snapshot decides %v, want %v", got, want)
 	}
 	return tenure

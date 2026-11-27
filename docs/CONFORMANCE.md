@@ -1740,8 +1740,18 @@ overwrite the permission violation before the check reads it. And a refusal for 
 server's subscription limit is not a permission violation, so the check does not look for
 it; nats.go reports it with one shared error value, so a baseline comparison could not tell
 a second consecutive refusal from the first either. The limit refusal is logged as the
-`NATS client connection error` warning. The fix needs refusal evidence held outside
-`LastError` and is a separate change.
+`NATS client connection error` warning. A raw SUB NATS refused delivers no QoS 0
+publication, shared or not; a filter the broker installs as two raw SUBs (`foo/#` is
+`foo.>` and `foo`) keeps receiving QoS 0 on the one NATS accepted. The stored QoS 1/2
+deliveries and retained messages of a subscription wrongly granted ride the service-owned
+routes, which evaluate both sides of the CONNECT-time snapshot's subscribe permissions per
+message: a subject outside every allow entry, or one a deny entry names, never reaches the
+client, while one inside them is delivered although NATS refused the SUB (a grant a NATS
+reload narrowed after CONNECT, the subscription limit, or a queue-scoped allow entry that
+does not name the subscription's queue). A retained PUBLISH judged from its stored copy
+is judged on the subject-only DENY entries over a subject rebuilt from its topic, as
+before, since the topic does not always convert back to the subject the copy was admitted
+under. The fix needs refusal evidence held outside `LastError` and is a separate change.
 
 **Residual 6 - a denied QoS 2 PUBLISH costs one JetStream read.** MQTT transfers
 ownership of a message at PUBREC, so a later PUBLISH on the same packet
@@ -1935,8 +1945,10 @@ connection. Filed as
 
 **Residual 11 - a group message offered to a denied member has no delivery deadline
 while that member stays in the group.** A group message offered to a member the
-account denies is handed back paced, on the delivery-count backoff, because a sole
-denied member otherwise loops against `MaxDeliver` of -1. The cost is on the other
+account denies (a deny entry, or a subject outside every allow entry) is handed back
+paced, on the
+delivery-count backoff, because a sole denied member otherwise loops against `MaxDeliver`
+of -1. The cost is on the other
 side of that trade. Each re-offer selects a queue member without consulting its MQTT
 ACL - nats-server starts from a random member - so selecting a denied member again
 costs another paced refusal, and the next gap is longer. With one allowed and one
@@ -1950,8 +1962,12 @@ an allowed member that joined at about 3s receive the message at 81.1s, on deliv
 unacknowledged and keeps being offered. Once the denied members have left and an
 allowed member remains, the next offer goes to an allowed member, but a refusal delay
 already scheduled still runs first, so that offer can itself be up to the cap away.
-Upstream NATS avoids this by filtering denied queue members before selection, which
-this broker cannot do because the selection happens on the service connection.
+While a handed-back message is pending it holds one of the group consumer's
+`MaxAckPending` slots, so with the window full, later messages the remaining members are
+allowed wait behind it, without a deadline while only refusing members are selected.
+Upstream NATS avoids this for deny entries by filtering denied queue members before
+selection, which this broker cannot do because the selection happens on the service
+connection; it applies the allow entries only when it admits a SUB.
 
 **Residual 13 - a starting broker's JetStream account-info reply was observable on
 `_INBOX`. CLOSED 2026-10-20.** The service connection carries

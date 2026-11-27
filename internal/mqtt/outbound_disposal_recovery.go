@@ -85,7 +85,7 @@ func (sess *mqttSession) prepareDisposalRecovery(c *client, rv mqttRecoveredInfl
 		if !qok {
 			return nil, needed
 		}
-		switch c.checkDenySubVerdict(strings.TrimPrefix(source.Subject, mqttStreamSubjectPrefix), queue) {
+		switch c.checkSubDeliveryVerdict(strings.TrimPrefix(source.Subject, mqttStreamSubjectPrefix), queue) {
 		case mqttSubDeliverAllow:
 		case mqttSubDeliverDenied:
 			h.deny = true

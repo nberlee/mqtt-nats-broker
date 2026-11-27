@@ -29,8 +29,9 @@ func TestRetainedReplayVerdict(t *testing.T) {
 	e := testNewInflightEnv(t, "ret-verdict")
 	e.s.dialClient = func(string, string, string) (*nats.Conn, error) { return nil, nil }
 	setServiceAccount(e.s, "RV", true)
+	allow := []string{">"}
 	setPerms := func(valid bool, deny ...string) {
-		perms, err := mqttCompilePermissions(&SubjectPermission{Allow: []string{">"}, Deny: deny}, true)
+		perms, err := mqttCompilePermissions(&SubjectPermission{Allow: allow, Deny: deny}, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,6 +64,79 @@ func TestRetainedReplayVerdict(t *testing.T) {
 			v, reason := e.c.retainedReplayVerdict(f, m)
 			if v != tc.verdict || reason != tc.reason {
 				t.Fatalf("verdict %v reason %q, want %v %q", v, reason, tc.verdict, tc.reason)
+			}
+		})
+	}
+
+	// A topic does not keep a subject token's "/", so the subject the replay judges is rebuilt
+	// and may not be the one the copy was admitted under. The replay keeps the retained route's
+	// rule for it (subject-only DENY entries under SubjectMatchesFilter), so none of these
+	// verdicts differs from the one the route gave before the ALLOW side and the entry-token
+	// matching of admitsDelivery existed.
+	for _, tc := range []struct {
+		name, subject string
+		allow, deny   []string
+		verdict       mqttRetainedReplayVerdict
+	}{
+		{name: "allowed only on the admitted subject: kept", subject: "rv.a/b", allow: []string{"rv.a/b"},
+			verdict: mqttRetainedReplayServable},
+		{name: "a deny naming the admitted subject with a leading *: refused", subject: "rv.*a/b",
+			allow: []string{">"}, deny: []string{"rv.*a/b"}, verdict: mqttRetainedReplayRefused},
+		{name: "a deny the rebuilt final > would match only token by token: kept", subject: "rv.a/b./>",
+			allow: []string{"rv.>"}, deny: []string{"rv.ab.*"}, verdict: mqttRetainedReplayServable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allow = tc.allow
+			defer func() { allow = []string{">"} }()
+			setPerms(true, tc.deny...)
+			e.c.mqtt.maxPacketSize = 0
+			m := &mqttRetainedManifest{Topic: string(natsSubjectToMQTTTopic([]byte(tc.subject)))}
+			if subj, err := mqttTopicToNATSPubSubject([]byte(m.Topic)); err != nil || string(subj) == tc.subject {
+				t.Fatalf("topic %q rebuilds %q (%v): the fixture no longer models a lost subject", m.Topic, subj, err)
+			}
+			f := mqttRetainedFrame{pi: 1, qos: 1, mat: &mqttRetainedMaterial{Topic: m.Topic, QoS: 1, Data: []byte("x")}}
+			if v, reason := e.c.retainedReplayVerdict(f, m); v != tc.verdict {
+				t.Fatalf("verdict %v reason %q, want %v", v, reason, tc.verdict)
+			}
+		})
+	}
+}
+
+// TestRetainedServeKeepsTheRetainedDenyRule: the retained serve judges a copy's real subject
+// with the retained route's DENY rule, the one its transmission applies too, so which copies
+// a serve admits, and which take an in-flight slot, is what it was before the ALLOW side
+// existed; the ALLOW side only skips a copy outside every allow entry.
+func TestRetainedServeKeepsTheRetainedDenyRule(t *testing.T) {
+	e := testNewInflightEnv(t, "ret-serve")
+	e.s.dialClient = func(string, string, string) (*nats.Conn, error) { return nil, nil }
+	setServiceAccount(e.s, "RS", true)
+	set := func(allow, deny []string) {
+		perms, err := mqttCompilePermissions(&SubjectPermission{Allow: allow, Deny: deny}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.c.mu.Lock()
+		e.c.origin, e.c.nrc = mqttOriginClient, e.s.nrc
+		e.c.authzValid, e.c.authzSvcAccount, e.c.mperms = true, "RS", perms
+		e.c.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name        string
+		allow, deny []string
+		subject     string
+		want        mqttSubDeliveryVerdict
+	}{
+		// A deny token that only begins with "*": a wildcard for the retained rule at the
+		// serve and at the send alike, though admitsDelivery reads it literally.
+		{"a deny the send would apply", []string{">"}, []string{"foo.*suffix"}, "foo.xsuffix", mqttSubDeliverDenied},
+		{"a deny token read literally by admitsDelivery", []string{">"}, []string{"rv.*tag.a/b"}, "rv.x.a/b", mqttSubDeliverDenied},
+		{"outside every allow entry", []string{"rv.ok.>"}, nil, "rv.x.y", mqttSubDeliverDenied},
+		{"allowed", []string{"rv.>"}, []string{"rv.ab"}, "rv.a/b", mqttSubDeliverAllow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set(tc.allow, tc.deny)
+			if v := e.c.checkRetainedServeVerdict(tc.subject, ""); v != tc.want {
+				t.Fatalf("serve verdict %v, want %v", v, tc.want)
 			}
 		})
 	}

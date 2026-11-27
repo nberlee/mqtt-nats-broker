@@ -3365,7 +3365,7 @@ func mqttDeliverQ2AffineCb(sub *subscription, pc *client, _ *Account, subject, r
 		if gate := mqttTestAffineGateV.Load(); gate != nil {
 			(*gate)(cc)
 		}
-		switch cc.checkDenySubVerdict(string(h.subject), queue) {
+		switch cc.checkSubDeliveryVerdict(string(h.subject), queue) {
 		case mqttSubDeliverDenied:
 			// A proven deny is terminal for this copy: the client may never receive it,
 			// so the affine side is recorded complete and the copy is reaped, exactly as

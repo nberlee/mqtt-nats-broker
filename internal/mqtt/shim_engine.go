@@ -1038,15 +1038,59 @@ const (
 	mqttSubDeliverIndeterminate
 )
 
-// checkDenySubVerdict evaluates the DENY side of the identity's subscribe
-// permissions for one concrete delivery. Only the deny side: NATS already applied
-// the allow side when it accepted the subscription, so re-testing it here would
-// withhold deliveries NATS admitted.
+// checkSubDeliveryVerdict evaluates the identity's subscribe permissions, both sides, for one
+// concrete delivery on a service-owned route (admitsDelivery): the DENY side as nats-server
+// applies it to a delivery, and the subject inside some ALLOW entry. The ALLOW side is not
+// settled by the subscription having been granted: a resumed session's restored drains and
+// affine copies have no SUB of the current identity behind them, and a SUBSCRIBE the broker
+// granted although NATS refused it (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can
+// misstate NATS's verdict") must not open these routes to a subject outside every allow
+// entry or one a deny entry names. A subject only a queue-scoped allow entry covers still
+// passes: which queue may hold the subscription is NATS's decision at the SUB.
 //
 // queue is the subscription's queue group, and it must be the group the delivery
 // actually belongs to -- see the affine guard, whose sub.queue is nil and whose
 // group comes from its claim instead.
-func (c *client) checkDenySubVerdict(subject, queue string) mqttSubDeliveryVerdict {
+func (c *client) checkSubDeliveryVerdict(subject, queue string) mqttSubDeliveryVerdict {
+	return c.subDeliveryVerdict(subject, func(p *mqttSubjectPermissions) mqttSubDeliveryVerdict {
+		if !p.admitsDelivery(subject, queue) {
+			return mqttSubDeliverDenied
+		}
+		return mqttSubDeliverAllow
+	})
+}
+
+// checkRetainedServeVerdict judges a retained message before a SUBSCRIBE's replay allocates
+// anything for it, on its real subject: the retained route's DENY rule
+// (deniesOnRetainedRoute), and the subject inside some allow entry (allowsDeliverySubject).
+// The ALLOW side only ever skips a copy, so it never takes an in-flight slot a later copy of
+// the same SUBSCRIBE would have had.
+func (c *client) checkRetainedServeVerdict(subject, queue string) mqttSubDeliveryVerdict {
+	return c.subDeliveryVerdict(subject, func(p *mqttSubjectPermissions) mqttSubDeliveryVerdict {
+		if p.deniesOnRetainedRoute(subject, queue) || !p.allowsDeliverySubject(subject) {
+			return mqttSubDeliverDenied
+		}
+		return mqttSubDeliverAllow
+	})
+}
+
+// checkRetainedTopicDenyVerdict judges a retained PUBLISH whose subject was rebuilt from its
+// MQTT topic, as the retained route always has: the subject-only DENY entries
+// (deniesOnRetainedRoute). The rebuilt subject does not always name the one the copy was
+// admitted under (a topic does not keep a subject token's "/"), so the ALLOW side is not
+// applied to it: it could refuse, and abandon, a copy the identity is allowed.
+func (c *client) checkRetainedTopicDenyVerdict(subject string) mqttSubDeliveryVerdict {
+	return c.subDeliveryVerdict(subject, func(p *mqttSubjectPermissions) mqttSubDeliveryVerdict {
+		if p.deniesOnRetainedRoute(subject, _EMPTY_) {
+			return mqttSubDeliverDenied
+		}
+		return mqttSubDeliverAllow
+	})
+}
+
+// subDeliveryVerdict is the common verdict: indeterminate without a usable snapshot taken in
+// the current service account, otherwise decide's.
+func (c *client) subDeliveryVerdict(subject string, decide func(*mqttSubjectPermissions) mqttSubDeliveryVerdict) mqttSubDeliveryVerdict {
 	if h := mqttTestDenySubVerdictHook.Get(); h != nil {
 		if v, ok := h(c, subject); ok {
 			return v
@@ -1070,10 +1114,7 @@ func (c *client) checkDenySubVerdict(subject, queue string) mqttSubDeliveryVerdi
 	if acc, ok := c.srv.serviceAccount(); !ok || acc != wantAcc {
 		return mqttSubDeliverIndeterminate
 	}
-	if mperms.deniesSub(subject, queue) {
-		return mqttSubDeliverDenied
-	}
-	return mqttSubDeliverAllow
+	return decide(mperms)
 }
 
 // mqttTestDenySubVerdictHook, when it answers ok, decides a delivery's subscribe verdict in place of

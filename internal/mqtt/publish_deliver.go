@@ -493,7 +493,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// snapshot -- so the message is left unacknowledged and AckWait keeps it for the
 	// client's next connection. Acking it would satisfy "not delivered" by DESTROYING
 	// it.
-	switch cc.checkDenySubVerdict(strippedSubj, string(sub.queue)) {
+	switch cc.checkSubDeliveryVerdict(strippedSubj, string(sub.queue)) {
 	case mqttSubDeliverDenied:
 		// The whole release, acknowledgement or hand-back continuation below is this offer's own
 		// work; stopped, the standing exchange and the source stay as they are.
@@ -667,7 +667,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// answer withholds without acknowledging, exactly as the guard's own
 	// indeterminate arm does -- the message must survive for the next connection.
 	if sub.mqtt.shared && qos == 2 {
-		if cc.checkDenySubVerdict(strippedSubj, string(sub.queue)) != mqttSubDeliverAllow {
+		if cc.checkSubDeliveryVerdict(strippedSubj, string(sub.queue)) != mqttSubDeliverAllow {
 			col.unlockAndFlush(sess)
 			return
 		}

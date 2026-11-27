@@ -130,7 +130,7 @@ func TestPublishPermissionsAllows(t *testing.T) {
 	})
 }
 
-func TestSubscribeDeniesSub(t *testing.T) {
+func TestSubscribeAdmissionDenySide(t *testing.T) {
 	t.Parallel()
 	compile := func(t *testing.T, deny []string) *mqttSubjectPermissions {
 		t.Helper()
@@ -141,58 +141,56 @@ func TestSubscribeDeniesSub(t *testing.T) {
 		return p
 	}
 
-	// Only the DENY side is evaluated at delivery: NATS already enforced the
-	// allow side when it accepted the subscription, so re-checking it here would
-	// withhold deliveries NATS admitted.
+	// Under an ALLOW of ">" only the DENY side decides, so each case is a deny verdict.
 	var none *mqttSubjectPermissions
-	if none.deniesSub("foo.secret", "") {
+	if !none.admitsDelivery("foo.secret", "") {
 		t.Error("a nil permission set denies no delivery")
 	}
 
 	t.Run("a subject-only deny applies to every queue and to none", func(t *testing.T) {
 		p := compile(t, []string{"foo.secret"})
-		if !p.deniesSub("foo.secret", "") {
+		if p.admitsDelivery("foo.secret", "") {
 			t.Error("a plain subscription on a denied subject must be denied")
 		}
-		if !p.deniesSub("foo.secret", "$mqttshare.abc") {
+		if p.admitsDelivery("foo.secret", "$mqttshare.abc") {
 			t.Error("a queued subscription on a denied subject must be denied too")
 		}
-		if p.deniesSub("foo.public", "$mqttshare.abc") {
+		if !p.admitsDelivery("foo.public", "$mqttshare.abc") {
 			t.Error("an undenied subject must be delivered")
 		}
 	})
 
 	t.Run("a queue-scoped deny says nothing about a plain subscription", func(t *testing.T) {
 		p := compile(t, []string{"foo.secret q1"})
-		if p.deniesSub("foo.secret", "") {
+		if !p.admitsDelivery("foo.secret", "") {
 			t.Error("a queue-scoped deny must not deny a queueless subscription")
 		}
-		if !p.deniesSub("foo.secret", "q1") {
+		if p.admitsDelivery("foo.secret", "q1") {
 			t.Error("the named queue is denied")
 		}
-		if p.deniesSub("foo.secret", "q2") {
+		if !p.admitsDelivery("foo.secret", "q2") {
 			t.Error("a different queue is not denied")
 		}
 	})
 
 	t.Run("a queue named literally * or > is compared literally first", func(t *testing.T) {
 		p := compile(t, []string{"foo.secret *"})
-		if !p.deniesSub("foo.secret", "*") {
+		if p.admitsDelivery("foo.secret", "*") {
 			t.Error("the literal queue name * must match its own deny")
 		}
 		// And the wildcard reading still applies to an ordinary name, which is
 		// nats-server's behaviour rather than ours to choose.
-		if !p.deniesSub("foo.secret", "anything") {
+		if p.admitsDelivery("foo.secret", "anything") {
 			t.Error("* as a pattern matches a one-token queue name")
 		}
 	})
 
 	t.Run("the deny subject is matched with wildcards", func(t *testing.T) {
 		p := compile(t, []string{"foo.*.secret"})
-		if !p.deniesSub("foo.a.secret", "") {
+		if p.admitsDelivery("foo.a.secret", "") {
 			t.Error("foo.a.secret must match foo.*.secret")
 		}
-		if p.deniesSub("foo.a.b.secret", "") {
+		if !p.admitsDelivery("foo.a.b.secret", "") {
 			t.Error("foo.a.b.secret must not match foo.*.secret")
 		}
 	})
@@ -206,6 +204,33 @@ func TestSubscribeDeniesSub(t *testing.T) {
 // because mqttSharedNames derives queue, deliver subject and durable from ONE
 // hash, so it is a prefix swap rather than a re-derivation -- and if that ever
 // stops being true, this is what says so.
+// TestADeliveryAllowIsTheSubjectInsideSomeAllowEntry: the ALLOW side of a delivery is the
+// subject inside some allow entry, whatever queue the entry names; which queue may hold the
+// subscription is SUB admission, which the delivery routes do not repeat. A subject outside
+// every allow entry is refused for every queue and for none.
+func TestADeliveryAllowIsTheSubjectInsideSomeAllowEntry(t *testing.T) {
+	t.Parallel()
+	p, err := mqttCompilePermissions(&SubjectPermission{Allow: []string{"orders.* other", "audit.>"}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		subject, queue string
+		want           bool
+	}{
+		{"orders.open", "$mqttshare.k", true},
+		{"orders.open", "", true},
+		{"audit.x.y", "$mqttshare.k", true},
+		{"billing.x", "$mqttshare.k", false},
+		{"billing.x", "", false},
+		{"orders.a.b", "other", false},
+	} {
+		if got := p.admitsDelivery(tc.subject, tc.queue); got != tc.want {
+			t.Errorf("admitsDelivery(%q, %q) = %v, want %v", tc.subject, tc.queue, got, tc.want)
+		}
+	}
+}
+
 func TestSharedQueueFromGroupDurable(t *testing.T) {
 	t.Parallel()
 
