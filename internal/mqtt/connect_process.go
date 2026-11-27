@@ -650,7 +650,7 @@ CHECK:
 	es, exists := asm.sessions[cid]
 	asm.mu.Unlock()
 	formatError := func(err error) error {
-		return fmt.Errorf("%v for account %q, session %q", err, c.acc.GetName(), cid)
+		return fmt.Errorf("%v for session %q", err, cid)
 	}
 
 	// This CONNECT's re-drive budget, and the ACCEPT TRANSACTION's identity — both

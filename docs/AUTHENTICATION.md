@@ -39,7 +39,11 @@ operator sees is a two-second delay and this log record, not an account mismatch
 
 The server answers the identity request in the client's own account, and the broker
 collects answers in the service account, so the answer never arrives. The account
-comparison stands behind it.
+comparison stands behind it. A user also denied publish on `$SYS.REQ.USER.INFO` is
+refused at once instead, with the denial in `reason` (`$SYS.REQ.USER.INFO: publish
+denied: ...`) in place of the timeout, as long as NATS names that subject in the denial;
+under an account mapping that rewrites it, the two-second timeout remains, with the
+denial after `connection reported:`.
 
 With `-auth-passthrough=false` none of this happens: every client acts as the
 service identity, and no per-client authorization exists.

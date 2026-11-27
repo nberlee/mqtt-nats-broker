@@ -282,6 +282,11 @@ func (b *Backend) DialClient(clientID, user, pass string) (*nats.Conn, error) {
 		nats.Name(fmt.Sprintf("%s:mqtt:%s", b.cfg.NATSName, clientID)),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(time.Second),
+		// Without a handler nats.go installs one that prints plain text to stderr, outside
+		// the one JSON stream the operational interface promises.
+		nats.ErrorHandler(func(_ *nats.Conn, sub *nats.Subscription, err error) {
+			b.logClientConnectionError(clientID, sub, err)
+		}),
 	}
 	if user != "" {
 		opts = append(opts, nats.UserInfo(user, pass))
@@ -294,6 +299,36 @@ func (b *Backend) DialClient(clientID, user, pass string) (*nats.Conn, error) {
 		return nil, fmt.Errorf("auth passthrough dial for client %q: %w", clientID, err)
 	}
 	return nc, nil
+}
+
+// clientPermissionViolation is the record a per-client connection's permission violation
+// gets. It is not part of the operational interface, and it is DEBUG: a client can provoke
+// one per operation. The broker decides the violations it causes where it causes them (a
+// denied SUBSCRIBE, a refused identity request); a grant an ACL reload narrowed after
+// CONNECT is enforced by NATS alone, and this record is the handler's report of a violation
+// NATS raises for it, which not every narrowing does (docs/CONFORMANCE.md).
+const clientPermissionViolation = "NATS client connection permission violation"
+
+// logClientConnectionError records one asynchronous error of a per-client connection. A
+// permission violation names its subject in err (nats.go passes no subscription for one). An
+// error about a subscription (a slow consumer dropping messages) names the subscription's
+// subject in the err text, as nats.go's default handler did, so an operator can tell which of
+// a client's filters lost messages. Reading sub.Subject without nats.go's lock is safe here:
+// only a JetStream ordered consumer's reset rewrites it, and a per-client connection carries
+// core subscriptions only (the JetStream context is on the service connection).
+//
+// No record names the NATS connection's server-assigned id. nats.go's default handler printed
+// the id the connection held when the callback ran, and a callback queued by one connection
+// incarnation can run after a reconnect replaced it, so that id can name the wrong connection.
+func (b *Backend) logClientConnectionError(clientID string, sub *nats.Subscription, err error) {
+	if sub != nil {
+		err = fmt.Errorf("%w on subscription %q", err, sub.Subject)
+	}
+	if errors.Is(err, nats.ErrPermissionViolation) {
+		b.log.Debug(clientPermissionViolation, slog.String("client_id", clientID), slog.String("err", err.Error()))
+		return
+	}
+	operational.ClientConnectionError.Log(b.log, operational.Str(clientID), operational.Err(err))
 }
 
 // Close drains the service connection and returns once it is closed.

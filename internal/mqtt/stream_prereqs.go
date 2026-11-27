@@ -1126,7 +1126,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 // See sess_record_watch.go for what the watch is and why the broker needs one.
 //
 // abandon is Start's startup cancellation, nil outside Start's retry window.
-func (as *mqttAccountSessionManager) mqttProvisionEphemeralConsumers(accName, srwsubj, rmsubj, ephemeralID, ephemeralOwner string, created mqttEphemeralCreated, abandon <-chan struct{}) error {
+func (as *mqttAccountSessionManager) mqttProvisionEphemeralConsumers(srwsubj, rmsubj, ephemeralID, ephemeralOwner string, created mqttEphemeralCreated, abandon <-chan struct{}) error {
 	// The retained observer first, the watch second — the order the $MQTT_rmsgs
 	// post step and this function had between them before the move.
 	//
@@ -1144,7 +1144,7 @@ func (as *mqttAccountSessionManager) mqttProvisionEphemeralConsumers(accName, sr
 	rmname := mqttRetainedObserverName(ephemeralID)
 	if derr := as.jsa.deleteEphemeralConsumerDefinite(mqttRetainedMsgsStreamName, rmname); derr != nil {
 		as.rollbackEphemeralConsumers(created)
-		return fmt.Errorf("retained messages consumer for account %q: %w", accName, derr)
+		return fmt.Errorf("retained messages consumer: %w", derr)
 	}
 	// The initial create is DeliverAll; IdleHeartbeat is what lets the observer notice a
 	// lost tail delivery and a consumer that no longer exists (retained_index.go).
@@ -1167,11 +1167,11 @@ func (as *mqttAccountSessionManager) mqttProvisionEphemeralConsumers(accName, sr
 	}
 	if rmerr != nil {
 		as.rollbackEphemeralConsumers(created)
-		return fmt.Errorf("create retained messages consumer for account %q: %w", accName, rmerr)
+		return fmt.Errorf("create retained messages consumer: %w", rmerr)
 	}
 	if mqttAbandoned(abandon) {
 		as.rollbackEphemeralConsumers(created)
-		return fmt.Errorf("create session-record watch consumer for account %q: %w", accName, ErrStartupCancelled)
+		return fmt.Errorf("create session-record watch consumer: %w", ErrStartupCancelled)
 	}
 	if sm := as.retainedSeams(); sm != nil && sm.testRetainedInitHook != nil {
 		sm.testRetainedInitHook(as)
@@ -1201,7 +1201,7 @@ func (as *mqttAccountSessionManager) mqttProvisionEphemeralConsumers(accName, sr
 		// attempt of this run (which adopts it, being config-identical) or to
 		// InactiveThreshold.
 		as.rollbackEphemeralConsumers(created)
-		return fmt.Errorf("create session-record watch consumer for account %q: %w", accName, err)
+		return fmt.Errorf("create session-record watch consumer: %w", err)
 	}
 	return nil
 }

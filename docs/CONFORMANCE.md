@@ -215,10 +215,12 @@ defect.
   `MQTTNB_KEEPALIVE_MAX` / `-keepalive-max` (0 = no override), advertised in
   CONNACK. The conformance environment sets it to 60.
 - **Subscribe failure** (`test_subscribe_failure`): with auth passthrough, a NATS
-  subscribe-permission denial is detected (a post-`Subscribe` `Flush` surfaces
-  the violation in `LastError`) and returned as SUBACK **0x80**. The conformance
-  NATS config (`test/conformance/nats.conf`) denies the `mqtt` user subscribe on
-  `test.nosubscribe`. The SUBACK Reason String is kept concise: the interop
+  subscribe-permission denial is detected (after a successful `Flush`, a
+  `LastError` that differs from a baseline taken before the SUB is issued and is a
+  permission violation) and returned as SUBACK **0x80**. The check can misjudge in both
+  directions; see "The SUBACK of a SUBSCRIBE can misstate NATS's verdict" below. The
+  conformance NATS config (`test/conformance/nats.conf`) denies the `mqtt` user
+  subscribe on `test.nosubscribe`. The SUBACK Reason String is kept concise: the interop
   client mis-parses multi-byte property-length varints, and a long reason string
   would trip it (its own bug, but concise reasons are good practice regardless).
 - **Response Information**: `MQTTNB_RESPONSE_INFO` / `-response-info` supplies a
@@ -1686,8 +1688,60 @@ refusal it was"). This discloses the failure stage to a peer that has not authen
 which 5.0's non-normative text advises against and both versions permit; it is chosen. Two
 limits remain. A per-client connection that dropped during discovery may close the socket
 before the CONNACK is written, and the client then sees a bare close. And a client denied
-publish on `$SYS.REQ.USER.INFO` gets no answer to its identity request, so a deployment that
-denies it is refused as server-unavailable, not as not-authorized.
+publish on `$SYS.REQ.USER.INFO` gets no answer to its identity request, so a deployment
+that denies it is refused as server-unavailable, not as not-authorized: the denial says
+the connection may not ask, and supplies no identity to judge. When the broker observes
+that NATS denied the pending request on the client's connection, it refuses at once; if
+neither a matching denial nor a reply arrives, the 2 s bound still applies, which includes
+a denial reported for a subject an account mapping substituted for the identity subject
+([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)).
+
+**An ACL reload does not reach a connected client's CONNECT-time snapshot.** A
+per-client connection's asynchronous errors are structured records
+([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)): the per-client
+error handler logs each permission violation NATS reports as the non-alertable debug record
+`NATS client connection permission violation`, because a client can provoke one per
+operation. A NATS configuration reload that narrows a connected client's grants is enforced
+by NATS on the client's connection only, and it is reported only when NATS reports a
+violation:
+
+- A subscription the reload removes is dropped by NATS with a violation, so that raw
+  subscription stops delivering. A shared QoS 0 member also receives through a
+  service-owned JetStream route, which keeps delivering under the permission snapshot
+  taken at CONNECT until the client reconnects.
+- A narrower deny under a subscription the reload keeps (a wildcard) makes NATS filter the
+  matching raw deliveries silently: no violation, no record.
+- A revoked publish grant produces nothing at reload. The snapshot still allows the
+  publication, so a non-retained QoS 0 publication is sent on the client's connection and
+  NATS refuses it asynchronously with a violation: the message is not delivered on its own
+  subject and the publisher is not told. What the broker itself derives from the
+  publication on the service connection (a Sparkplug birth's certificate subject) still
+  follows the snapshot.
+
+The same violation may also appear in other records (a `processSub` check whose flush
+window it lands in, or an embedded NATS server's own log). The debug record therefore
+confirms neither that a reload took effect nor that it did not.
+
+**The SUBACK of a SUBSCRIBE can misstate NATS's verdict.** Under auth passthrough the
+SUBSCRIBE verdict reads the per-client connection's `LastError`, which holds one error and
+is compared by identity, not by subject. So a permission violation of another operation on
+the same connection (a QoS 0 publish to a denied subject) landing while the SUB is checked
+refuses a SUB that NATS accepted: the client gets a failure SUBACK, the raw subscription is
+removed, and a message already dispatched to it is dropped. On a QoS 0 re-SUBSCRIBE of a
+filter already granted, the earlier raw subscription is removed before the replacement is
+checked, so a false refusal leaves the filter recorded as granted while later matching
+publications have no raw subscription to reach the client. The baseline is taken before
+the SUB is issued, so that a denial recorded before `Subscribe` returns is caught, and that
+window is wider than one taken after it; the wider exposure to this false refusal is the
+accepted cost. Conversely, two refusals can
+still produce a successful SUBACK for a raw subscription NATS did not register. A different
+asynchronous error on the same connection (a slow consumer on another subscription) can
+overwrite the permission violation before the check reads it. And a refusal for the
+server's subscription limit is not a permission violation, so the check does not look for
+it; nats.go reports it with one shared error value, so a baseline comparison could not tell
+a second consecutive refusal from the first either. The limit refusal is logged as the
+`NATS client connection error` warning. The fix needs refusal evidence held outside
+`LastError` and is a separate change.
 
 **Residual 6 - a denied QoS 2 PUBLISH costs one JetStream read.** MQTT transfers
 ownership of a message at PUBREC, so a later PUBLISH on the same packet
@@ -6656,8 +6710,9 @@ more than its window, up to the library's own limits. The broker keeps those lim
 messages or 64 MiB of accounted payload and encoded headers per subscription; the decoded
 objects cost more than that accounting. A subscription that overflows them drops the newest
 arrival as a slow consumer: QoS 0 is lost, and a QoS 1 or 2 delivery is redelivered by its
-consumer after AckWait and can arrive after later messages. A drop on the service connection
-is logged; one on a per-client connection is not. QoS 0 has no push window.
+consumer after AckWait and can arrive after later messages. A drop is logged on either
+connection: `NATS service connection error` on the service connection, `NATS client
+connection error` on a per-client one. QoS 0 has no push window.
 
 A lower pending limit would turn that memory into drops of first deliveries, a
 delivery-policy change this residual does not make; a hard backlog budget chosen by the

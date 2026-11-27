@@ -1138,9 +1138,9 @@ func TestStartRecognisesAnObserverCreateAppliedAfterTheNextDelete(t *testing.T) 
 
 // TestStartupRetryableClassification: exactly the availability answers are retryable.
 func TestStartupRetryableClassification(t *testing.T) {
-	timeout := fmt.Errorf("create retained messages consumer for account %q: %w", "$G",
+	timeout := fmt.Errorf("create retained messages consumer: %w",
 		&mqttJSATimeoutError{cause: errors.New("timeout after 5s")})
-	wrap := func(err error) error { return fmt.Errorf("MQTT %s stream for account %q: %w", "x", "$G", err) }
+	wrap := func(err error) error { return fmt.Errorf("MQTT %s stream: %w", "x", err) }
 	for _, tc := range []struct {
 		name string
 		err  error

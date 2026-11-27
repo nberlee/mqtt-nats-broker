@@ -264,6 +264,8 @@ var (
 		fields("delay", Duration), "once, with `-drain-delay`"}
 	ServiceConnectionError = Record{"NATS service connection error", slog.LevelWarn,
 		fields("err", Text), "per asynchronous error the service connection reports"}
+	ClientConnectionError = Record{"NATS client connection error", slog.LevelWarn,
+		fields("client_id", String, "err", Text), "per asynchronous error an auth-passthrough client's NATS connection reports, other than a permission violation (a slow consumer dropping messages, for one)"}
 	JetStreamProbeFailed = Record{"JetStream readiness probe failed", slog.LevelWarn,
 		fields("check", String, "err", Text), "per change, while the broker serves, from a readiness probe that succeeded (or none yet) to one that failed; `check` is `account info`, `session stream info` or `embedded server health`, and `err` says whether it went unanswered, was refused or was not answered by the stream's leader"}
 	JetStreamProbeSucceeded = Record{"JetStream readiness probe succeeded again", slog.LevelInfo,
@@ -299,7 +301,7 @@ var Records = []*Record{
 	&MQTTInitializationRetry, &StartupStopped,
 	&MQTTListenerStarted, &WebSocketListenerStarted,
 	&ShutdownSignalReceived, &DrainDelayWaiting,
-	&ServiceConnectionError, &JetStreamProbeFailed, &JetStreamProbeSucceeded,
+	&ServiceConnectionError, &ClientConnectionError, &JetStreamProbeFailed, &JetStreamProbeSucceeded,
 	&ServiceConnectionUnidentified,
 	&ServiceConnectionDroppedWhileIdentifying, &ServiceAccountChanged,
 	&ConnectRefusedAccountUnknown, &ConnectRefused,

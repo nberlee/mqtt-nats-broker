@@ -1185,7 +1185,9 @@ func TestMQTTv5RejectsUnsupportedSubOptions(t *testing.T) {
 		{"reserved bit 7", 0x80, mqttReasonMalformedPacket},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "subopt", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
+			// A client ID per case: the previous case's close may not be read yet, which makes a
+			// reused ID a takeover and its successor sit out the flapper jail (issue #164).
+			c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "subopt-" + strings.ReplaceAll(test.name, " ", "-"), cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 			defer c.Close()
 			testMQTTReadConnAckV5(t, r)
 

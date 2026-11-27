@@ -1633,6 +1633,10 @@ func (s *Server) drainClients(deadline time.Time) {
 // closeConnection can sweep past. Nil in production.
 var mqttTestProcessSubBeforeInstallV atomic.Pointer[func(*client)]
 
+// mqttTestProcessSubAfterNATSSubscribeV runs in processSub right after the NATS SUB is
+// issued, before the denial check's flush. Nil in production.
+var mqttTestProcessSubAfterNATSSubscribeV atomic.Pointer[func(*client)]
+
 // processSub registers interest for subject on the client's NATS routing
 // connection. Incoming NATS messages are reframed (headers + payload) and
 // dispatched to the subscription's delivery callback (icb), reproducing the
@@ -1701,6 +1705,15 @@ func (c *client) processSub(subject, queue, sid []byte, cb msgHandler, noForward
 			ns  *nats.Subscription
 			err error
 		)
+		// The denial check below compares LastError against a baseline, and that baseline is
+		// taken BEFORE the SUB is issued: Subscribe kicks nats.go's flusher, so the server's
+		// -ERR for a denied SUB can already be recorded by the time Subscribe returns, and a
+		// baseline sampled then would hide the very denial it exists to catch.
+		checkDenial := c.ownNRC && !bytes.HasPrefix(subject, []byte(mqttPrefix))
+		var before error
+		if checkDenial {
+			before = c.nrc.LastError()
+		}
 		if len(queue) > 0 {
 			ns, err = nrc.QueueSubscribe(string(subject), string(queue), handler)
 		} else {
@@ -1708,6 +1721,9 @@ func (c *client) processSub(subject, queue, sid []byte, cb msgHandler, noForward
 		}
 		if err != nil {
 			return nil, mqttDisplacedRetained{}, err
+		}
+		if h := mqttTestProcessSubAfterNATSSubscribeV.Load(); h != nil {
+			(*h)(c)
 		}
 		sub.nsub = ns
 		sub.queued.Store(func() int {
@@ -1750,8 +1766,18 @@ func (c *client) processSub(subject, queue, sid []byte, cb msgHandler, noForward
 		// on a permission-scoped connection and there is nothing to check. It also
 		// means the account may safely deny subscribe on "$MQTT.>" for client
 		// identities -- the broker's own plumbing does not go through them.
-		if c.ownNRC && !bytes.HasPrefix(subject, []byte(mqttPrefix)) {
-			before := c.nrc.LastError()
+		//
+		// The comparison is by identity, not by subject: a violation that lands between the
+		// baseline and the PONG fails this SUBSCRIBE even if it is another operation's (a
+		// QoS 0 publish to a denied subject), so a SUB NATS accepted can be refused, and a
+		// delivery already dispatched for it is dropped (mqttDeliverMsgCbQoS0). On a re-SUBSCRIBE
+		// the old NATS subscription was removed above, so a false refusal of the replacement
+		// leaves the filter's earlier grant with no raw subscription. LastError is
+		// one slot, so the check also misses refusals: a later non-permission error (a slow
+		// consumer) can overwrite this SUB's violation, and a subscription-limit refusal is
+		// not looked for at all (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can
+		// misstate NATS's verdict").
+		if checkDenial {
 			if ferr := c.nrc.Flush(); ferr != nil {
 				_ = ns.Unsubscribe()
 				return nil, mqttDisplacedRetained{}, ferr
@@ -1763,7 +1789,7 @@ func (c *client) processSub(subject, queue, sid []byte, cb msgHandler, noForward
 				// becomes the SUBACK Reason String, and a long one bloats the
 				// properties block (some clients mishandle multi-byte property-length
 				// varints) and would leak internal backend detail to the client.
-				c.Errorf("MQTT: subscribe to %q denied by NATS: %v", string(subject), after)
+				c.Errorf("MQTT: subscribe to %q refused: NATS reported a permission violation while it was issued: %v", string(subject), after)
 				return nil, mqttDisplacedRetained{}, errMQTTNotAuthorizedToSubscribe
 			}
 		}

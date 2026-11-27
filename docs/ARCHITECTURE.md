@@ -16149,6 +16149,47 @@ present but missing a direction, a permission entry that is not a valid subject
 filter, or a reported expiry already elapsed. A malformed deny that merely
 "matches nothing" would be a fail-open, so it is refused rather than compiled.
 
+**A denial naming the identity subject ends the wait at once**
+([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)). A client denied
+publish on `$SYS.REQ.USER.INFO` gets no reply, so the wait (`mqttUserInfoTimeout`, 2 s
+from the publish) used to run out. On a per-client connection a barrier now runs beside
+the wait (`mqttAwaitIdentityReply`): nats-server answers a denied PUB with `-ERR` before
+it answers a PING sent after it, and nats.go records the `-ERR` in `LastError` on its read
+loop before it reads that PONG, so once a flush returns, a `LastError` that is new since
+before the publish (it is sticky) and is a publish violation naming the identity subject
+is this request's denial. nats-server applies an account subject mapping before its
+permission check and names the mapped subject, so a denial of a mapped identity subject
+does not match and the wait runs to its bound, with the same refusal. The barrier never
+gates the reply: a reply is the answer whatever the barrier is doing, one already queued
+when the wait ends is still read, and a barrier whose flush fails gives no verdict. The
+refusal stays "unanswered" (server unavailable, below). The service connection's own
+identification keeps the plain bounded wait: it runs at Start and inside the reconnect
+callback, which is armed before Start's request, so two requests can overlap on one
+`LastError` slot, and a service identity denied the request is a misconfiguration that
+fails Start. The bound covers the wait only: the inbox registration's flush before it and
+a stalled socket write keep nats.go's own bounds.
+
+**Every asynchronous error nats.go reports for a per-client connection is a record in the
+JSON stream.** `backend.DialClient` installs an error handler, so nats.go's default, which
+printed plain text to stderr, is never used: a permission violation is the debug record
+`NATS client connection permission violation` (filtered out at the default INFO level),
+anything else (a slow consumer dropping messages) the frozen warning `NATS client
+connection error` (`docs/OPERATIONS.md`). Its `err` text names the subscription's subject
+when nats.go passes the subscription (it does for a slow consumer, not for a
+subscription-limit refusal). Neither record names the server-assigned NATS connection id
+that nats.go's default printed: it read the id when the callback ran, and an error queued
+by one connection incarnation can be dispatched after a reconnect replaced it. The handler
+only records; the decisions are made elsewhere: a denied identity request as above, and a
+denied SUBSCRIBE by `processSub`, which takes its `LastError` baseline before issuing the
+SUB (`Subscribe` already wakes the flusher, so the denial can be recorded before it
+returns) and, after a successful flush, fails the SUBSCRIBE if `LastError` differs from
+that baseline and is a permission violation. That check reads one error slot by identity,
+so another operation's violation can refuse an accepted SUB (a delivery already dispatched
+for it is dropped, since the subscription has no MQTT half) and two refusals can still
+pass it (`docs/CONFORMANCE.md`, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict").
+A grant an ACL reload narrows after CONNECT is enforced by NATS alone, not by the
+CONNECT-time snapshot (`docs/CONFORMANCE.md`).
+
 A permissions object that is **absent entirely** is the shape a server with no
 ACLs configured emits, and it means unrestricted. That is the default
 deployment, so reading it the other way would refuse every publish everywhere.
@@ -16341,10 +16382,14 @@ service credential is trusted and suitably privileged.
 **An identity from another account is refused before the comparison is reached.** The
 server answers `$SYS.REQ.USER.INFO` in the requester's account, and the broker collects
 the reply on the service connection, in the service account, so for such a client the
-reply never arrives: the request times out (`mqttUserInfoTimeout`, 2 s) and the CONNECT
-is refused with that timeout in the log. The account comparison above is the backstop
-for a reply that does arrive; only `TestIdentityShapesThatMustRefuseConnect` reaches it,
-and end-to-end fixtures pass with it deleted.
+reply never arrives: the request times out (`mqttUserInfoTimeout`, 2 s) and the CONNECT is
+refused with that timeout in the log. If that identity is also denied publish on
+`$SYS.REQ.USER.INFO` and the denial names that subject, the denial ends the wait at once
+instead ("A denial naming the identity subject ends the wait at once", above), with the
+same refusal; a denial naming a mapped subject keeps the timeout. The account comparison
+above is the backstop for a reply that does arrive; only
+`TestIdentityShapesThatMustRefuseConnect` reaches it, and end-to-end fixtures pass with it
+deleted.
 
 **Operator mode changes nothing in the broker.** The service connection authenticates
 with `-nats-creds`. An MQTT client's user name and password mean nothing to a server

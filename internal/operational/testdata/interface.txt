@@ -94,6 +94,10 @@ record "draining, waiting for endpoint deregistration" level=INFO
 record "NATS service connection error" level=WARN
   field err text
   when "per asynchronous error the service connection reports"
+record "NATS client connection error" level=WARN
+  field client_id string
+  field err text
+  when "per asynchronous error an auth-passthrough client's NATS connection reports, other than a permission violation (a slow consumer dropping messages, for one)"
 record "JetStream readiness probe failed" level=WARN
   field check string
   field err text

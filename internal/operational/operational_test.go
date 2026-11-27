@@ -167,6 +167,7 @@ var producers = map[string][]string{
 	"ShutdownSignalReceived":                   {"cmd/mqtt-nats-broker.runContext"},
 	"DrainDelayWaiting":                        {"cmd/mqtt-nats-broker.runContext"},
 	"ServiceConnectionError":                   {"internal/backend.Connect"},
+	"ClientConnectionError":                    {"internal/backend.(*Backend).logClientConnectionError"},
 	"JetStreamProbeFailed":                     {"cmd/mqtt-nats-broker.(*jetStreamReadiness).commit"},
 	"JetStreamProbeSucceeded":                  {"cmd/mqtt-nats-broker.(*jetStreamReadiness).commit"},
 	"ServiceConnectionUnidentified":            {"internal/mqtt.(*Server).armServiceIdentityHandlers"},

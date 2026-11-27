@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,9 +63,12 @@ const mqttUserInfoSubject = "$SYS.REQ.USER.INFO"
 // enforced.
 const mqttUserInfoInboxPrefix = mqttPrefix + "uinfo."
 
-// mqttUserInfoTimeout bounds the identity request. It runs after admission has
-// stopped the CONNECT deadline, so this is the bound on that wait; a request it
-// cuts off is refused as server-unavailable (errMQTTIdentityUnavailable).
+// mqttUserInfoTimeout bounds the wait from the identity request's publish to its reply. It
+// runs after admission has stopped the CONNECT deadline, so this is the bound on that
+// wait; a request it cuts off is refused as server-unavailable (errMQTTIdentityUnavailable).
+// A per-client request the server reports denied, naming the identity subject, ends the
+// wait at once with the same refusal (mqttAwaitIdentityReply); under an account mapping
+// the denial names another subject and the wait runs to this bound.
 const mqttUserInfoTimeout = 2 * time.Second
 
 // mqttIdentity is one connection's authenticated identity, taken once and never
@@ -162,18 +166,15 @@ func mqttFetchIdentity(nc, replyOn *nats.Conn) (*mqttIdentity, error) {
 	if ferr := replyOn.Flush(); ferr != nil {
 		return nil, mqttIdentityUnavailable(fmt.Errorf("registering the identity reply inbox: %w", ferr))
 	}
+	// The baseline the denial barrier compares against, taken BEFORE the publish so the
+	// publish's own violation is the only one that can read as new.
+	before := nc.LastError()
 	if perr := nc.PublishRequest(mqttUserInfoSubject, inbox, nil); perr != nil {
 		return nil, mqttIdentityUnavailable(fmt.Errorf("%s: %w", mqttUserInfoSubject, perr))
 	}
-	msg, err := sub.NextMsg(mqttUserInfoTimeout)
+	msg, err := mqttAwaitIdentityReply(nc, replyOn, sub, before)
 	if err != nil {
-		// A client denied publish on the subject gets a timeout here with the
-		// violation in LastError, so naming both is what lets the refusal say
-		// which of the two it was.
-		if le := nc.LastError(); le != nil {
-			return nil, mqttIdentityUnavailable(fmt.Errorf("%s: %w (connection reported: %v)", mqttUserInfoSubject, err, le))
-		}
-		return nil, mqttIdentityUnavailable(fmt.Errorf("%s: %w", mqttUserInfoSubject, err))
+		return nil, mqttIdentityUnavailable(mqttIdentityReadFailure(err, nc.LastError()))
 	}
 	body := msg.Data
 	// The seam substitutes the RAW RESPONSE, not the parsed identity, so every
@@ -232,6 +233,116 @@ func mqttFetchIdentity(nc, replyOn *nats.Conn) (*mqttIdentity, error) {
 	}
 	return id, nil
 }
+
+// errMQTTIdentityRequestDenied marks an identity request the server refused to carry: the
+// requesting connection may not publish mqttUserInfoSubject. It is still an UNANSWERED
+// request (errMQTTIdentityUnavailable), not an identity the broker refuses: the violation
+// says the connection may not ask, and supplies no identity to judge.
+var errMQTTIdentityRequestDenied = errors.New("publish denied")
+
+// mqttAwaitIdentityReply waits for the identity reply on sub, at most mqttUserInfoTimeout
+// from the publish.
+//
+// On a per-client connection a denial naming the identity subject ends the wait at once
+// (an account mapping makes the server name another subject; see mqttIdentityRequestDenied):
+// the server answers a denied PUB with -ERR before it answers a PING sent after it, and
+// nats.go records that -ERR in LastError on its read loop before it reads the PONG, so a
+// flush that returns makes the violation observable (the barrier processSub relies on).
+// The barrier runs BESIDE the wait and never gates it: a reply that arrives is the answer
+// whatever the barrier is doing, so the PONG is never a condition of admitting an identity,
+// and a barrier whose flush fails gives no verdict.
+//
+// The service connection's own identification (nc == replyOn) keeps the plain wait. It runs
+// at Start and inside the reconnect callback, which is armed before Start's own request, so
+// two requests on one LastError slot can overlap and a denial could not be attributed to
+// either; and a service identity denied the request is a misconfiguration that fails Start.
+func mqttAwaitIdentityReply(nc, replyOn *nats.Conn, sub *nats.Subscription, before error) (*nats.Msg, error) {
+	if nc == replyOn {
+		return sub.NextMsg(mqttUserInfoTimeout)
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), mqttUserInfoTimeout)
+	defer cancelWait()
+	deniedCtx, deny := context.WithCancelCause(waitCtx)
+	// Ends the barrier as soon as the wait does: its flush selects on this context.
+	defer deny(nil)
+	go mqttIdentityDenialBarrier(deniedCtx, nc, before, deny)
+	if h := mqttTestIdentityBeforeWaitV.Load(); h != nil {
+		(*h)(sub, deny)
+	}
+	msg, err := sub.NextMsgWithContext(deniedCtx)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// A reply already queued when the wait ended is still the answer: the context read
+		// checks the context before the queue, and its select may pick the context when both
+		// are ready. This fetch is the inbox's only reader, so a positive Pending means
+		// NextMsg takes its non-blocking fast path. Any other read error (a closed
+		// connection, a slow consumer, a consumed 503) is kept as it is.
+		// Its result is returned as it is: a consumed 503 stays ErrNoResponders and is never
+		// replaced by the denial.
+		if n, _, _ := sub.Pending(); n > 0 {
+			return sub.NextMsg(0)
+		}
+	}
+	switch {
+	case err == nil:
+		return msg, nil
+	case errors.Is(err, context.Canceled):
+		if cause := context.Cause(deniedCtx); errors.Is(cause, errMQTTIdentityRequestDenied) {
+			return nil, cause
+		}
+		return nil, err
+	case errors.Is(err, context.DeadlineExceeded):
+		return nil, nats.ErrTimeout
+	}
+	return nil, err
+}
+
+// mqttIdentityDenialBarrier ends the identity wait with a denial when the server reported
+// one for this request. A flush that fails is no verdict, and the wait runs to its bound.
+func mqttIdentityDenialBarrier(ctx context.Context, nc *nats.Conn, before error, deny context.CancelCauseFunc) {
+	flush := nc.FlushWithContext
+	if h := mqttTestIdentityBarrierFlushV.Load(); h != nil {
+		flush = *h
+	}
+	if flush(ctx) != nil {
+		return
+	}
+	if after := nc.LastError(); mqttIdentityRequestDenied(before, after) {
+		deny(fmt.Errorf("%w: %w", errMQTTIdentityRequestDenied, after))
+	}
+}
+
+// mqttIdentityReadFailure names why the identity reply was not read. A denial the barrier
+// attributed to this request already carries the server's violation. Any other failure (a
+// wait that ran out, a connection that closed under the read) names whatever the
+// connection last reported, so the refusal can say why: a denial the barrier could not
+// attribute, or the terminal server error that closed the connection.
+func mqttIdentityReadFailure(err, lastErr error) error {
+	if lastErr != nil && !errors.Is(err, errMQTTIdentityRequestDenied) {
+		return fmt.Errorf("%s: %w (connection reported: %v)", mqttUserInfoSubject, err, lastErr)
+	}
+	return fmt.Errorf("%s: %w", mqttUserInfoSubject, err)
+}
+
+// mqttIdentityRequestDenied reports whether after is a violation the server reported for
+// this connection's identity request: a NEW error (LastError is sticky, so one already
+// there before the publish is not this request's) that is a publish violation naming the
+// identity subject, in nats-server's wording ("Permissions Violation for Publish to %q").
+// nats-server maps the subject before its permission check and names the mapped one, so a
+// denial under an account mapping does not match and the wait runs to its bound instead.
+func mqttIdentityRequestDenied(before, after error) bool {
+	return after != nil && after != before &&
+		errors.Is(after, nats.ErrPermissionViolation) &&
+		strings.Contains(after.Error(), fmt.Sprintf("Publish to %q", mqttUserInfoSubject))
+}
+
+// mqttTestIdentityBarrierFlushV replaces the denial barrier's flush, so a test can fail or
+// hold it. Nil in production.
+var mqttTestIdentityBarrierFlushV atomic.Pointer[func(context.Context) error]
+
+// mqttTestIdentityBeforeWaitV runs between the barrier's start and the wait, with the reply
+// inbox and the wait's cancel function, so a test can end the wait with a reply queued.
+// Nil in production.
+var mqttTestIdentityBeforeWaitV atomic.Pointer[func(*nats.Subscription, context.CancelCauseFunc)]
 
 // mqttCompilePermissions validates and compiles one direction.
 //

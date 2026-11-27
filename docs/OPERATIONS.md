@@ -305,8 +305,11 @@ configuration's `debug` or `trace` setting, and `-log-level debug`, since both a
 as debug records. A startup failure is
 the exception: it is printed to stderr as `fatal: <reason>`.
 
-Records about one client connection start with its label, such as `cid:12`; no client
-address is logged.
+Most of the MQTT core's records about one client connection start with its label, such as
+`cid:12`. The asynchronous-error records of an auth-passthrough client's own NATS
+connection carry the MQTT client ID in `client_id` instead, and a failed passthrough dial
+(refused credentials) is the debug record `MQTT auth passthrough rejected client`, which
+names the client ID in its text. No client address is logged.
 
 ### Record envelope
 
@@ -352,6 +355,7 @@ release.
 | `shutdown signal received, draining` | `INFO` | none | once, at the first shutdown signal after the broker served |
 | `draining, waiting for endpoint deregistration` | `INFO` | `delay` (duration) | once, with `-drain-delay` |
 | `NATS service connection error` | `WARN` | `err` (text) | per asynchronous error the service connection reports |
+| `NATS client connection error` | `WARN` | `client_id` (string), `err` (text) | per asynchronous error an auth-passthrough client's NATS connection reports, other than a permission violation (a slow consumer dropping messages, for one) |
 | `JetStream readiness probe failed` | `WARN` | `check` (string), `err` (text) | per change, while the broker serves, from a readiness probe that succeeded (or none yet) to one that failed; `check` is `account info`, `session stream info` or `embedded server health`, and `err` says whether it went unanswered, was refused or was not answered by the stream's leader |
 | `JetStream readiness probe succeeded again` | `INFO` | none | per change back to a readiness probe that succeeded |
 | `MQTT: the service connection reconnected but could not be identified; no CONNECT is accepted` | `ERROR` | `err` (text) | per reconnect whose identity request fails; `/readyz` can answer `200 ready` once a JetStream observation begun after the reconnect succeeds |

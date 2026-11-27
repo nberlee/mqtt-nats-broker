@@ -1007,9 +1007,11 @@ reproduced yet.
   each route's observations. The incident stays open until the owner supplies the
   contemporaneous record and authority evidence and the first reconnects' results.
 
-- [ ] One small change for the passthrough connections: a structured error handler, a
-  denied `$SYS.REQ.USER.INFO` refused without waiting out 2 s, and log labels that name
-  the account actually used rather than `$G`
+- [x] The asynchronous errors nats.go reports for a per-client NATS connection are JSON
+  records (a frozen WARN, a permission violation at DEBUG), a denied `$SYS.REQ.USER.INFO`
+  on a client's connection is refused at once through a flush barrier beside the reply
+  wait (unless an account mapping renames the subject), and log texts no longer name the
+  placeholder account `$G`. Done 2026-11-27
   ([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)).
 
 ## P. Shared-subscription QoS 2 (post-alpha / maybe someday)

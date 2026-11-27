@@ -322,6 +322,23 @@ func TestUserInfoUnavailableRefusesConnect(t *testing.T) {
 	if _, err := authzClient(t, broker, "no-sys", "alice", 4); err == nil {
 		t.Fatal("a client whose identity cannot be established must be refused, not admitted unpoliced")
 	}
+	// The server reports the denied identity publish at once, so the refusal does not wait
+	// out mqttUserInfoTimeout (issue #191); it stays server-unavailable, because the denial
+	// says the connection may not ask and supplies no identity to judge. Timed over the
+	// CONNACK and the close that follows it.
+	for _, row := range []struct {
+		proto byte
+		want  byte
+	}{{mqttProtoLevel, mqttConnAckRCServerUnavailable}, {mqttProtoLevel5, mqttReasonServerUnavailable}} {
+		start := time.Now()
+		if got := readConnAckCode(t, broker, row.proto, fmt.Sprintf("no-sys-%d", row.proto), "alice", "pw"); got != row.want {
+			t.Errorf("proto %d: CONNACK code 0x%02x, want 0x%02x", row.proto, got, row.want)
+		}
+		if took := time.Since(start); took >= mqttUserInfoTimeout {
+			t.Errorf("proto %d: the refusal took %v, waiting out the identity timeout (%v) for a denial the server reported at once",
+				row.proto, took, mqttUserInfoTimeout)
+		}
+	}
 }
 
 // TestWildcardOverlappingSubscribeDenyNotDelivered is issue #83.

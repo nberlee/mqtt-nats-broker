@@ -883,11 +883,7 @@ func (c *client) mqttHandlePubRetain(pp *mqttPublish, origin string) error {
 	}
 	resp, err := asm.jsa.storeMsg(mqttRetainedMsgsStreamSubject+key, hdr, rmBytes)
 	if err != nil {
-		c.mu.Lock()
-		acc := c.acc
-		c.mu.Unlock()
-		c.Errorf("unable to store retained message for account %q, subject %q: %v",
-			acc.GetName(), key, err)
+		c.Errorf("unable to store retained message for subject %q: %v", key, err)
 		return fmt.Errorf("%w: subject %q: %w", errMQTTRetainedStoreUnconfirmed, key, err)
 	}
 

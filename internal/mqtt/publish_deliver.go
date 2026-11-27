@@ -71,6 +71,14 @@ func mqttDeliverMsgCbQoS0(sub *subscription, pc *client, _ *Account, subject, re
 	// wildcard subscriptions if this subject starts with '$', per Spec
 	// [MQTT-4.7.2-1].
 	sess.subsMu.RLock()
+	// A SUB NATS accepted can still be refused after it (the per-client connection's
+	// denial check fails, or its flush does), and processSub then unsubscribes and returns
+	// without the MQTT half. A delivery dispatched before that unsubscribe waited here and
+	// finds sub.mqtt nil, which it stays: the subscription was never granted, so drop it.
+	if sub.mqtt == nil {
+		sess.subsMu.RUnlock()
+		return
+	}
 	subQoS := sub.mqtt.qos
 	filterKey := sub.mqtt.filterKey
 	retainAsPublished := sub.mqtt.retainAsPublished
