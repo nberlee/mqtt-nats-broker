@@ -17730,26 +17730,36 @@ clients only.
 
 **The configuration is the operator's, and the broker enforces what it needs on the
 parsed options** (`enforceEmbeddedOptions`, `cmd/mqtt-nats-broker/embedded.go`), once,
-before the server is created. It writes two values: `NoSigs`, always (nats-server's own
-handler answers SIGTERM by shutting the server down and exiting the process, which would
-skip the MQTT drain, and reloads the file on SIGHUP around this enforcement), and an
-unset `default_max_consumers`, set to -1
-([issue #97](https://github.com/nberlee/mqtt-nats-broker/issues/97); absence and
-an explicit 0 parse to the
-same value). It refuses, naming the setting and never a value: JetStream disabled; no
-`store_dir` (the default is a temporary directory, unwritable under a read-only root
-and lost with the pod); any other `default_max_consumers`; a `-js-domain` the server
-does not serve (an unserved domain has no responder, which a client cannot tell from
-JetStream not being up); nats-server's own MQTT or WebSocket listener, leaf nodes and
-gateways, judged on effect (an empty block parses like an absent one and enables
-nothing); `log_file`, `syslog`, `remote_syslog`, `pid_file` and `ports_file_dir` (the
-server logs through the broker's JSON logger, component `nats-server`, and the root
-filesystem may be read-only); a cluster route listener without route authentication
-(cluster authorization, or a TLS-verified route map) or with an empty route password,
-since anyone who reaches an unauthenticated route port joins the cluster and reads and
-injects account traffic past every client ACL; and a password user with an empty
-password (an environment reference set to `""`). There is no SIGHUP reload: a
-configuration change takes a restart.
+before the server is created. It writes three values: `NoSigs`, always (nats-server's
+own handler answers SIGTERM by shutting the server down and exiting the process, which
+would skip the MQTT drain, and reloads the file on SIGHUP around this enforcement); an
+empty `ConfigFile`, so nats-server's system-account reload request
+(`$SYS.REQ.SERVER.<id>.RELOAD`) is answered "can only reload config when a file is
+provided" rather than re-reading the file around this enforcement; and an unset
+`default_max_consumers`, set to -1
+([issue #97](https://github.com/nberlee/mqtt-nats-broker/issues/97); absence and an
+explicit 0 parse to the same value). It refuses, naming the setting and never a
+password, token or OCSP URL (a user name or a JetStream domain can appear in the
+diagnostic): JetStream disabled; no `store_dir` (the default is a temporary directory,
+unwritable under a read-only root and lost with the pod); any other
+`default_max_consumers`; a `-js-domain` the server does not serve (an unserved domain
+has no responder, which a client cannot tell from JetStream not being up); nats-server's
+own MQTT or WebSocket listener, leaf nodes and gateways, judged on effect (an empty
+block parses like an absent one and enables nothing); `log_file`, `syslog`,
+`remote_syslog`, `pid_file` and `ports_file_dir` (the server logs through the broker's
+JSON logger, component `nats-server`, and the root filesystem may be read-only); a
+cluster route listener without route authentication (cluster authorization, or a
+TLS-verified route map) or with an empty route password, since anyone who reaches an
+unauthenticated route port joins the cluster and reads and injects account traffic past
+every client ACL; a password user with an empty password (an environment reference set
+to `""`), in the `users` array or the single-user `authorization` form, where a user or
+a password without the other is refused as well; and an OCSP responder URL that is not
+an absolute http(s) URL with a host name, or that carries user information, a query or a
+fragment (its path is accepted, so a secret must not be placed there). The embedded
+server is never reloaded, by signal or by request: a configuration change takes a
+restart, which the Helm chart's rollout provides
+([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)), so passthrough
+snapshots are always taken at CONNECT against the configuration the server started with.
 
 **Startup order.** The health endpoint is bound first, after configuration, TLS and MQTT
 option validation, so `/healthz` answers while nats-server recovers its store (which it

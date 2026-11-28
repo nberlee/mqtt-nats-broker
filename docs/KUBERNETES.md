@@ -68,6 +68,20 @@ The procedures are in [Operations](OPERATIONS.md#backup-and-restore) and
   ordinal first. A release that refuses the streams never turns ready, so the rollout
   stops there; in the embedded topology the refusing pod's NATS server is down with it
   (one replica: an outage) until it is rolled back.
+- **NATS configuration changes in the embedded cluster** (`configMap.merge`/`patch`)
+  roll the pods: the chart's `checksum/config` pod annotation changes with the
+  configuration, and the StatefulSet replaces one pod at a time as above, each drained
+  by its shutdown. The embedded server is never reloaded in place
+  ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)): a ConfigMap
+  edited outside Helm changes no pod template and takes `kubectl rollout restart
+  statefulset <name>`, and so does rotating a client credential Secret under the same
+  name, since the pods read its values as environment variables at startup and accept
+  the old credentials until they restart. The route credential is the exception: after
+  its rotation a restarted pod and its old peers refuse each other's routes, so the
+  first new pod never turns ready and the rollout stops. Rotate it by holding the
+  StatefulSet at zero pods (below) and releasing it, an outage for the restart's
+  duration. A configuration startup refuses stops the rollout at the first pod, which
+  does not turn ready: correct it.
 - **Holding the embedded StatefulSet at zero pods**, for a cold copy, its restore or an
   offline upgrade: `kubectl scale statefulset <name> --replicas=0`, and on every
   `helm upgrade` until the hold ends pass

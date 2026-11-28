@@ -128,6 +128,17 @@ func TestEmbeddedOptionsEnforced(t *testing.T) {
 		{name: "empty route password", conf: js + `cluster { name: c, listen: 127.0.0.1:-1, authorization: { user: r, password: "" } }`, refused: "cluster authorization: password"},
 		{name: "authenticated cluster routes", conf: js + "cluster { name: c, listen: 127.0.0.1:-1, authorization: { user: r, password: p } }"},
 		{name: "empty password", conf: js + `authorization { users: [ { user: a, password: "" } ] }`, refused: `user "a": password must not be empty`},
+		{name: "single user with an empty password", conf: js + `authorization { user: a, password: "" }`, refused: "authorization: user and password must both be set"},
+		{name: "single password without a user", conf: js + `authorization { password: p }`, refused: "authorization: user and password must both be set"},
+		{name: "single user with a password", conf: js + `authorization { user: a, password: p }`},
+		{name: "an OCSP responder URL with a credential", conf: js + `ocsp { mode: auto, url: "http://u:p@127.0.0.1:1" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "an OCSP responder URL with a query", conf: js + `ocsp { mode: auto, url: "http://127.0.0.1:1/ocsp?token=t" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "a malformed OCSP responder URL hiding a credential", conf: js + `ocsp { mode: auto, url: "http:/u:p@127.0.0.1:1" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "an OCSP responder URL without a host name", conf: js + `ocsp { mode: auto, url: "http://:8080/status" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "an OCSP responder URL with an empty query", conf: js + `ocsp { mode: auto, url: "http://127.0.0.1:1/ocsp?" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "an OCSP responder URL with an empty fragment", conf: js + `ocsp { mode: auto, url: "http://127.0.0.1:1/ocsp#" }`, refused: "ocsp: a responder URL must be a plain http(s) URL"},
+		{name: "an OCSP responder URL", conf: js + `ocsp { mode: auto, url: "http://127.0.0.1:1/ocsp" }`},
+		{name: "an OCSP responder URL with an @ in its path", conf: js + `ocsp { mode: auto, url: "https://ocsp.example/tenant@v2" }`},
 		{name: "domain this server does not serve", conf: js, jsDomain: "other", refused: "js-domain"},
 		{name: "domain other than the server's", conf: fmt.Sprintf("jetstream { store_dir: %q, domain: d }", store), jsDomain: "other", refused: "js-domain"},
 		{name: "the server's domain", conf: fmt.Sprintf("jetstream { store_dir: %q, domain: d }", store), jsDomain: "d"},
@@ -911,4 +922,41 @@ func TestEmbeddedClusterRefusesAnUnauthenticatedPeer(t *testing.T) {
 
 	peer("member", "route:routepass@")
 	waitFor(t, 15*time.Second, func() bool { return node.NumRoutes() > 0 })
+}
+
+// TestEmbeddedServerRefusesARemoteReload: the embedded server is never reloaded, so
+// nats-server's system-account reload request, which would re-read the file around the
+// broker's enforcement, is refused: the enforcement clears the options' file name.
+func TestEmbeddedServerRefusesARemoteReload(t *testing.T) {
+	store := t.TempDir()
+	conf := fmt.Sprintf(`listen: 127.0.0.1:-1
+jetstream { store_dir: %q }
+system_account: SYS
+accounts {
+  SYS { users: [ { user: admin, password: adminpass } ] }
+  APP { jetstream: enabled, users: [ { user: svc, password: svcpass } ] }
+}
+`, store)
+	path := writeConf(t, conf)
+	srv := startEmbedded(t, embeddedConfig(t, path))
+	if err := os.WriteFile(path, []byte(strings.Replace(conf, "svcpass", "changedpass", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := nats.Connect("", nats.InProcessServer(srv), nats.UserInfo("admin", "adminpass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	msg, err := admin.Request(fmt.Sprintf("$SYS.REQ.SERVER.%s.RELOAD", srv.ID()), nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("reload request: %v", err)
+	}
+	if !strings.Contains(string(msg.Data), "can only reload config when a file is provided") {
+		t.Fatalf("reload reply %s, want the no-file refusal", msg.Data)
+	}
+	svc, err := nats.Connect("", nats.InProcessServer(srv), nats.UserInfo("svc", "svcpass"))
+	if err != nil {
+		t.Fatalf("the remote reload request applied the edited file: %v", err)
+	}
+	svc.Close()
 }

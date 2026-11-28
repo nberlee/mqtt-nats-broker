@@ -1014,9 +1014,11 @@ reproduced yet.
   placeholder account `$G`. Done 2026-11-27
   ([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)).
 
-- [ ] In embedded mode, reload the nats-server configuration when its file changes, through
-  the same prerequisite checks as at start, keeping the running configuration on a bad file,
-  and decide what a reload does to connected passthrough clients' snapshots
+- [x] Decided that the embedded nats-server configuration is never reloaded in place: a
+  change takes a restart (the chart's rollout), nats-server's reload request is refused,
+  and passthrough snapshots are always taken fresh at CONNECT. Startup now also refuses
+  an OCSP responder URL carrying user information, a query or a fragment, and a single
+  user without a password. Done 2026-11-28
   ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)).
 
 - [ ] Determine whether `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent

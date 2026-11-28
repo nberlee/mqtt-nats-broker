@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -65,13 +67,17 @@ func stopEmbeddedNATS(srv *server.Server) {
 }
 
 // enforceEmbeddedOptions makes a parsed configuration the broker's backend or refuses
-// it. Everything it does not mention is the operator's. It writes two values: NoSigs,
+// it. Everything it does not mention is the operator's. It writes three values: NoSigs,
 // because the process's signals are the broker's (nats-server's handler would exit the
-// process before the MQTT drain and reload the file around this function on SIGHUP), and
-// an unset consumer default, which it sets to the one value the broker's streams need.
-// Errors name the setting and never its value, since some are credentials.
+// process before the MQTT drain and reload the file around this function on SIGHUP); an
+// empty ConfigFile, so nats-server's system-account reload request is refused rather than
+// re-reading the file around this function, since the embedded server is never reloaded
+// (a configuration change takes a restart); and an unset consumer default, which it sets to
+// the one value the broker's streams need. Errors name the setting and never a password,
+// token or OCSP URL; a user name or a JetStream domain can appear in them.
 func enforceEmbeddedOptions(opts *server.Options, jsDomain string) error {
 	opts.NoSigs = true
+	opts.ConfigFile = ""
 
 	if !opts.JetStream {
 		return errors.New("jetstream must be enabled: sessions, QoS 1/2 and retained messages are stored in it")
@@ -134,7 +140,22 @@ func enforceEmbeddedOptions(opts *server.Options, jsDomain string) error {
 		return errors.New("ports_file_dir must not be set")
 	}
 
-	// An environment reference set to "" yields a user anyone can authenticate as.
+	// A configured OCSP responder URL must be a plain absolute http(s) URL with a host name
+	// and no credential in it: no user information, no query or fragment (an API token), and
+	// nothing a malformed URL would push into its path.
+	if opts.OCSPConfig != nil {
+		for _, raw := range opts.OCSPConfig.OverrideURLs {
+			if !plainResponderURL(raw) {
+				return errors.New("ocsp: a responder URL must be a plain http(s) URL without user information or a query")
+			}
+		}
+	}
+
+	// An environment reference set to "" yields a user anyone can authenticate as, in the
+	// single-user authorization form as in the users array.
+	if (opts.Username != "" || opts.Password != "") && (opts.Username == "" || opts.Password == "") {
+		return errors.New("authorization: user and password must both be set")
+	}
 	for i, u := range opts.Users {
 		if u.Username == "" {
 			return fmt.Errorf("users[%d]: user must not be empty", i)
@@ -144,6 +165,15 @@ func enforceEmbeddedOptions(opts *server.Options, jsDomain string) error {
 		}
 	}
 	return nil
+}
+
+// plainResponderURL reports whether raw is an absolute http or https URL with a host name,
+// and no user information, query, fragment (even an empty one) or opaque part: one
+// nats-server can quote whole.
+func plainResponderURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" && u.Opaque == "" &&
+		u.User == nil && !strings.ContainsAny(raw, "?#")
 }
 
 // natsLogger writes the embedded server's log through the broker's logger, so the

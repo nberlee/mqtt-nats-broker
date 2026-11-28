@@ -6877,8 +6877,22 @@ External mode is unaffected.
 
 ### Embedded NATS: what the mode does not offer
 
-- **No SIGHUP reload.** The broker owns the process's signals, so the embedded server's
-  configuration changes only on a restart.
+- **No reload.** The embedded server's configuration changes only on a restart: the
+  broker owns the process's signals, refuses nats-server's system-account reload request,
+  and does not reload the file itself
+  ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)). The Helm
+  chart rolls the pods when its rendered NATS ConfigMap changes; a ConfigMap edited outside
+  Helm, and a client credential Secret rotated under the same name (whose values the pods
+  read as environment variables at startup), take a `kubectl rollout restart`, and until
+  each pod restarts it keeps accepting the old credentials. The route credential cannot
+  be rotated by a rolling restart: a restarted pod and its peers would refuse each other's
+  routes, so the first new pod never turns ready and the rollout stops. It takes all pods
+  down together (the zero-pod hold in `docs/KUBERNETES.md`), an outage for the
+  restart's duration.
+- **A configuration without client authentication starts as written.** The broker does not
+  require the embedded server to authenticate clients: no users, or both single-user
+  fields empty (an environment reference set to `""` for each), leave the listener open
+  to anyone who reaches it. Only one of the two fields empty is refused.
 - **Leaf nodes, gateways, and nats-server's own MQTT and WebSocket listeners are
   refused**, as are `log_file`, `syslog`, `remote_syslog`, `pid_file` and
   `ports_file_dir`.
