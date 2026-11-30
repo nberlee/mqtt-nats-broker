@@ -2124,6 +2124,11 @@ the alpha work in sections 0 to 7 is done.
   names the former setting, its replacement, and what an operator must do, since a removed
   variable is not read rather than refused. Done 2026-11-30.
 
+- [ ] Decide whether startup should reject leftover positional arguments that leave later
+  flags unapplied: `-auth-passthrough false` turns passthrough on and drops every flag after
+  it, with nothing logged
+  ([issue #200](https://github.com/nberlee/mqtt-nats-broker/issues/200)).
+
 - [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release.**
   Filed 2026-10-24 by the user's decision. A connect the server refuses over an
   in-process connection waits out nats-server's 10 s write deadline and reports `io:
