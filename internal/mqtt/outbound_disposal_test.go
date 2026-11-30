@@ -41,19 +41,7 @@ func testReopenDispatchForCustody(t *testing.T, e *testInflightEnv) {
 	e.s.willDispatchClosed = false
 	e.s.willDispatchMu.Unlock()
 	e.sess.startCustodyDispatcher()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		e.sess.mu.Lock()
-		idle := !e.sess.custodyObserving && len(e.sess.custodyHints) == 0
-		e.sess.mu.Unlock()
-		if idle {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("fixture: the reopened custody dispatcher did not drain its hints within 5s")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	e.awaitCustodyDispatcherIdle(t)
 }
 
 func testUnitCDisposalOwned(t *testing.T, w *mqttDisposal) {

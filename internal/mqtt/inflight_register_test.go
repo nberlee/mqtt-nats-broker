@@ -604,6 +604,31 @@ func (e *testInflightEnv) waitRegisterCount(t *testing.T, want int) {
 	t.Fatalf("expected %d register(s) for this incarnation, got %d", want, got)
 }
 
+// awaitCustodyDispatcherIdle waits until the session's custody dispatcher has taken every hint and
+// exited: no hint queued and no run observing.
+//
+// A hint never releases (hintCustody); the exact re-read it schedules does, on the dispatcher's own
+// goroutine. A run takes a hint off the queue and keeps custodyObserving set while it observes, and
+// clears the flag only at an exit that finds no hint left (exitCustodyDispatcher). So once a hint
+// was recorded, idle means its re-read has been applied. This waits on that completion, never on
+// what the caller then asserts about custody.
+func (e *testInflightEnv) awaitCustodyDispatcherIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		e.sess.mu.Lock()
+		idle := !e.sess.custodyObserving && len(e.sess.custodyHints) == 0
+		e.sess.mu.Unlock()
+		if idle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture: the custody dispatcher did not take its hints and exit within 5s")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // The happy path: a first transmission records a register naming its source, and the
 // pending entry is released for sending.
 func TestMQTTInflightStoreConfirms(t *testing.T) {
@@ -4428,7 +4453,9 @@ func TestMQTTInflightAbandonDropsAProvenSchedulingEntry(t *testing.T) {
 //
 // Mutation checks: retire absent verdicts at scan (the removed cleanup) and the late
 // register survives as an ordinary delivery; drop the no-CAS forget and a nonce no register
-// can carry stays on the record.
+// can carry stays on the record; drop the withdrawal's custody hint and the voided admission's
+// identifier stays held; release the holder in the withdrawal itself and no hinted re-read
+// releases it.
 func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 	t.Parallel()
 	const clientID = "client-late-cas"
@@ -4460,6 +4487,65 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 
 	// The late write lands — as production writes it, the admission batch (issue #107 7b)...
 	e.landAdmission(t, pi, 2, dur, 4300, nonce)
+	// The void's withdrawal ends the exchange durably and HINTS its lineage; it never releases the
+	// holder itself (hintCustody). The release is the exact re-read the hint schedules, on the
+	// dispatcher's goroutine, so the resume may return on either side of it. The dispatcher's seams
+	// record the hinted unit for this lineage: whether the holder still stood when it was dispatched,
+	// and whether it was gone at the run's next boundary (the next unit, the next iteration before
+	// its census, or the run's idle or exit), before anything else, a retry included, could run.
+	var (
+		hintMu         sync.Mutex
+		hintRan        bool
+		heldAtHintRun  bool
+		afterPending   bool
+		afterSampled   bool
+		releasedByHint bool
+	)
+	heldLocked := func(gen string) bool {
+		return e.sess.custody.hasExchange(gen, nonce) || e.sess.custody.holdsPI(pi)
+	}
+	// sampleAfter closes the hinted unit's window at a dispatcher boundary; held is read by the caller.
+	sampleAfter := func(held bool) {
+		hintMu.Lock()
+		if afterPending {
+			afterPending, afterSampled, releasedByHint = false, true, !held
+		}
+		hintMu.Unlock()
+	}
+	boundary := func(gen string) {
+		e.sess.mu.Lock()
+		held := heldLocked(gen)
+		e.sess.mu.Unlock()
+		sampleAfter(held)
+	}
+	e.sess.mu.Lock()
+	prevDriver := e.sess.testCustodyDriver
+	e.sess.testCustodyDriver = &mqttCustodyDriverSeams{
+		unit: func(gen string, u mqttCustodyUnit) {
+			boundary(gen)
+			if u.kind != mqttCustodyUnitTarget || u.queue != mqttCustodyQueueHints || u.target.key != nonce {
+				return
+			}
+			e.sess.mu.Lock()
+			held := e.sess.custody.hasExchange(gen, nonce) && e.sess.custody.holdsPI(pi)
+			e.sess.mu.Unlock()
+			hintMu.Lock()
+			if !hintRan {
+				hintRan, heldAtHintRun, afterPending = true, held, true
+			}
+			hintMu.Unlock()
+		},
+		iteration: func(gen string, _ []mqttCustodyUnit, _ bool) { boundary(gen) },
+		idle:      boundary,
+		// Called with the session lock held.
+		exited: func(gen string) { sampleAfter(heldLocked(gen)) },
+	}
+	e.sess.mu.Unlock()
+	t.Cleanup(func() {
+		e.sess.mu.Lock()
+		e.sess.testCustodyDriver = prevDriver
+		e.sess.mu.Unlock()
+	})
 	// ...and the next scan retires the verdict against the proof of its deletion.
 	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatalf("recoverInflightRegisters (second): %v", err)
@@ -4467,18 +4553,30 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 	e.sess.mu.Lock()
 	_, kept = e.sess.voidedRegNonces[nonce]
 	_, reserved := e.sess.pendingPublish[pi]
-	// The late admission's exchange is custody too (issue #107 row 5): the void must end it on this
-	// same-object resume as it does across a restart.
-	custodyHeld := e.sess.custody.holdsPI(pi) || e.sess.custody.withholdsAllocation()
 	e.sess.mu.Unlock()
 	if kept {
 		t.Fatalf("a register seen and deleted must retire its verdict")
 	}
-	if custodyHeld {
-		t.Fatalf("the voided admission's custody must end with the void: identifier %d is still held", pi)
-	}
 	if reserved {
 		t.Fatalf("the late register was voided; identifier %d must not be reserved", pi)
+	}
+	// The late admission's exchange is custody too (issue #107 row 5): the void must end it on this
+	// same-object resume as it does across a restart, by the re-read its withdrawal hinted. Read
+	// once that re-read has run.
+	e.awaitCustodyDispatcherIdle(t)
+	hintMu.Lock()
+	ran, heldAtRun, sampled, released := hintRan, heldAtHintRun, afterSampled, releasedByHint
+	hintMu.Unlock()
+	if !ran || !heldAtRun || !sampled || !released {
+		t.Fatalf("the voided admission's custody must be released by the re-read its withdrawal hinted: "+
+			"hinted unit ran=%v, held when dispatched=%v, next boundary reached=%v, released by then=%v",
+			ran, heldAtRun, sampled, released)
+	}
+	e.sess.mu.Lock()
+	custodyHeld := e.sess.custody.holdsPI(pi) || e.sess.custody.withholdsAllocation()
+	e.sess.mu.Unlock()
+	if custodyHeld {
+		t.Fatalf("the voided admission's custody must end with the void: identifier %d is still held", pi)
 	}
 	e.waitRegisterCount(t, 0)
 

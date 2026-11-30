@@ -1028,6 +1028,13 @@ reproduced yet.
   the floor unit's non-waiting admission to be refused. Done 2026-11-29
   ([issue #197](https://github.com/nberlee/mqtt-nats-broker/issues/197)).
 
+- [x] `TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands`'s intermittent failure
+  was a fixture race, not a custody defect: the void's withdrawal hints its lineage and the
+  custody dispatcher's re-read releases the identifier, which the test read before that
+  re-read ran. The test now waits for the dispatcher to take its hints and exit, and
+  requires the hinted re-read to be the release. Done 2026-11-30
+  ([issue #199](https://github.com/nberlee/mqtt-nats-broker/issues/199)).
+
 ## P. Shared-subscription QoS 2 (post-alpha / maybe someday)
 
 This chapter is the **only active roadmap home** for session-affine shared-subscription
