@@ -440,7 +440,10 @@ type mqttSession struct {
 	// (outbound_foreground_priority.go), never this object's. testForegroundAnnounce observes an
 	// announcement this object made (true) and its release (false), testBackgroundAdmit an
 	// attempt this object's workers were admitted, each with the account's announcement stamp read
-	// under its lock. Both nil outside tests, set before the session is used.
+	// under its lock. Both nil outside tests, set before the session is used. The release call
+	// (false) runs AFTER the coordinator released, so a background admission the release woke
+	// may already be decided when it runs: order against admissions is read from
+	// mqttTestForegroundEventV, which reports under the coordinator's lock, never from this hook.
 	testForegroundAnnounce atomic.Pointer[func(announced bool, stamp uint64)]
 	testBackgroundAdmit    atomic.Pointer[func(stamp uint64)]
 	// testBackgroundWait observes a background admission starting to wait on an announcement;

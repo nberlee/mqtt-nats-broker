@@ -1021,9 +1021,11 @@ reproduced yet.
   user without a password. Done 2026-11-28
   ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)).
 
-- [ ] Determine whether `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent
-  failure (about 1.5% under `-race`, also before issue #191) is an admission-ordering defect
-  or a fixture race, and fix it
+- [x] `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent failure was a fixture
+  race, not an admission defect: it sampled the background attempt in the release hook, which
+  runs after the release has woken it. The test now orders the coordinator's own events and
+  the ladder's writes, checks that the release hook finds the delivery promoted, and requires
+  the floor unit's non-waiting admission to be refused. Done 2026-11-29
   ([issue #197](https://github.com/nberlee/mqtt-nats-broker/issues/197)).
 
 ## P. Shared-subscription QoS 2 (post-alpha / maybe someday)

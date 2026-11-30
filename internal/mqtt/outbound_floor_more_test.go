@@ -327,76 +327,233 @@ func TestTheRecoverySweepJumpsTheRetiredPrefix(t *testing.T) {
 	}
 }
 
-// Holistic round 3. An ordinary delivery admission is a FOREGROUND authority operation for its
-// whole ladder, so a background authority attempt — the floor unit's — that starts while it runs
-// waits until it returns and cannot take one of its bounded attempts. Deterministic: the
-// background attempt is started from inside the admission's own announcement.
+// Holistic round 3. An ordinary delivery admission is a FOREGROUND authority operation, and a
+// background authority attempt of its client started while it is announced is held back. The
+// INTERVAL is the coordinator's Announced(S) event for the admission's announcement S to its
+// matching Released(S). The test asserts, for this fixture and client:
+//
+//  1. The coordinator records a refusal for the blocking probe inside the interval.
+//  2. The floor unit's non-waiting admission (tryAdmitBackgroundAuthority) returns false inside
+//     the interval.
+//  3. Every target op-admit-publish presend falls inside the interval, and at least one follows
+//     the probe's refusal.
+//  4. The ladder's testAdmitReserved callback falls inside the interval.
+//  5. The coordinator records Released(S) on the goroutine that announced S. When the synchronous
+//     release hook for S reads sess.pendingPublish under sess.mu, it finds the target delivery
+//     promoted.
+//  6. Every observed coordinator grant for the client carries N == 0.
+//  7. The coordinator grants the probe after Released(S), and the probe then returns true.
+//
+// Order is read from ONE log, never from a flag sampled in the release hook: that hook runs after
+// the coordinator released, so a probe the release woke may already be admitted by then (issue
+// #197's failure). The log takes the coordinator's events under fgMu, attributed to their
+// goroutine, the ladder's callback and admission writes, and the probe's return.
+//
+// Not parallel: the coordinator event seam is package-global, and every other installer is a
+// sequential test.
 func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
-	t.Parallel()
 	f := testWithdrawAdmitted(t, "f112-fg", 1)
 	sess := f.e.sess
+	id := sess.id
+	const targetSeq = testRealPubRelSrcSeq + 50
+
+	type entry struct {
+		what string // "event", "reserved", "presend", "returned" or "released-hook"
+		ev   mqttForegroundEvent
+		g    uint64
+		ok   bool
+	}
 	var (
-		mu                    sync.Mutex
-		started, waiting      bool
-		admitted              bool
-		admittedBeforeRelease bool
-		done                  = make(chan struct{})
+		mu       sync.Mutex
+		log      []entry
+		stamp    uint64
+		probeG   uint64
+		promoted bool
+		// nonWaiting is what the floor unit's non-waiting admission answered inside the
+		// announcement; called is whether it was asked at all.
+		nonWaiting, called bool
+		refused            = make(chan struct{})
+		done               = make(chan struct{})
 	)
-	waitHook := func() {
+	add := func(e entry) {
 		mu.Lock()
-		waiting = true
+		log = append(log, e)
 		mu.Unlock()
 	}
-	sess.testBackgroundWait.Store(&waitHook)
-	announce := func(on bool, _ uint64) {
+	evHook := func(ev mqttForegroundEvent) {
+		if ev.ID == id {
+			add(entry{what: "event", ev: ev, g: testGoroutineID()})
+		}
+	}
+	prevEv := mqttTestForegroundEventV.Swap(&evHook)
+	presend := func(at *mqttAuthorityTransition) {
+		if at.Attempt != nil && at.Attempt.ID == id && at.Attempt.Op == "op-admit-publish" {
+			add(entry{what: "presend"})
+		}
+	}
+	f.e.asm.jsa.testTransitionPresend.Store(&presend)
+	var refusedOnce sync.Once
+	waitHook := func() {
+		g := testGoroutineID()
 		mu.Lock()
-		first := on && !started
-		if first {
-			started = true
-		}
-		if !on && started && !admittedBeforeRelease {
-			admittedBeforeRelease = admitted
-		}
+		mine := probeG != 0 && g == probeG
 		mu.Unlock()
+		if mine {
+			refusedOnce.Do(func() { close(refused) })
+		}
+	}
+	sess.testBackgroundWait.Store(&waitHook)
+	// Claim 4: the ladder's testAdmitReserved callback.
+	var reservedOnce sync.Once
+	f.e.asm.mu.Lock()
+	prevReserved := f.e.asm.testAdmitReserved
+	f.e.asm.testAdmitReserved = func(s *mqttSession, _ string) {
+		if s == sess {
+			reservedOnce.Do(func() { add(entry{what: "reserved"}) })
+		}
+	}
+	f.e.asm.mu.Unlock()
+	announce := func(on bool, st uint64) {
+		mu.Lock()
+		first := on && stamp == 0
+		if first {
+			stamp = st
+		}
+		ours := !on && stamp != 0 && st == stamp
+		mu.Unlock()
+		if ours {
+			// Claim 5's second half: the target's pending entry as this hook reads it under sess.mu.
+			sess.mu.Lock()
+			for _, p := range sess.pendingPublish {
+				if p.jsDur == testRealPubRelSrcDur && p.sseq == targetSeq {
+					promoted = p.kind == mqttPendingOrdinary && !p.regPending && p.regSeq != 0
+				}
+			}
+			sess.mu.Unlock()
+			add(entry{what: "released-hook"})
+			return
+		}
 		if !first {
 			return
 		}
+		// Claim 2: the floor unit's admission form, on the announcing goroutine inside the interval.
+		nw := sess.tryAdmitBackgroundAuthority()
+		mu.Lock()
+		nonWaiting, called = nw, true
+		mu.Unlock()
+		started := make(chan struct{})
 		go func() {
 			defer close(done)
+			mu.Lock()
+			probeG = testGoroutineID()
+			mu.Unlock()
+			close(started)
 			ok := sess.admitBackgroundAuthority()
-			mu.Lock()
-			admitted = ok
-			mu.Unlock()
+			add(entry{what: "returned", g: testGoroutineID(), ok: ok})
 		}()
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			w, a := waiting, admitted
-			mu.Unlock()
-			if w || a {
-				return
-			}
-			time.Sleep(time.Millisecond)
+		<-started
+		select {
+		case <-refused:
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("fixture: the probe was neither refused nor returned within 5 s of the announcement")
 		}
 	}
 	sess.testForegroundAnnounce.Store(&announce)
 	t.Cleanup(func() {
 		sess.testForegroundAnnounce.Store(nil)
 		sess.testBackgroundWait.Store(nil)
+		f.e.asm.jsa.testTransitionPresend.Store(nil)
+		f.e.asm.mu.Lock()
+		f.e.asm.testAdmitReserved = prevReserved
+		f.e.asm.mu.Unlock()
+		mqttTestForegroundEventV.Store(prevEv)
 	})
-	testWithdrawAdmitMore(t, f.e, testRealPubRelSrcSeq+50, 1)
+	testWithdrawAdmitMore(t, f.e, targetSeq, 1)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the background attempt was never admitted after the admission returned")
 	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if !started {
+	if stamp == 0 {
 		t.Fatal("fixture: the admission announced no foreground operation, so nothing here is tested")
 	}
-	if !waiting || admittedBeforeRelease {
-		t.Fatalf("a background authority attempt was admitted while a delivery admission was in its ladder "+
-			"(waited %v, admitted before the release %v)", waiting, admittedBeforeRelease)
+	announced, released, reserved, probeRefused, probeAdmitted, returned := -1, -1, -1, -1, -1, -1
+	var announcedG, releasedG uint64
+	var presends []int
+	returnedOK := false
+	for i, e := range log {
+		switch e.what {
+		case "reserved":
+			reserved = i
+		case "presend":
+			presends = append(presends, i)
+		case "returned":
+			returned, returnedOK = i, e.ok
+		case "event":
+			switch {
+			case e.ev.Kind == mqttForegroundAnnounced && e.ev.Stamp == stamp:
+				announced, announcedG = i, e.g
+			case e.ev.Kind == mqttForegroundReleased && e.ev.Stamp == stamp:
+				released, releasedG = i, e.g
+			case e.ev.Kind == mqttForegroundRefused && e.g == probeG && probeRefused < 0:
+				probeRefused = i
+			case e.ev.Kind == mqttForegroundAdmitted:
+				if e.ev.N != 0 {
+					t.Errorf("admission %d was granted with the client's announcement count at %d, not 0",
+						e.ev.Admission, e.ev.N)
+				}
+				if e.g == probeG && probeAdmitted < 0 {
+					probeAdmitted = i
+				}
+			}
+		}
+	}
+	if announced < 0 || released < 0 {
+		t.Fatalf("fixture: the coordinator did not report the admission's announcement %d and its release", stamp)
+	}
+	if reserved < 0 {
+		t.Fatal("fixture: the admission never reached its ladder, so nothing here is tested")
+	}
+	if reserved < announced || reserved > released {
+		t.Errorf("the admission ladder's testAdmitReserved callback ran at %d, outside its announcement %d..%d",
+			reserved, announced, released)
+	}
+	if !called || nonWaiting {
+		t.Errorf("the floor unit's non-waiting admission was granted (asked %v) while the admission's "+
+			"announcement stood", called)
+	}
+	if len(presends) == 0 {
+		t.Fatal("fixture: the admission made no admission write, so its ladder was not observed")
+	}
+	if probeRefused < announced || probeRefused > released {
+		t.Errorf("the background attempt was not held by the admission's announcement (refused at %d, "+
+			"announcement %d..%d)", probeRefused, announced, released)
+	}
+	for _, i := range presends {
+		if i < announced || i > released {
+			t.Errorf("the admission's write at %d fell outside its announcement %d..%d", i, announced, released)
+		}
+	}
+	if presends[len(presends)-1] < probeRefused {
+		t.Errorf("the admission made no write after the background attempt was held")
+	}
+	if releasedG != announcedG {
+		t.Errorf("the admission's announcement was released on goroutine %d, not the ladder's own %d",
+			releasedG, announcedG)
+	}
+	if !promoted {
+		t.Errorf("the release hook for announcement %d did not find the target delivery promoted", stamp)
+	}
+	if probeAdmitted < released {
+		t.Errorf("the background attempt was admitted at %d, not after the admission's release at %d",
+			probeAdmitted, released)
+	}
+	if !returnedOK || returned < probeAdmitted {
+		t.Errorf("the background attempt returned %v at %d, want true after its admission at %d",
+			returnedOK, returned, probeAdmitted)
 	}
 }
