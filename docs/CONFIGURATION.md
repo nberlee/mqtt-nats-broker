@@ -53,11 +53,16 @@ duration) aborts startup with `invalid MQTTNB_<NAME>: ...`, even when the matchi
 also given, because the environment is read before the flags are. A string variable takes
 any value, the empty string included.
 
-An `MQTTNB_` variable the broker does not define is not read and draws no message: check
-the names you set against the table above.
+An `MQTTNB_` variable the broker does not define is not read by the broker and draws no
+message: check the names you set against the table above. (An embedded configuration's own
+`$MQTTNB_` references are read by nats-server, not the broker.)
 
-A flag the broker does not define, or a flag value that does not parse, is refused as
-`invalid command line: <kind> (-<flag>)`, without echoing the value.
+The command line follows the syntax of Go's [`flag`](https://pkg.go.dev/flag) package. A
+command line it refuses is reported as `invalid command line: <kind>`, followed by the
+flag's name in parentheses only when it is a flag the broker defines, and never with the
+value: an undefined name may be a mistyped value. For example, `invalid command line: flag
+provided but not defined` for an unknown flag, and `invalid command line: invalid value
+(-port)` for a port that does not parse.
 
 After both are read the whole configuration is validated, and startup stops on the
 first inconsistency; [Troubleshooting](TROUBLESHOOTING.md#the-broker-does-not-start)

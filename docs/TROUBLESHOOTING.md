@@ -10,12 +10,14 @@ A startup failure prints `fatal: <reason>` on stderr and exits with status 1; a 
 signal during startup exits with status 0 ([Operations](OPERATIONS.md#exit-status)).
 
 **A setting is refused.** The configuration is validated before anything starts, and the
-reason names the setting:
+reason names the setting, except where a command-line refusal cannot name a flag the
+broker defines:
 
 | Message | Cause |
 |---|---|
 | `invalid MQTTNB_<NAME>: ...` | an environment variable that does not parse as its setting's kind (an integer, a boolean or a duration); also fatal when the flag is given too |
-| `invalid command line: <kind> (-<flag>)` | an unknown flag, or a flag value that does not parse |
+| `invalid command line: <kind>`, without a flag name | an unknown flag, or an argument that is not a flag's syntax; after an upgrade, compare your flags with the former settings the release's changelog entry names, and use the replacement it gives or follow its instructions for a removal |
+| `invalid command line: <kind> (-<flag>)` | a value the named flag does not accept, or none where it needs one |
 | `... URL #N (...) carries credentials, which would replace every auth-passthrough client's own; ...` | a NATS URL with a user or password in it; give the service identity with `-nats-user`/`-nats-pass` or `-nats-creds` |
 | `nats (MQTTNB_NATS_URLS) does not apply with nats-embedded-config: ...` | `-nats` set together with the embedded topology |
 | `tls-cert and tls-key must be set together`, `tls-ca requires tls-cert and tls-key` | an incomplete TLS configuration |

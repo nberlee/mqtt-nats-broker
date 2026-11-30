@@ -9,7 +9,9 @@ boundary").
 
 Each entry names the two facts that decide how to move to a release: the persisted format
 it reads and writes, and the nats-server version the embedded image runs
-(`docs/OPERATIONS.md`, "Upgrades and rollbacks").
+(`docs/OPERATIONS.md`, "Upgrades and rollbacks"). It also names every setting renamed,
+removed or given a new default, its replacement if any, and what an operator must do
+(`docs/ARCHITECTURE.md`, "The configuration surface").
 
 ## [0.1.0-alpha.1] - 2026-11-22
 

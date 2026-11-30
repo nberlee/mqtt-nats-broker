@@ -295,6 +295,14 @@ those streams ([Troubleshooting](TROUBLESHOOTING.md#the-broker-does-not-start)).
   the upgrade is lost. Rolled out by mistake as a rolling update, the new brokers refuse
   and never turn ready (embedded: each refusing pod takes its NATS server down with it).
 
+A release can also rename or remove a setting, or change a default, with neither fact
+changing. Its changelog entry names each such change and what an operator must do; read it
+before an upgrade or a rollback, because the broker does not refuse a removed environment
+variable: it supplies no value. Before dropping a former variable in the embedded topology,
+check the mounted NATS configuration too: nats-server reads its `$MQTTNB_` references
+itself, and the shipped configurations read credentials that way
+([details](ARCHITECTURE.md#the-configuration-surface)).
+
 ## Logging
 
 The broker writes one stream of JSON records to stdout, at `-log-level`

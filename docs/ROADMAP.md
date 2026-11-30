@@ -2119,8 +2119,10 @@ Nothing here blocks the alpha: the alpha release gate requires only that every i
 explicit disposition. It sits after the gate so that document order reaches it only once
 the alpha work in sections 0 to 7 is done.
 
-- [ ] Decide after the alpha release whether a renamed or removed setting gets a deprecation
-  period (`docs/ARCHITECTURE.md`, "The configuration surface").
+- [x] Decided that a renamed or removed setting gets no deprecation period, alias or warning
+  during alpha: each is a break decided case by case, and the release's changelog entry
+  names the former setting, its replacement, and what an operator must do, since a removed
+  variable is not read rather than refused. Done 2026-11-30.
 
 - [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release.**
   Filed 2026-10-24 by the user's decision. A connect the server refuses over an

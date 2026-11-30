@@ -400,11 +400,24 @@ runtime's and automemlimit's.
 **How it changes during alpha.** As a break decided case by case (see "Release phases"),
 by editing it: a rename, a removal or a changed default edits the table or the chart,
 regenerates the fixture or the schema, and updates the docs, in one change, which the
-release's changelog entry names. No deprecation period, alias, warning or refusal that
-names a former setting is promised; whether a renamed or removed setting gets one is
-decided after the alpha (`docs/ROADMAP.md` §8). A removed flag meets the flag package's generic
-refusal of an undefined flag, a removed variable is simply not read, and a removed chart
-value meets the schema's refusal of an unknown key.
+release's changelog entry names. A renamed or removed setting gets no deprecation period,
+no alias and no warning, and nothing refuses it with a diagnostic specific to the former
+name: the weighing is each break's own, not a standing promise, and whether beta promises
+a deprecation period is decided with the beta contract. The changelog entry is what
+informs the operator: it names the former setting and its replacement, or, for a removal,
+that there is none, and what each affected spelling now does, including whether a value
+left only under the former name leaves its replacement unset. The spellings fail
+differently. A removed flag the parser reaches gets the flag package's generic refusal
+(`invalid command line: flag provided but not defined`), and a removed chart value under a
+chart-owned object the schema's refusal of an unknown key. A removed variable is simply
+not read: the broker's loader looks up only the names in its table, so it supplies no
+value and draws no diagnostic of its own; the setting takes its default, or, where it has
+none (`-stream-replicas`), validation stops startup, and one set through the chart's
+free-form `broker.env` passes the schema too. A variable an embedded configuration
+references is nats-server's to read, so a configuration still naming a former variable
+keeps reading it. The broker does not refuse an unrecognised `MQTTNB_` variable: the
+embedded configurations' variables and the repository's tooling variables share the
+prefix.
 
 ### The permission contract
 
