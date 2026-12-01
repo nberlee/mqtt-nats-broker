@@ -1811,6 +1811,14 @@ them in order where a later lint change depends on an earlier cleanup.
   the three `MaxConn = 1` tests ran in parallel, where another test's dial to a reused port
   took the one slot, so they run sequentially. Done 2026-11-07.
 
+- [x] `TestCoreLogsFollowLogLevelOnStdout`'s broker exited at startup because another
+  socket took its MQTT port, which the test fixture had released before the broker bound
+  it. A reserved test port now lies outside the ephemeral range Linux states (a host
+  that does not state it gets no reservation) and is probed on the wildcard address the
+  broker binds, and a port once handed out is never probed or handed out again in a test
+  binary. A process binding an explicit port in between can still take it. Done
+  2026-12-01.
+
 ### NATS platform follow-ups
 
 - [x] Move the pin and the floor to nats-server 2.15.2 and the toolchain to Go 1.27; the

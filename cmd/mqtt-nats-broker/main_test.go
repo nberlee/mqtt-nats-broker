@@ -46,27 +46,12 @@ func TestWaitDrainGraceZeroReturnsImmediately(t *testing.T) {
 	}
 }
 
-// reservedAddr returns a 127.0.0.1 address that nothing is listening on, by
-// binding an ephemeral port and immediately releasing it.
 // testConfig is config.Default with the one setting it cannot default, the stream replica
 // count (issue #171), at the one-server value these tests run against.
 func testConfig() *config.Config {
 	c := config.Default()
 	c.StreamReps = 1
 	return c
-}
-
-func reservedAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatalf("release reserved port: %v", err)
-	}
-	return addr
 }
 
 // TestRunFailsOnBadTLSBeforeStartup pins the ordering that makes the fail-closed
