@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nberlee/mqtt-nats-broker/internal/testports"
 )
 
 // A plaintext listener beside TLS: each TCP connection takes its listener's mode, so the
@@ -106,21 +108,12 @@ func TestMQTTPlainListenerSkipsClientCertificates(t *testing.T) {
 // ports it had already bound are free again.
 func TestMQTTPlainListenerBindFailureReleasesEarlierListeners(t *testing.T) {
 	_, nc := runNATS(t)
-	free := func() int {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		return p
-	}
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer taken.Close()
-	mqttPort, wsPort := free(), free()
+	mqttPort, wsPort := testports.Port(t), testports.Port(t)
 
 	m := testMQTTTLSMaterial(t)
 	o := &Options{MQTT: MQTTOpts{StreamReplicas: 1, Host: "127.0.0.1", Port: mqttPort, TLSConfig: m.serverCfg,

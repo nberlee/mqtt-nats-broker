@@ -18,6 +18,8 @@ import (
 
 	"github.com/eclipse/paho.golang/paho"
 	pmqtt "github.com/eclipse/paho.mqtt.golang"
+
+	"github.com/nberlee/mqtt-nats-broker/internal/testports"
 )
 
 // startWSBroker starts a broker with both listeners, the WebSocket one on an ephemeral port,
@@ -903,12 +905,7 @@ func TestWSListenerStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mqttPort := free.Addr().(*net.TCPAddr).Port
-	free.Close()
+	mqttPort := testports.Port(t)
 
 	_, nc := runNATS(t)
 	s := NewServer(nc, &Options{MQTT: MQTTOpts{StreamReplicas: 1, Host: "127.0.0.1", Port: mqttPort,

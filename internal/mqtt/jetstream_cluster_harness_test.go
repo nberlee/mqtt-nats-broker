@@ -30,6 +30,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
+
+	"github.com/nberlee/mqtt-nats-broker/internal/testports"
 )
 
 // testGlobalAccount is the nats-server default global account ("$G"), the account
@@ -42,11 +44,13 @@ type testJSClusterNode struct {
 	ns   *natsserver.Server
 	// opts is the pristine restart template. natsserver.NewServer mutates the
 	// Options it is handed, so this is NEVER the value passed to NewServer — each
-	// (re)start gets opts.Clone(). Its ServerName, StoreDir, cluster endpoint and
-	// route list are fixed at creation; the bound client Port is stamped in after
-	// first start so a restart re-binds the same endpoint.
-	opts    *natsserver.Options
-	running bool
+	// (re)start gets opts.Clone(). Its ServerName, StoreDir, client and cluster
+	// endpoints and route list are fixed at creation.
+	opts *natsserver.Options
+	// clientPort and clusterPort are the endpoints the node was created with, kept
+	// apart from the template so every start is checked against them.
+	clientPort, clusterPort int
+	running                 bool
 }
 
 // testJetStreamCluster is a set of embedded nats-server processes joined into one
@@ -103,76 +107,34 @@ func testNewJetStreamClusterWith(t *testing.T, size int, account string, nodeOpt
 	root := t.TempDir()
 	t.Cleanup(c.cleanup)
 
-	var err error
-	for attempt := 1; attempt <= testClusterStartAttempts; attempt++ {
-		if err = c.startNodes(t, root, size); err == nil {
-			c.waitFormed(t, size)
-			return c
-		}
-		// A lost port is not a cluster that will ever form. Tear the partial one
-		// down and start over with fresh ports. See startNodes.
-		t.Logf("cluster %q start attempt %d/%d: %v", c.name, attempt, testClusterStartAttempts, err)
-		c.cleanup()
-		c.nodes = nil
-	}
-	t.Fatalf("cluster %q never started: %v", c.name, err)
-	return nil
+	c.startNodes(t, root, size)
+	c.waitFormed(t, size)
+	return c
 }
 
-// testClusterStartAttempts bounds how many times a cluster start is retried when a
-// node loses its reserved cluster port to another process.
-const testClusterStartAttempts = 3
-
-// startNodes reserves cluster ports and brings up size nodes on them.
-//
-// A port is only reserved until the reservation is closed, and the server that
-// wants it does not bind until it starts, so there is always a window in which
-// another process can take it. Losing it is silent: the node's client listener
-// comes up, its cluster listener does not, and the node never reports ready. The
-// window is kept as short as possible here — every reservation is held open until
-// the moment its own server is started — and the caller retries with fresh ports
-// if a node loses it anyway. (Reserving all the ports and only then constructing
-// and starting three servers, as this used to, leaves the last node's reservation
-// closed for as long as the first two take to start, which on a loaded machine is
-// long enough to lose regularly.)
-func (c *testJetStreamCluster) startNodes(t *testing.T, root string, size int) error {
+// startNodes brings up size nodes. Every node is given every cluster port up front,
+// as its route list; each port comes from testports, outside the range the kernel
+// auto-assigns and never handed out twice in this binary, so a node's cluster and
+// client ports wait unheld for its start (and for a restart) without the kernel
+// handing them to another socket. Another test binary or an explicit binder can still
+// take one (internal/testports), and then the node's start fails the test.
+func (c *testJetStreamCluster) startNodes(t *testing.T, root string, size int) {
 	t.Helper()
-	reservations := make([]net.Listener, size)
+	clusterPorts := make([]int, size)
 	routeURLs := make([]string, size)
-	defer func() {
-		for _, l := range reservations {
-			if l != nil {
-				_ = l.Close()
-			}
-		}
-	}()
-	for i := range reservations {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("reserve free port: %v", err)
-		}
-		reservations[i] = l
-		routeURLs[i] = fmt.Sprintf("nats://127.0.0.1:%d", l.Addr().(*net.TCPAddr).Port)
+	for i := range clusterPorts {
+		clusterPorts[i] = testports.Port(t)
+		routeURLs[i] = fmt.Sprintf("nats://127.0.0.1:%d", clusterPorts[i])
 	}
 	routes := natsserver.RoutesFromStr(strings.Join(routeURLs, ","))
-
-	for i := 0; i < size; i++ {
-		port := reservations[i].Addr().(*net.TCPAddr).Port
-		// Release this node's own port immediately before it is started, so the
-		// gap between "nobody holds it" and "this server holds it" is as narrow as
-		// it can be. The others stay reserved meanwhile.
-		_ = reservations[i].Close()
-		reservations[i] = nil
-		if err := c.newNode(t, root, port, routes); err != nil {
-			return err
-		}
+	for _, port := range clusterPorts {
+		c.newNode(t, root, port, routes)
 	}
-	return nil
 }
 
 // newNode creates, starts and registers one embedded nats-server bound to the given
 // explicit cluster port, with the shared full route list.
-func (c *testJetStreamCluster) newNode(t *testing.T, storeRoot string, clusterPort int, routes []*url.URL) error {
+func (c *testJetStreamCluster) newNode(t *testing.T, storeRoot string, clusterPort int, routes []*url.URL) {
 	t.Helper()
 	name := "N-" + nuid.Next()
 	// A subdirectory of the cluster-wide root rather than its own t.TempDir(), so
@@ -184,7 +146,7 @@ func (c *testJetStreamCluster) newNode(t *testing.T, storeRoot string, clusterPo
 	opts := &natsserver.Options{
 		ServerName: name,
 		Host:       "127.0.0.1",
-		Port:       -1,
+		Port:       testports.Port(t),
 		JetStream:  true,
 		StoreDir:   storeDir,
 		NoSigs:     true, // three in-process servers must not each grab signal handlers
@@ -209,21 +171,28 @@ func (c *testJetStreamCluster) newNode(t *testing.T, storeRoot string, clusterPo
 	}
 	// Register BEFORE Start so a readiness-timeout Fatal still lets c.cleanup stop
 	// this server (t.Cleanup ran before the wait); otherwise it would leak.
-	n := &testJSClusterNode{name: opts.ServerName, ns: ns, opts: opts, running: true}
+	n := &testJSClusterNode{name: opts.ServerName, ns: ns, opts: opts,
+		clientPort: opts.Port, clusterPort: opts.Cluster.Port, running: true}
 	c.nodes = append(c.nodes, n)
 	go ns.Start()
+	n.requireBoundAsCreated(t, ns, "cluster node")
+}
+
+// requireBoundAsCreated fails t unless ns is ready on the client and cluster ports the
+// node was created with: a node on other ports is not the node its peers' routes and a
+// restart's clients name.
+func (n *testJSClusterNode) requireBoundAsCreated(t *testing.T, ns *natsserver.Server, what string) {
+	t.Helper()
 	if !ns.ReadyForConnections(10 * time.Second) {
-		// A nil cluster address with the client listener up means the cluster port
-		// was taken between reservation and bind; the caller retries the cluster
-		// with fresh ports. Returned rather than fatal for exactly that reason.
-		return fmt.Errorf("cluster node %q not ready: running=%v addr=%v clusterAddr=%v",
-			opts.ServerName, ns.Running(), ns.Addr(), ns.ClusterAddr())
+		t.Fatalf("%s %q not ready: running=%v requested client port %d, cluster port %d; addr=%v clusterAddr=%v",
+			what, n.name, ns.Running(), n.clientPort, n.clusterPort, ns.Addr(), ns.ClusterAddr())
 	}
-	// Stamp the bound client port into the template so a restart re-binds the same
-	// endpoint (equivalence only — cluster rejoin/catch-up relies on the preserved
-	// ServerName, cluster port and StoreDir, not on the client port).
-	opts.Port = ns.Addr().(*net.TCPAddr).Port
-	return nil
+	client, _ := ns.Addr().(*net.TCPAddr)
+	cluster := ns.ClusterAddr()
+	if client == nil || cluster == nil || client.Port != n.clientPort || cluster.Port != n.clusterPort {
+		t.Fatalf("%s %q bound client %v, cluster %v; created with client port %d, cluster port %d",
+			what, n.name, ns.Addr(), ns.ClusterAddr(), n.clientPort, n.clusterPort)
+	}
 }
 
 // startOptions is the Options one start of a node is handed: a fresh clone of the
@@ -255,9 +224,9 @@ func (c *testJetStreamCluster) restartNode(t *testing.T, n *testJSClusterNode) {
 	n.running = true
 	go ns.Start()
 	if !ns.ReadyForConnections(10 * time.Second) {
-		t.Fatalf("restarted node %q not ready: running=%v addr=%v clusterAddr=%v\n%s",
-			n.name, ns.Running(), ns.Addr(), ns.ClusterAddr(), c.describe())
+		t.Logf("cluster at the failed restart:\n%s", c.describe())
 	}
+	n.requireBoundAsCreated(t, ns, "restarted node")
 }
 
 // waitFormed blocks until every running node has size-1 routes, JetStream is

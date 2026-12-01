@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/url"
 	"slices"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/nberlee/mqtt-nats-broker/internal/config"
+	"github.com/nberlee/mqtt-nats-broker/internal/testports"
 )
 
 // runJetStreamServer starts an in-process NATS server with JetStream enabled on a
@@ -289,14 +289,10 @@ func TestBackendCloseWaitsForDrain(t *testing.T) {
 // two nodes do not exist, so its JetStream never gets a meta leader.
 func runUnformableClusterNode(t *testing.T) *natsserver.Server {
 	t.Helper()
+	// An absent peer: a port nothing in this binary binds or is handed, outside the range
+	// the node's own listeners and outbound connections are auto-assigned from.
 	closedRoute := func() *url.URL {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := l.Addr().String()
-		_ = l.Close()
-		return &url.URL{Scheme: "nats-route", Host: addr}
+		return &url.URL{Scheme: "nats-route", Host: testports.Addr(t)}
 	}
 	opts := &natsserver.Options{
 		ServerName: "lonely",

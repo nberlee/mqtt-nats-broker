@@ -3,7 +3,6 @@ package mqtt
 import (
 	"context"
 	"fmt"
-	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +11,8 @@ import (
 	pmqtt "github.com/eclipse/paho.mqtt.golang"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+
+	"github.com/nberlee/mqtt-nats-broker/internal/testports"
 )
 
 // embeddedListenerStreams are the streams nats-server's own MQTT listener creates in an
@@ -29,7 +30,7 @@ var embeddedListenerStreams = []string{
 func TestEmbeddedListenerCutover(t *testing.T) {
 	t.Parallel()
 	store := t.TempDir()
-	mqttPort := testFreePort(t)
+	mqttPort := testports.Port(t)
 
 	// 1. The embedded listener serves a persistent-session client, so it creates its
 	//    streams and a session.
@@ -188,14 +189,4 @@ func sortedCopy(s []string) []string {
 	c := slices.Clone(s)
 	slices.Sort(c)
 	return c
-}
-
-func testFreePort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
 }

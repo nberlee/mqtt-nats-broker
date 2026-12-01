@@ -1825,6 +1825,14 @@ them in order where a later lint change depends on an earlier cleanup.
   fixture now returns only once its server counts no clients. Done 2026-12-01 ([issue
   #203](https://github.com/nberlee/mqtt-nats-broker/issues/203)).
 
+- [ ] Test helpers outside `cmd/` bound a port the kernel had auto-assigned and
+  released, or rebound one after a restart ([issue
+  #204](https://github.com/nberlee/mqtt-nats-broker/issues/204)). The allocator now
+  lives in `internal/testports` and the release-then-bind helpers in `internal/backend`
+  and `internal/mqtt`, the cluster harness included, draw from it. Left: a restarted
+  single broker rebinds the kernel port its first start wrote into its options; the
+  harness is to restore the original request before a restart.
+
 ### NATS platform follow-ups
 
 - [x] Move the pin and the floor to nats-server 2.15.2 and the toolchain to Go 1.27; the
