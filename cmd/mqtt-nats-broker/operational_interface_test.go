@@ -63,9 +63,14 @@ func TestStartupOutcomeClassifiesCancellation(t *testing.T) {
 	}
 }
 
+// fixtureClientCount reads how many clients a fixture's server still counts.
+var fixtureClientCount = (*server.Server).NumClients
+
 // startPartialBundleServer runs a JetStream server whose account holds one of the eight
 // broker-owned streams, so a broker's stream preflight waits on the partial bundle (30 s)
-// after it has connected and before it serves.
+// after it has connected and before it serves. It returns once the server counts no
+// clients: the server drops the closed setup client asynchronously, and a count it still
+// held would pass for the broker's own connection.
 func startPartialBundleServer(t *testing.T) *server.Server {
 	t.Helper()
 	opts, err := server.ProcessConfigFile(writeConf(t, "listen: 127.0.0.1:-1\n"+jetStreamBlock(t.TempDir())+twoUserAccount))
@@ -86,13 +91,33 @@ func startPartialBundleServer(t *testing.T) *server.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer nc.Close()
 	js, _ := jetstream.New(nc)
 	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "$MQTT_out",
 		Subjects: []string{"partial.bundle.>"}, Metadata: map[string]string{"mqtt_nats_broker_format": "2"}}); err != nil {
+		nc.Close()
 		t.Fatal(err)
 	}
+	nc.Close()
+	waitFor(t, 10*time.Second, func() bool { return fixtureClientCount(srv) == 0 })
 	return srv
+}
+
+// TestPartialBundleServerReturnsOnlyWithNoClients: the fixture keeps polling through
+// positive client counts and returns on the first zero.
+func TestPartialBundleServerReturnsOnlyWithNoClients(t *testing.T) {
+	embeddedServiceEnv(t)
+	counts := []int{1, 1, 0}
+	reads := 0
+	fixtureClientCount = func(*server.Server) int {
+		c := counts[min(reads, len(counts)-1)]
+		reads++
+		return c
+	}
+	t.Cleanup(func() { fixtureClientCount = (*server.Server).NumClients })
+	startPartialBundleServer(t)
+	if reads != len(counts) {
+		t.Fatalf("the fixture read the client count %d times; want %d, returning at the first 0", reads, len(counts))
+	}
 }
 
 // TestReadinessFollowsTheLifecycle: /readyz says starting until the broker serves, ready
@@ -108,7 +133,9 @@ func TestReadinessFollowsTheLifecycle(t *testing.T) {
 		defer cancel()
 		done := runInBackground(ctx, []string{"-nats", srv.ClientURL(), "-http-addr", httpAddr,
 			"-port", portOf(t, reservedAddr(t)), "-stream-replicas", "1"})
-		// The backend connects before the preflight: wait for it, then for the hold.
+		// The backend connects before the preflight: wait for it, then for the hold. The
+		// fixture returned with no clients, so the one counted here is the broker's, and
+		// the broker binds the health port before it dials.
 		waitFor(t, 30*time.Second, func() bool { return srv.NumClients() > 0 })
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {

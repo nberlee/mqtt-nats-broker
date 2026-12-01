@@ -1817,7 +1817,13 @@ them in order where a later lint change depends on an earlier cleanup.
   that does not state it gets no reservation) and is probed on the wildcard address the
   broker binds, and a port once handed out is never probed or handed out again in a test
   binary. A process binding an explicit port in between can still take it. Done
-  2026-12-01.
+  2026-12-01 ([issue #202](https://github.com/nberlee/mqtt-nats-broker/issues/202)).
+
+- [x] `TestReadinessFollowsTheLifecycle`'s preflight subtest read `/readyz` as 0 because
+  its "the broker connected" wait counted the fixture's own setup client, which the
+  server drops asynchronously, and probed before the broker bound the health port. The
+  fixture now returns only once its server counts no clients. Done 2026-12-01 ([issue
+  #203](https://github.com/nberlee/mqtt-nats-broker/issues/203)).
 
 ### NATS platform follow-ups
 
