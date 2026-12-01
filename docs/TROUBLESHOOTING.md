@@ -17,6 +17,7 @@ broker defines:
 |---|---|
 | `invalid MQTTNB_<NAME>: ...` | an environment variable that does not parse as its setting's kind (an integer, a boolean or a duration); also fatal when the flag is given too |
 | `invalid command line: <kind>`, without a flag name | an unknown flag, or an argument that is not a flag's syntax; after an upgrade, compare your flags with the former settings the release's changelog entry names, and use the replacement it gives or follow its instructions for a removal |
+| `invalid command line: unexpected argument` | an argument that is not a flag, such as one after `--` or a boolean flag's value given after a space: write `-auth-passthrough=false`, not `-auth-passthrough false` |
 | `invalid command line: <kind> (-<flag>)` | a value the named flag does not accept, or none where it needs one |
 | `... URL #N (...) carries credentials, which would replace every auth-passthrough client's own; ...` | a NATS URL with a user or password in it; give the service identity with `-nats-user`/`-nats-pass` or `-nats-creds` |
 | `nats (MQTTNB_NATS_URLS) does not apply with nats-embedded-config: ...` | `-nats` set together with the embedded topology |

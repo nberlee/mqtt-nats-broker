@@ -271,6 +271,15 @@ func Load(args []string) (*Config, error) {
 		}
 		return nil, commandLineError(fs, err)
 	}
+	// The broker takes no arguments other than flags. The flag package stops at the first
+	// one, so it and every flag after it would go unread: `-auth-passthrough false` is the
+	// boolean set true followed by a stray "false", and the flags after it would be lost.
+	// Refused before anything is validated, and not repeated: it may be a credential.
+	if fs.NArg() != 0 {
+		fs.SetOutput(os.Stderr)
+		fs.Usage()
+		return nil, errors.New("invalid command line: unexpected argument")
+	}
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "nats" {
 			natsURLsExplicit = true

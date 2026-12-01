@@ -2124,9 +2124,10 @@ the alpha work in sections 0 to 7 is done.
   names the former setting, its replacement, and what an operator must do, since a removed
   variable is not read rather than refused. Done 2026-11-30.
 
-- [ ] Decide whether startup should reject leftover positional arguments that leave later
-  flags unapplied: `-auth-passthrough false` turns passthrough on and drops every flag after
-  it, with nothing logged
+- [x] Startup refuses an argument left once the flags are parsed (`invalid command line:
+  unexpected argument`), which used to be ignored together with every flag after it:
+  `-auth-passthrough false` turned passthrough on. A break for the next release's changelog
+  entry; disable passthrough with `-auth-passthrough=false`. Done 2026-12-01
   ([issue #200](https://github.com/nberlee/mqtt-nats-broker/issues/200)).
 
 - [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release.**

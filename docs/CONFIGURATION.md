@@ -64,6 +64,10 @@ value: an undefined name may be a mistyped value. For example, `invalid command 
 provided but not defined` for an unknown flag, and `invalid command line: invalid value
 (-port)` for a port that does not parse.
 
+The broker takes no arguments other than flags: an argument left once the flags are parsed
+is refused as `invalid command line: unexpected argument`, without repeating it. A boolean
+flag's value goes after `=`: `-auth-passthrough=false`.
+
 After both are read the whole configuration is validated, and startup stops on the
 first inconsistency; [Troubleshooting](TROUBLESHOOTING.md#the-broker-does-not-start)
 lists the messages.

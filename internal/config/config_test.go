@@ -481,6 +481,12 @@ func TestCommandLineErrorsNeverRepeatArguments(t *testing.T) {
 		{[]string{"-auth-passthrough=S3CRETPW"}, "invalid command line: invalid boolean value (-auth-passthrough)"},
 		{[]string{"-S3CRETPW"}, "invalid command line: flag provided but not defined"},
 		{[]string{"-nats-pass"}, "invalid command line: flag needs an argument (-nats-pass)"},
+		// An argument left once the flags are parsed is refused, and before validation: the
+		// port and the embedded/NATS conflict would otherwise be refused first.
+		{[]string{"-auth-passthrough", "false", "-nats-pass", "S3CRETPW"}, "invalid command line: unexpected argument"},
+		{[]string{"-port", "0", "S3CRETPW"}, "invalid command line: unexpected argument"},
+		{[]string{"-nats", "nats://h:4222", "-nats-embedded-config", "x.conf", "S3CRETPW"}, "invalid command line: unexpected argument"},
+		{[]string{"--", "S3CRETPW"}, "invalid command line: unexpected argument"},
 	} {
 		out, err := captureStderr(t, func() error { _, err := Load(tc.args); return err })
 		if err == nil || err.Error() != tc.want {
@@ -494,6 +500,18 @@ func TestCommandLineErrorsNeverRepeatArguments(t *testing.T) {
 		if !strings.Contains(out, "-nats-pass") {
 			t.Errorf("Load(%q) printed no usage:\n%s", tc.args, out)
 		}
+	}
+}
+
+// TestATrailingFlagTerminatorLeavesNoArgument: `--` ends the flags and is consumed, so one
+// at the end leaves nothing behind and the command line loads.
+func TestATrailingFlagTerminatorLeavesNoArgument(t *testing.T) {
+	c, err := Load([]string{"-port", "1884", "--"})
+	if err != nil {
+		t.Fatalf("Load(-port 1884 --) = %v, want it to load", err)
+	}
+	if c.MQTTPort != 1884 {
+		t.Errorf("MQTTPort = %d, want 1884", c.MQTTPort)
 	}
 }
 

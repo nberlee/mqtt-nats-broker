@@ -371,7 +371,10 @@ values. It has one definition and two pins:
   flag overrides its variable. Every variable is read strictly: one that does not parse as
   its kind, the empty string included for the non-string kinds, stops startup with
   `invalid MQTTNB_<NAME>: ...`, even when its flag is also given, because the environment
-  is read before any flag. A string variable takes any value.
+  is read before any flag. A string variable takes any value. The command line holds flags
+  only: an argument left once the flags are parsed stops startup with `invalid command
+  line: unexpected argument`, before the configuration is validated and without repeating
+  it ([issue #200](https://github.com/nberlee/mqtt-nats-broker/issues/200)).
 - **The embedded configurations' variables.** `embedded/nats.conf` and
   `embedded/nats-cluster.conf` reference `$MQTTNB_` variables that nats-server, not the
   broker, reads from the environment. They are part of the surface too.
