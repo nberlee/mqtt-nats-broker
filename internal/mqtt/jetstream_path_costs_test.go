@@ -3,7 +3,6 @@
 package mqtt
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -110,8 +109,8 @@ func jsPathStandalone(t *testing.T) *jsPathRig {
 		mark := jsPathMarkStart()
 		defer jsPathWaitStarted(t, mark)
 		r.s.Shutdown()
-		r.s = testMQTTRestartServerSameStore(t, r.s, o)
-		if err := r.s.Start(context.Background()); err != nil {
+		var err error
+		if r.s, err = testMQTTRestartServerSameStore(t, r.s, o); err != nil {
 			t.Fatalf("restart: %v", err)
 		}
 		r.port = o.MQTT.Port

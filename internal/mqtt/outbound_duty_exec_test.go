@@ -16,7 +16,6 @@
 package mqtt
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -591,8 +590,8 @@ func TestARestartedBrokerCompletesTheEnrolledAffineCleanup(t *testing.T) {
 	// EVERY TRANSIENT OBJECT GOES.
 	c.Close()
 	s.Shutdown()
-	s = testMQTTRestartServerSameStore(t, s, o)
-	if err := s.Start(context.Background()); err != nil {
+	s, err := testMQTTRestartServerSameStore(t, s, o)
+	if err != nil {
 		t.Fatalf("restarting the broker: %v", err)
 	}
 	defer testMQTTShutdownServer(s)

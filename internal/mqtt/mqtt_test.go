@@ -651,8 +651,9 @@ func testMQTTRunServer(t testing.TB, o *Options) *Server {
 	if err != nil {
 		t.Fatalf("Error connecting to embedded nats-server: %v", err)
 	}
+	testRestoreListenerRequests(o)
 	s := NewServer(nc, o, testServerName(o))
-	if err := s.Start(context.Background()); err != nil {
+	if err := testMQTTStartServer(s); err != nil {
 		nc.Close()
 		t.Fatalf("Error starting MQTT server: %v", err)
 	}
@@ -3759,10 +3760,9 @@ func TestMQTTRestoreRetainedMsgs(t *testing.T) {
 	// Now restart the server. We had a bug where we would wait to restore retained
 	// messages based on stream last sequence, which was wrong.
 	s.Shutdown()
-	s = testMQTTRestartServerSameStore(t, s, o)
 	l := &captureWarnLogger{warn: make(chan string, 10)}
-	s.SetLogger(l, false, false)
-	require_NoError(t, s.Start(context.Background()))
+	s, err := testMQTTRestartServerSameStore(t, s, o, func(s *Server) { s.SetLogger(l, false, false) })
+	require_NoError(t, err)
 	defer testMQTTShutdownServer(s)
 
 	time.Sleep(500 * time.Millisecond)

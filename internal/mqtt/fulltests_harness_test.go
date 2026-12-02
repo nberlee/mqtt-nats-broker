@@ -713,7 +713,7 @@ func testMQTTNewServerFromOptions(t testing.TB, o *Options) (*Server, error) {
 // is still running) with a new *Server bound to a fresh connection to that
 // SAME embedded nats-server, so restart-persistence tests resume against the
 // same JetStream state.
-func testMQTTRestartServerSameStore(t testing.TB, oldS *Server, o *Options) *Server {
+func testMQTTRestartServerSameStore(t testing.TB, oldS *Server, o *Options, beforeStart ...func(*Server)) (*Server, error) {
 	t.Helper()
 	entry := testEmbedded.transfer(oldS)
 	if entry == nil {
@@ -731,10 +731,14 @@ func testMQTTRestartServerSameStore(t testing.TB, oldS *Server, o *Options) *Ser
 	if err != nil {
 		t.Fatalf("Error connecting to embedded nats-server: %v", err)
 	}
+	testRestoreListenerRequests(o)
 	s := NewServer(nc, o, testServerName(o))
 	testEmbedded.pair(s, entry)
 	paired = true
-	return s
+	for _, f := range beforeStart {
+		f(s)
+	}
+	return s, testMQTTStartServer(s)
 }
 
 // ClientURL returns the paired embedded nats-server's client URL.
@@ -786,6 +790,73 @@ func NewAccount(name string) *Account {
 type testHarnessInputs struct {
 	storeDir   string
 	serverName string
+	// The last harness start's port request per listener, and the port startMQTT wrote
+	// back over it. See testMQTTStartServer.
+	mqttPort, wsPort, plainPort testListenerRequest
+}
+
+// testListenerRequest is one listener's port request at the last harness start, and the
+// port startMQTT wrote back over it (0 when the request was a fixed port or the
+// listener was off, so nothing was written).
+type testListenerRequest struct {
+	request, written int
+}
+
+// testListenerPorts addresses o's three listener port fields beside their records, in
+// one fixed order.
+func testListenerPorts(o *Options, in *testHarnessInputs) [3]struct {
+	field *int
+	rec   *testListenerRequest
+} {
+	return [3]struct {
+		field *int
+		rec   *testListenerRequest
+	}{
+		{&o.MQTT.Port, &in.mqttPort},
+		{&o.MQTT.Websocket.Port, &in.wsPort},
+		{&o.MQTT.PlainPort, &in.plainPort},
+	}
+}
+
+// testMQTTStartServer starts a harness-built broker and records what its start did to
+// the listener ports. startMQTT writes a kernel-assigned port back into the caller's
+// Options (conn_lifecycle.go), so without this a later harness start on the same
+// Options would ask for that number: a port from the kernel's ephemeral range that was
+// released at shutdown and that anything since may hold. Each attempt replaces every
+// record, on success and on error alike: a plaintext bind failure has already written
+// the WebSocket port back.
+func testMQTTStartServer(s *Server) error {
+	o := s.opts
+	var requests [3]int
+	testHarness.update(o, func(in *testHarnessInputs) {
+		for i, p := range testListenerPorts(o, in) {
+			requests[i] = *p.field
+		}
+	})
+	err := s.Start(context.Background())
+	testHarness.update(o, func(in *testHarnessInputs) {
+		for i, p := range testListenerPorts(o, in) {
+			*p.rec = testListenerRequest{request: requests[i]}
+			if (requests[i] == -1 || requests[i] == 0) && *p.field != requests[i] {
+				p.rec.written = *p.field
+			}
+		}
+	})
+	return err
+}
+
+// testRestoreListenerRequests runs immediately before a harness constructs a broker on
+// o: a harness start never asks for a port an earlier start on the same Options learned
+// from the kernel. A field still holding the port the last start wrote back goes back to
+// that start's request; any other value is a change the test made since, and is kept.
+func testRestoreListenerRequests(o *Options) {
+	testHarness.update(o, func(in *testHarnessInputs) {
+		for _, p := range testListenerPorts(o, in) {
+			if p.rec.written > 0 && *p.field == p.rec.written {
+				*p.field = p.rec.request
+			}
+		}
+	})
 }
 
 // testHarnessTable holds the inputs per *Options. The key is weak and the entry is

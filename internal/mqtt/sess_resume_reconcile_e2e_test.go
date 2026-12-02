@@ -3,7 +3,6 @@
 package mqtt
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,8 +146,8 @@ func testReconcileRefusedConnect(t testing.TB, o *Options, cid string) {
 func testReconcileRestart(t *testing.T, s *Server, o *Options) *Server {
 	t.Helper()
 	s.Shutdown()
-	s = testMQTTRestartServerSameStore(t, s, o)
-	if err := s.Start(context.Background()); err != nil {
+	s, err := testMQTTRestartServerSameStore(t, s, o)
+	if err != nil {
 		t.Fatalf("restart the broker: %v", err)
 	}
 	return s
