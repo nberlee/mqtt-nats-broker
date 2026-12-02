@@ -970,7 +970,11 @@ func TestMQTTReconcileInterestHeldBeforeLookup(t *testing.T) {
 func TestMQTTReconcileAdoptedDrainRepairedAtNextConnect(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 500 * time.Millisecond
+	// Comfortably longer than the whole test. Both drains hold a started, unacked delivery,
+	// and an AckWait that ran out before the out-of-band deletes would have JetStream
+	// redeliver it through its drain: a correct DUP delivery that the dead-entry check
+	// below would read as a delivery on the adopted entry.
+	o.MQTT.AckWait = 30 * time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 

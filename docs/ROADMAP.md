@@ -1830,6 +1830,12 @@ them in order where a later lint change depends on an earlier cleanup.
   first start learned from it. Done 2026-12-01 ([issue
   #204](https://github.com/nberlee/mqtt-nats-broker/issues/204)).
 
+- [x] Two reds on `6b4d001` were test defects, each reproduced on demand:
+  `TestMQTTRejectedRecordGateHeld` charged a startup sweep's read of the record to the
+  gated pass, so its load and save counters now count the pass's goroutine only; and `TestMQTTReconcileAdoptedDrainRepairedAtNextConnect`'s
+  500 ms AckWait let a drain redeliver its started message before the out-of-band delete,
+  so it waits 30 s. Done 2026-12-02.
+
 ### NATS platform follow-ups
 
 - [x] Move the pin and the floor to nats-server 2.15.2 and the toolchain to Go 1.27; the

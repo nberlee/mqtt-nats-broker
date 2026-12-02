@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -156,14 +157,41 @@ func (e *testRejectionEnv) markerPending(sess *mqttSession) bool {
 // fires before the uncertainty refusal and before the store. Several claims can only be
 // made on this counter: a probe that is refused at entry stores nothing, disposes
 // nothing and would be invisible to any state-shaped assertion.
+//
+// It counts the attempts of the calling goroutine only: its callers assert what one
+// synchronous pass they drive did, and the hook is process-global, so a background
+// walker's save would otherwise be charged to the pass. See testGoroutineID.
 func testCountSessSaves(t *testing.T) (*atomic.Int64, func()) {
 	t.Helper()
 	var n atomic.Int64
+	caller := testGoroutineID()
 	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		n.Add(1)
+		if testGoroutineID() == caller {
+			n.Add(1)
+		}
 		return nil
 	})
 	return &n, restore
+}
+
+// testCountRecordLoads counts loads of the session record named by idHash: pass counts the
+// calling goroutine's, which run a synchronous pass's readbacks; all counts every goroutine's.
+// The account managers' startup sweeps and a peer's expiry reconciliation also read the
+// record, without the ownership gate and correctly so (a walk is a read-only scan; the gate
+// serializes the settlement against CONNECT), so a claim about the pass is made on pass.
+func testCountRecordLoads(idHash string) (pass, all *atomic.Int64, restore func()) {
+	pass, all = new(atomic.Int64), new(atomic.Int64)
+	caller := testGoroutineID()
+	restore = setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
+		if testSessionFamily(stream, subject) && strings.HasSuffix(subject, idHash) {
+			all.Add(1)
+			if testGoroutineID() == caller {
+				pass.Add(1)
+			}
+		}
+		return nil
+	})
+	return pass, all, restore
 }
 
 // testForceContendedRejection makes THIS session's next saves fail as production-shaped
@@ -476,13 +504,7 @@ func TestMQTTRejectedRecordGateHeld(t *testing.T) {
 
 	saves, restoreCount := testCountSessSaves(t)
 	defer restoreCount()
-	var loads atomic.Int64
-	restoreLoad := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if testSessionFamily(stream, subject) && strings.HasSuffix(subject, e.idHash) {
-			loads.Add(1)
-		}
-		return nil
-	})
+	loads, _, restoreLoad := testCountRecordLoads(e.idHash)
 	defer restoreLoad()
 
 	if err := e.asm.lockSession(e.sess, nil); err != nil {
@@ -502,6 +524,96 @@ func TestMQTTRejectedRecordGateHeld(t *testing.T) {
 	}
 	if !e.resident(e.sess) {
 		t.Fatal("nothing may be disposed without the gate")
+	}
+}
+
+// TestMQTTRejectedRecordGateHeldCountsOnlyThePass pins what GateHeld's counters
+// (testCountRecordLoads, testCountSessSaves) see. While the gate is held, a walk of the
+// session records on another goroutine reads this record, as the managers' startup sweeps
+// do, and correctly: a walk is a read-only scan. Another goroutine saves a different
+// session meanwhile. The held pass must still read and save nothing, and once the gate is
+// free the same counters must see the pass probe, read back and dispose, or they would pass
+// by counting nothing.
+func TestMQTTRejectedRecordGateHeldCountsOnlyThePass(t *testing.T) {
+	e := testNewRejectionEnv(t, "rejgatewalk")
+	e.dropPersistObservations(t, e.idHash)
+
+	e.remoteRecordWrite(t, "node2", "rejgatewalk")
+	e.rejectSave(t, e.sess)
+
+	saves, restoreCount := testCountSessSaves(t)
+	defer restoreCount()
+	record := mqttSessStreamSubjectPrefix + e.asm.domainTk + e.idHash
+	loads, anyLoads, restoreLoad := testCountRecordLoads(e.idHash)
+	defer restoreLoad()
+
+	if err := e.asm.lockSession(e.sess, nil); err != nil {
+		t.Fatalf("take the ownership gate: %v", err)
+	}
+	walked := make(chan bool)
+	go func() {
+		var saw bool
+		err := e.asm.walkSessionRecords(func(m *StoredMsg) error {
+			saw = saw || m.Subject == record
+			return nil
+		})
+		if err != nil {
+			t.Errorf("walk the session records: %v", err)
+		}
+		walked <- saw
+	}()
+	if !<-walked {
+		e.asm.unlockSession(e.sess)
+		t.Fatalf("fixture: the walk never visited %s", record)
+	}
+	// And a save on another goroutine, through the same save-entry hook the counter
+	// watches: a landed save went through it.
+	other, _, err := e.asm.createOrRestoreSession("rejgatewalk-other", e.s.getOpts())
+	if err != nil {
+		e.asm.unlockSession(e.sess)
+		t.Fatalf("createOrRestoreSession: %v", err)
+	}
+	// The worker reports every outcome, so the parent releases the gate before failing.
+	saved := make(chan error)
+	go func() {
+		tok := other.beginRecordTx()
+		err := other.save(tok)
+		if terr := other.endRecordTx(tok); terr != nil && err == nil {
+			err = fmt.Errorf("endRecordTx: %w", terr)
+		}
+		saved <- err
+	}()
+	if err := <-saved; err != nil {
+		e.asm.unlockSession(e.sess)
+		t.Fatalf("fixture: the other goroutine's save did not land: %v", err)
+	}
+	e.asm.reconcileResidentRecordState(e.s)
+	e.asm.unlockSession(e.sess)
+
+	if n := anyLoads.Load(); n == 0 {
+		t.Fatal("fixture: the walk's read of the record never reached the load hook")
+	}
+	if n := loads.Load(); n != 0 {
+		t.Fatalf("no readback may happen without the gate: %d loads by the pass", n)
+	}
+	if n := saves.Load(); n != 0 {
+		t.Fatalf("the gate serializes this pass against CONNECT: %d save attempts", n)
+	}
+	if !e.markerPending(e.sess) || !e.resident(e.sess) {
+		t.Fatal("a refused gate settles nothing: the marker and the resident must be kept")
+	}
+
+	// The positive control: the same pass with the gate free probes, reads back the
+	// moved record and disposes of the resident, all on this goroutine.
+	e.asm.reconcileResidentRecordState(e.s)
+	if n := saves.Load(); n == 0 {
+		t.Fatal("the pass with the gate free attempted no save: the counter sees nothing")
+	}
+	if n := loads.Load(); n == 0 {
+		t.Fatal("the pass with the gate free read nothing back: the counter sees nothing")
+	}
+	if e.resident(e.sess) {
+		t.Fatal("the pass with the gate free must dispose of the resident whose record moved")
 	}
 }
 

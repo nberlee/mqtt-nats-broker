@@ -16,11 +16,8 @@
 package mqtt
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,19 +27,6 @@ import (
 // The client authority's foreground coordinator against the previous generation's cleanup: the
 // account's recovery and the previous session object's workers yield to a reused client
 // identifier's foreground claim, and resume once it returns (outbound_foreground_priority.go).
-
-// testGoroutineID is the calling goroutine's runtime identifier: the actor an admission and an
-// attempt are made by, since an actor is single-flight on one goroutine at a time.
-func testGoroutineID() uint64 {
-	var buf [64]byte
-	b := buf[:runtime.Stack(buf[:], false)]
-	b = bytes.TrimPrefix(b, []byte("goroutine "))
-	if i := bytes.IndexByte(b, ' '); i > 0 {
-		b = b[:i]
-	}
-	n, _ := strconv.ParseUint(string(b), 10, 64)
-	return n
-}
 
 // testActorLedger pairs every transition attempt of one client with what licensed it: a standing
 // announcement of the committing goroutine (foreground), or the admission that goroutine holds as a
