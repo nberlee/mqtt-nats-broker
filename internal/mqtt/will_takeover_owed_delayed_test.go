@@ -544,7 +544,7 @@ func TestMQTTReDriveT1bSettlesAnOwedDelayedWill(t *testing.T) {
 		t.Fatalf("precondition: owed-delayed before the gate, got %v", disp)
 	}
 	testOwedDelayedWaitPast(closeAt, 1)
-	tr := testTraceReDrive(t, f.asm)
+	tr := testTraceReDrive(t, f.asm, id)
 	f.awaitConn(f.replace(id, true))
 	barrier.unblock()
 	if tr.winner() == _EMPTY_ {

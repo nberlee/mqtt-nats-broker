@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,12 +33,16 @@ type testReDriveTrace struct {
 	// everyDiscard makes the rival land on EVERY discard rather than only the first, so
 	// a CONNECT can be driven to exhaust its cycle budget on T1 rather than converging.
 	everyDiscard bool
-	bases        []uint64
-	discard      int
-	staged       bool
-	winnerWID    string
-	winnerPWID   string
-	winnerSeq    uint64
+	clientID     string
+	// operation is the function whose call the trace attributes saves and discards to:
+	// mqttProcessConnect by default, mqttHandleClosedClient for a close.
+	operation  string
+	bases      []uint64
+	discard    int
+	staged     bool
+	winnerWID  string
+	winnerPWID string
+	winnerSeq  uint64
 }
 
 func (tr *testReDriveTrace) winnerSequence() uint64 {
@@ -46,10 +51,78 @@ func (tr *testReDriveTrace) winnerSequence() uint64 {
 	return tr.winnerSeq
 }
 
+// traced reports whether a save or a clear() window of sess belongs to the traced operation:
+// the traced client's, inside that operation (a CONNECT's processing unless the caller traces
+// a close). The hooks are process-global, so another session's save or discard, and an
+// expiry or a sweep of this same client, which run on their own goroutines outside any
+// CONNECT or close, are no part of the trace.
+func (tr *testReDriveTrace) traced(sess *mqttSession) bool {
+	tr.mu.Lock()
+	op := tr.operation
+	tr.mu.Unlock()
+	return sess.id == tr.clientID && testCalledFrom(op)
+}
+
+// tracing makes the trace attribute to operation, a function name, instead of the CONNECT.
+func (tr *testReDriveTrace) tracing(operation string) *testReDriveTrace {
+	tr.mu.Lock()
+	tr.operation = operation
+	tr.mu.Unlock()
+	return tr
+}
+
+// saveBases is the CAS bases of the traced CONNECT's saves, in order, whatever session
+// object each was made through.
 func (tr *testReDriveTrace) saveBases() []uint64 {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	return append([]uint64(nil), tr.bases...)
+}
+
+// requireUntouchedByAnotherSession requires the trace to take nothing that is not the traced
+// CONNECT's, before that CONNECT runs: another session's save and discard, on another
+// goroutine (a fresh session's save is at base 0, and its discard passes through both clear()
+// windows), another client's CONNECT, and a save and a discard of the traced client itself
+// made outside any CONNECT,
+// as an expiry or a sweep makes them.
+func (tr *testReDriveTrace) requireUntouchedByAnotherSession(t *testing.T, asm *mqttAccountSessionManager,
+	s *Server, otherID string) {
+	t.Helper()
+	if err := testSaveOnAnotherGoroutine(asm, otherID, s.getOpts()); err != nil {
+		t.Fatalf("fixture: another session's save did not land: %v", err)
+	}
+	if err := testDiscardOnAnotherGoroutine(asm, otherID+"-discarded", s.getOpts()); err != nil {
+		t.Fatalf("fixture: another session's discard failed: %v", err)
+	}
+	// And another client's CONNECT, whose accept save is made inside a CONNECT too.
+	opts := s.getOpts()
+	oc, or := testMQTTConnect(t, &mqttConnInfo{clientID: otherID + "-connect", cleanSess: true}, opts.MQTT.Host, opts.MQTT.Port)
+	testMQTTCheckConnAck(t, or, mqttConnAckRCConnectionAccepted, false)
+	testMQTTDisconnect(t, oc, nil)
+	oc.Close()
+	// The traced client's own, outside a CONNECT: driven through the installed hooks on another
+	// goroutine with an object of that client, so nothing of the fixture is discarded.
+	same := &mqttSession{id: tr.clientID}
+	done := make(chan error)
+	go func() {
+		if h := mqttTestClearWindowHookV.Load(); h != nil {
+			(*h)(same, mqttClearWindowPreEntry)
+		}
+		var err error
+		if h := mqttTestSessSaveHookV.Load(); h != nil {
+			err = (*h)(same)
+		}
+		done <- err
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("fixture: the save hook refused a save outside the CONNECT: %v", err)
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if len(tr.bases) != 0 || tr.discard != 0 || tr.staged {
+		t.Fatalf("fixture: a save or discard that was not the traced CONNECT's reached the trace (saves %d, discards %d, staged %v)",
+			len(tr.bases), tr.discard, tr.staged)
+	}
 }
 
 func (tr *testReDriveTrace) discards() int {
@@ -73,10 +146,10 @@ func (tr *testReDriveTrace) winner() string {
 // silently disarm whichever was installed first. The rival lands ONCE: the re-drive's
 // second discard must find the subject stable, or the test would be measuring an
 // unbounded loop rather than the transition.
-func testTraceReDrive(t *testing.T, asm *mqttAccountSessionManager, shape ...func(*mqttPersistedSession)) *testReDriveTrace {
+func testTraceReDrive(t *testing.T, asm *mqttAccountSessionManager, clientID string, shape ...func(*mqttPersistedSession)) *testReDriveTrace {
 	t.Helper()
 	var tr *testReDriveTrace
-	tr = testTraceReDriveStaged(t, func(sess *mqttSession) {
+	tr = testTraceReDriveStaged(t, clientID, func(sess *mqttSession) {
 		if asm == nil {
 			return
 		}
@@ -111,14 +184,17 @@ func testTraceReDrive(t *testing.T, asm *mqttAccountSessionManager, shape ...fun
 // stage runs in the pre-fence window of the FIRST discard only (unless everyDiscard is
 // set), because a re-drive's second discard must find the subject stable or the test
 // would be measuring an unbounded loop rather than the transition.
-func testTraceReDriveStaged(t *testing.T, stage func(*mqttSession)) *testReDriveTrace {
+func testTraceReDriveStaged(t *testing.T, clientID string, stage func(*mqttSession)) *testReDriveTrace {
 	t.Helper()
-	tr := &testReDriveTrace{}
+	tr := &testReDriveTrace{clientID: clientID, operation: "mqttProcessConnect"}
 	// Registered before the restore below, so the cleanups unwind in the order the
 	// window needs: the restore stops new calls, then the gate waits out the one
 	// that may already be inside stage. See testHookGate.
 	gate := newTestHookGate(t)
 	restoreSave := setMQTTTestSessSaveHook(func(sess *mqttSession) error {
+		if !tr.traced(sess) {
+			return nil
+		}
 		sess.mu.Lock()
 		base := sess.seq
 		sess.mu.Unlock()
@@ -128,6 +204,12 @@ func testTraceReDriveStaged(t *testing.T, stage func(*mqttSession)) *testReDrive
 		return nil
 	})
 	restoreClear := setMQTTTestClearWindowHook(func(sess *mqttSession, window string) {
+		// The traced CONNECT's discards only: an expiry of this or another session reaches
+		// the same windows, and would take the CONNECT's place in the count and consume the
+		// one-shot staging.
+		if !tr.traced(sess) {
+			return
+		}
 		switch window {
 		case mqttClearWindowPreEntry:
 			tr.mu.Lock()
@@ -191,7 +273,9 @@ func TestSessSupersededDiscardReDrivesTheCleanStart(t *testing.T) {
 	testMQTTDisconnectEx(t, c, nil, true)
 	c.Close()
 
-	tr := testTraceReDrive(t, asm)
+	tr := testTraceReDrive(t, asm, cid)
+
+	tr.requireUntouchedByAnotherSession(t, asm, s, cid+"-other")
 
 	// The clean-start reconnect. It must be ACCEPTED: a re-drive is not a failure.
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -558,7 +642,14 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 			t2Sess   *mqttSession
 		)
 		atBarrier, release := make(chan struct{}), make(chan struct{})
+		// Released once, on every path: a CONNECT parked inside the barrier would otherwise
+		// hold the server's shutdown.
+		releaseBarrier := sync.OnceFunc(func() { close(release) })
+		defer releaseBarrier()
 		subject := mqttSessStreamSubjectPrefix + asm.domainTk + getHash(cid)
+		var foreignTripped atomic.Bool
+		var connect atomic.Uint64
+		witnessed := make(chan struct{})
 
 		// The plant below writes this client's record subject, which this broker's own
 		// session-record watch observes; its eviction worker then loads that subject
@@ -607,16 +698,19 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 				}
 				// Armed only HERE, after the plant's own load, so the barrier lands on the
 				// authoritative restore and on nothing before it.
-				setMQTTTestLoadLastMsgHook(func(stream, subj string) error {
-					if subj != subject {
-						return nil
-					}
-					loadOnce.Do(func() {
-						close(atBarrier)
-						<-release
-					})
-					return nil
-				})
+				connect.Store(testGoroutineID())
+				// A read of the planted record on another goroutine must not reach it.
+				foreignDone := make(chan struct{})
+				go func() {
+					defer close(foreignDone)
+					_, _ = asm.jsa.loadSessionMsg(asm.domainTk, getHash(cid))
+				}()
+				select {
+				case <-foreignDone:
+				case <-atBarrier:
+					foreignTripped.Store(true)
+				}
+				close(witnessed)
 			})
 			if rejected {
 				return ApiErrors[JSStreamWrongLastSequenceErrF]
@@ -624,7 +718,24 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 			return nil
 		})
 		defer restore()
-		defer mqttTestLoadLastMsgHookV.Store(nil)
+		// The barrier, installed here and restored by this subtest whatever the observer is
+		// doing, and inert until the observer names the CONNECT's goroutine: only that
+		// goroutine runs the authoritative restore, and the account's startup walk reads the
+		// planted record too, which the persist-observation drop above does not reach.
+		restoreBarrier := setMQTTTestLoadLastMsgHook(func(stream, subj string) error {
+			if subj != subject {
+				return nil
+			}
+			if id := connect.Load(); id == 0 || !testRunningOn(id) {
+				return nil
+			}
+			loadOnce.Do(func() {
+				close(atBarrier)
+				<-release
+			})
+			return nil
+		})
+		defer restoreBarrier()
 
 		var (
 			cmu   sync.Mutex
@@ -643,11 +754,17 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 
 		select {
 		case <-atBarrier:
+			<-witnessed
+			if foreignTripped.Load() {
+				releaseBarrier()
+				<-ended
+				t.Fatal("fixture: a read of the planted record that was not the CONNECT's reached the barrier")
+			}
 		case <-ended:
 			t.Fatal("the CONNECT finished without its authoritative restore ever loading " +
 				"the record: the T2 transition under test never ran")
 		case <-time.After(10 * time.Second):
-			close(release)
+			releaseBarrier()
 			<-ended
 			t.Fatal("the authoritative restore never reached its record load")
 		}
@@ -660,7 +777,7 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 		disposed := t2Sess
 		smu.Unlock()
 		if disposed == nil {
-			close(release)
+			releaseBarrier()
 			<-ended
 			t.Fatal("the accept save never ran, so there is no T2 object to assert on")
 		}
@@ -671,7 +788,7 @@ func TestReDriveLeavesNoResidentAtBaseZero(t *testing.T) {
 		disposed.mu.Lock()
 		stillBound := disposed.c != nil
 		disposed.mu.Unlock()
-		close(release)
+		releaseBarrier()
 		<-ended
 
 		if byIDok && byID == disposed {
@@ -921,7 +1038,7 @@ func TestReDriveT1BranchesOnTheOldBinding(t *testing.T) {
 			t.Fatalf("the fixture needs a resident, unbound session: sess=%v bound=%v", sess != nil, bound)
 		}
 
-		tr := testTraceReDrive(t, asm)
+		tr := testTraceReDrive(t, asm, cid)
 		c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 		defer c2.Close()
 		testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, false)
@@ -948,7 +1065,7 @@ func TestReDriveT1BranchesOnTheOldBinding(t *testing.T) {
 			t.Fatalf("the fixture needs a resident, BOUND session: sess=%v bound=%v", sess != nil, bound)
 		}
 
-		tr := testTraceReDrive(t, asm)
+		tr := testTraceReDrive(t, asm, cid)
 		c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 		defer c2.Close()
 		testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, false)
@@ -1100,11 +1217,13 @@ func TestReDriveResumesAWinnerThatNeedsNoDiscard(t *testing.T) {
 	asm := testMQTTGetAccountSessionManager(t, s, cid)
 
 	// The winner is a PERSISTENT, connected record: nothing about it is overdue.
-	tr := testTraceReDrive(t, asm, func(ps *mqttPersistedSession) {
+	tr := testTraceReDrive(t, asm, cid, func(ps *mqttPersistedSession) {
 		ps.Clean = false
 		ps.ExpiryInterval = mqttSessionNeverExpire
 		ps.DisconnectedAt = 0
 	})
+
+	tr.requireUntouchedByAnotherSession(t, asm, s, cid+"-other")
 
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	defer c2.Close()
@@ -1120,8 +1239,15 @@ func TestReDriveResumesAWinnerThatNeedsNoDiscard(t *testing.T) {
 		t.Fatalf("the re-drive must RE-EVALUATE the decision against the record it restored, "+
 			"and a persistent non-overdue winner needs no discard: got %d discard(s)", got)
 	}
-	// Its accept save CASes at the winner's sequence, not at base 0.
+	// Its accept save CASes at the winner's sequence, not at base 0. And only its own: a fresh
+	// session's base-0 save after the CONNECT must not become the last base read below.
 	bases := tr.saveBases()
+	if err := testSaveOnAnotherGoroutine(asm, cid+"-after", s.getOpts()); err != nil {
+		t.Fatalf("fixture: another session's save did not land: %v", err)
+	}
+	if after := tr.saveBases(); len(after) != len(bases) {
+		t.Fatalf("fixture: another session's save after the CONNECT reached the trace: %v, then %v", bases, after)
+	}
 	if len(bases) == 0 {
 		t.Fatal("the CONNECT made no record write")
 	}
@@ -1151,7 +1277,7 @@ func TestReDriveT1ExhaustionLeavesNothingResident(t *testing.T) {
 	c.Close()
 
 	// A rival on EVERY discard, so the CONNECT never converges and runs out of cycles.
-	tr := testTraceReDrive(t, asm)
+	tr := testTraceReDrive(t, asm, cid)
 	tr.mu.Lock()
 	tr.everyDiscard = true
 	tr.mu.Unlock()
@@ -1608,7 +1734,7 @@ func TestSessSupersededByAnotherMarkerAdoptsIt(t *testing.T) {
 		mmu                   sync.Mutex
 		markerWID, markerPWID string
 	)
-	tr := testTraceReDriveStaged(t, func(sess *mqttSession) {
+	tr := testTraceReDriveStaged(t, cid, func(sess *mqttSession) {
 		// The rival's claim batch (issue #133): the marker on the record this session holds,
 		// parented to it, with the generation made noncurrent in the same act.
 		prev, prevSeq, err := asm.jsa.requireAuthority(cid, asm.sessStreamEpoch)
@@ -1633,6 +1759,8 @@ func TestSessSupersededByAnotherMarkerAdoptsIt(t *testing.T) {
 		markerWID, markerPWID = ps.WID, ps.PWID
 		mmu.Unlock()
 	})
+
+	tr.requireUntouchedByAnotherSession(t, asm, s, cid+"-other")
 
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer c2.Close()
@@ -1712,7 +1840,7 @@ func TestSessSupersededByAnAbsentSubjectCreatesFresh(t *testing.T) {
 		retired string
 		removed bool
 	)
-	tr := testTraceReDriveStaged(t, func(sess *mqttSession) {
+	tr := testTraceReDriveStaged(t, cid, func(sess *mqttSession) {
 		sess.mu.Lock()
 		seq, wid := sess.seq, sess.wid
 		sess.mu.Unlock()
@@ -1777,6 +1905,10 @@ func TestSessSupersededByAnAbsentSubjectCreatesFresh(t *testing.T) {
 // not one the restore mints per call.
 func TestOverdueMovedWinnerReDrivesInsideTheRestore(t *testing.T) {
 	testQuietExpirySweeps(t)
+	// The record is staged overdue, so the manager's startup expiry sweep, which runs before
+	// the quieted ticker exists, must be over first: one that read the staged record would
+	// expire it before the CONNECT, which then has nothing overdue to discard.
+	awaitSweep := testStartupExpirySweeps(t)
 
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
@@ -1784,7 +1916,7 @@ func TestOverdueMovedWinnerReDrivesInsideTheRestore(t *testing.T) {
 
 	t.Run("the base-0 create after an overdue discard is parentless", func(t *testing.T) {
 		const cid = "overdue-lineage"
-		asm := testStageOverdueRecord(t, s, o, cid)
+		asm := testStageOverdueRecord(t, s, o, cid, awaitSweep)
 
 		// The staged record's identity, read BEFORE the CONNECT discards it: it is the
 		// positive control for the parentless assertion below, which could not fail if
@@ -1794,7 +1926,7 @@ func TestOverdueMovedWinnerReDrivesInsideTheRestore(t *testing.T) {
 			t.Fatal("the staged overdue record carried no identity, so nothing could be mis-inherited")
 		}
 
-		tr := testTraceReDriveStaged(t, nil)
+		tr := testTraceReDriveStaged(t, cid, nil)
 		c, r := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 		defer c.Close()
 		// Overdue means NOT resumed, whatever the client asked for. Spec5 [3.1.2.11.2].
@@ -1828,13 +1960,13 @@ func TestOverdueMovedWinnerReDrivesInsideTheRestore(t *testing.T) {
 	// is not pinned by any mutation.
 	t.Run("the restore's own re-drive loop is bounded", func(t *testing.T) {
 		const cid = "overdue-budget"
-		asm := testStageOverdueRecord(t, s, o, cid)
+		asm := testStageOverdueRecord(t, s, o, cid, awaitSweep)
 
 		// The rival must stay OVERDUE. buildPersistedSessionLocked snapshots the session
 		// as clear() left it — disconnected-at zeroed — so an unshaped rival would send the
 		// next pass down the ordinary clean-start decision and the restore's own loop would
 		// never be exercised again.
-		tr := testTraceReDrive(t, asm, func(ps *mqttPersistedSession) {
+		tr := testTraceReDrive(t, asm, cid, func(ps *mqttPersistedSession) {
 			ps.ExpiryInterval, ps.DisconnectedAt = 1, time.Now().Unix()-3600
 		})
 		tr.mu.Lock()
@@ -1862,11 +1994,13 @@ func TestOverdueMovedWinnerReDrivesInsideTheRestore(t *testing.T) {
 // testStageOverdueRecord leaves a persistent session record for clientID whose expiry
 // deadline has already passed, which is what makes the restore discard it rather than
 // hand it to the clean-start decision.
-func testStageOverdueRecord(t *testing.T, s *Server, o *Options, clientID string) *mqttAccountSessionManager {
+func testStageOverdueRecord(t *testing.T, s *Server, o *Options, clientID string,
+	awaitSweep func(*testing.T, *mqttAccountSessionManager)) *mqttAccountSessionManager {
 	t.Helper()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: clientID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	asm := testMQTTGetAccountSessionManager(t, s, clientID)
+	awaitSweep(t, asm)
 	testMQTTDisconnectEx(t, c, nil, true)
 	c.Close()
 
@@ -1911,7 +2045,7 @@ func TestSupersededDiscardIsTerminalForTheConnectionCallers(t *testing.T) {
 		asm := testMQTTGetAccountSessionManager(t, s, cid)
 
 		// A rival takes the subject in the window the close's discard is about to claim at.
-		tr := testTraceReDrive(t, asm)
+		tr := testTraceReDrive(t, asm, cid).tracing("mqttHandleClosedClient")
 		logs := testCaptureServerLogs(t, s)
 
 		c.Close()

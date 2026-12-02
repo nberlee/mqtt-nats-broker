@@ -257,8 +257,14 @@ func TestAMovedShardResolvesAnEarlierClaimCommitBeforeRecomposing(t *testing.T) 
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 
+	// The captured send runs on the CLAIM's goroutine only, from its shard read: the outbound
+	// recovery pass reads the same shard, and a read of its running the send would commit the
+	// claim before the claim's own record read, which would then find its own marker without
+	// the re-read this test is about.
 	var captured atomic.Pointer[func() (uint64, error)]
 	var armed atomic.Bool
+	var claimer atomic.Uint64
+	var foreignTook atomic.Bool
 	var later atomic.Int32
 	var commitErr atomic.Pointer[error]
 	testArmTransitionSeam(t, &asm.jsa, func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
@@ -266,14 +272,25 @@ func TestAMovedShardResolvesAnEarlierClaimCommitBeforeRecomposing(t *testing.T) 
 			return send()
 		}
 		if captured.CompareAndSwap(nil, &send) {
+			claimer.Store(testGoroutineID())
 			armed.Store(true)
+			// A read of the shard on another goroutine leaves the send pending.
+			foreign := make(chan struct{})
+			go func() {
+				defer close(foreign)
+				_, _, _ = asm.jsa.loadDirShardAt(mqttDirShardFor(getHash(id)))
+			}()
+			<-foreign
+			if !armed.Load() {
+				foreignTook.Store(true)
+			}
 			return 0, errors.New("test: the acknowledgement was lost")
 		}
 		later.Add(1)
 		return send()
 	})
 	load := func(_, subject string) error {
-		if subject == shardSubj && armed.CompareAndSwap(true, false) {
+		if subject == shardSubj && testRunningOn(claimer.Load()) && armed.CompareAndSwap(true, false) {
 			_, err := (*captured.Load())()
 			commitErr.Store(&err)
 		}
@@ -286,6 +303,9 @@ func TestAMovedShardResolvesAnEarlierClaimCommitBeforeRecomposing(t *testing.T) 
 	c.Close()
 	testMQTTWaitForRecordAbsent(t, asm, getHash(id))
 
+	if foreignTook.Load() {
+		t.Fatal("fixture: a read of the directory shard on another goroutine ran the captured claim send")
+	}
 	if p := commitErr.Load(); p == nil || *p != nil {
 		t.Fatalf("fixture: the frozen claim was not committed between the reads (%v)", p)
 	}

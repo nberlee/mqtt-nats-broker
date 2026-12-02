@@ -1456,8 +1456,14 @@ func TestMQTTDrainAdoptionRolledBackOnFailedSave(t *testing.T) {
 	// The save must fail AFTER the adoption, or the packet never reaches the
 	// rollback and this test proves nothing. Adoption is observable: it is the
 	// moment the drain leaves drainByDur.
+	// Only THIS session's saves: another session's save, a drain finalization on its own
+	// goroutine among them, does not hold this drain, and reading its absence there as the
+	// adoption would fail a save the test never meant to.
 	var adopted atomic.Bool
 	restore := setMQTTTestSessSaveHook(func(sp *mqttSession) error {
+		if sp != sess {
+			return nil
+		}
 		sp.mu.Lock()
 		_, stillDraining := sp.drainByDur[drainDur]
 		sp.mu.Unlock()
@@ -1467,6 +1473,14 @@ func TestMQTTDrainAdoptionRolledBackOnFailedSave(t *testing.T) {
 		adopted.Store(true)
 		return errDrainTestSaveFailed
 	})
+	defer restore()
+	// Another session's save while armed is not this packet's.
+	if err := testSaveOnAnotherGoroutine(testMQTTGetGlobalASM(t, s), "adoptrb-other", s.getOpts()); err != nil {
+		t.Fatalf("fixture: the other session's save did not land: %v", err)
+	}
+	if adopted.Load() {
+		t.Fatal("fixture: another session's save was taken for this packet's post-adoption save")
+	}
 	// The SUBACK is deliberately not read: a SUBSCRIBE whose rolled-back record
 	// cannot be confirmed closes the connection (the rollback path says so), so the
 	// observable outcome is the session state, not a reason code.

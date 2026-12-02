@@ -10,6 +10,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -525,15 +526,32 @@ func TestMQTTDrainBarrierFailsClosed(t *testing.T) {
 
 	s = testDrainQoS2Restart(t, s, o)
 
-	// Make the barrier's scan unreadable for this connection only.
+	// Make the PUBREL scans unreadable for this connection, and observe the BARRIER's own:
+	// identifier recovery scans the same subject on the same CONNECT, and its read must not
+	// pass for the barrier's.
 	var scanned atomic.Bool
+	barrierScanned := make(chan struct{})
+	var barrierOnce sync.Once
 	restoreScan := setMQTTTestLoadNextMsgHook(func(stream, subject string, _ uint64) error {
 		if stream == mqttOutStreamName && strings.HasPrefix(subject, mqttPubRelSubjectPrefix) {
-			scanned.Store(true)
+			if testCalledFrom("recoverDrainPubRels") {
+				scanned.Store(true)
+				barrierOnce.Do(func() { close(barrierScanned) })
+			}
 			return errors.New("test: PUBREL scan unavailable")
 		}
 		return nil
 	})
+	// And hold the stored PUBREL's delivery until the barrier has scanned: delivered
+	// first, it settles the only claim, and a barrier with no claim left correctly has
+	// nothing to scan for.
+	restoreHold := setMQTTTestPubRelDeliveryDelay(func() {
+		select {
+		case <-barrierScanned:
+		case <-time.After(10 * time.Second):
+		}
+	})
+	defer restoreHold()
 
 	// Deferred as well as lifted explicitly below, so an early failure cannot leave
 	// the scan broken for every test that follows in this package.
@@ -790,10 +808,13 @@ func TestMQTTDrainBarrierFailsClosedWithNoStoredRecord(t *testing.T) {
 			"the stored-record case under another name", smsg.Sequence)
 	}
 
+	// The barrier's own scan: identifier recovery reads the same subject on the same CONNECT.
 	var scanned atomic.Bool
 	restoreScan := setMQTTTestLoadNextMsgHook(func(stream, subject string, _ uint64) error {
 		if stream == mqttOutStreamName && strings.HasPrefix(subject, mqttPubRelSubjectPrefix) {
-			scanned.Store(true)
+			if testCalledFrom("recoverDrainPubRels") {
+				scanned.Store(true)
+			}
 			return errors.New("test: PUBREL scan unavailable")
 		}
 		return nil

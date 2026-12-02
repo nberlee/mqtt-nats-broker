@@ -44,18 +44,6 @@ func setMQTTTestAssignTailHook(h func()) func() {
 
 // ---- from testhooks.go ----
 
-// setMQTTTestSessExpirySweepPassHook installs (or, with nil, clears) the sweep-pass
-// hook and returns a function that restores the previous value.
-func setMQTTTestSessExpirySweepPassHook(h func(as *mqttAccountSessionManager)) func() {
-	prev := mqttTestSessExpirySweepPassHookV.Load()
-	if h == nil {
-		mqttTestSessExpirySweepPassHookV.Store(nil)
-	} else {
-		mqttTestSessExpirySweepPassHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestSessExpirySweepPassHookV.Store(prev) })
-}
-
 // setMQTTTestConnAckAttemptHook installs (or, with nil, clears) the CONNACK attempt counter and
 // returns a function that restores the previous value.
 func setMQTTTestConnAckAttemptHook(h func(rc byte)) func() {

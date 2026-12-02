@@ -43,3 +43,11 @@ func testGoroutineID() uint64 {
 	}
 	return n
 }
+
+// testRunningOn reports whether the caller is the goroutine owner, the one identity check
+// every process-global store hook uses to observe only the operation its test drives. A hook
+// that matched on the subject alone would also observe a background walker reading the
+// same record, and could count, consume or be released by that reader instead.
+func testRunningOn(owner uint64) bool {
+	return testGoroutineID() == owner
+}

@@ -309,17 +309,36 @@ func TestUncertainReattemptWindow(t *testing.T) {
 		// The record moves in the window (so the re-attempt is rejected) and the
 		// re-read that would classify it cannot be taken: nothing is established, in
 		// either direction.
+		//
+		// The ordinals are the resolver's own reads of the record, on this goroutine: the
+		// record watch's workers and the startup sweeps read the same record, and one of
+		// them taking the first ordinal would fail the resolver's first read instead of its
+		// classifying re-read.
+		record := mqttSessStreamSubjectPrefix + e.a.asm.domainTk + e.sess.idHash
+		resolver := testGoroutineID()
 		var loads atomic.Int32
+		var refused atomic.Bool
 		restoreRead := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-			if !testSessionFamily(stream, subject) {
+			if !testSessionFamily(stream, subject) || subject != record || !testRunningOn(resolver) {
 				return nil
 			}
-			if loads.Add(1) >= 2 {
+			if loads.Add(1) == 2 {
+				refused.Store(true)
 				return errors.New("test: the classifying re-read is unavailable")
 			}
 			return nil
 		})
 		defer restoreRead()
+		// A background reader's read of the record, inside the armed window: it is not the
+		// resolver's, and takes no ordinal.
+		foreign := make(chan error)
+		go func() {
+			_, err := e.a.asm.jsa.loadSessionMsg(e.a.asm.domainTk, e.sess.idHash)
+			foreign <- err
+		}()
+		if err := <-foreign; err != nil {
+			t.Fatalf("fixture: the foreign read of the record failed: %v", err)
+		}
 		var moved bool
 		restore := setMQTTTestResolveReattemptHook(func(sess *mqttSession) {
 			if sess != e.sess || moved {
@@ -338,6 +357,10 @@ func TestUncertainReattemptWindow(t *testing.T) {
 		restoreRead()
 		if !moved {
 			t.Fatal("the seam never fired; the test proved nothing")
+		}
+		if !refused.Load() {
+			t.Fatalf("the resolver read the record %d time(s): its classifying re-read was never refused, "+
+				"so the outcome below proves nothing about an unreadable re-read", loads.Load())
 		}
 		if res != mqttUncertainUnresolved {
 			t.Fatalf("resolution = %v, want unresolved: an unreadable re-read establishes nothing", res)

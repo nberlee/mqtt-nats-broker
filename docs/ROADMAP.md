@@ -1835,6 +1835,16 @@ them in order where a later lint change depends on an earlier cleanup.
   gated pass, so its load and save counters now count the pass's goroutine only; and `TestMQTTReconcileAdoptedDrainRepairedAtNextConnect`'s
   500 ms AckWait let a drain redeliver its started message before the out-of-band delete,
   so it waits 30 s. Done 2026-12-02.
+- [x] The process-global record hooks observe only the operation their test drives:
+  every fixture whose hook a startup sweep, a record watch worker, the receipt driver,
+  the lifecycle or outbound recovery pass, a drain finalization or a sibling scan could
+  count, consume or release now filter on the operation's goroutine, client, session or
+  calling phase, each with a foreign reader or writer in the armed window as its witness.
+  Done 2026-12-02.
+- [ ] Strict next-packet reads in sub-second-AckWait MQTT 3.1.1 tests: a QoS 1 or QoS 2
+  delivery left unacknowledged can be re-offered, with DUP, ahead of the SUBACK, UNSUBACK,
+  PINGRESP or PUBREL the test reads next. Each test either needs no re-offer and waits
+  longer, or reads past exactly the permitted redelivery.
 
 ### NATS platform follow-ups
 

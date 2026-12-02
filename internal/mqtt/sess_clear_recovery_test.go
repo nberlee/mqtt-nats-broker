@@ -32,7 +32,13 @@ import (
 // holds is the orphan sweep's business, not what this recovery is about.
 func testExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredEnv, int64) {
 	t.Helper()
-	e := testNewDeferredEnv(t, clientID, filter)
+	return testExpiringEnvOf(t, testNewDeferredEnv(t, clientID, filter), nil)
+}
+
+// testExpiringEnvOf gives e the earned finite deadline testExpiringEnv describes. beforePersist,
+// when set, runs after the in-memory deadline is set and before the overdue record is written.
+func testExpiringEnvOf(t *testing.T, e *testDeferredEnv, beforePersist func()) (*testDeferredEnv, int64) {
+	t.Helper()
 	disconnectedAt := time.Now().Unix() - 600
 	key := string(mqttSharedSubPrefix) + e.group + "/" + e.filter
 	m := testAcquireShared(t, e.sess, e.asm.jsa.c, key)
@@ -43,12 +49,93 @@ func testExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredEnv, i
 	e.sess.disconnectedAt = disconnectedAt
 	e.sess.expiryInterval = 60
 	e.sess.mu.Unlock()
+	if beforePersist != nil {
+		beforePersist()
+	}
 	// Persist the deadline, so the record and the in-memory view agree — a transient
 	// object rebuilt from this record derives the same durables.
 	if err := testSessSave(t, e.sess); err != nil {
 		t.Fatalf("persist the session record: %v", err)
 	}
 	return e, disconnectedAt
+}
+
+// testOwnedExpiringEnv is testExpiringEnv for a test that observes the expiry's own loads of
+// the record, so that the expiry it fires is the only one that can run.
+//
+// The overdue record is otherwise anybody's to expire: the manager's startup expiry sweep
+// that reads it arms a zero-delay timer, and that timer's callback can take the session gate
+// before the test's own fire. So the fixture waits out this manager's startup sweep, which
+// would otherwise read the record whenever it got to it, and claims the timer entry before
+// the record is written: a sweep arms only a hash that has none (sweepSessionExpiries). The
+// returned token is that entry's, for testFireOwnedExpiry. Serial: the sweep-pass hook is
+// process-global.
+func testOwnedExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredEnv, uint64) {
+	t.Helper()
+	awaitSweep := testStartupExpirySweeps(t)
+	e := testNewDeferredEnv(t, clientID, filter)
+	awaitSweep(t, e.asm)
+	var token uint64
+	testExpiringEnvOf(t, e, func() {
+		e.asm.scheduleSessionExpiry(e.s, e.sess.idHash, time.Hour)
+		token = e.pendingExpiryToken()
+	})
+	if token == 0 {
+		t.Fatal("fixture: the expiry timer entry was not armed before the record was written")
+	}
+	// A sweep reading the overdue record now leaves the entry alone.
+	e.asm.sweepSessionExpiries(e.s)
+	if got := e.pendingExpiryToken(); got != token {
+		t.Fatalf("fixture: a sweep of the overdue record replaced the claimed timer entry (token %d, want %d)", got, token)
+	}
+	return e, token
+}
+
+// testStartupExpirySweeps observes every account manager's startup expiry sweep from here on,
+// and returns a wait for one manager's to have finished. A test writing an already-overdue
+// record waits it out first: the sweep reads whatever record it reaches, and arms a zero-delay
+// expiry for one overdue, which then runs on its timer goroutine whenever it gets the gate.
+// Install it before the manager is created. Serial: the sweep-pass hook is process-global.
+func testStartupExpirySweeps(t *testing.T) func(*testing.T, *mqttAccountSessionManager) {
+	t.Helper()
+	var mu sync.Mutex
+	swept := map[*mqttAccountSessionManager]bool{}
+	t.Cleanup(setMQTTTestSessExpirySweepPassHook(func(as *mqttAccountSessionManager) {
+		mu.Lock()
+		swept[as] = true
+		mu.Unlock()
+	}))
+	return func(t *testing.T, as *mqttAccountSessionManager) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			mu.Lock()
+			done := swept[as]
+			mu.Unlock()
+			if done {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("fixture: the manager's startup expiry sweep never finished")
+			}
+		}
+	}
+}
+
+// pendingExpiryToken is the install token of the session's armed expiry entry, 0 for none.
+func (e *testDeferredEnv) pendingExpiryToken() uint64 {
+	e.asm.mu.Lock()
+	defer e.asm.mu.Unlock()
+	return e.asm.pendingExpiries[e.sess.idHash].token
+}
+
+// testFireOwnedExpiry runs the expiry of testOwnedExpiringEnv's claimed entry on this goroutine,
+// as its timer would, without re-arming it.
+func testFireOwnedExpiry(t *testing.T, e *testDeferredEnv, token uint64) {
+	t.Helper()
+	if got := e.pendingExpiryToken(); got != token {
+		t.Fatalf("the claimed expiry entry is gone or replaced (token %d, want %d)", got, token)
+	}
+	e.asm.expireSessionFired(e.s, e.sess.idHash, token)
 }
 
 // testFireExpiry arms the timer entry expireSession consumes and then runs it on this
@@ -555,16 +642,21 @@ func TestMQTTExpiryDoesNotEvictOnALandedAmbiguousWrite(t *testing.T) {
 // Mutation MU-I2: make the decision with no transaction open at all — sampled before or
 // after the load — and the probe succeeds.
 func TestMQTTExpiryHoldsTheRecordFenceAcrossTheLoad(t *testing.T) {
-	e, _ := testExpiringEnv(t, "client-expiry-fenced-load", "expiry.fenced.load")
+	e, token := testOwnedExpiringEnv(t, "client-expiry-fenced-load", "expiry.fenced.load")
 
 	watching := false
 	probed := false
 	probeRefused := false
-	// The hook is process-global, so a background timer another test left running can call it:
-	// the SUBJECT is tested first, and only this session's own record load touches the flags.
+	// The hook is process-global, and the account's own walkers read this record too: the
+	// SUBJECT and the GOROUTINE are tested first, so only the expiry's own load, which
+	// testFireOwnedExpiry runs on this goroutine, touches the flags.
 	recordSubject := mqttSessStreamSubjectPrefix + e.asm.domainTk + e.sess.idHash
+	expiry := testGoroutineID()
 	restore := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if !testSessionFamily(stream, subject) || subject != recordSubject || !watching || probed {
+		if !testSessionFamily(stream, subject) || subject != recordSubject || !testRunningOn(expiry) {
+			return nil
+		}
+		if !watching || probed {
 			return nil
 		}
 		probed = true
@@ -581,7 +673,17 @@ func TestMQTTExpiryHoldsTheRecordFenceAcrossTheLoad(t *testing.T) {
 	defer restore()
 
 	watching = true
-	testFireExpiry(t, e)
+	// A background reader's load of the record inside the window is not the expiry's: with
+	// the fence free it would see the probe succeed.
+	foreign := make(chan error)
+	go func() {
+		_, err := e.asm.jsa.loadSessionMsg(e.asm.domainTk, e.sess.idHash)
+		foreign <- err
+	}()
+	if err := <-foreign; err != nil {
+		t.Fatalf("fixture: the foreign read of the record failed: %v", err)
+	}
+	testFireOwnedExpiry(t, e, token)
 	watching = false
 
 	if !probed {
@@ -626,7 +728,7 @@ func TestMQTTExpiryHoldsTheRecordFenceAcrossTheLoad(t *testing.T) {
 // equals the later value, so no assertion here can discriminate it. This change moves the
 // read inside the fence on the argument that the window is real, not on this test.
 func TestMQTTExpiryDecidesSupersededUnderTheSameTransaction(t *testing.T) {
-	e, _ := testExpiringEnv(t, "client-expiry-fenced-decision", "expiry.fenced.decision")
+	e, token := testOwnedExpiringEnv(t, "client-expiry-fenced-decision", "expiry.fenced.decision")
 
 	// THE OBSERVATIONS ARE GUARDED, because the load hook is GLOBAL.
 	//
@@ -647,9 +749,12 @@ func TestMQTTExpiryDecidesSupersededUnderTheSameTransaction(t *testing.T) {
 	var obsMu sync.Mutex
 	txAtLoad := uint64(0)
 	loadSeen := false
+	// And only the expiry's own load, which testFireOwnedExpiry runs on this goroutine: a
+	// background reader of the record would capture whatever transaction was open, or none.
+	expiry := testGoroutineID()
 	restoreLoad := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
 		if !testSessionFamily(stream, subject) ||
-			subject != mqttSessStreamSubjectPrefix+e.asm.domainTk+e.sess.idHash {
+			subject != mqttSessStreamSubjectPrefix+e.asm.domainTk+e.sess.idHash || !testRunningOn(expiry) {
 			return nil
 		}
 		obsMu.Lock()
@@ -696,7 +801,16 @@ func TestMQTTExpiryDecidesSupersededUnderTheSameTransaction(t *testing.T) {
 	})
 	defer restore()
 
-	testFireExpiry(t, e)
+	// A background reader's load of the record before the expiry opens its transaction.
+	foreign := make(chan error)
+	go func() {
+		_, err := e.asm.jsa.loadSessionMsg(e.asm.domainTk, e.sess.idHash)
+		foreign <- err
+	}()
+	if err := <-foreign; err != nil {
+		t.Fatalf("fixture: the foreign read of the record failed: %v", err)
+	}
+	testFireOwnedExpiry(t, e, token)
 
 	obsMu.Lock()
 	defer obsMu.Unlock()

@@ -528,3 +528,15 @@ func setMQTTTestDrainingAllowedHook(h func()) func() {
 	}
 	return mqttTestRestoreOnce(func() { mqttTestDrainingAllowedV.Store(prev) })
 }
+
+// setMQTTTestSessExpirySweepPassHook installs (or, with nil, clears) the sweep-pass
+// hook and returns a function that restores the previous value.
+func setMQTTTestSessExpirySweepPassHook(h func(as *mqttAccountSessionManager)) func() {
+	prev := mqttTestSessExpirySweepPassHookV.Load()
+	if h == nil {
+		mqttTestSessExpirySweepPassHookV.Store(nil)
+	} else {
+		mqttTestSessExpirySweepPassHookV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestSessExpirySweepPassHookV.Store(prev) })
+}

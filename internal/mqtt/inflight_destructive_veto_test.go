@@ -261,15 +261,36 @@ func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.
 	// work started under a holder that may still transmit. The gate would still refuse the
 	// final delete; only this observation catches cleanup that runs everything before it
 	// (mutation M91b, which the slot assertions below cannot see).
+	//
+	// Counted on this goroutine only, which runs the PUBCOMP: the blocked copy's delivery and
+	// any other session's recovery scan PUBREL subjects on their own.
 	var disposalScans atomic.Int32
 	var watching atomic.Bool
 	watching.Store(true)
+	pubComp := testGoroutineID()
 	restoreScan := setMQTTTestLoadNextMsgHook(func(stream, subject string, _ uint64) error {
-		if watching.Load() && stream == mqttOutStreamName && strings.HasPrefix(subject, mqttPubRelSubjectPrefix) {
+		if watching.Load() && stream == mqttOutStreamName && strings.HasPrefix(subject, mqttPubRelSubjectPrefix) &&
+			testRunningOn(pubComp) {
 			disposalScans.Add(1)
 		}
 		return nil
 	})
+	defer restoreScan()
+	// A PUBREL scan on another goroutine is not the PUBCOMP's.
+	e.sess.mu.Lock()
+	pubRelSubject := e.sess.pubRelSubject
+	e.sess.mu.Unlock()
+	scannedElsewhere := make(chan bool)
+	go func() {
+		_, _, ok := e.sess.scanPubRelRecords(pubRelSubject)
+		scannedElsewhere <- ok
+	}()
+	if !<-scannedElsewhere {
+		t.Fatal("fixture: the PUBREL scan on another goroutine did not complete")
+	}
+	if n := disposalScans.Load(); n != 0 {
+		t.Fatalf("fixture: a PUBREL scan on another goroutine was counted as the PUBCOMP's (%d)", n)
+	}
 	e.c.mqttProcessPubComp(pi)
 	watching.Store(false)
 	restoreScan()

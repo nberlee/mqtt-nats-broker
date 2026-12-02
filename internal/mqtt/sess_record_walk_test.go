@@ -59,7 +59,9 @@ type testSessWalkVisit struct {
 }
 
 // testSessWalkRequests records the session stream's next_by_subj start sequences and the
-// session subjects loaded by subject, while armed.
+// session subjects loaded by subject, while armed, by the goroutine that armed it: the walk
+// under test runs there, and the account's record watch workers and sweeps read the same
+// records on their own.
 type testSessWalkRequests struct {
 	mu     sync.Mutex
 	starts []uint64
@@ -69,8 +71,10 @@ type testSessWalkRequests struct {
 func testWatchSessWalkRequests(t *testing.T) *testSessWalkRequests {
 	t.Helper()
 	r := &testSessWalkRequests{}
+	walker := testGoroutineID()
 	restore := setMQTTTestLoadNextMsgHook(func(stream, subject string, seq uint64) error {
-		if stream == mqttSessStreamName && strings.HasPrefix(subject, mqttSessStreamSubjectPrefix) {
+		if stream == mqttSessStreamName && strings.HasPrefix(subject, mqttSessStreamSubjectPrefix) &&
+			testRunningOn(walker) {
 			r.mu.Lock()
 			r.starts = append(r.starts, seq)
 			r.mu.Unlock()
@@ -79,7 +83,8 @@ func testWatchSessWalkRequests(t *testing.T) *testSessWalkRequests {
 	})
 	t.Cleanup(restore)
 	h := func(stream, subject string) error {
-		if stream == mqttSessStreamName && strings.HasPrefix(subject, mqttSessStreamSubjectPrefix) {
+		if stream == mqttSessStreamName && strings.HasPrefix(subject, mqttSessStreamSubjectPrefix) &&
+			testRunningOn(walker) {
 			r.mu.Lock()
 			r.loads = append(r.loads, subject)
 			r.mu.Unlock()
@@ -99,16 +104,33 @@ func (r *testSessWalkRequests) reset() {
 	r.mu.Unlock()
 }
 
-// check fails the test if a sequence walk started at or below watermark, or if no listed
-// session subject in want was loaded by subject.
+// requireNothingRecorded fails the test if anything was recorded since the last reset: what
+// another goroutine read must leave both recorders empty.
+func (r *testSessWalkRequests) requireNothingRecorded(t *testing.T) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.starts) != 0 || len(r.loads) != 0 {
+		t.Fatalf("fixture: another goroutine's reads were recorded as the walk's: starts %v, loads %v", r.starts, r.loads)
+	}
+}
+
+// check fails the test if a sequence walk started at or below watermark, if none started above
+// it (the tail walk every listing is followed by, without which the first condition holds
+// of nothing), or if a listed session subject in want was not loaded by subject.
 func (r *testSessWalkRequests) check(t *testing.T, pass string, watermark uint64, want []string) {
 	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	tail := false
 	for _, seq := range r.starts {
 		if seq <= watermark {
 			t.Errorf("%s walked the session records by sequence from %d, at or below the listing watermark %d", pass, seq, watermark)
 		}
+		tail = tail || seq > watermark
+	}
+	if !tail {
+		t.Errorf("%s walked no tail above the listing watermark %d: no start was recorded", pass, watermark)
 	}
 	loaded := make(map[string]bool, len(r.loads))
 	for _, subj := range r.loads {
@@ -118,6 +140,27 @@ func (r *testSessWalkRequests) check(t *testing.T, pass string, watermark uint64
 		if !loaded[subj] {
 			t.Errorf("%s never loaded the session record %q by its subject", pass, subj)
 		}
+	}
+}
+
+// testSessWalkForeignReads reads every subject in subjects by subject, and the session
+// records by sequence from the start of the stream, on another goroutine, as the account's
+// record watch workers and a sweep of another manager do: none of it is the walk under test.
+func testSessWalkForeignReads(t *testing.T, e *testOrphanEnv, subjects []string) {
+	t.Helper()
+	done := make(chan error)
+	go func() {
+		for _, subj := range subjects {
+			if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj); err != nil {
+				done <- err
+				return
+			}
+		}
+		_, err := e.asm.jsa.loadNextMsgFromSeq(mqttSessStreamName, mqttSessStreamSubjectPrefix+e.asm.domainTk+">", 1)
+		done <- err
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("fixture: the foreign reads failed: %v", err)
 	}
 }
 
@@ -154,6 +197,8 @@ func TestSweepPassesWalkSessionRecordsFromTheirSubjects(t *testing.T) {
 	} {
 		watermark := testSessStreamLastSeq(t, e)
 		r.reset()
+		testSessWalkForeignReads(t, e, subjects)
+		r.requireNothingRecorded(t)
 		pass.run()
 		r.check(t, pass.name, watermark, subjects)
 	}
@@ -213,10 +258,13 @@ func TestSessionRecordWalkVisitsVersionsWrittenAfterTheListing(t *testing.T) {
 	// only for this walk and only once A was loaded: the account's own record watch also loads
 	// records by subject, and a trigger it fired would rewrite A before the walk began.
 	subjA2 := mqttSessStreamSubjectPrefix + e2.asm.domainTk + getHash(a2)
+	// And only the walk's own loads, on this goroutine: the record watch's workers load the
+	// records just written, A2 and then B2 among them.
 	var mu sync.Mutex
 	var armed, sawA2, wrote bool
+	walker := testGoroutineID()
 	h2 := func(stream, subject string) error {
-		if stream != mqttSessStreamName {
+		if stream != mqttSessStreamName || !testRunningOn(walker) {
 			return nil
 		}
 		mu.Lock()
@@ -237,6 +285,26 @@ func TestSessionRecordWalkVisitsVersionsWrittenAfterTheListing(t *testing.T) {
 	mu.Lock()
 	armed = true
 	mu.Unlock()
+	// A foreign reader loading A2 and then B2 while armed must not fire the rewrite.
+	foreign := make(chan error)
+	go func() {
+		for _, subj := range []string{subjA2, subjB2} {
+			if _, err := e2.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj); err != nil {
+				foreign <- err
+				return
+			}
+		}
+		foreign <- nil
+	}()
+	if err := <-foreign; err != nil {
+		t.Fatalf("fixture: the foreign reads failed: %v", err)
+	}
+	mu.Lock()
+	early := wrote
+	mu.Unlock()
+	if early {
+		t.Fatal("fixture: a foreign reader's loads fired the rewrite before the walk began")
+	}
 	refs, _, err := e2.asm.buildSessionRefs()
 	if err != nil {
 		t.Fatalf("buildSessionRefs: %v", err)

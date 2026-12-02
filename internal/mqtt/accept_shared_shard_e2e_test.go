@@ -249,11 +249,20 @@ func TestAMovedRegistryResolvesAnEarlierCreationCommitBeforeRecomposing(t *testi
 			id := "earlier-" + map[bool]string{true: "lost", false: "contended"}[tc.name == "post-authority arm"]
 			tr := testComposeCreation(t, e, id, "txn-"+id)
 			regSubj := tr.Registry.subj
+			sess, _, err := e.asm.createOrRestoreSession(id, e.asm.server().getOpts())
+			if err != nil {
+				t.Fatalf("a session object for %q: %v", id, err)
+			}
+			// Armed around the resolver alone, and for its goroutine alone: the lifecycle sweep
+			// reads every registry shard by subject too, and a read of its taking the one-shot
+			// would commit the creation before the resolver's authority read, so the
+			// resolver would find it landed without the re-read this test is about.
 			var armed atomic.Bool
 			armed.Store(true)
 			var commitErr atomic.Pointer[error]
+			resolver := testGoroutineID()
 			load := func(_, subject string) error {
-				if subject == regSubj && armed.CompareAndSwap(true, false) {
+				if subject == regSubj && testRunningOn(resolver) && armed.CompareAndSwap(true, false) {
 					_, err := e.asm.jsa.commitAuthorityTransition(tr)
 					commitErr.Store(&err)
 				}
@@ -261,9 +270,20 @@ func TestAMovedRegistryResolvesAnEarlierCreationCommitBeforeRecomposing(t *testi
 			}
 			mqttTestLoadLastMsgHookV.Store(&load)
 			defer mqttTestLoadLastMsgHookV.Store(nil)
-			sess, _, err := e.asm.createOrRestoreSession(id, e.asm.server().getOpts())
-			if err != nil {
-				t.Fatalf("a session object for %q: %v", id, err)
+			// A read of the shard on another goroutine leaves the commit armed.
+			foreign := make(chan error)
+			go func() {
+				_, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, regSubj)
+				if IsNatsErr(err, JSNoMessageFoundErr) {
+					err = nil
+				}
+				foreign <- err
+			}()
+			if err := <-foreign; err != nil {
+				t.Fatalf("fixture: the foreign read of the registry shard failed: %v", err)
+			}
+			if !armed.Load() || commitErr.Load() != nil {
+				t.Fatal("fixture: a read of the registry shard on another goroutine took the armed commit")
 			}
 			landed, retry, rerr := sess.resolveAcceptance(&e.asm.jsa,
 				mqttSessSaveDetail{acceptShape: tr, rawErr: tc.raw}, tr.Attempt.Intent, allow, allow)

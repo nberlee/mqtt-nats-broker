@@ -4136,8 +4136,10 @@ func TestMQTTReconcileResolveAlwaysTakesTheGate(t *testing.T) {
 // different verdicts, and only the second forfeits the teardown.
 //
 // Mutation check: treat exhaustion as rebind again (return after
-// mqttPublishOwedWill without the owner check) and the session below is never
-// detached and never gets its expiry armed.
+// mqttPublishOwedWill without the owner check) and the close never parks. And the
+// contention is asserted, not assumed: the close must take the ungated park and
+// commit its action while the resolver still holds the gate, so a resolver that
+// skipped the gate (the close then wins it and parks gated) fails here too.
 func TestMQTTReconcileCloseParksTeardownWhenResolverHoldsGate(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
@@ -4165,24 +4167,93 @@ func TestMQTTReconcileCloseParksTeardownWhenResolverHoldsGate(t *testing.T) {
 	testMarkUncertainLocked(sess, sess.seq, []byte("attempt that did not land"))
 	sess.mu.Unlock()
 
-	// Stall the resolver's readback well past the close path's bounded gate
-	// retry, and signal once it is provably inside the gate.
+	// Hold the resolver inside its readback, so inside the gate, until the close has
+	// parked; signal once it is there. Only the resolver's own read of the record: the
+	// account's startup sweeps read it too, without the gate, and their read releasing
+	// the barrier would let the close run before there is any contention.
+	record := mqttSessStreamSubjectPrefix + asm.domainTk + hash
+	var resolver atomic.Uint64
 	inReadback := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseResolver := sync.OnceFunc(func() { close(release) })
 	restoreLoad := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if !testSessionFamily(stream, subject) || !strings.Contains(subject, hash) {
+		if !testSessionFamily(stream, subject) || subject != record {
+			return nil
+		}
+		if id := resolver.Load(); id == 0 || !testRunningOn(id) {
 			return nil
 		}
 		select {
 		case inReadback <- struct{}{}:
 		default:
 		}
-		time.Sleep(3 * time.Second)
+		<-release
 		return nil
 	})
 	defer restoreLoad()
 
+	// The close's UNGATED park, which only a close that lost the gate takes.
+	ungatedPark := make(chan struct{}, 1)
+	asm.mu.Lock()
+	asm.testBeforeUngatedPark = func(clientID string) {
+		if clientID != cid {
+			return
+		}
+		select {
+		case ungatedPark <- struct{}{}:
+		default:
+		}
+	}
+	asm.mu.Unlock()
+	defer func() {
+		asm.mu.Lock()
+		asm.testBeforeUngatedPark = nil
+		asm.mu.Unlock()
+	}()
+
+	// The resolver's goroutine names itself and waits, so that a foreign read of the
+	// record can be made while the barrier is armed for the resolver: it must not reach
+	// the barrier.
 	done := make(chan mqttUncertainResolution, 1)
-	go func() { done <- sess.resolveUncertainNow(asm.jsa.c) }()
+	ready := make(chan struct{})
+	start := make(chan struct{})
+	startResolver := sync.OnceFunc(func() { close(start) })
+	resolverDone := make(chan struct{})
+	go func() {
+		defer close(resolverDone)
+		resolver.Store(testGoroutineID())
+		close(ready)
+		<-start
+		done <- sess.resolveUncertainNow(asm.jsa.c)
+	}()
+	// Released and joined on every path, before the server shuts down.
+	defer func() {
+		startResolver()
+		releaseResolver()
+		<-resolverDone
+	}()
+	<-ready
+	foreign := make(chan error, 1)
+	go func() {
+		_, err := asm.jsa.loadSessionMsg(asm.domainTk, hash)
+		foreign <- err
+	}()
+	select {
+	case err := <-foreign:
+		if err != nil {
+			t.Fatalf("fixture: the foreign read of the record failed: %v", err)
+		}
+	case <-inReadback:
+		t.Fatal("fixture: a read that was not the resolver's reached the barrier")
+	case <-time.After(10 * time.Second):
+		t.Fatal("fixture: the foreign read of the record never returned")
+	}
+	select {
+	case <-inReadback:
+		t.Fatal("fixture: a read that was not the resolver's reached the barrier")
+	default:
+	}
+	startResolver()
 	select {
 	case <-inReadback:
 	case <-time.After(10 * time.Second):
@@ -4190,8 +4261,25 @@ func TestMQTTReconcileCloseParksTeardownWhenResolverHoldsGate(t *testing.T) {
 	}
 
 	// The connection closes while the resolver holds the gate. The teardown must
-	// classify the contention and PARK, not forfeit.
+	// classify the contention and PARK, not forfeit: it takes the ungated park, and the
+	// parked action is committed while the resolver still holds the gate.
 	c.Close()
+
+	select {
+	case <-ungatedPark:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the close never took the ungated park: it did not meet the resolver's gate")
+	}
+	checkFor(t, 10*time.Second, 25*time.Millisecond, func() error {
+		sess.mu.Lock()
+		parked := sess.deferredDisconnect != nil
+		sess.mu.Unlock()
+		if !parked {
+			return fmt.Errorf("the close has not parked its teardown while the resolver holds the gate")
+		}
+		return nil
+	})
+	releaseResolver()
 
 	select {
 	case res := <-done:
@@ -4227,6 +4315,17 @@ func TestMQTTReconcileCloseParksTeardownWhenResolverHoldsGate(t *testing.T) {
 		}
 		return nil
 	})
+	smsg, err := asm.jsa.loadSessionMsg(asm.domainTk, hash)
+	if err != nil {
+		t.Fatalf("load the session record: %v", err)
+	}
+	var ps mqttPersistedSession
+	if err := json.Unmarshal(smsg.Data, &ps); err != nil {
+		t.Fatalf("decode the session record: %v", err)
+	}
+	if ps.DisconnectedAt == 0 {
+		t.Fatal("the stored record carries no disconnect time: the discharge persisted nothing")
+	}
 }
 
 // A park refused because the session is not uncertain restores the Will it

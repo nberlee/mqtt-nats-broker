@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -764,14 +765,10 @@ func TestMQTTRestoreDefiniteSaveFailureRestoresTheConsumerAndRefusesTheConnect(t
 	// a session record, and the accepting CONNECT's own save runs first — failing that one
 	// instead would refuse the resume before the boundary ever ran, so the test would prove
 	// nothing about the rollback it names.
-	var saves atomic.Int32
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		if saves.Add(1) <= 1 {
-			return nil // the accepting CONNECT's save
-		}
-		return errors.New("test: the restore-side conversion's save is refused")
-	})
+	saves, restore := testRefuseConnectSavesAfter("q0rdf", 1,
+		errors.New("test: the restore-side conversion's save is refused"))
 	defer restore()
+	saves.requireUntouchedBy(t, s, "q0rdf-other")
 
 	// WithError, because a refusal that closes the connection is one of the two correct
 	// answers and testMQTTConnect turns that into t.Fatal.
@@ -784,7 +781,12 @@ func TestMQTTRestoreDefiniteSaveFailureRestoresTheConsumerAndRefusesTheConnect(t
 		testMQTTExpectRefusedResume(t, c)
 	}
 
+	saves.requireOnlyTheConnect(t, "q0rdf")
 	restore()
+	if landed, refused := saves.counts(); landed != 1 || refused == 0 {
+		t.Fatalf("the CONNECT must land its accept save and have the conversion's refused: %d landed, %d refused",
+			landed, refused)
+	}
 
 	// The durable is untouched, which is the point: the exchange is still the client's.
 	if !testDurableExists(t, s, dur) {
@@ -838,14 +840,10 @@ func TestMQTTRestoreLaterFailureDoesNotRollBackAConfirmedConversion(t *testing.T
 	// this connection is the lifetime grant.
 	// Saves 1 (accept) and 2 (the conversion) land; the NEXT one is refused, and on this
 	// connection that is the lifetime grant.
-	var saves atomic.Int32
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		if saves.Add(1) <= 2 {
-			return nil
-		}
-		return errors.New("test: a later restore-path save is refused")
-	})
+	saves, restore := testRefuseConnectSavesAfter("q0rlate", 2,
+		errors.New("test: a later restore-path save is refused"))
 	defer restore()
+	saves.requireUntouchedBy(t, s, "q0rlate-other")
 
 	// v5 with a Session Expiry Interval, so applyRequestedLifetime sees terms that MOVED and
 	// therefore saves. It returns without writing when they are unchanged, which is why an
@@ -854,14 +852,15 @@ func TestMQTTRestoreLaterFailureDoesNotRollBackAConfirmedConversion(t *testing.T
 		props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTExpectRefusedResume(t, c)
+	saves.requireOnlyTheConnect(t, "q0rlate")
 	restore()
 
 	// The refusal must have come from the LATER save, not from something upstream: three
 	// session-record writes means accept, conversion, and the lifetime grant that failed.
 	// Without this the test would pass if the CONNECT were refused for any other reason.
-	if n := saves.Load(); n < 3 {
-		t.Fatalf("the fixture must reach the requested-lifetime save: only %d session-record "+
-			"writes were attempted, so the refusal came from somewhere else", n)
+	if landed, refused := saves.counts(); landed != 2 || refused == 0 {
+		t.Fatalf("the fixture must reach the requested-lifetime save: the CONNECT landed %d and had %d "+
+			"refused, so the refusal came from somewhere else", landed, refused)
 	}
 
 	// The refusal did NOT undo the conversion: the durable lives and the record names it as
@@ -1624,14 +1623,10 @@ func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T)
 	s = testRestartPreservingStore(t, s, o)
 
 	// Fail the BOUNDARY's save definitely. Save 1 is the accepting CONNECT's.
-	var saves atomic.Int32
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		if saves.Add(1) <= 1 {
-			return nil
-		}
-		return errors.New("test: the restore-side boundary's save is refused")
-	})
+	saves, restore := testRefuseConnectSavesAfter("q0rwd", 1,
+		errors.New("test: the restore-side boundary's save is refused"))
 	defer restore()
+	saves.requireUntouchedBy(t, s, "q0rwd-other")
 
 	c, _, cerr := testMQTTConnectRetryWithError(t, &mqttConnInfo{clientID: "q0rwd"}, o.MQTT.Host, o.MQTT.Port, 0)
 	if c != nil {
@@ -1640,10 +1635,12 @@ func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T)
 	if cerr == nil {
 		testMQTTExpectRefusedResume(t, c)
 	}
+	saves.requireOnlyTheConnect(t, "q0rwd")
 	restore()
 
-	if n := saves.Load(); n < 2 {
-		t.Fatalf("the fixture must reach the boundary's save: only %d session-record writes were made", n)
+	if landed, refused := saves.counts(); landed != 1 || refused == 0 {
+		t.Fatalf("the fixture must reach the boundary's save: the CONNECT landed %d and had %d refused",
+			landed, refused)
 	}
 
 	sess := testMQTTResidentSession(t, s, "q0rwd")
@@ -1767,5 +1764,86 @@ func TestMQTTRestoreAmbiguousSettlesOnTheResidentObject(t *testing.T) {
 	})
 	if !testDurableExists(t, s, dur) {
 		t.Fatalf("durable %q must survive the resolution", dur)
+	}
+}
+
+// testConnectSaves lets the CONNECT of one client land its first allowed session-record saves
+// and refuses every later one, counting both. The CONNECT is the goroutine that makes the
+// client's first save, its accept save on the connection's read loop; the restore-side
+// conversion and the lifetime grant save on it too. A save of another client, or of this
+// client on another goroutine, is neither counted nor refused: the hook is process-global,
+// and a drain finalization or another session's save would otherwise take an ordinal, so
+// that the refusal lands on a different save than the one the test names.
+type testConnectSaves struct {
+	mu      sync.Mutex
+	owner   uint64
+	landed  int
+	refused int
+}
+
+// testRefuseConnectSavesAfter installs testConnectSaves for clientID.
+func testRefuseConnectSavesAfter(clientID string, allowed int, refusal error) (*testConnectSaves, func()) {
+	c := &testConnectSaves{}
+	restore := setMQTTTestSessSaveHook(func(sp *mqttSession) error {
+		if sp.id != clientID {
+			return nil
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.owner == 0 {
+			c.owner = testGoroutineID()
+		}
+		if !testRunningOn(c.owner) {
+			return nil
+		}
+		if c.landed < allowed {
+			c.landed++
+			return nil
+		}
+		c.refused++
+		return refusal
+	})
+	return c, restore
+}
+
+// counts reports the CONNECT's landed and refused saves.
+func (c *testConnectSaves) counts() (landed, refused int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.landed, c.refused
+}
+
+// requireOnlyTheConnect drives a save of clientID itself through the installed hook on another
+// goroutine, as a drain finalization or another writer of the client outside the CONNECT
+// makes one, and requires it to be neither refused nor counted.
+func (c *testConnectSaves) requireOnlyTheConnect(t *testing.T, clientID string) {
+	t.Helper()
+	landed, refused := c.counts()
+	done := make(chan error)
+	go func() {
+		var err error
+		if h := mqttTestSessSaveHookV.Load(); h != nil {
+			err = (*h)(&mqttSession{id: clientID})
+		}
+		done <- err
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("fixture: a save of %q outside the CONNECT was refused: %v", clientID, err)
+	}
+	if l, r := c.counts(); l != landed || r != refused {
+		t.Fatalf("fixture: a save of %q outside the CONNECT was counted as the CONNECT's (%d/%d, then %d/%d)",
+			clientID, landed, refused, l, r)
+	}
+}
+
+// requireUntouchedBy saves another client's record on another goroutine and requires it not to
+// have been counted.
+func (c *testConnectSaves) requireUntouchedBy(t *testing.T, s *Server, clientID string) {
+	t.Helper()
+	if err := testSaveOnAnotherGoroutine(testMQTTGetGlobalASM(t, s), clientID, s.getOpts()); err != nil {
+		t.Fatalf("fixture: another client's save did not land: %v", err)
+	}
+	if landed, refused := c.counts(); landed != 0 || refused != 0 {
+		t.Fatalf("fixture: another client's save was counted as the CONNECT's (%d landed, %d refused)", landed, refused)
 	}
 }

@@ -608,11 +608,17 @@ func TestAnUnreadableOutcomeIsNotNeverLanded(t *testing.T) {
 	x := testEnrolClosing(t, e, testAdmitNothing(e, base, baseSeq, "txn-x"))
 	// X's outcome subject - and only it - fails to read with an error that is not "no message",
 	// from before X is committed, so no resolution of X ever reads it.
+	// Every read of it fails, whoever makes it; only this goroutine's reads, which are the
+	// classifier's, are counted: the receipt driver reads the same outcome on its own
+	// goroutine once a settle wakes it.
 	var hidden atomic.Pointer[string]
 	var hits atomic.Int64
+	classifier := testGoroutineID()
 	restore := setMQTTTestLoadLastMsgHook(func(_, subject string) error {
 		if p := hidden.Load(); p != nil && subject == *p {
-			hits.Add(1)
+			if testRunningOn(classifier) {
+				hits.Add(1)
+			}
 			return errors.New("test: the outcome read failed")
 		}
 		return nil
@@ -641,6 +647,18 @@ func TestAnUnreadableOutcomeIsNotNeverLanded(t *testing.T) {
 		t.Fatalf("the hidden outcome reads back status %v, want INDETERMINATE", st)
 	}
 	before := hits.Load()
+	// A read of X's outcome on another goroutine fails too, and is not the classifier's.
+	foreign := make(chan mqttOutboundLoadStatus)
+	go func() {
+		_, _, st := e.asm.jsa.loadTransitionOutcome(e.id, e.epoch, stamp.Attempt.Scope, "txn-x")
+		foreign <- st
+	}()
+	if st := <-foreign; st != mqttOutboundIndeterminate {
+		t.Fatalf("fixture: a foreign read of the hidden outcome reads back status %v, want INDETERMINATE", st)
+	}
+	if hits.Load() != before {
+		t.Fatal("fixture: a foreign read of X's outcome was counted as the classifier's")
+	}
 	// TARGET.
 	if v := e.asm.jsa.resolveTransitionHandle(h); v != mqttTransitionUnresolved {
 		t.Fatalf("a committed X whose outcome could not be read resolved %v, want UNRESOLVED", v)
