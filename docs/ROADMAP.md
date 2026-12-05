@@ -1763,6 +1763,13 @@ them in order where a later lint change depends on an earlier cleanup.
   the measured CONNECT slowdown during a predecessor's reclamation; adopters and the
   sweep keep width 32 (`docs/ARCHITECTURE.md`). Done 2026-11-07.
 
+- [ ] End the exchange of a late admission whose register a cancellation tombstone replaced
+  after the admission captured its sequence: the reap at that sequence is refused, so no
+  withdrawal ends it, and its hold kept a downgraded subscription's source consumer
+  seconds later in a forced interleaving; how long it lasts is unknown
+  (`docs/CONFORMANCE.md`, "A cancelled, never-transmitted obligation can retain its source
+  consumer too"; [issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
+
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
   at a time (about 22 reads beside three durable commits); the reads that do not depend
   on each other can be issued together, shortening the CONNECT on slow storage and the
@@ -1845,14 +1852,9 @@ them in order where a later lint change depends on an earlier cleanup.
   delivery left unacknowledged can be re-offered, with DUP, ahead of the SUBACK, UNSUBACK,
   PINGRESP or PUBREL the test reads next. Each test either needs no re-offer and waits
   longer, or reads past exactly the permitted redelivery.
-- [ ] `TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade` intermittently
-  finds the registration allocated while the barrier was open missing from the packet's
-  membership-removal write (`VoidedRegs=[]`), so far only in long serial batch runs. Its
-  passes are bimodal, about 0.25 s or about 8.2 s, and the slow pass is its watcher
-  missing a short-lived `regCancelled`, which leaves the cancellation tombstone held until
-  the 8 s fallback. Open: whether the cancelled hold may leave `pendingPublish` while its
-  tombstone is in flight, and why the nonce is absent when the test fails ([issue
-  #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
+- [x] Pin the revived-filter restage test's late admission across the packet's save; the
+  red was a fixture defect. Done 2026-12-05
+  ([issue #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
 - [ ] Find why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once
   observed a Receive Maximum occupancy of 1 after recovery returned, even though
   `pendingPublish[pi]` was absent ([issue

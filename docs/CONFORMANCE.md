@@ -1357,6 +1357,23 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   delivery is not redelivered; a client that acknowledges the copy it holds ends it, and
   the consumer is then retired); the added cost is the retained consumer. Not
   client-visible.
+- **A cancelled, never-transmitted obligation can retain its source consumer too
+  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When a
+  downgrade cancels an allocation whose admission write is still in flight, the admission
+  can commit after the packet's save. In the order observed, the admission captured its
+  register's sequence, the packet's cancellation tombstone then replaced that register,
+  and the admission's reap at the captured sequence was refused, so no withdrawal ended
+  the exchange: it stayed at Publish, its hold kept the downgraded subscription's source
+  consumer, and the retirement was withheld. A tombstone that lands before the admission
+  reads its register's sequence back may instead be adopted as the withdrawal's evidence;
+  that order was not observed. Observed still held seconds later in a forced interleaving;
+  how long it lasts, and whether the generation's discard bounds it, is not established.
+  In the opposite order (the admission withdraws its exchange before the tombstone
+  lands) the fixture observed the consumer retired shortly after. The cancelled delivery
+  was never sent and is not redelivered. The exchange left at Publish may also keep its
+  Receive Maximum charge for as long, which at a small Receive Maximum would withhold new
+  QoS 1/2 deliveries; the forced run did not measure that. The tracking entry is in
+  `docs/ROADMAP.md` §2 "Performance and resource audits".
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session

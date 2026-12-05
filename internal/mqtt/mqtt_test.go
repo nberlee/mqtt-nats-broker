@@ -6568,6 +6568,15 @@ func TestMQTTSubDuplicateFilterRevocationInstallsTheTermsWithTheReopen(t *testin
 // cancellation belongs in the packet's OWN membership-removal write. That write is the
 // assertion — a post-execution check is worthless, because the teardown's own purge would
 // re-find and secure the same registration.
+//
+// The branch is the one whose register write is IN FLIGHT when the re-stage cancels it, and
+// it stays in flight until that membership-removal write has landed. Both bounds matter,
+// because the verdict may legitimately leave the session earlier on either side of them:
+// an admission that finds its allocation cancelled BEFORE writing anything releases it and
+// retires the verdict on that proof (releaseCancelledReservation), and a register that
+// lands on a cancelled allocation is reaped and its verdict retired on confirmed absence.
+// Either one ahead of the packet's marshal leaves that write legally without the nonce, so
+// a schedule that does not exclude both asserts nothing about the re-stage. Issue #205.
 func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testing.T) {
 	// NOT parallel: process-global seams, see the note on the repeated-downgrade test.
 	o := testMQTTDefaultOptions()
@@ -6596,60 +6605,210 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 	// Written on the read loop inside the pause, read on the test goroutine: guarded,
 	// for the same reason as test 3's.
 	var scheduleErr error
-	// The point the deferred teardown starts running. Only a record written BEFORE it is
-	// evidence about the packet's own write, because the teardown's own purge secures the
-	// same registration again and would mask a re-stage that lost it.
+	// The point the deferred teardown starts running. It only bounds what is collected: the
+	// evidence is selected by content below, never by position.
 	execStarted := false
+	// The interval delivery's admission write, held inside the instance-scoped admission seam.
+	// Its count and outcome are what prove the register write was IN FLIGHT across the packet's
+	// save, and that the late completion this test names actually landed.
+	admissionsHeld := 0
+	tombstoneEntered := false
+	var admitOut mqttOpOutcome
+	var admitErr error
+	admitDone := false
+	// Which event let each stage go: true is the schedule this test names, false the fallback.
+	var admissionByEvent, storeByEvent, sawCancelled, sawRemovalWrite, sawTombstone bool
+	var sawAdmitReturn, sawEntryGone, sawWithdrawn bool
+	// The writes that had landed when the admission was released. Until then neither
+	// register-stream proof can exist, so every one of them from the packet's
+	// membership-removal write on must still carry the verdict.
+	var preReleaseSaves []*mqttPersistedSession
+	// What the allocation's entry was at the moment the admission was released. It must still
+	// be the cancelled, unsettled allocation: nothing before the admission's own settlement may
+	// free it, and a watcher that only remembered an earlier cancellation would miss that.
+	var releaseEntryErr error
 
-	// Hold the interval registration's STORE, so the allocation is still regPending when
-	// the re-stage runs. That is the branch the plan names: the cancellation must remove
-	// the allocation, park its tombstone in the packet's write, and survive the store
-	// completing afterwards. A confirmed register would exercise only the weaker
-	// transmitted-void branch.
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseStore := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseStore()
-	// Released the moment the re-stage has CANCELLED the allocation, not later: the
-	// packet's own commit path waits on the register store to settle before it can
-	// secure that cancellation, so holding it past the re-stage wedges the packet
-	// rather than testing it. Watching for regCancelled makes the ordering exact — the
-	// cancellation is observed first, the store completes afterwards — where a sleep
-	// would only make it likely.
-	watchDone := make(chan struct{})
-	defer func() { <-watchDone }()
-	go func() {
-		defer close(watchDone)
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) {
-			mu.Lock()
-			pi, seen := intervalPI, sawPending
-			mu.Unlock()
-			if seen {
-				sess.mu.Lock()
-				ack := sess.pendingPublish[pi]
-				cancelled := ack != nil && ack.regCancelled
-				sess.mu.Unlock()
-				if cancelled {
-					break
-				}
+	written := &testSubRevokeWrittenRecords{stop: func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return execStarted
+	}}
+	// membershipRemovalWrite is the packet's own write: the first landed record that carries
+	// the earlier occurrence's QoS 0 membership. The collector is armed after the QoS 1
+	// SUBSCRIBE, and nothing else in this packet writes "foo" at QoS 0, so it is unique.
+	membershipRemovalWrite := func(saves []*mqttPersistedSession) *mqttPersistedSession {
+		for _, ps := range saves {
+			if q, ok := ps.Subs["foo"]; ok && q == 0 {
+				return ps
 			}
-			time.Sleep(2 * time.Millisecond)
 		}
-		releaseStore()
-	}()
+		return nil
+	}
+
+	// Stage 1 holds the admission's write; stage 2 holds the packet's cancellation tombstone at
+	// its authority commit, around the production commit rather than in place of it, so the
+	// broker's own tombstone transition is what runs. Released in that order: the real admission
+	// reaches the subject before the tombstone's create-only write can, and its exchange is
+	// withdrawn (the ending that releases its hold on the source consumer) before the tombstone
+	// replaces the register that withdrawal is proven against.
+	releaseAdmit := make(chan struct{})
+	var releaseAdmitOnce sync.Once
+	releaseAdmission := func() { releaseAdmitOnce.Do(func() { close(releaseAdmit) }) }
+	defer releaseAdmission()
+	releaseTomb := make(chan struct{})
+	var releaseTombOnce sync.Once
+	releaseTombstone := func() { releaseTombOnce.Do(func() { close(releaseTomb) }) }
+	defer releaseTombstone()
+
 	asm.mu.Lock()
-	asm.testInflightStore = func(subject string, expectSeq uint64, rec *mqttInflightRecord) (uint64, error) {
-		if strings.Contains(subject, sess.idHash) {
-			<-release
+	asm.testAdmitWrite = func(ss *mqttSession, _ bool, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
+		if ss != sess {
+			return write()
 		}
-		return asm.jsa.storeInflightCAS(subject, expectSeq, rec)
+		// One-shot: only the FIRST attempt is held, and only its own result is kept. A refused
+		// attempt may re-enter here for the same allocation, and a later success must not
+		// stand in for the held write's outcome.
+		mu.Lock()
+		admissionsHeld++
+		first := admissionsHeld == 1
+		mu.Unlock()
+		if !first {
+			return write()
+		}
+		<-releaseAdmit
+		out, err := write()
+		mu.Lock()
+		admitOut, admitErr, admitDone = out, err, true
+		mu.Unlock()
+		return out, err
 	}
 	asm.mu.Unlock()
 	defer func() {
 		asm.mu.Lock()
-		asm.testInflightStore = nil
+		asm.testAdmitWrite = nil
 		asm.mu.Unlock()
+	}()
+	tombstoneCommit := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if tr.Attempt == nil || tr.Attempt.Kind != mqttTransitionTombstoneRegister || tr.Attempt.ID != sess.id {
+			return send()
+		}
+		ours := false
+		for _, m := range tr.Extra {
+			rec := &mqttInflightRecord{}
+			if json.Unmarshal(m.body, rec) == nil && rec.Cancelled && rec.Nonce != _EMPTY_ {
+				mu.Lock()
+				ours = ours || rec.Nonce == intervalNonce
+				mu.Unlock()
+			}
+		}
+		if ours {
+			mu.Lock()
+			tombstoneEntered = true
+			mu.Unlock()
+			<-releaseTomb
+		}
+		return send()
+	}
+	sess.jsa.testTransitionCommit.Store(&tombstoneCommit)
+	defer sess.jsa.testTransitionCommit.Store(nil)
+
+	// The admission is released once the re-stage has CANCELLED the allocation, the packet's
+	// membership-removal write has landed, AND the packet's cancellation tombstone has reached
+	// its held commit. Until then the register write is unsettled, so the regCancelled contract
+	// keeps the entry, and no register-stream proof can retire the verdict ahead of any write
+	// the packet makes before securing its cancellations. Watching for all three makes the
+	// ordering exact, where a sleep would only make it likely. The tombstone goes once the
+	// admission has returned, so its write reaches the subject before the tombstone's. Both
+	// stages share one deadline inside the SUBACK reader's, so an unreached schedule is
+	// reported rather than outlasted.
+	watchDone := make(chan struct{})
+	defer func() { <-watchDone }()
+	go func() {
+		defer close(watchDone)
+		defer releaseTombstone()
+		defer releaseAdmission()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			if time.Now().After(deadline) {
+				return
+			}
+			mu.Lock()
+			pi, seen, cancelledSeen, tomb := intervalPI, sawPending, sawCancelled, tombstoneEntered
+			mu.Unlock()
+			if seen && !cancelledSeen {
+				sess.mu.Lock()
+				ack := sess.pendingPublish[pi]
+				cancelledSeen = ack != nil && ack.regCancelled
+				sess.mu.Unlock()
+			}
+			saves, _ := written.landed()
+			removal := membershipRemovalWrite(saves) != nil
+			mu.Lock()
+			sawCancelled, sawRemovalWrite, sawTombstone = cancelledSeen, removal, tomb
+			mu.Unlock()
+			if cancelledSeen && removal && tomb {
+				mu.Lock()
+				nonce := intervalNonce
+				mu.Unlock()
+				sess.mu.Lock()
+				ack := sess.pendingPublish[pi]
+				live := ack != nil && ack.regPending && ack.regCancelled && ack.regNonce == nonce
+				state := "absent"
+				if ack != nil {
+					state = fmt.Sprintf("regPending=%v regCancelled=%v nonce matches=%v",
+						ack.regPending, ack.regCancelled, ack.regNonce == nonce)
+				}
+				sess.mu.Unlock()
+				mu.Lock()
+				admissionByEvent = true
+				preReleaseSaves = saves
+				if !live {
+					releaseEntryErr = fmt.Errorf("the cancelled allocation was freed, settled or replaced "+
+						"before its held admission write was released: %s", state)
+				}
+				mu.Unlock()
+				if !live {
+					return
+				}
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		releaseAdmission()
+		for {
+			if time.Now().After(deadline) {
+				return
+			}
+			mu.Lock()
+			returned, pi, nonce := admitDone, intervalPI, intervalNonce
+			mu.Unlock()
+			gone, withdrawn := false, false
+			if returned {
+				// And the admission's own cancelled-confirm has settled the allocation, with its
+				// exchange durably WITHDRAWN: that ending is what releases the hold the exchange
+				// took on the source consumer, and it is read from the store rather than inferred
+				// from the entry, which a verdict-only settlement frees as well. A tombstone
+				// replacing the landed register first leaves the withdrawal nothing to prove it by.
+				sess.mu.Lock()
+				gone = sess.pendingPublish[pi] == nil
+				gen := sess.gen
+				sess.mu.Unlock()
+				if gone {
+					x, _, xerr := sess.jsa.loadOutboundExchange(sess.id, asm.sessStreamEpoch, gen, nonce)
+					withdrawn = xerr == nil && x != nil && x.Phase == mqttExchangeWithdrawnUnsent
+				}
+			}
+			mu.Lock()
+			sawAdmitReturn, sawEntryGone, sawWithdrawn = returned, gone, withdrawn
+			mu.Unlock()
+			if withdrawn {
+				mu.Lock()
+				storeByEvent = true
+				mu.Unlock()
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	}()
 
 	restorePause := setMQTTTestSubPause(func(at string) {
@@ -6683,7 +6842,7 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 			got := intervalNonce
 			mu.Unlock()
 			if got != _EMPTY_ {
-				return
+				break
 			}
 			if time.Now().After(deadline) {
 				mu.Lock()
@@ -6693,14 +6852,37 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
+		// And its register write must be IN FLIGHT, not merely allocated: an admission that
+		// has not reached its write yet finds the cancellation at its entry check, releases
+		// the allocation and retires the verdict, and the packet's write then rightly omits
+		// the nonce. Held inside the seam, the admission is past that check.
+		for {
+			mu.Lock()
+			held, nonce, pi := admissionsHeld, intervalNonce, intervalPI
+			mu.Unlock()
+			if held > 0 {
+				sess.mu.Lock()
+				ack := sess.pendingPublish[pi]
+				still := ack != nil && ack.regPending && !ack.regCancelled && ack.regNonce == nonce
+				sess.mu.Unlock()
+				if !still {
+					mu.Lock()
+					scheduleErr = fmt.Errorf("the interval allocation changed while its admission write was held")
+					mu.Unlock()
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				mu.Lock()
+				scheduleErr = fmt.Errorf("the interval registration's admission write never started")
+				mu.Unlock()
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 	})
 	defer restorePause()
 
-	written := &testSubRevokeWrittenRecords{stop: func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return execStarted
-	}}
 	defer written.armWrittenRecords(sess)()
 
 	restoreExec := setMQTTTestDeferredDeleteHook(func(_, durable string) {
@@ -6744,9 +6926,16 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 	}
 	testMQTTFlush(t, c, nil, r)
 
+	// Every stage decided before anything is judged: a SUBACK can precede the watcher.
+	<-watchDone
 	mu.Lock()
 	sched := scheduleErr
 	nonce, pendingSeen, pi := intervalNonce, sawPending, intervalPI
+	held, landedOut, landedErr := admissionsHeld, admitOut, admitErr
+	byEvent, storeEvent, cancelledSeen, removalSeen, tombSeen := admissionByEvent, storeByEvent, sawCancelled, sawRemovalWrite, sawTombstone
+	preRelease := preReleaseSaves
+	releaseErr := releaseEntryErr
+	admitReturned, entryGone, withdrawnSeen := sawAdmitReturn, sawEntryGone, sawWithdrawn
 	mu.Unlock()
 	packetSaves, werr := written.landed()
 	if werr != nil {
@@ -6755,30 +6944,70 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 	if sched != nil {
 		t.Fatalf("the schedule did not reach the state it names: %v", sched)
 	}
-	if nonce == _EMPTY_ || !pendingSeen {
-		t.Fatal("no PENDING registration was allocated in the reopened interval: the " +
-			"assertion below would be vacuous, and the branch it exists for unreached")
+	if nonce == _EMPTY_ || !pendingSeen || held == 0 {
+		t.Fatal("no PENDING registration with its admission write in flight was allocated in " +
+			"the reopened interval: the assertion below would be vacuous, and the branch it " +
+			"exists for unreached")
 	}
-	if len(packetSaves) == 0 {
-		t.Fatal("the packet issued no session record write before its deferred teardown ran")
+	if !byEvent {
+		t.Fatalf("the held admission was released by the fallback, not by the schedule this test "+
+			"names; observed by the deadline: cancellation=%v, membership-removal write landed=%v, "+
+			"cancellation tombstone issued=%v. While its register write is unsettled, a cancelled allocation "+
+			"stays in pendingPublish", cancelledSeen, removalSeen, tombSeen)
 	}
-	last := packetSaves[len(packetSaves)-1]
-	if !carriesNonce(last, nonce) {
+	if releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if !storeEvent {
+		t.Fatalf("the tombstone hold went by its fallback; observed by the deadline: held admission "+
+			"returned=%v, allocation settled=%v, its exchange withdrawn=%v", admitReturned, entryGone, withdrawnSeen)
+	}
+	removal := membershipRemovalWrite(packetSaves)
+	if removal == nil {
+		t.Fatal("the packet issued no membership-removal write before its deferred teardown ran")
+	}
+	if !carriesNonce(removal, nonce) {
 		t.Fatalf("the registration allocated while the barrier was OPEN must be withdrawn "+
 			"into the packet's own membership-removal write: a re-stage that restores "+
 			"the saved snapshot cannot know about it, and the identifier it holds has "+
-			"nothing to recover it. Stored VoidedRegs=%v", last.VoidedRegs)
+			"nothing to recover it. Stored VoidedRegs=%v", removal.VoidedRegs)
 	}
-	if last.Subs["foo"] != 0 {
-		t.Fatalf("that same write must carry the QoS 0 membership the failed reviver left "+
-			"standing, got %v", last.Subs["foo"])
+	// Nor may a later write drop the verdict while it is still the only record of the
+	// cancellation: up to the admission's release the register write is unsettled and the
+	// tombstone held, so no register-stream proof exists that could retire it.
+	start := -1
+	for i, ps := range preRelease {
+		if q, ok := ps.Subs["foo"]; ok && q == 0 {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatal("the membership-removal write had not landed when the held admission was released")
+	}
+	for i := start; i < len(preRelease); i++ {
+		if !carriesNonce(preRelease[i], nonce) {
+			t.Fatalf("write %d of %d landed before either register-stream proof existed, yet it dropped "+
+				"the cancelled registration's verdict: Stored VoidedRegs=%v", i+1, len(preRelease),
+				preRelease[i].VoidedRegs)
+		}
+	}
+	// And no later write before the teardown may put the reviver's QoS back: the failed
+	// occurrence leaves the QoS 0 membership standing. The nonce is NOT required there, since a
+	// register-stream proof may legitimately retire the verdict after the packet's write.
+	if q, ok := packetSaves[len(packetSaves)-1].Subs["foo"]; !ok || q != 0 {
+		t.Fatalf("the last write before the deferred teardown must still carry the QoS 0 "+
+			"membership the failed reviver left standing, got %v (present=%v)", q, ok)
 	}
 
-	// The held store was released the moment the cancellation was observed, so its
-	// completion lands on an allocation that is already cancelled. It must not resurrect
-	// it: a settled-but-cancelled entry is either dropped or left parked, never handed
-	// back as sendable.
-	releaseStore()
+	// The held admission was released only after the cancellation and the packet's write, and
+	// ahead of the tombstone, so its completion LANDED on an allocation that was already
+	// cancelled. It must not resurrect it: a settled-but-cancelled entry is either dropped or
+	// left parked, never handed back as sendable.
+	if landedErr != nil || landedOut.Seq == 0 {
+		t.Fatalf("the held admission write must commit on the cancelled allocation, got seq=%d err=%v",
+			landedOut.Seq, landedErr)
+	}
 	checkFor(t, 3*time.Second, 15*time.Millisecond, func() error {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
