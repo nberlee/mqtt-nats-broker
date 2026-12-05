@@ -1853,6 +1853,10 @@ them in order where a later lint change depends on an earlier cleanup.
   the 8 s fallback. Open: whether the cancelled hold may leave `pendingPublish` while its
   tombstone is in flight, and why the nonce is absent when the test fails ([issue
   #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
+- [ ] Find why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once
+  observed a Receive Maximum occupancy of 1 after recovery returned, even though
+  `pendingPublish[pi]` was absent ([issue
+  #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
 ### NATS platform follow-ups
 
