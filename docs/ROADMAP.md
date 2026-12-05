@@ -1845,6 +1845,14 @@ them in order where a later lint change depends on an earlier cleanup.
   delivery left unacknowledged can be re-offered, with DUP, ahead of the SUBACK, UNSUBACK,
   PINGRESP or PUBREL the test reads next. Each test either needs no re-offer and waits
   longer, or reads past exactly the permitted redelivery.
+- [ ] `TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade` intermittently
+  finds the registration allocated while the barrier was open missing from the packet's
+  membership-removal write (`VoidedRegs=[]`), so far only in long serial batch runs. Its
+  passes are bimodal, about 0.25 s or about 8.2 s, and the slow pass is its watcher
+  missing a short-lived `regCancelled`, which leaves the cancellation tombstone held until
+  the 8 s fallback. Open: whether the cancelled hold may leave `pendingPublish` while its
+  tombstone is in flight, and why the nonce is absent when the test fails ([issue
+  #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
 
 ### NATS platform follow-ups
 
