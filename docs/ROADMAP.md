@@ -1775,6 +1775,11 @@ them in order where a later lint change depends on an earlier cleanup.
   on each other can be issued together, shortening the CONNECT on slow storage and the
   number of serial waits a stalled store can hit.
 
+- [ ] Cut the JetStream requests that reclaiming an exchange's actions costs: since issue
+  #192, `deleteReclaimedActions` lists, reads, deletes and lists again per reclaimed
+  exchange, and the confirming listing proves nothing once a complete first listing was
+  handled ([issue #208](https://github.com/nberlee/mqtt-nats-broker/issues/208)).
+
 ### Connection close
 
 - [x] Carry the error-DISCONNECT linger to the inbound-pipeline worker's failure arm, by
