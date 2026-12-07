@@ -2581,20 +2581,39 @@ func TestMQTTRetainedNoMsgBodyCorruption(t *testing.T) {
 		}
 		natsFlush(t, nc)
 
-		// Have a continuous flow of updates coming in
+		// Have a continuous flow of updates coming in. The flow is bounded in
+		// flight: the retained stream's one internal loop both stores what is
+		// published and sends its consumers' deliveries, taking each queued
+		// ingest batch whole, so an unpaced core-NATS flood keeps that queue
+		// full and can hold the observer's delivery of "retained 3" behind it
+		// past the wait below.
+		js, err := nc.JetStream(nats.PublishAsyncMaxPending(256))
+		if err != nil {
+			t.Fatalf("JetStream context: %v", err)
+		}
 		wg := sync.WaitGroup{}
 		wg.Add(1)
 		ch := make(chan struct{})
 		go func() {
 			defer wg.Done()
 			for {
-				_ = nc.PublishMsg(msg) // a flood; a dropped update only thins it
+				_, _ = js.PublishMsgAsync(msg) // a flood; a refused update only thins it
 				select {
 				case <-ch:
+					select {
+					case <-js.PublishAsyncComplete():
+					case <-time.After(5 * time.Second):
+					}
 					return
 				default:
 				}
 			}
+		}()
+		// Joined on every exit, a failed assertion included, and before the
+		// deferred nc.Close: the publisher must not outlive its connection.
+		defer func() {
+			close(ch)
+			wg.Wait()
 		}()
 
 		// Retrieve the account session manager using the "pub" client we have.
@@ -2622,8 +2641,6 @@ func TestMQTTRetainedNoMsgBodyCorruption(t *testing.T) {
 		for range 50 {
 			checkRetained("retained 3")
 		}
-		close(ch)
-		wg.Wait()
 	}
 	for range 5 {
 		f()
