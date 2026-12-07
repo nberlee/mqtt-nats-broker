@@ -1549,9 +1549,9 @@ restoreSession:
 	// delete (Codex consult 6). See sess_teardown_partition.go.
 	if cleanStartHandoff {
 		tl.begin("predecessor")
-		// The finalization committed the predecessor's discarding closure: its retirement is the
-		// recovery executor's, promptly (issue #107 7d).
-		asm.kickRecoveryRoot(cid, asm.sessStreamEpoch, cshRetiringGen)
+		// The acceptance batch committed the predecessor's discarding closure: its retirement is
+		// the recovery executor's (issue #107 7d), and the landed acceptance already kicked its
+		// root with every other outstanding generation (kickRetirementAfterAcceptance).
 		target := &mqttTeardownTarget{
 			id: cid, idHash: es.idHash, gen: cshRetiringGen,
 			durs: cshDurs, pubRelDur: cshTargets.PubRelDurable,

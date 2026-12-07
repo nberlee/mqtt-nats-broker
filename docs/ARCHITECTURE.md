@@ -15006,6 +15006,33 @@ especially, which has visits left) never drops it. It judges no progress;
 whatever it leaves is the periodic pass's, which promises eventual visitation and no
 latency bound.
 
+**The successor's acceptance is a caller too**
+([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). The drive lives
+in the process of the broker that ended the generation, and a stopping broker's shutdown
+can interrupt it with work outstanding: a session that ends with the shutdown, as a clean
+session or a Clean Start without expiry does, is torn down while the server stops, the
+worker stops with the server, and nothing durable records the kick. So every landed
+acceptance (`kickRetirementAfterAcceptance`, on both the direct and the adopted landing)
+kicks the root of each generation its landed authority's lifecycle lists outstanding,
+newest first and in one admission under the kick set's lock (`kickRecoveryRoots`), so the
+generation just discarded takes the kick set's slot ahead of older ones: the broker that
+next serves the client drives what a stopped broker left. An acceptance that returns
+WITHOUT confirming its landing (its answer lost and its readback failed, so the CONNECT is
+refused) kicks the generations its PRIOR authority listed outstanding
+(`kickUnlandedAcceptanceRecovery`): it may have landed, and its retry is not a dependable
+driver, since a reopen that landed in the lifecycle's last generation slot leaves a Clean
+Start retry refused at the cap. Every such entry's discarding closure was committed by the
+batch that appended it (a teardown claim or a Clean Start handoff), so the kick is right
+whether or not this batch landed. What the batch itself would discard, a Clean Start
+handoff's predecessor, is not kicked there: it still serves if the batch did not land, and
+a visit before its closure exists reads Gone and could swallow a later confirmed kick. The
+list
+includes a Clean Start handoff's predecessor, whose closure the acceptance batch itself
+writes, so that kick is this one. A kick is an enqueue on the CONNECT path, no JetStream
+request; an entry whose closure or root is already gone reads Gone at the worker after at
+most two reads. It is one more bounded opportunity, not a promise: what it leaves is still
+the periodic pass's.
+
 **Teardown transfers rather than deletes.** `classifyTeardownGeneration`'s DISCARDING
 class hands the source, drain and PUBREL consumers to the executor exactly as it
 already handed the affine one; the PUBREC proofs are still secured first. A named

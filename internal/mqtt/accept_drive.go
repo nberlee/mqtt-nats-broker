@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync/atomic"
 	"time"
 )
@@ -96,6 +97,25 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 	// deadline is still checked before it, because the check is keyed on a composition having been
 	// sent rather than on the attempt counter.
 	composed := false
+	// AN ACCEPTANCE NOT CONFIRMED LANDED STILL DRIVES ITS CLIENT'S ENDED GENERATIONS (issue #209).
+	// A batch whose answer was lost and whose readback failed may have landed, and the CONNECT is
+	// refused without knowing. Its retry is not a dependable driver: a reopen that landed in the
+	// lifecycle's last generation slot leaves a Clean Start retry refused at the cap before it can
+	// kick anything. So every return that did not confirm a landing kicks the generations that
+	// were outstanding BEFORE the last acceptance passed to the save path (sentUnlanded). Each of
+	// those already has its discarding closure (the batch that appended an entry wrote its closure)
+	// or has retired, so the kick is right whether or not the batch landed. What that batch itself
+	// would have discarded — a Clean Start handoff's predecessor, still serving if it did not
+	// land — is NOT kicked here: before its closure exists a visit would read Gone and could
+	// swallow a later confirmed kick. It waits for a later landed acceptance or the periodic pass
+	// (docs/CONFORMANCE.md).
+	var sentT *mqttAuthorityTransition
+	landedHere := false
+	defer func() {
+		if !landedHere {
+			sess.kickUnlandedAcceptanceRecovery(sentT)
+		}
+	}()
 	for attempt := 0; attempt < fg.budget(mqttForegroundAcquireAttempts); attempt++ {
 		if composed {
 			if rerr := mqttOwnershipStepAllowed(budget, time.Now(), "acceptance recomposition"); rerr != nil {
@@ -156,8 +176,10 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 			ref = &mqttWillAnchorRef{L: ca.L, Ord: ca.Anchor.Ord}
 		}
 		composed = true
+		sentT = ca.T
 		detail, serr := sess.saveAcceptShape(jsa, tok, clientID, sessEpoch, ca.T)
 		if serr == nil {
+			landedHere = true
 			sess.kickRetirementAfterAcceptance(ca.T)
 			return ca.Gen, r.Tenure, r.Nonce, ref, nil
 		}
@@ -166,6 +188,7 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 		case rerr != nil:
 			return _EMPTY_, _EMPTY_, _EMPTY_, nil, rerr
 		case landed:
+			landedHere = true
 			sess.kickRetirementAfterAcceptance(ca.T)
 			return ca.Gen, r.Tenure, r.Nonce, ref, nil
 		case retry == mqttAcceptNoRetry:
@@ -388,16 +411,61 @@ func (jsa *mqttJSA) observeAcceptanceCommit(phase mqttAcceptStorePhase, batchID 
 	return (*h)(obs)
 }
 
-// kickRetirementAfterAcceptance kicks the client's lifecycle drive after a reopen or a
-// displacement landed: both discharge the pending releases of earlier generations in their own
-// batch, and a generation whose recovery visit already found its release pending has no other
-// prompt driver.
+// kickRetirementAfterAcceptance is the prompt driver a landed acceptance owes the client's
+// earlier generations.
+//
+// THE SUCCESSOR'S ACCEPT DRIVES EVERY GENERATION ITS CLIENT LEFT UNRETIRED (issue #209). The
+// broker that ended a generation kicked its recovery root, but that drive lives in the ending
+// broker's process: a broker that stops right after a teardown — a session that ends with the
+// shutdown, as a clean session does — can end it with work outstanding and keeps nothing durable
+// about it. The landed authority's lifecycle lists every noncurrent, unretired generation
+// (Outstanding, including a Clean Start handoff's predecessor, whose closure this same batch
+// wrote), so the broker that now serves the client kicks each one's root, newest first and in one
+// admission, so the generation just discarded takes the kick set's slot ahead of older ones. A kick is an enqueue:
+// a generation whose closure or root is gone reads Gone at the worker, and whatever the bounded
+// drive leaves is the periodic pass's.
+//
+// A reopen or a displacement also discharges the pending releases of earlier generations in its
+// own batch, and a generation whose recovery visit already found its release pending has no other
+// prompt driver than the lifecycle drive kicked here.
 func (sess *mqttSession) kickRetirementAfterAcceptance(t *mqttAuthorityTransition) {
 	if sess.asm == nil || t == nil || t.Attempt == nil {
 		return
+	}
+	if t.Auth != nil {
+		sess.kickOutstandingRecovery(t.Auth.Life)
 	}
 	switch t.Attempt.Kind {
 	case mqttTransitionAcceptReopen, mqttTransitionAcceptDisplace:
 		sess.asm.kickLifecycleRetirement(sess.id)
 	}
+}
+
+// kickUnlandedAcceptanceRecovery is the kick an acceptance owes when it returns without confirming
+// that t landed: the generations its PRIOR authority listed outstanding, whose closures were all
+// committed before t was composed. A create has no prior authority and kicks nothing.
+func (sess *mqttSession) kickUnlandedAcceptanceRecovery(t *mqttAuthorityTransition) {
+	if t != nil && t.Prev != nil {
+		sess.kickOutstandingRecovery(t.Prev.Life)
+	}
+}
+
+// kickOutstandingRecovery kicks the recovery root of every generation life lists outstanding,
+// newest first and in ONE admission, so at the kick set's cap the generation just discarded takes
+// the first free slot whatever a worker frees meanwhile.
+func (sess *mqttSession) kickOutstandingRecovery(life *mqttLifecycleState) {
+	if sess.asm == nil || life == nil {
+		return
+	}
+	out := append([]mqttOutstandingGen(nil), life.Outstanding...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Ord > out[j].Ord })
+	gens := make([]string, 0, len(out))
+	for _, o := range out {
+		gen, err := mqttGenToken(life.L, o.Ord)
+		if err != nil {
+			continue // an ordinal the validated authority could not carry: nothing to name
+		}
+		gens = append(gens, gen)
+	}
+	sess.asm.kickRecoveryRoots(sess.id, sess.asm.sessStreamEpoch, gens...)
 }
