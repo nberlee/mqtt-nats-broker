@@ -1410,8 +1410,21 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   kick, a bounded set whose overflow is dropped; while the client has a foreground
   authority operation announced, every visit is refused, uncharged and retried behind a
   backoff); whatever it leaves is the periodic pass's, which
-  promises eventual visitation and no latency bound. Until then a torn-down session's source
-  and PUBREL consumers stand, retaining their streams' interest-retained traffic. Not
+  promises eventual visitation and no latency bound. A stopping broker's prompt drive can
+  end with work outstanding (a session that ends with the shutdown is torn down while the
+  server stops). Each landed acceptance of the client is another bounded opportunity, not
+  a guarantee: it kicks every outstanding generation's root
+  ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). A client that
+  never returns, a full kick set, spent attempts, continuous foreground work, a successor
+  that dies before enqueueing, a Clean Start whose acceptance could not be resolved (its
+  CONNECT refused; the predecessor it may have discarded waits for a later landed acceptance,
+  while the generations already outstanding are still kicked), or a closed lifecycle
+  already holding 32 outstanding generations (its reopen would need a 33rd slot and is refused
+  before any kick) all leave the generation to the periodic pass. An acceptance by an
+  older broker of the same format kicks at most a Clean Start handoff's immediate
+  predecessor; the periodic pass covers the other outstanding generations and whatever
+  that kick leaves unfinished. Until then a torn-down session's source and PUBREL
+  consumers stand, retaining their streams' interest-retained traffic. Not
   client-visible: nothing delivers from them.
 - **The root's retirement deletes consumers and the obligation's `rel` and register; the
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) records go with the

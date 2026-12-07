@@ -119,31 +119,53 @@ var mqttTestRecoveryKickOutcomeV atomic.Pointer[func(id, gen string, out mqttRec
 // kickRecoveryRoot asks for a prompt visit of one discarded generation's root. Never blocks; safe
 // with no lock held and under an open record transaction (it issues no request).
 func (as *mqttAccountSessionManager) kickRecoveryRoot(id, epoch, gen string) {
-	if as == nil || id == _EMPTY_ || gen == _EMPTY_ {
+	as.kickRecoveryRoots(id, epoch, gen)
+}
+
+// kickRecoveryRoots asks for prompt visits of several of one client's discarded generations'
+// roots, admitted IN THE ORDER GIVEN under one hold of the kick set's lock: a caller that ranks
+// them (the successor's acceptance puts the generation it just discarded first) keeps that rank
+// at the cap, since no slot a worker frees between two admissions can go to a later one first.
+// Never blocks; safe with no lock held and under an open record transaction (it issues no
+// request).
+func (as *mqttAccountSessionManager) kickRecoveryRoots(id, epoch string, gens ...string) {
+	if as == nil || id == _EMPTY_ {
 		return
 	}
-	k := mqttRecoveryKickKey{id: id, epoch: epoch, gen: gen}
 	rk := &as.recoveryKick
 	rk.mu.Lock()
 	if rk.keys == nil {
 		rk.keys = make(map[mqttRecoveryKickKey]*mqttRecoveryKickState)
 	}
-	if _, queued := rk.keys[k]; !queued {
+	held := false
+	for _, gen := range gens {
+		if gen == _EMPTY_ {
+			continue
+		}
+		k := mqttRecoveryKickKey{id: id, epoch: epoch, gen: gen}
+		if _, queued := rk.keys[k]; queued {
+			held = true
+			continue
+		}
 		// THE CAP COUNTS EVERY HELD ROOT, the one the worker is visiting included: its slot is
 		// reserved while it is out of the queue, so a kick landing meanwhile cannot take it and
 		// a requeue always finds it.
 		if len(rk.keys) >= mqttRecoveryKickCap {
 			// FULL: the periodic pass owns it, as it owns everything this worker leaves.
-			rk.mu.Unlock()
-			return
+			continue
 		}
 		rk.keys[k] = &mqttRecoveryKickState{}
 		rk.queue = append(rk.queue, k)
+		held = true
 		// A sleeping worker learns of a root due now. A key already queued keeps its not-before.
 		select {
 		case rk.wakeLocked() <- struct{}{}:
 		default:
 		}
+	}
+	if !held {
+		rk.mu.Unlock()
+		return
 	}
 	// A key already queued is not queued twice, but a worker that a test parked is started
 	// again: the set outlives the worker that served it.
