@@ -1001,6 +1001,11 @@ reproduced yet.
   and what it does not prove is stated. Done 2026-11-26
   ([issue #188](https://github.com/nberlee/mqtt-nats-broker/issues/188)).
 
+- [ ] Retire a resumed session's previous `$MQTT_msgs` consumers: a rolling restart left
+  132 unattached consumers LIVE, which the orphan sweep rightly withholds, so the stream
+  retains their messages without bound
+  ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)).
+
 - [ ] Determine whether the fourteen session-record absences reported on 2026-11-18 were real
   or misreported ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)). The
   candidate disposal routes are source-verified, and since 2026-11-25 Warn diagnostics record
