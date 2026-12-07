@@ -20,8 +20,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -1234,6 +1236,12 @@ func testMQTTTryReadPublishV5(r *mqttReader, timeout time.Duration) (topic strin
 	if pt := b & mqttPacketMask; pt != mqttPacketPub {
 		return _EMPTY_, nil, 0, 0, false
 	}
+	return testMQTTParsePublishV5(r, b, pl)
+}
+
+// testMQTTParsePublishV5 parses the PUBLISH whose fixed header b and remaining length pl
+// were just read.
+func testMQTTParsePublishV5(r *mqttReader, b byte, pl int) (topic string, payload []byte, qos byte, pi uint16, ok bool) {
 	start := r.pos
 	qos = mqttGetQoS(b & mqttPacketFlagMask)
 	tb, err := r.readBytes("topic", false)
@@ -1302,18 +1310,35 @@ func TestMQTTv5SharedSubscription(t *testing.T) {
 		payload := []byte(fmt.Sprintf("m%d", i))
 		testMQTTPublishV5(t, cp, 1, uint16(i+1), "foo", payload)
 		testMQTTReadPubAck(t, rp, uint16(i+1))
-		// The message lands on exactly one member. Poll both. (Which member gets
-		// a given message is up to queue routing and not asserted.)
-		topic, pl, _, pi, ok := testMQTTTryReadPublishV5(ra, 500*time.Millisecond)
-		if ok {
-			testMQTTSendPIPacket(mqttPacketPubAck, t, ca, pi)
-		} else if topic, pl, _, pi, ok = testMQTTTryReadPublishV5(rb, 500*time.Millisecond); ok {
-			testMQTTSendPIPacket(mqttPacketPubAck, t, cb, pi)
-		} else {
-			t.Fatalf("message %d not delivered to any group member", i)
+		// The message lands on exactly one member, so both are watched until one delivers.
+		// Which member gets a given message is up to queue routing and not asserted, and
+		// neither is how fast: a delivery through JetStream can outlast any short window on
+		// a loaded host, and a member that was given up on before its copy arrived would
+		// make a late delivery read as a lost one.
+		var (
+			topic string
+			pl    []byte
+			pi    uint16
+			ok    bool
+		)
+		// The round that starts after the deadline still polls both members, so a copy that
+		// reached either one before the deadline is read rather than declared lost.
+		for deadline, last := time.Now().Add(10*time.Second), false; !ok && !last; {
+			last = !time.Now().Before(deadline)
+			if topic, pl, pi, ok = testMQTTPollPublishV5(t, ra, 50*time.Millisecond); ok {
+				testMQTTSendPIPacket(mqttPacketPubAck, t, ca, pi)
+			} else if topic, pl, pi, ok = testMQTTPollPublishV5(t, rb, 50*time.Millisecond); ok {
+				testMQTTSendPIPacket(mqttPacketPubAck, t, cb, pi)
+			}
+		}
+		if !ok {
+			t.Fatalf("message %d not delivered to any group member within 10s", i)
 		}
 		if topic != "foo" {
 			t.Fatalf("Expected topic foo, got %q", topic)
+		}
+		if !bytes.Equal(pl, payload) {
+			t.Fatalf("message %d was delivered as %q, expected %q", i, pl, payload)
 		}
 		got[string(pl)]++
 	}
@@ -1325,9 +1350,86 @@ func TestMQTTv5SharedSubscription(t *testing.T) {
 			t.Fatalf("message %q delivered %d times (expected exactly once)", p, dc)
 		}
 	}
-	// No duplicate copies left unread on either connection.
-	testMQTTExpectNothing(t, ra)
-	testMQTTExpectNothing(t, rb)
+	// No second copy reaches either member. The polls above stop watching a member once the
+	// other delivers, so both are watched together for the same 10 s a delivery is allowed,
+	// before the final check of what is left unread.
+	//
+	// The watch is shorter than the group consumer's AckWait, so a source a member's PUBACK
+	// never acknowledged to JetStream would be re-offered only after the watch ended. The
+	// group's consumers are therefore watched too, until they hold nothing unacknowledged.
+	held := "not read yet"
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		for _, r := range []*mqttReader{ra, rb} {
+			if _, dup, _, ok := testMQTTPollPublishV5(t, r, 50*time.Millisecond); ok {
+				t.Fatalf("a second copy of %q was delivered after all %d messages were received", dup, n)
+			}
+		}
+		if held != _EMPTY_ {
+			held = testMQTTSharedGroupHeld(t, s)
+		}
+	}
+	if held != _EMPTY_ {
+		t.Fatalf("the group's consumers still hold messages after every PUBACK was sent (%s): "+
+			"JetStream re-offers them once AckWait expires", held)
+	}
+	// The final check is as strict as the watch: only silence passes, so a member whose
+	// connection failed in the window is not read as quiet.
+	for _, r := range []*mqttReader{ra, rb} {
+		if _, dup, _, ok := testMQTTPollPublishV5(t, r, 100*time.Millisecond); ok {
+			t.Fatalf("a second copy of %q was delivered after all %d messages were received", dup, n)
+		}
+		if r.hasMore() || len(r.pbuf) > 0 {
+			t.Fatalf("Expected nothing, got unread bytes %v %v", r.pbuf, r.buf[r.pos:])
+		}
+	}
+}
+
+// testMQTTSharedGroupHeld describes what the shared groups' consumers still hold, a message
+// awaiting its acknowledgement or one not yet delivered, or returns "" once they hold nothing.
+// Finding no group consumer at all is a failure, not an empty group: the test would then be
+// watching a route the deliveries never took.
+func testMQTTSharedGroupHeld(t *testing.T, s *Server) string {
+	t.Helper()
+	consumers := sharedGroupConsumers(t, s)
+	if len(consumers) == 0 {
+		t.Fatalf("no shared group consumer on stream %s", mqttStreamName)
+	}
+	for _, ci := range consumers {
+		if ci.NumAckPending != 0 || ci.NumPending != 0 {
+			return fmt.Sprintf("%s: ack pending %d, pending %d", ci.Name, ci.NumAckPending, ci.NumPending)
+		}
+	}
+	return _EMPTY_
+}
+
+// testMQTTPollPublishV5 waits up to timeout for a packet and returns the QoS 1 PUBLISH it
+// is, or ok=false when nothing arrived. Anything else fails the test: another packet, a
+// malformed one, one at another QoS, without a packet identifier or marked retained (every
+// message is published live), or a failed connection. A poll loop that retried past it would consume what the final
+// quiet check can no longer see.
+func testMQTTPollPublishV5(t *testing.T, r *mqttReader, timeout time.Duration) (topic string, payload []byte, pi uint16, ok bool) {
+	t.Helper()
+	b, pl, err := testMQTTReadPacketErr(r, timeout)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return _EMPTY_, nil, 0, false
+	}
+	if err != nil {
+		t.Fatalf("expected a PUBLISH or nothing, the read failed: %v", err)
+	}
+	if pt := b & mqttPacketMask; pt != mqttPacketPub {
+		t.Fatalf("expected a PUBLISH or nothing, got packet type %x", pt)
+	}
+	topic, payload, qos, pi, ok := testMQTTParsePublishV5(r, b, pl)
+	if !ok {
+		t.Fatalf("a malformed PUBLISH was delivered")
+	}
+	if qos != 1 || pi == 0 {
+		t.Fatalf("expected a QoS 1 PUBLISH with a packet identifier, got QoS %d with identifier %d", qos, pi)
+	}
+	if b&mqttPubFlagRetain != 0 {
+		t.Fatalf("a live message was delivered marked retained")
+	}
+	return topic, payload, pi, true
 }
 
 // A group with a mix of QoS0 and QoS1 members delivers each QoS1-published

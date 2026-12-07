@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -93,49 +94,68 @@ func testMQTTReadPacket(t testing.TB, r *mqttReader) (byte, int) {
 
 // testMQTTReadPacketReady is testMQTTReadPacket but returns ok=false on a read
 // timeout instead of failing the test, for polling loops (e.g. waiting for an
-// asynchronously-stored retained message to become replayable).
+// asynchronously-stored retained message to become replayable). It reports a
+// framing or connection error as not ready too; testMQTTReadPacketErr tells them apart.
 func testMQTTReadPacketReady(r *mqttReader, timeout time.Duration) (byte, int, bool) {
+	b, pl, err := testMQTTReadPacketErr(r, timeout)
+	return b, pl, err == nil
+}
+
+// testMQTTReadPacketErr reads one packet's fixed header within timeout. Nothing arriving in
+// time is an error satisfying errors.Is(err, os.ErrDeadlineExceeded); any other error is a
+// malformed packet or a failed connection, which a strict poller must not retry as silence.
+func testMQTTReadPacketErr(r *mqttReader, timeout time.Duration) (byte, int, error) {
 	rd := r.reader
-	fill := func() ([]byte, bool) {
+	fill := func() ([]byte, error) {
 		var buf [512]byte
 		n, err := rd.Read(buf[:])
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
-		return copyBytes(buf[:n]), true
+		return copyBytes(buf[:n]), nil
 	}
-	// A connection that refuses its deadline cannot be read boundedly: no packet is ready.
+	// A connection that refuses its deadline cannot be read boundedly.
 	if err := rd.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return 0, 0, false
+		return 0, 0, err
 	}
 	defer func() { _ = rd.SetReadDeadline(time.Time{}) }() // the next read arms its own
+	// A PARTIAL PACKET LEFT BY A TIMED-OUT POLL resumes before anything is parsed: readPacketLen
+	// kept it in pbuf but left pos past its fixed header, so parsing buf from pos would read the
+	// packet's body as a new packet. Its remainder has to arrive first, and reset appends it.
+	if len(r.pbuf) > 0 {
+		b, err := fill()
+		if err != nil {
+			return 0, 0, err
+		}
+		r.reset(b)
+	}
 	for {
 		r.pstart = r.pos
 		if !r.hasMore() {
-			b, ok := fill()
-			if !ok {
-				return 0, 0, false
+			b, err := fill()
+			if err != nil {
+				return 0, 0, err
 			}
 			r.reset(b)
 			continue
 		}
 		b, err := r.readByte("packet type")
 		if err != nil {
-			return 0, 0, false
+			return 0, 0, err
 		}
 		pl, complete, err := r.readPacketLen(b&mqttPacketMask, mqttProtoLevel5, MAX_PAYLOAD_SIZE)
 		if err != nil {
-			return 0, 0, false
+			return 0, 0, err
 		}
 		if !complete {
-			fb, ok := fill()
-			if !ok {
-				return 0, 0, false
+			fb, err := fill()
+			if err != nil {
+				return 0, 0, err
 			}
 			r.reset(fb)
 			continue
 		}
-		return b, pl, true
+		return b, pl, nil
 	}
 }
 
@@ -148,6 +168,72 @@ func testMQTTReadPIPacket(expectedType byte, t testing.TB, r *mqttReader, expect
 	rpi, err := r.readUint16("packet identifier")
 	if err != nil || rpi != expectedPI {
 		t.Fatalf("Expected PI %v got: %v, err=%v", expectedPI, rpi, err)
+	}
+}
+
+// testMQTTScriptedReader answers successive reads from a script: a chunk of bytes, or a
+// timeout (nil). It forces a reader state without depending on goroutine scheduling.
+type testMQTTScriptedReader struct {
+	script [][]byte
+	eof    bool // once the script is spent: io.EOF rather than a timeout
+}
+
+func (r *testMQTTScriptedReader) Read(p []byte) (int, error) {
+	if len(r.script) == 0 {
+		if r.eof {
+			return 0, io.EOF
+		}
+		return 0, os.ErrDeadlineExceeded
+	}
+	next := r.script[0]
+	r.script = r.script[1:]
+	if next == nil {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return copy(p, next), nil
+}
+
+func (*testMQTTScriptedReader) SetReadDeadline(time.Time) error { return nil }
+
+// A poll that times out inside a packet leaves the fragment pending, and the next poll must
+// complete that packet rather than parse its body as a new one.
+func TestMQTTReadPacketReadyResumesAPacketItTimedOutInside(t *testing.T) {
+	t.Parallel()
+	// A v5 QoS 0 PUBLISH of "hello" on "foo": topic, empty properties, payload.
+	pkt := []byte{mqttPacketPub, 11, 0, 3, 'f', 'o', 'o', 0, 'h', 'e', 'l', 'l', 'o'}
+	r := &mqttReader{reader: &testMQTTScriptedReader{script: [][]byte{pkt[:5], nil, pkt[5:]}}}
+	if _, _, ok := testMQTTReadPacketReady(r, time.Second); ok {
+		t.Fatal("a packet was reported ready with only its header and part of its topic read")
+	}
+	topic, payload, _, _, ok := testMQTTTryReadPublishV5(r, time.Second)
+	if !ok || topic != "foo" || string(payload) != "hello" {
+		t.Fatalf("the resumed packet read as ok=%v topic=%q payload=%q, want the PUBLISH of %q on %q",
+			ok, topic, payload, "hello", "foo")
+	}
+}
+
+// A strict poller retries only silence: a packet whose length is wrong for its type, or a
+// closed connection, is an error that is not a read timeout, and the start of a packet that
+// stopped arriving is still held, for a quiet check to see.
+func TestMQTTReadPacketErrSeparatesSilenceFromFailures(t *testing.T) {
+	t.Parallel()
+	r := &mqttReader{reader: &testMQTTScriptedReader{script: [][]byte{{mqttPacketPubAck, 0}}}}
+	if _, _, err := testMQTTReadPacketErr(r, time.Second); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a PUBACK with no packet identifier read as err=%v, want a framing error", err)
+	}
+	r = &mqttReader{reader: &testMQTTScriptedReader{eof: true}}
+	if _, _, err := testMQTTReadPacketErr(r, time.Second); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a closed connection read as err=%v, want the connection's error", err)
+	}
+	r = &mqttReader{reader: &testMQTTScriptedReader{script: [][]byte{{mqttPacketPub}}}}
+	if _, _, err := testMQTTReadPacketErr(r, time.Second); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("a lone fixed-header byte read as err=%v, want a timeout", err)
+	}
+	if _, _, err := testMQTTReadPacketErr(r, time.Second); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("polling again over the lone byte read as err=%v, want a timeout", err)
+	}
+	if len(r.pbuf) == 0 {
+		t.Fatal("the lone fixed-header byte is no longer held, so a quiet check could not see it")
 	}
 }
 
@@ -1584,6 +1670,9 @@ func testMQTTExpectNothing(t testing.TB, r *mqttReader) {
 	// First, check that we don't have buffered data.
 	if r.hasMore() {
 		t.Fatalf("Expected nothing, got %v", r.buf[r.pos:])
+	}
+	if len(r.pbuf) > 0 {
+		t.Fatalf("Expected nothing, got the start of a packet %v", r.pbuf)
 	}
 	// Then, try to read from the reader with some timeout.
 	var buf [128]byte
