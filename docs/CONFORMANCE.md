@@ -1435,9 +1435,9 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   whatever that kick leaves unfinished. Until then a torn-down session's source and PUBREL
   consumers stand, retaining their streams' interest-retained traffic. Not client-visible:
   nothing delivers from them.
-- **Background consumer deletes are paced, and whether that prevents the create timeouts
-  of [issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212) is not
-  established.** A broker issues one background consumer delete at a time (this executor's
+- **Background consumer deletes are paced, and consumer creates can still time out while a
+  backlog drains ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).**
+  A broker issues one background consumer delete at a time (this executor's
   cleanups, the retirement owner's, the orphan sweeps'), each at least 3 s after the
   previous one returned (`docs/ARCHITECTURE.md`, "Background consumer deletes are paced").
   A backlog therefore retires slowly: 127 deletes on one broker take at least 6 min 18 s,
@@ -1454,10 +1454,12 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   deletes and every foreground delete (a teardown's direct deletes, where nothing was
   admitted through the authority, a shared incarnation's retirement, a SUBSCRIBE
   rollback's affine unwind) are unpaced; a plain SUBSCRIBE rollback's source consumer goes
-  through the paced retirement owner. 3 s is a starting value, not one measured on the
-  store where #212 was seen, and the item stays open until an owner trial on
-  representative storage shows creates completing within their timeout during a rolling
-  resubscribe while a comparable retirement backlog drains.
+  through the paced retirement owner. In an owner trial on the store where #212 was seen
+  (2026-12-08, 152 superseded consumers draining during a rolling update), the owner saw
+  one consumer create time out during the paced rollout against many during the unpaced
+  one; deletes ran at about one per 3 s across the whole cluster, and the backlog took
+  about 16 minutes to drain. 3 s is the value that trial ran with, not a bound derived
+  from the store.
 - **The root's retirement deletes consumers and the obligation's `rel` and register; the
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) records go with the
   generation's own retirement.** Exchanges, duties, resources and closures of a discarded
