@@ -14,6 +14,7 @@
 package mqtt
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,13 @@ import (
 //
 // Lifecycle: the worker is started by the first kick that finds none running and exits when the
 // set is empty or the server is shutting down; a later kick starts a fresh one. One per account.
+//
+// WHAT IT REPORTS (issue #211), all of it written by the worker with no lock held, never by the
+// enqueuer, which runs on the CONNECT path where even a log line can block. A kick that ends with
+// its charged visits spent and no Gone observed WARNS once: its key's deletion is the latch, so a
+// later kick of the same root is a new kick. Why a visit ended Gone is Debug, and so is a summary
+// of the kicks the set dropped while full, rate-limited and carried forward to the next worker run
+// so a drop is reported even if the worker that admitted its neighbours has exited.
 
 const (
 	// mqttRecoveryKickMaxVisits bounds the charged visits one kick grants its root. A typical
@@ -59,6 +67,10 @@ const (
 	// mqttRecoveryKickCap bounds the roots awaiting the prompt drive.
 	mqttRecoveryKickCap = 256
 )
+
+// mqttRecoveryKickCapReportEvery is the least interval between two summaries of the kicks the set
+// dropped while full. A knob only so a test can see a second summary in bounded time.
+var mqttRecoveryKickCapReportEvery = newMQTTKnob(10 * time.Second)
 
 // mqttRecoveryKickBackoffMin and mqttRecoveryKickBackoffMax bound the not-before delay of a root
 // its client's foreground refused. Knobs only so a test can drive many refusals in bounded time.
@@ -88,6 +100,12 @@ type mqttRecoveryKick struct {
 	running bool
 	// wake tells a sleeping worker a new root was queued.
 	wake chan struct{}
+	// capDropped counts the kicks dropped while the set was full since the last summary, and
+	// capFirst is the first of them; capReported is when the last summary was taken. The enqueuer
+	// only counts; the worker reports (reportCapDrops).
+	capDropped  int
+	capFirst    mqttRecoveryKickKey
+	capReported time.Time
 }
 
 // mqttRecoveryVisitOutcome is what one prompt-drive attempt came to.
@@ -115,6 +133,10 @@ var mqttTestRecoveryKickVisitV atomic.Pointer[func(id, gen string) mqttRecoveryV
 
 // mqttTestRecoveryKickOutcomeV, when set, observes every attempt's outcome. Nil in production.
 var mqttTestRecoveryKickOutcomeV atomic.Pointer[func(id, gen string, out mqttRecoveryVisitOutcome)]
+
+// mqttTestRecoveryKickTurnEndV, when set, is called after a turn's bookkeeping, with no lock held
+// and before its lines are written. Nil in production.
+var mqttTestRecoveryKickTurnEndV atomic.Pointer[func(id, gen string)]
 
 // kickRecoveryRoot asks for a prompt visit of one discarded generation's root. Never blocks; safe
 // with no lock held and under an open record transaction (it issues no request).
@@ -151,7 +173,12 @@ func (as *mqttAccountSessionManager) kickRecoveryRoots(id, epoch string, gens ..
 		// reserved while it is out of the queue, so a kick landing meanwhile cannot take it and
 		// a requeue always finds it.
 		if len(rk.keys) >= mqttRecoveryKickCap {
-			// FULL: the periodic pass owns it, as it owns everything this worker leaves.
+			// FULL: the periodic pass owns it, as it owns everything this worker leaves. Counted
+			// for the worker's summary; nothing is logged here, on the caller's path.
+			if rk.capDropped == 0 {
+				rk.capFirst = k
+			}
+			rk.capDropped++
 			continue
 		}
 		rk.keys[k] = &mqttRecoveryKickState{}
@@ -229,10 +256,12 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 		}
 	}
 	for {
+		as.reportCapDrops(s, stop)
 		rk.mu.Lock()
 		if len(rk.queue) == 0 || stop() {
 			if stop() {
 				rk.queue, rk.keys = nil, nil
+				rk.capDropped, rk.capFirst = 0, mqttRecoveryKickKey{}
 			}
 			rk.running = false
 			rk.mu.Unlock()
@@ -265,6 +294,7 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 		}
 
 		concluded, refused := false, false
+		lastNote, goneWhy := _EMPTY_, _EMPTY_
 		for n := 0; n < mqttRecoveryKickQuantum && !concluded && !refused && !stop(); n++ {
 			rk.mu.Lock()
 			st := rk.keys[k]
@@ -274,7 +304,13 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 			}
 			st.visits++
 			rk.mu.Unlock()
-			out := as.visitKickedRoot(s, k, stop)
+			out, note := as.visitKickedRoot(s, k, stop)
+			switch out {
+			case mqttRecoveryVisitCharged:
+				lastNote = note
+			case mqttRecoveryVisitGone:
+				goneWhy = note
+			}
 			if h := mqttTestRecoveryKickOutcomeV.Load(); h != nil {
 				(*h)(k.id, k.gen, out)
 			}
@@ -292,9 +328,16 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 
 		rk.mu.Lock()
 		st := rk.keys[k]
+		exhausted := 0
 		switch {
 		case st == nil:
 		case concluded || st.visits >= mqttRecoveryKickMaxVisits:
+			// THE KEY'S DELETION IS THE ONCE LATCH: a later kick of this root is a new kick.
+			// A turn that ends while the server stops was cut, not exhausted, so it reports
+			// nothing.
+			if !concluded && !stop() {
+				exhausted = st.visits
+			}
 			delete(rk.keys, k)
 		case refused:
 			st.backoff = min(max(2*st.backoff, mqttRecoveryKickBackoffMin.Get()), mqttRecoveryKickBackoffMax.Get())
@@ -305,7 +348,50 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 			rk.requeueLocked(k, false)
 		}
 		rk.mu.Unlock()
+		if h := mqttTestRecoveryKickTurnEndV.Load(); h != nil {
+			(*h)(k.id, k.gen)
+		}
+		if concluded && goneWhy != _EMPTY_ {
+			s.Debugf("MQTT recovery kick of generation %q of client %q (epoch %q) ended: %s", k.gen, k.id, k.epoch, goneWhy)
+		}
+		// Checked at delivery, not at the bookkeeping above: the cutoff is this check, the last
+		// before the line. A shutdown begun before it, in the drain before quitCh closes too,
+		// suppresses the line, where a rollout's teardown would read as a stalled retirement; one
+		// that begins while the logger is writing it does not.
+		if exhausted > 0 && !s.isShuttingDown() {
+			s.Warnf("MQTT recovery kick of generation %q of client %q (epoch %q) used its %d charged "+
+				"visits without observing Gone (last visit: %s); the periodic recovery pass owns what "+
+				"remains", k.gen, k.id, k.epoch, exhausted, lastNote)
+		}
 	}
+}
+
+// reportCapDrops writes the summary of the kicks the set dropped while full, at most once per
+// mqttRecoveryKickCapReportEvery. A summary not yet due stays pending, its count and first key
+// intact, for a later turn or a later worker run; a stopping server reports nothing. A worker that
+// sees the stop clears them with the set; drops pending when no worker runs stay on the stopped
+// manager, never reported, and go with it: its quit channel never reopens.
+//
+// No lock held on entry.
+func (as *mqttAccountSessionManager) reportCapDrops(s *Server, stop func() bool) {
+	rk := &as.recoveryKick
+	rk.mu.Lock()
+	if stop() {
+		rk.capDropped, rk.capFirst = 0, mqttRecoveryKickKey{}
+		rk.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if rk.capDropped == 0 || (!rk.capReported.IsZero() && now.Sub(rk.capReported) < mqttRecoveryKickCapReportEvery.Get()) {
+		rk.mu.Unlock()
+		return
+	}
+	n, first := rk.capDropped, rk.capFirst
+	rk.capDropped, rk.capFirst, rk.capReported = 0, mqttRecoveryKickKey{}, now
+	rk.mu.Unlock()
+	s.Debugf("MQTT recovery kick: %d kicks dropped while the set was full (cap %d) since the last "+
+		"report, the first of generation %q of client %q (epoch %q); the periodic recovery pass "+
+		"owns them", n, mqttRecoveryKickCap, first.gen, first.id, first.epoch)
 }
 
 // requeueLocked puts back a root this worker took, in front or behind, into the slot it kept: a
@@ -323,27 +409,39 @@ func (rk *mqttRecoveryKick) requeueLocked(k mqttRecoveryKickKey, front bool) {
 
 // visitKickedRoot performs one visit of a kicked root, reloaded fresh, and reports its outcome:
 // gone — concluded, or never this worker's to visit (no closure, no reachable root) —,
-// refused by its client's foreground, or charged.
-func (as *mqttAccountSessionManager) visitKickedRoot(s *Server, k mqttRecoveryKickKey, stop func() bool) mqttRecoveryVisitOutcome {
+// refused by its client's foreground, or charged. The note says what a charged attempt met, for the
+// exhaustion warning, or why a visit ended Gone, which the worker writes at Debug once the key is
+// gone from the set: a line written here would hold a slot the cap counts.
+func (as *mqttAccountSessionManager) visitKickedRoot(s *Server, k mqttRecoveryKickKey, stop func() bool) (mqttRecoveryVisitOutcome, string) {
 	if h := mqttTestRecoveryKickVisitV.Load(); h != nil {
-		return (*h)(k.id, k.gen)
+		if out := (*h)(k.id, k.gen); out != mqttRecoveryVisitCharged {
+			return out, _EMPTY_
+		}
+		return mqttRecoveryVisitCharged, "test visit"
 	}
+	gone := func(why string) (mqttRecoveryVisitOutcome, string) { return mqttRecoveryVisitGone, why }
 	closed, _, st := as.jsa.loadGenClosure(k.id, k.epoch, k.gen)
 	switch {
 	case st == mqttOutboundAbsent:
-		return mqttRecoveryVisitGone
+		return gone("closure absent")
 	case st != mqttOutboundValid:
-		return mqttRecoveryVisitCharged // unreadable: spends a visit, the pass owns the rest
+		// Unreadable: spends a visit, the pass owns the rest.
+		return mqttRecoveryVisitCharged, fmt.Sprintf("closure unreadable (%v)", st)
 	}
 	root, rootSeq, err := as.jsa.loadRecoveryRoot(closed.RootShard, closed.RootOrd)
 	if err != nil {
-		return mqttRecoveryVisitCharged
+		return mqttRecoveryVisitCharged, fmt.Sprintf("root %d/%d unreadable: %v", closed.RootShard, closed.RootOrd, err)
 	}
-	if root == nil || root.ID != k.id || root.Epoch != k.epoch || root.Gen != k.gen {
-		return mqttRecoveryVisitGone // retired, or not this generation's
+	switch {
+	case root == nil:
+		// Retired: the normal end of a kick whose last visit concluded the root.
+		return gone(fmt.Sprintf("root %d/%d absent", closed.RootShard, closed.RootOrd))
+	case root.ID != k.id || root.Epoch != k.epoch || root.Gen != k.gen:
+		return gone(fmt.Sprintf("root %d/%d names client %q epoch %q generation %q",
+			closed.RootShard, closed.RootOrd, root.ID, root.Epoch, root.Gen))
 	}
 	if as.visitRecoveryRoot(s, root, rootSeq, newMqttRecoveryBudget(), stop) {
-		return mqttRecoveryVisitRefused
+		return mqttRecoveryVisitRefused, _EMPTY_
 	}
-	return mqttRecoveryVisitCharged
+	return mqttRecoveryVisitCharged, fmt.Sprintf("visited root %d/%d", closed.RootShard, closed.RootOrd)
 }

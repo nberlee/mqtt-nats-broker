@@ -1410,10 +1410,15 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   kick, a bounded set whose overflow is dropped; while the client has a foreground
   authority operation announced, every visit is refused, uncharged and retried behind a
   backoff); whatever it leaves is the periodic pass's, which
-  promises eventual visitation and no latency bound. A stopping broker's prompt drive can
-  end with work outstanding (a session that ends with the shutdown is torn down while the
-  server stops). Each landed acceptance of the client is another bounded opportunity, not
-  a guarantee: it kicks every outstanding generation's root
+  promises eventual visitation and no latency bound. A kick whose charged visits end
+  without Gone is reported at Warn, and a few named stalls (a refused periodic visit, a
+  withheld duty, owed work recovery does not perform, dropped kicks) at Debug. These
+  diagnostics are not exhaustive, and some stalls stay silent
+  ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211); see "What the
+  drive and the pass report" in `docs/ARCHITECTURE.md`). A stopping broker's prompt drive
+  can end with work outstanding (a session that ends with the shutdown is torn down while
+  the server stops). Each landed acceptance of the client is another bounded opportunity,
+  not a guarantee: it kicks every outstanding generation's root
   ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). A client that
   never returns, a full kick set, spent attempts, continuous foreground work, a successor
   that dies before enqueueing, a Clean Start whose acceptance could not be resolved (its

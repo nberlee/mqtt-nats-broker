@@ -1006,12 +1006,16 @@ reproduced yet.
   each outstanding generation, since the ending broker's drive can stop with its server.
   Done 2026-12-07 ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)).
 
-- [ ] A generation ended on a broker that keeps running (most likely by a keepalive
-  timeout) is retired without a broker restart: in production its consumers stayed
-  unbound with LIVE name ownership, and its duty and resource records persisted, for about
-  32 h, through the successor's CONNECT under the #209 fix and the periodic pass, until a
-  rollout restart retired them
-  ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)).
+- [ ] Find why one generation's five consumers stayed unbound with LIVE name ownership, with
+  their duty and resource records, for about 32 h after the #209 fix. They outlasted the
+  client's reconnect and the periodic pass, and were gone within 46 s of a rollout restart
+  ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). That generation's
+  state, how it ended and what retired it are not established. The tested two-broker cases
+  (keepalive, expiry and displacement endings, several session modes) retired within the
+  prompt drive's allowance. Since 2026-12-08 a kick that spends its charged visits without
+  observing Gone warns, and a few named stalls are reported at Debug
+  (`docs/ARCHITECTURE.md`, 7d). The item stays open until a recurrence is captured with
+  the records the issue lists.
 
 - [ ] Retiring a backlog of superseded consumers does not starve the consumer creates of
   clients resubscribing during a rolling update: 127 deletions in one minute pushed

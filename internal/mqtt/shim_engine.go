@@ -8,6 +8,7 @@ package mqtt
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -368,6 +369,12 @@ func (s *Server) logger() *slog.Logger {
 		return l
 	}
 	return slog.Default()
+}
+
+// debugEnabled reports whether a Debug line would be written, so a caller on a bounded but busy
+// path skips formatting one that would not.
+func (s *Server) debugEnabled() bool {
+	return s.logger().Enabled(context.Background(), slog.LevelDebug)
 }
 
 func (s *Server) Noticef(format string, v ...any) { s.logger().Info(fmt.Sprintf(format, v...)) }
