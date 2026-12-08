@@ -242,29 +242,61 @@ func (as *mqttAccountSessionManager) pubRelDisposalPrerequisites(root *mqttRecov
 // so a test can observe the resource at the moment of the delete or supply its outcome.
 var mqttTestRecoveryConsumerDeleteHookV atomic.Pointer[func(stream, name string) error]
 
+// mqttTestRecoveryDeleteWokeHookV, when set, runs in a prompt-drive visit after each wait for a
+// paced-delete slot, before the delete's checks are re-run, so a test can act in that window.
+var mqttTestRecoveryDeleteWokeHookV atomic.Pointer[func(id, gen string)]
+
 // deleteRecoveryConsumer performs the physical delete of a deletion-authorized consumer and
 // classifies its OWN result: removed, already gone, or unresolved (ok false, which records
 // nothing). `replaced` is never produced: it would claim another incarnation holds the name, which
 // this executor does not observe — and an authorized name is RETIRED, so none can.
-func (as *mqttAccountSessionManager) deleteRecoveryConsumer(s *Server, stream string,
-	r *mqttOutboundResource) (mqttCleanupOutcome, bool) {
+//
+// THE DELETE IS PACED (issue #212, consumer_delete_pace.go). A periodic visit that finds no slot
+// records nothing and marks the budget paced, for the pass to hand the root on. The prompt drive's
+// visit WAITS: holding no lock, spending no visit, cancelled by shutdown or stop; after every wake
+// the delete's own licence — the authority read recoveryActorIsAuthorized makes — is re-checked
+// before the next attempt, since the client may have moved on during the wait. That read is not
+// charged to the budget: a slot another caller keeps winning costs one store read per retry. waited reports a
+// delete issued after a wait, whose completion the caller re-admits: the client's foreground may
+// have announced itself meanwhile.
+func (as *mqttAccountSessionManager) deleteRecoveryConsumer(s *Server, root *mqttRecoveryRoot, stream string,
+	r *mqttOutboundResource, b *mqttRecoveryBudget, stop func() bool) (_ mqttCleanupOutcome, ok, waited bool) {
 
 	var err error
 	if h := mqttTestRecoveryConsumerDeleteHookV.Load(); h != nil {
 		err = (*h)(stream, r.Name)
 	} else {
-		_, err = as.jsa.deleteConsumer(stream, r.Name, false)
+		for {
+			_, err = as.jsa.deleteConsumer(stream, r.Name, false, mqttDeletePaced)
+			if !isDeletePaced(err) {
+				break
+			}
+			if !b.awaitDeleteSlot {
+				b.paced = true
+				return _EMPTY_, false, false
+			}
+			if !as.jsa.awaitDeleteSlot(stop) {
+				return _EMPTY_, false, false
+			}
+			waited = true
+			if h := mqttTestRecoveryDeleteWokeHookV.Load(); h != nil {
+				(*h)(root.ID, root.Gen)
+			}
+			if (stop != nil && stop()) || !as.recoveryActorIsAuthorized(s, root, "deleting a consumer of") {
+				return _EMPTY_, false, waited
+			}
+		}
 	}
 	switch {
 	case err == nil:
-		return mqttCleanupRemoved, true
+		return mqttCleanupRemoved, true, waited
 	case !isErrorOtherThan(err, JSConsumerNotFoundErr):
 		// ALREADY ABSENT WHEN ACTED ON. A positive answer, not an assumption.
-		return mqttCleanupGone, true
+		return mqttCleanupGone, true, waited
 	default:
 		s.Debugf("MQTT recovery pass: deleting consumer %q of %q/%q was unresolved: %v",
 			r.Name, r.ID, r.Gen, err)
-		return _EMPTY_, false
+		return _EMPTY_, false, waited
 	}
 }
 

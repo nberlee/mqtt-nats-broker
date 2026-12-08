@@ -78,7 +78,7 @@ func TestMQTTSharedGroupAbsentDurableRepairsTheResume(t *testing.T) {
 	testSharedResidentSession(t, b, "absentA", durable)
 	ca.Close()
 
-	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the group durable out of band: %v", err)
 	}
 
@@ -204,7 +204,7 @@ func TestMQTTSharedGroupNonCanonicalDurableRefusesTheResume(t *testing.T) {
 			ca.Close()
 
 			// Recreate under the same name in a shape the join path would never produce.
-			if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+			if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 				t.Fatalf("deleting before re-occupying: %v", err)
 			}
 			occupant := *live.Config
@@ -368,7 +368,7 @@ func TestMQTTSharedGroupLevelUpCompanionIsRepairedToo(t *testing.T) {
 			}
 			c.Close()
 
-			if _, derr := jsa.deleteConsumer(mqttStreamName, target, false); derr != nil {
+			if _, derr := jsa.deleteConsumer(mqttStreamName, target, false, mqttDeleteForeground); derr != nil {
 				t.Fatalf("deleting %q: %v", target, derr)
 			}
 

@@ -120,7 +120,7 @@ func (as *mqttAccountSessionManager) executeRecoveryDuty(s *Server, root *mqttRe
 			return v.Disposition != mqttDutyMayResolve
 		}
 		if as.recoveryActorIsAuthorized(s, root, "performing discard work on") {
-			as.performRecoveryWork(s, root, d, v, b)
+			as.performRecoveryWork(s, root, d, v, b, stop)
 		}
 		return true
 	}
@@ -131,7 +131,7 @@ func (as *mqttAccountSessionManager) executeRecoveryDuty(s *Server, root *mqttRe
 		if !as.recoveryActorIsAuthorized(s, root, "performing work on") {
 			return true
 		}
-		as.performRecoveryWork(s, root, d, v, b)
+		as.performRecoveryWork(s, root, d, v, b, stop)
 	default:
 		// WITHHELD. The duty stays outstanding and the sweep comes back for it, which is the
 		// honest answer for conditional work that is not yet possible and for anything this
@@ -181,7 +181,7 @@ func (as *mqttAccountSessionManager) dispatchRetainedPayloadDuty(s *Server, root
 
 // performRecoveryWork executes the work kinds this pass is permitted to perform.
 func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRecoveryRoot,
-	d mqttSweptDuty, v mqttDutyVerdict, b *mqttRecoveryBudget) {
+	d mqttSweptDuty, v mqttDutyVerdict, b *mqttRecoveryBudget, stop func() bool) {
 
 	switch v.Work {
 	case mqttDutyWorkAuthorizeDeletion, mqttDutyWorkCleanup:
@@ -231,13 +231,21 @@ func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRe
 	if !b.spend(3) {
 		return
 	}
-	outcome, ok := as.deleteRecoveryConsumer(s, stream, r)
+	outcome, ok, waited := as.deleteRecoveryConsumer(s, root, stream, r, b, stop)
 	if !ok {
 		// AN AMBIGUOUS DELETE RECORDS NOTHING. The duty stays DELETE_AUTHORIZED and the next pass
 		// re-acts, which is safe here for a reason worth stating rather than assuming: the affine
 		// durable's name carries the AFFINE generation, and a source or PUBREL name was RETIRED by
 		// the authorization itself, so a late or duplicated delete names a consumer no live session
 		// can hold — a fresh one is never given a retired name.
+		return
+	}
+	// A DELETE THAT WAITED FOR ITS PACED SLOT (issue #212) RE-ADMITS ITS COMPLETION: the step's
+	// admission was taken before the wait, and the client — usually one that just reconnected — may
+	// have announced foreground work since. A refusal records nothing: the duty stays
+	// DELETE_AUTHORIZED, and its retry deletes again and classifies its own answer — gone, or
+	// removed if a delayed create resurrected the retired name meanwhile — and completes.
+	if waited && !as.admitRecoveryAttempt(root.ID, b) {
 		return
 	}
 	txn := mqttNewInflightNonce()

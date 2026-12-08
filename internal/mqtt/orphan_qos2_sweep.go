@@ -2508,8 +2508,9 @@ func (as *mqttAccountSessionManager) pubRelCandidateFromOwnership(s *Server, sms
 // fingerprint. Those protect a CONSTRUCTION window — a consumer provisioned before the
 // record that names it — and a spent name has none: it can never go LIVE again, admission
 // is refused against it, and nothing may adopt a consumer standing under it. A consumer a
-// delayed CREATE resurrects under it is therefore deleted the first time a pass reaches the
-// name, and a later one on a later rotation.
+// delayed CREATE resurrects under it is therefore eligible for deletion the first time a pass
+// reaches the name, and a later one on a later rotation. The delete itself is paced (issue
+// #212): a pass that finds no slot leaves it standing for a later rotation.
 //
 // LIVE-owned and ownerless PUBREL consumers are never candidates: LIVE means an obligation
 // may still depend on the name (issue #40 lets a previous owner keep serving), and a MISSING
@@ -2550,7 +2551,12 @@ func (as *mqttAccountSessionManager) deleteOrphanPubRelConsumers(s *Server, cand
 		}
 
 		// (3) Only now.
-		if _, derr := as.jsa.deleteConsumer(mqttOutStreamName, cand.durable, false); isErrorOtherThan(derr, JSConsumerNotFoundErr) {
+		// PACED (issue #212): a refused delete is skipped; the rotation revisits the candidate.
+		if _, derr := as.jsa.deleteConsumer(mqttOutStreamName, cand.durable, false, mqttDeletePaced); isDeletePaced(derr) {
+			s.Debugf("MQTT orphaned QoS 2 sweep: left PUBREL consumer %q for a later rotation: "+
+				"background consumer deletes are paced", cand.durable)
+			continue
+		} else if isErrorOtherThan(derr, JSConsumerNotFoundErr) {
 			s.Warnf("MQTT orphaned QoS 2 sweep: unable to delete orphaned PUBREL consumer %q: %v", cand.durable, derr)
 			continue
 		}

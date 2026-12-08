@@ -121,6 +121,14 @@ type mqttRecoveryBudget struct {
 	// visit reports itself REFUSED however its later bookkeeping goes. visitRecoveryRoot clears it
 	// at both ends of every visit.
 	refused bool
+	// awaitDeleteSlot says the visit belongs to the prompt drive's dedicated worker, which WAITS for
+	// the broker's paced-delete slot rather than being refused (issue #212); a periodic pass, which
+	// shares its goroutine with session expiry, never waits.
+	awaitDeleteSlot bool
+	// paced records that a periodic visit's consumer delete was refused for want of a slot, and
+	// pacedDiscards whether that visit's generation's closure discards — the condition under which the
+	// prompt drive can take the root over. The pass clears both before each visit.
+	paced, pacedDiscards bool
 }
 
 func newMqttRecoveryBudget() *mqttRecoveryBudget {
@@ -259,7 +267,12 @@ func (as *mqttAccountSessionManager) walkRecoveryShard(s *Server, hdr *mqttDirSh
 			// decreases, so a retired root leaves its ordinal behind, and the CERTIFICATE is what
 			// claims a generation completed. Nothing is written here and nothing is concluded.
 		default:
-			if as.visitRecoveryRoot(s, root, rootSeq, b, stop) {
+			b.paced, b.pacedDiscards = false, false
+			refused := as.visitRecoveryRoot(s, root, rootSeq, b, stop)
+			if b.paced && !refused {
+				as.reportPacedRecoveryVisit(s, root, hdr.Shard, pos, b.pacedDiscards)
+			}
+			if refused {
 				// REFUSED BY ITS CLIENT'S FOREGROUND, which is not a visit at all: the prompt drive
 				// resumes it as soon as that client is idle (the prompt drive visits only a
 				// discarding generation's root; any other is revisited on this walk's next
@@ -375,6 +388,7 @@ func (as *mqttAccountSessionManager) visitAdmittedRecoveryRoot(s *Server, root *
 		return
 	}
 	discarded := cst == mqttOutboundValid
+	b.pacedDiscards = discarded
 	swept, out, serr := as.jsa.sweepOneBatchCharged(root, charge, discarded)
 	if serr != nil {
 		// AN UNRESOLVED READ IS NOT AN ANSWER, and sweepOneBatch stops rather than reporting a
@@ -438,3 +452,24 @@ func (as *mqttAccountSessionManager) visitAdmittedRecoveryRoot(s *Server, root *
 // Package level for the same reason the readiness seam is: the walk is reached through helpers
 // that hold no test state.
 var mqttTestRecoveryRootVisitHookV atomic.Pointer[func()]
+
+// reportPacedRecoveryVisit hands a periodic visit whose consumer delete found no paced slot (issue
+// #212) to the prompt drive, whose dedicated worker waits for one. The duty stays DELETE_AUTHORIZED
+// and below the root's cursor, so nothing is lost if the kick is not taken: the prompt drive visits
+// only a discarding generation's root, and a full kick set drops it, and in both cases the periodic
+// pass is still the owner. The kick first, the line after: a slow log sink must not delay the
+// handoff.
+func (as *mqttAccountSessionManager) reportPacedRecoveryVisit(s *Server, root *mqttRecoveryRoot,
+	shard, pos uint64, discards bool) {
+
+	if discards {
+		as.kickRecoveryRoot(root.ID, root.Epoch, root.Gen)
+		s.Debugf("MQTT recovery pass: a consumer delete of generation %q of client %q (epoch %q) at root "+
+			"%d/%d waits for a slot (background consumer deletes are paced); prompt recovery requested, "+
+			"the periodic pass remains its fallback", root.Gen, root.ID, root.Epoch, shard, pos)
+		return
+	}
+	s.Debugf("MQTT recovery pass: a consumer delete of generation %q of client %q (epoch %q) at root "+
+		"%d/%d waits for a slot (background consumer deletes are paced); the next periodic pass owns it",
+		root.Gen, root.ID, root.Epoch, shard, pos)
+}

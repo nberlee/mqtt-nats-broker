@@ -1231,7 +1231,7 @@ func TestQ2AffPubRelProofClosesTheCrashWindow(t *testing.T) {
 	b.asm.mu.Lock()
 	b.asm.testQ2AffClaimStore = nil
 	b.asm.mu.Unlock()
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer: %v", err)
 	}
 	if _, err := b.jsa.createDurableConsumer(&CreateConsumerRequest{

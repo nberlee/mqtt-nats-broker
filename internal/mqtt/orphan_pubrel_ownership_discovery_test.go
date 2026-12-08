@@ -233,7 +233,7 @@ func TestOrphanSweepPubRelDiscoveryStopsAtTheAllowance(t *testing.T) {
 	b, _, _ := e.retiredPubRelConsumer(t, "pubrel-allowance-b")
 	c, _, _ := e.retiredPubRelConsumer(t, "pubrel-allowance-c")
 	for _, d := range []string{a, b} {
-		if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, d, false); derr != nil {
+		if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, d, false, mqttDeleteForeground); derr != nil {
 			t.Fatalf("deleting %q: %v", d, derr)
 		}
 	}

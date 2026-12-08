@@ -2742,7 +2742,7 @@ func TestOrphanSweepReapsAnOrphanedPubRelDurable(t *testing.T) {
 	t.Run("a consumer a delayed CREATE resurrects is reaped on a later pass", func(t *testing.T) {
 		e := testNewOrphanEnv(t, "pubrel-resurrected")
 		durable, idHash, gen := e.retiredPubRelConsumer(t, "pubrel-resurrected-owner")
-		if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false); derr != nil {
+		if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); derr != nil {
 			t.Fatalf("deleting the consumer: %v", derr)
 		}
 		// A pass that finds nothing standing under the name: nothing to do, nothing cached.
@@ -2779,7 +2779,7 @@ func TestOrphanSweepPubRelValidatesTheConsumerConfig(t *testing.T) {
 			e := testNewOrphanEnv(t, "pubrel-badcfg")
 			durable, idHash, gen := e.retiredPubRelConsumer(t, "pubrel-badcfg-owner")
 			// Replace the fixture's consumer with a mismatched one under the same RETIRED name.
-			if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false); derr != nil {
+			if _, derr := e.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); derr != nil {
 				t.Fatalf("deleting the fixture's consumer: %v", derr)
 			}
 			subject, deliver, _ := mqttPubRelNames(idHash, gen)

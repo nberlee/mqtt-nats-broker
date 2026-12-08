@@ -380,7 +380,7 @@ func TestSettlementFinishesAStandingDecision(t *testing.T) {
 			"op-retire-source", cl.gen, cl.inc); err != nil {
 			t.Fatalf("authorize: %v", err)
 		}
-		if _, err := jsa.deleteConsumer(mqttStreamName, cl.name, false); err != nil {
+		if _, err := jsa.deleteConsumer(mqttStreamName, cl.name, false, mqttDeleteForeground); err != nil {
 			t.Fatalf("the sweep's physical delete: %v", err)
 		}
 		ent := testResumeUnderNewTenure(t, e)
@@ -642,7 +642,7 @@ func TestRematerializationRecreatesAnAbsentPubRelConsumer(t *testing.T) {
 		t.Fatalf("recoverInflightRegisters: %v", err)
 	}
 	// The continuation's first attempt is scheduled; the consumer goes before it runs.
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, testPubRelDurable(e), false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, testPubRelDurable(e), false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the PUBREL consumer: %v", err)
 	}
 	testAwaitRebind(t, e, subject, canon)
@@ -675,7 +675,7 @@ func TestPubRelRepairRefusesWhatItMayNotRepair(t *testing.T) {
 	}
 
 	// Absent under a LIVE, undecided resource: repaired (the positive control for both).
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
@@ -698,7 +698,7 @@ func TestPubRelRepairRefusesWhatItMayNotRepair(t *testing.T) {
 	if _, err := e.asm.jsa.updateStream(&limited); err != nil {
 		t.Fatalf("could not impose a consumer inactivity limit on %q: %v", mqttOutStreamName, err)
 	}
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
@@ -723,7 +723,7 @@ func TestPubRelRepairRefusesWhatItMayNotRepair(t *testing.T) {
 		Entitlement: testServingEntitlement(t, e.sess)}); err != nil {
 		t.Fatalf("deciding the PUBREL resource: %v", err)
 	}
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)

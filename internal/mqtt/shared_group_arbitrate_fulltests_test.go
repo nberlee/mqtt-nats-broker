@@ -264,7 +264,7 @@ func TestMQTTSharedGroupForeignOwnershipRefusesTheResume(t *testing.T) {
 	testSharedResidentSession(t, b, "ownforeignA", durable)
 	ca.Close()
 
-	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the group durable out of band: %v", err)
 	}
 
@@ -373,7 +373,7 @@ func TestMQTTSharedGroupRepairDoesNotDoubleChargeAndStillArbitrates(t *testing.T
 	}
 	ca.Close()
 
-	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the group durable out of band: %v", err)
 	}
 
@@ -470,10 +470,10 @@ func TestMQTTSharedGroupPrePassRepairableDoesNotPoisonTheBatch(t *testing.T) {
 	// absence LAST — where a batch that wrongly stopped on it would poison nothing and the
 	// mutation would have no observable effect at all. With two of three deleted, at least
 	// one absence is guaranteed to have a target after it.
-	if _, err := b.jsa.deleteConsumer(mqttStreamName, durables[0], false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttStreamName, durables[0], false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting one group durable: %v", err)
 	}
-	if _, err := b.jsa.deleteConsumer(mqttStreamName, durables[1], false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttStreamName, durables[1], false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting a second group durable: %v", err)
 	}
 
@@ -509,7 +509,7 @@ func TestMQTTSharedGroupPostPassAbsenceRefuses(t *testing.T) {
 	// Delete it once the pre-pass has already classified it present.
 	b.asm.mu.Lock()
 	b.asm.testSharedGroupBetweenPasses = func() {
-		if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+		if _, err := b.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 			t.Logf("deleting the group durable between the passes: %v", err)
 		}
 	}
@@ -649,7 +649,7 @@ func TestMQTTSharedGroupRepairAtCapacityStillRepairs(t *testing.T) {
 	}
 	c1.Close()
 
-	if _, err := jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+	if _, err := jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the group durable out of band: %v", err)
 	}
 

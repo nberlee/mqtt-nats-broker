@@ -1075,7 +1075,7 @@ func TestQ2AffineConsumerLossIsRecordedAsLossNotCompletion(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer: %v", err)
 	}
 
@@ -1185,7 +1185,7 @@ func TestQ2AffineContenderCannotReapALostDelivery(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer: %v", err)
 	}
 	if state, _ := b.asm.loadQ2AffCopy(rewound.CopySubject); state != mqttQ2AffCopyAbsent {
@@ -1397,7 +1397,7 @@ func TestQ2AffineLossSurvivesConsumerRecreateAndHandoff(t *testing.T) {
 
 	// The consumer is destroyed — taking its pending copy with it — and then
 	// recreated, exactly as a broker that noticed would do before it went away.
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer: %v", err)
 	}
 	if _, err := b.jsa.createDurableConsumer(&CreateConsumerRequest{Stream: mqttOutStreamName, Config: *cfg}); err != nil {
@@ -3732,7 +3732,7 @@ func testQ2AffSweepLeavesAStrandedClaim(t *testing.T) {
 	// The affine consumer destroyed out of band — the route docs/CONFORMANCE.md already
 	// documents, and the one issue #40's adoption blind spot also produces.
 	durable := affDurableFor(idHash, gen)
-	if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false); err != nil {
+	if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer out of band: %v", err)
 	}
 
@@ -3836,7 +3836,7 @@ func TestQ2AffOwnClaimRefusesSourceAckWhenTheStoreKeptNothing(t *testing.T) {
 	}
 
 	// The consumer goes; the session's cached pointer stays. beginQ2AffOp still admits.
-	if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, affDurableFor(idHash, gen), false); err != nil {
+	if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, affDurableFor(idHash, gen), false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer out of band: %v", err)
 	}
 
@@ -4932,7 +4932,7 @@ func TestQ2AffOwnerRecoversFromAStorageConflictItDidNotCause(t *testing.T) {
 		// Replace the durable with one that differs ONLY in an immutable field
 		// that is not the storage type, so the create below fails with the same
 		// outer error and a different cause.
-		if _, err := b.jsa.deleteConsumer(mqttOutStreamName, ps.Q2Aff.Durable, false); err != nil {
+		if _, err := b.jsa.deleteConsumer(mqttOutStreamName, ps.Q2Aff.Durable, false, mqttDeleteForeground); err != nil {
 			t.Fatalf("removing the affine durable: %v", err)
 		}
 		clash := buildQ2AffineConsumerConfig(idHash, ps.Q2AffGen, ps.Q2Aff.AckWait, ps.Q2Aff.MaxAckPending, ps.Q2Aff.MemoryStorage)
@@ -5554,7 +5554,7 @@ func TestQ2AffOnBehalfRestorationIsNotChargedToTmaxack(t *testing.T) {
 // interest-retained, so this drops every copy the durable held.
 func (st *testQ2AffContenderStage) deleteWinnerDurable(t *testing.T) {
 	t.Helper()
-	if _, err := st.b.jsa.deleteConsumer(mqttOutStreamName, st.durable, false); err != nil {
+	if _, err := st.b.jsa.deleteConsumer(mqttOutStreamName, st.durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("destroying the winner's affine consumer %q: %v", st.durable, err)
 	}
 	if _, err := st.b.jsa.lookupConsumer(mqttOutStreamName, st.durable); !IsNatsErr(err, JSConsumerNotFoundErr) {
@@ -5626,7 +5626,7 @@ func TestQ2AffContenderRestoresADestroyedAffineConsumer(t *testing.T) {
 
 	// THE premise, out of band: CONSUMER.DELETE carries no precondition, and
 	// $MQTT_out is interest-retained, so this drops every copy the durable held.
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, claim.AffDurable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, claim.AffDurable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("destroying the winner's affine consumer %q: %v", claim.AffDurable, err)
 	}
 	if _, err := b.jsa.lookupConsumer(mqttOutStreamName, claim.AffDurable); !IsNatsErr(err, JSConsumerNotFoundErr) {
@@ -5877,7 +5877,7 @@ func TestQ2AffRacingAbsenceConverge(t *testing.T) {
 						t.Errorf("staging the rival's create: %v", err)
 					}
 					resp, err := real(cfg)
-					if _, derr := jsa.deleteConsumer(mqttOutStreamName, cfg.Durable, false); derr != nil {
+					if _, derr := jsa.deleteConsumer(mqttOutStreamName, cfg.Durable, false, mqttDeleteForeground); derr != nil {
 						t.Errorf("removing the rival's durable: %v", derr)
 					}
 					return resp, err
@@ -5939,7 +5939,7 @@ func TestQ2AffRacingAbsenceConverge(t *testing.T) {
 				// Every attempt loses the same way: the rival re-creates the durable
 				// with whatever this attempt did NOT ask for, so the conflict recurs
 				// and an unbounded retry would spin here forever.
-				if _, err := jsa.deleteConsumer(mqttOutStreamName, cfg.Durable, false); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+				if _, err := jsa.deleteConsumer(mqttOutStreamName, cfg.Durable, false, mqttDeleteForeground); isErrorOtherThan(err, JSConsumerNotFoundErr) {
 					t.Errorf("clearing the durable between attempts: %v", err)
 				}
 				rival := *cfg
@@ -6075,7 +6075,7 @@ func TestQ2AffOwnerResumesAfterAContenderCreatedItsDurable(t *testing.T) {
 	// A contender's restoration, reproduced exactly: the durable is destroyed and
 	// recreated from the RECORD's persisted storage, which is what
 	// materializeQ2AffOnBehalf does when it finds nothing to adopt.
-	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, ps.Q2Aff.Durable, false); err != nil {
+	if _, err := b.jsa.deleteConsumer(mqttOutStreamName, ps.Q2Aff.Durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("destroying the affine durable: %v", err)
 	}
 	restored := buildQ2AffineConsumerConfig(idHash, ps.Q2AffGen, ps.Q2Aff.AckWait, ps.Q2Aff.MaxAckPending, recorded)
@@ -8377,7 +8377,7 @@ func TestQ2AffRegisterWithAnUnprovenSourceIsNotInstalled(t *testing.T) {
 	// Destroying the affine consumer is what makes the source unprovable — and it is a
 	// real state, not a contrivance: an out-of-band consumer deletion is the premise of
 	// this feature's Lost outcome.
-	if _, err := st.b.asm.jsa.deleteConsumer(mqttOutStreamName, affDurableFor(st.idHash, st.affGen), true); err != nil {
+	if _, err := st.b.asm.jsa.deleteConsumer(mqttOutStreamName, affDurableFor(st.idHash, st.affGen), true, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the affine consumer: %v", err)
 	}
 	testQ2AffRecoverRegisters(t, st)

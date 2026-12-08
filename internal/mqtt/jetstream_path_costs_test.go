@@ -1234,7 +1234,7 @@ func jsPathRefusalCosts(t *testing.T) {
 			}
 		}},
 		{"consumer-absent", 1, func(t *testing.T, f *fixture) {
-			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false); err != nil {
+			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false, mqttDeleteForeground); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
 		}},

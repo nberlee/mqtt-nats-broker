@@ -982,7 +982,7 @@ func TestTerminalRecoveryDoesNotRequireTheConsumerConfig(t *testing.T) {
 	// PUBLISH-phase slot — a proven-unsent one it may, on the marker's evidence rather
 	// than the source's (issue #104) — but at terminal it positively means the source cannot be
 	// re-offered and must not make the drained identifier immortal.
-	if _, err := e.sess.jsa.deleteConsumer(mqttStreamName, "SRC", true); err != nil {
+	if _, err := e.sess.jsa.deleteConsumer(mqttStreamName, "SRC", true, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the completed drain's source consumer: %v", err)
 	}
 

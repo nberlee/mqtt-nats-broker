@@ -388,10 +388,10 @@ func TestDiscardAmbiguousDeleteIsRepeated(t *testing.T) {
 		failed = true
 		mu.Unlock()
 		if first {
-			_, _ = f.asm.jsa.deleteConsumer(stream, name, false)
+			_, _ = f.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 			return errors.New("test: the delete's response was lost")
 		}
-		_, err := f.asm.jsa.deleteConsumer(stream, name, false)
+		_, err := f.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 		return err
 	})
 	defer restore()

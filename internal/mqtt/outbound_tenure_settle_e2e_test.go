@@ -83,7 +83,7 @@ func TestResumeRepairDecidesItsPredecessor(t *testing.T) {
 	if old == _EMPTY_ {
 		t.Fatal("fixture: the subscription must have a consumer")
 	}
-	if _, err := sess.jsa.deleteConsumer(mqttStreamName, old, false); err != nil {
+	if _, err := sess.jsa.deleteConsumer(mqttStreamName, old, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the durable: %v", err)
 	}
 

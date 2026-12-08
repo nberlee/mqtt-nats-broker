@@ -545,7 +545,7 @@ func (jsa *mqttJSA) deleteSharedIncarnationConsumer(qkey string, inc uint64) mqt
 		}
 	}
 	durable := mqttSharedConsumerDurablePrefix + qkey + "_" + mqttSharedIncToken(inc)
-	_, err := jsa.deleteConsumer(mqttStreamName, durable, false)
+	_, err := jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground)
 	switch {
 	case err == nil:
 		return mqttSharedRetireRemoved

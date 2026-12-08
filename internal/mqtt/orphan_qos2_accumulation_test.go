@@ -648,7 +648,7 @@ func TestOrphanSweepRetainsARetiredRegisterWhoseConsumerIsGone(t *testing.T) {
 	// Destroy the affine consumer, so the source classifies Lost rather than Complete.
 	idHash, affGen := e.testLiveAffineGeneration(t)
 	_, _, affDur := mqttQ2AffineNames(idHash, affGen)
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, affDur, true); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, affDur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the affine consumer: %v", err)
 	}
 

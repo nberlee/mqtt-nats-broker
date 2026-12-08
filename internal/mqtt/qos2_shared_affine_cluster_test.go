@@ -392,7 +392,7 @@ func TestQ2AffClusterCopyLossOnDeletedConsumer(t *testing.T) {
 		if ci == nil || !strings.HasPrefix(ci.Name, mqttQ2AffineConsumerDurablePrefix) {
 			continue
 		}
-		if _, derr := asmB.jsa.deleteConsumer(mqttOutStreamName, ci.Name, false); derr != nil {
+		if _, derr := asmB.jsa.deleteConsumer(mqttOutStreamName, ci.Name, false, mqttDeleteForeground); derr != nil {
 			t.Fatalf("deleting the affine consumer %q out of band: %v", ci.Name, derr)
 		}
 		removed++

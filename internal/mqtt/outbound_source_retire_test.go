@@ -115,10 +115,10 @@ func TestRetirementCrashWindows(t *testing.T) {
 	hook := func(stream, name string) error {
 		if !landed {
 			landed = true
-			_, _ = e.asm.jsa.deleteConsumer(stream, name, false)
+			_, _ = e.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 			return errors.New("test: the delete's response was lost")
 		}
-		_, err := e.asm.jsa.deleteConsumer(stream, name, false)
+		_, err := e.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 		return err
 	}
 	e.sess.testRetiredConsumerDelete.Store(&hook)

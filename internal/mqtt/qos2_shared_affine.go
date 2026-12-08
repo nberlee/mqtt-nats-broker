@@ -1936,7 +1936,7 @@ func (sess *mqttSession) ensureQ2AffineConsumerSubscription(c *client, tok recor
 			// attempt and no later route can name this consumer: since issue #40 course E
 			// the sweep does not collect it either. A failure here is permanent, and is
 			// the no-retry-anchor residual in docs/CONFORMANCE.md.
-			if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, durable, false); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+			if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, durable, false, mqttDeleteForeground); isErrorOtherThan(err, JSConsumerNotFoundErr) {
 				c.Warnf("Unable to roll back affine QoS 2 consumer %q, and nothing will retry it; "+
 					"it is retained and must be removed by hand: %v", durable, err)
 			}
@@ -4739,7 +4739,7 @@ func (sess *mqttSession) finishQ2AffineUnwind(c *client, u mqttQ2AffUnwind) {
 	// A failure here is TERMINAL for that consumer: this is the only attempt, the
 	// record no longer names it, and since issue #40 course E no sweep collects it. See
 	// docs/CONFORMANCE.md's no-retry-anchor residual.
-	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, u.durable, false); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, u.durable, false, mqttDeleteForeground); isErrorOtherThan(err, JSConsumerNotFoundErr) {
 		c.Errorf("Unable to delete the affine QoS 2 consumer %q of a rolled-back SUBSCRIBE, and nothing will retry it; "+
 			"it is retained with any undelivered copies and must be removed by hand: %v", u.durable, err)
 	}

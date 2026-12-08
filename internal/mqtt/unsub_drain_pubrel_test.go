@@ -1326,7 +1326,7 @@ func TestMQTTDrainRecreateEscapesASkippedStore(t *testing.T) {
 	if pubRelDur == "" {
 		t.Fatal("a QoS 2 subscription should have created the PUBREL consumer")
 	}
-	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true); err != nil {
+	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the PUBREL consumer: %v", err)
 	}
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error {

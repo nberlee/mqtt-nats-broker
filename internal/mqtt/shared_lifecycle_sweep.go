@@ -101,7 +101,12 @@ func (as *mqttAccountSessionManager) sweepSharedConsumers(s *Server, names []str
 			// DERIVED from the group record: allocated, not live, not retiring, so it passed
 			// through live -> retiring -> deleted and this consumer is a delayed create that
 			// landed afterwards. Deleted under that record's authority, never on its absence.
-			if _, err := as.jsa.deleteConsumer(mqttStreamName, name, false); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+			// PACED (issue #212): a refused delete is skipped; the next sweep derives it again.
+			if _, err := as.jsa.deleteConsumer(mqttStreamName, name, false, mqttDeletePaced); isDeletePaced(err) {
+				s.Debugf("MQTT orphaned consumer sweep left retired shared consumer %q for a later sweep: "+
+					"background consumer deletes are paced", name)
+				continue
+			} else if isErrorOtherThan(err, JSConsumerNotFoundErr) {
 				s.Warnf("MQTT orphaned consumer sweep: unable to delete retired shared consumer %q: %v", name, err)
 				continue
 			}

@@ -65,7 +65,7 @@ func TestRecoverDrainsUnsettledLookupSkipsOnlyThatDrain(t *testing.T) {
 	_, c, sess, nc := drainTestSession(t, "drain-unsettled")
 	dA, durA, seqsA := testDrainWithClaims(t, sess, nc, "a", 2)
 	dB, durB, seqsB := testDrainWithClaims(t, sess, nc, "b", 2)
-	if _, err := sess.jsa.deleteConsumer(mqttStreamName, durB, false); err != nil {
+	if _, err := sess.jsa.deleteConsumer(mqttStreamName, durB, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting drain B's consumer: %v", err)
 	}
 	drop := func(subject string, _ []byte) bool { return subject == testConsumerInfoSubject(durA) }

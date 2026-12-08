@@ -185,7 +185,7 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	restorePre()
 
 	// (5) Now the consumer goes, and only now does the source classify Lost.
-	if _, err := asm.jsa.deleteConsumer(mqttStreamName, srcDur, true); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttStreamName, srcDur, true, mqttDeleteForeground); err != nil {
 		sub.Close()
 		t.Fatalf("delete the source consumer: %v", err)
 	}

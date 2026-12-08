@@ -233,7 +233,7 @@ func TestReadinessRefusalCosts(t *testing.T) {
 			testImposeStreamInactivityLimit(t, f.e.s.nrc, mqttStreamName, time.Hour)
 		}, false, 3},
 		{"consumer absent", 1, func(t *testing.T, f *testReadinessFixture) {
-			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false); err != nil {
+			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false, mqttDeleteForeground); err != nil {
 				t.Fatalf("fixture: deleting the consumer: %v", err)
 			}
 		}, false, 4},
