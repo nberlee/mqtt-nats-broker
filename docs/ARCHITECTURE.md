@@ -15073,8 +15073,8 @@ Every delete states its disposition (`mqttDeleteAdmission`, a parameter of
 | a shared incarnation's retirement (last-holder release, join assistance, the sweeps' retiring arms) | foreground: started by a group's last holder leaving; its retries, including a sweep of retiring entries that ambiguous deletes left, are unpaced too and may run back to back |
 | a teardown's direct deletes (awaited, no-wait, zero-record; the VACUOUS class and a teardown with no persisted record, since a discarding teardown transfers its consumers to this executor, paced above), the CONNECT path's and the retained observer's ephemeral deletes, a failed initialization's rollback, and a SUBSCRIBE rollback's affine unwind and other affine sites (a plain SUBSCRIBE rollback hands its source consumer to the retirement owner, paced above) | foreground: a client's own lifecycle, a definite absence that must precede a re-create, or the only actor that will ever name the consumer |
 
-Whether this keeps creates within their timeout on the store where issue #212 was seen is
-not established (`docs/CONFORMANCE.md`).
+Creates can still time out: on the store where issue #212 was seen, the owner saw one create
+timeout during a paced rollout against many during the unpaced one (`docs/CONFORMANCE.md`).
 
 **What the drive and the pass report**
 ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). These are the
