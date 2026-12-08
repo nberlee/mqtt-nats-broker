@@ -212,6 +212,10 @@ type Server struct {
 
 	mqtt srvMQTT
 
+	// deletePace is the slot every paced consumer delete of this broker takes, across all its
+	// accounts (consumer_delete_pace.go).
+	deletePace mqttConsumerDeletePacer
+
 	clients  map[uint64]*client
 	ipQueues sync.Map
 

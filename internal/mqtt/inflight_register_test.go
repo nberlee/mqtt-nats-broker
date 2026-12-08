@@ -1171,7 +1171,7 @@ func TestMQTTInflightRecoveryKeepsIdentifierWhenConsumerGone(t *testing.T) {
 	if _, mk := e.loadMarker(t, pi); mk != nil {
 		t.Fatal("fixture: a transmitted exchange holds no unsent marker")
 	}
-	if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, dur, false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, dur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the source consumer: %v", err)
 	}
 	e.forgetInMemory()
@@ -3145,7 +3145,7 @@ func TestMQTTInflightCancelledRegisterSurvivesCrashBeforeConfirm(t *testing.T) {
 	e.landAdmission(t, pi, 2, dur, sseq, nonce)
 	// And the UNSUBSCRIBE's consumer delete completed, so nothing can classify the source.
 	// Awaited: a no-wait delete may still be on the wire when the restart reads.
-	if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, dur, false); err != nil {
+	if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, dur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the source consumer: %v", err)
 	}
 

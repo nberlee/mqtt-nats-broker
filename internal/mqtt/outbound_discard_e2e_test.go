@@ -255,7 +255,7 @@ func testDiscardObserveDeletes(t *testing.T, f **testDiscardFix) (deleted func()
 		mu.Unlock()
 		var err error
 		if fx != nil {
-			_, err = fx.asm.jsa.deleteConsumer(stream, name, false)
+			_, err = fx.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 		}
 		return err
 	})

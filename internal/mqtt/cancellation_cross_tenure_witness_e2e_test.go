@@ -2214,7 +2214,7 @@ func TestD4W6aRecoveryDropOverALiveSection(t *testing.T) {
 	}
 
 	// (2) The source made non-reofferable through production's own route: its consumer deleted.
-	if _, err := asm.jsa.deleteConsumer(mqttStreamName, srcDur, false); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttStreamName, srcDur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("fixture: deleting the source consumer %q: %v", srcDur, err)
 	}
 	if ci, lerr := asm.jsa.lookupConsumer(mqttStreamName, srcDur); lerr == nil && ci != nil {

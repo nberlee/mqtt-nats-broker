@@ -76,7 +76,7 @@ func testReconcileConsumerPresent(t testing.TB, asm *mqttAccountSessionManager, 
 // end state of an inactivity reap.
 func testReconcileDeleteConsumer(t testing.TB, asm *mqttAccountSessionManager, dur string) {
 	t.Helper()
-	if _, err := asm.jsa.deleteConsumer(mqttStreamName, dur, true); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttStreamName, dur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleteConsumer %q: %v", dur, err)
 	}
 }
@@ -2493,7 +2493,7 @@ func TestMQTTReconcileSkippedFilterRefusesTheResume(t *testing.T) {
 	// exhausted MaxAckPending budget and fails the QoS 2 filter — the natural
 	// "restoration cannot complete a collected filter" lever.
 	asm := testMQTTGetGlobalASM(t, s)
-	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the PUBREL durable: %v", err)
 	}
 	sess.mu.Lock()
@@ -3310,7 +3310,7 @@ func TestMQTTReconcileRefusedResumeStillRecordsAGatedDelivery(t *testing.T) {
 	// The lever that makes restoration fail a collected filter: its PUBREL consumer
 	// is gone and the budget cannot recreate it.
 	asm := testMQTTGetGlobalASM(t, s)
-	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the PUBREL durable: %v", err)
 	}
 	sess.mu.Lock()

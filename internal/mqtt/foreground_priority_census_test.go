@@ -603,6 +603,10 @@ type fgCensusAdmissionSite struct {
 var fgCensusBackgroundAdmissions = map[string]fgCensusAdmissionSite{
 	"outbound_duty_exec.go:(mqttAccountSessionManager).executeRecoveryDuty": {
 		admission: "if !as.admitRecoveryAttempt(root.ID, b) { return true }", registeredBy: "visitRecoveryRoot"},
+	// A cleanup whose delete waited for its paced slot (issue #212) re-admits its completion: the
+	// step's own admission was taken before the wait.
+	"outbound_duty_exec.go:(mqttAccountSessionManager).performRecoveryWork": {
+		admission: "if waited && !as.admitRecoveryAttempt(root.ID, b) { return }", registeredBy: "visitRecoveryRoot"},
 	"outbound_duty_exec.go:(mqttAccountSessionManager).concludeRecoveryRoot": {
 		admission: "admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }", registeredBy: "visitRecoveryRoot"},
 	"outbound_duty_exec.go:(mqttAccountSessionManager).retireRecoveryRoot": {

@@ -161,7 +161,7 @@ func TestNoWaitConsumerDeleteTakesDomainRoute(t *testing.T) {
 		t.Fatalf("getOrCreateMQTTAccountSessionManager: %v", err)
 	}
 	const consumer = "nowait-domain-witness"
-	if _, err := asm.jsa.deleteConsumer(mqttStreamName, consumer, true); err != nil {
+	if _, err := asm.jsa.deleteConsumer(mqttStreamName, consumer, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("a no-wait delete reports no error: %v", err)
 	}
 	want := prefix + "CONSUMER.DELETE." + mqttStreamName + "." + consumer

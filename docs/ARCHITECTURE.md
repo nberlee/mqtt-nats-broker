@@ -6195,12 +6195,13 @@ and its teardown writes no seal); and, for a generation whose ledger stands, one
 `$MQTT.shared.` installation on the critical path of every CONNECT that resumes it.
 
 **What remains, stated in `docs/CONFORMANCE.md`.** A delayed `CONSUMER.CREATE` for a
-retired incarnation exists until the orphan sweep's grace window; a `retiring` entry
-whose delete was ambiguous waits for the sweep; a release verdict left by a crash is
-executed by the next resume or by the verdict pass after two stable observations, during
-which the consumer stays alive; and ONE client-visible refusal — a join that must mount a
-new incarnation while the group's `retiring` list is full fails its filter (retryable),
-reachable only after sixteen consecutive ambiguous retirements of one group.
+retired incarnation exists until a sweep past its grace window gets a paced delete slot; a
+`retiring` entry whose delete was ambiguous waits for the sweep; a release verdict left by
+a crash is executed by the next resume or by the verdict pass after two stable
+observations, during which the consumer stays alive; and ONE client-visible refusal — a
+join that must mount a new incarnation while the group's `retiring` list is full fails its
+filter (retryable), reachable only after sixteen consecutive ambiguous retirements of one
+group.
 
 ## A release separates the acquisition from the local durable state
 
@@ -14676,8 +14677,10 @@ attempt actually refused it; a closure or root it cannot read before the visit's
 keeps its charge (an announcement standing then exempts nothing), so a persistently
 unreadable key still exhausts and leaves. A refused key ends its turn and is requeued
 behind a not-before time, 50 ms doubling to 1 s and reset by a charged visit; the worker
-serves due keys in FIFO order with its per-quantum fairness, sleeps outside its mutex only
-when none is due, and a new kick of a queued key never postpones it. A refused PERIODIC
+serves due keys in FIFO order with its per-quantum fairness, sleeps outside its mutex
+between visits only when none is due, and a new kick of a queued key never postpones it.
+Within a visit it can also wait for a paced consumer delete's slot (issue #212), and other
+keys then wait behind it, due or not. A refused PERIODIC
 visit kicks its root into the prompt drive (which visits only a discarding generation's
 root; a full set leaves it to the periodic pass, as any kick does). Continuous foreground
 traffic on one client therefore delays that client's cleanup without bound, as it delays
@@ -14898,7 +14901,8 @@ serving now.
 backstop for a delayed CREATE that resurrects a retired name after its cleanup completed
 (a `CleanupComplete` records an attempt, not permanent absence). The QoS 2 sweep's PUBREL
 arm takes a RETIRED ownership as its whole licence (a non-RETIRED name is not deleted
-there).
+there). Both deletes are paced, so a sweep that finds no slot leaves the consumer for a
+later one (issue #212).
 
 **Readiness checks the consumer's effective configuration.** Beside the stream's limit,
 the looked-up consumer's own `InactiveThreshold` must be zero; a consumer an administrator
@@ -15032,6 +15036,45 @@ writes, so that kick is this one. A kick is an enqueue on the CONNECT path, no J
 request; an entry whose closure or root is already gone reads Gone at the worker after at
 most two reads. It is one more bounded opportunity, not a promise: what it leaves is still
 the periodic pass's.
+
+**Background consumer deletes are paced**
+([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)). A consumer delete
+is a meta-layer operation, and nats-server applies it synchronously in the cluster-serial
+meta apply loop on every node (`processConsumerRemoval` → `processClusterDeleteConsumer`:
+stop the consumer, delete its raft node, remove its directory), the loop a consumer create
+also needs. A rolling update's backlog of retirements, issued as fast as the serial
+workers could go, therefore competed with every resubscribing client's creates, and on
+slow storage the creates timed out. So the broker's background deletes take a slot
+(`consumer_delete_pace.go`). The guarantee is one sentence: on one broker, a paced
+consumer delete request is issued only when no other paced delete of that broker is
+awaiting its answer, and at least the spacing (3 s, an internal setting with no flag; a
+starting value, not one measured safe) has passed since the previous issued one returned,
+whether with an answer, an error answer or a timeout. One slot per server, shared by every
+account, because the meta layer is. A delete that sent nothing (a closed request gate, a
+deadline already passed) starts no interval; one delete is available at once after idle,
+and nothing accumulates credit. On the normal clustered removal path the consumer's former
+leader answers only after its local cleanup returns, so slow storage on that node
+lengthens the pacing by itself. **Outside the claim:** when a request reaches JetStream
+(the service connection buffers), how long other nodes take to apply it, a delete whose
+wait ended unanswered (it may still be applied later: a recovery or retirement-owner
+delete records nothing and its outstanding duty retries and classifies its own answer, and
+a sweep rediscovers only what still stands), a peer broker's deletes, and every
+foreground delete.
+
+Every delete states its disposition (`mqttDeleteAdmission`, a parameter of
+`deleteConsumer`, so none is unclassified):
+
+| Delete | Disposition |
+|---|---|
+| this executor's cleanup, from the prompt drive | paced; WAITS for the slot, holding no lock and spending no visit, cancelled by shutdown or stop; the account's other kicked roots wait behind it, without bound while other paced callers keep winning the slot; after each wake the authority licensing the delete is re-read (one uncharged store read per slot retry, so under contention a kicked visit's reads exceed the pass's per-visit budget, which the periodic pass keeps), and a cleanup that waited re-admits its completion (the client, usually one that just reconnected, may have announced foreground work meanwhile; a refused completion records nothing, and the outstanding duty's retry classifies its own answer: gone, or removed if a delayed create resurrected the name meanwhile) |
+| this executor's cleanup, from the periodic pass | paced; never waits (the pass shares its goroutine with session expiry): the duty stays deletion-authorized below the cursor, and for a discarding generation the pass requests a kick, whose worker waits; a full kick set, or a live generation's affine cleanup, leaves it to the next pass |
+| the session's retirement owner | paced; a refused copy is deferred until the slot is due, without holding back its siblings |
+| the orphaned-consumer, retired shared consumer and orphaned PUBREL sweeps | paced; a refused candidate is skipped and found again by a later sweep or rotation, each sweep trying each candidate once, so a delete that keeps failing ahead of a candidate can starve it without bound (a stated residual) |
+| a shared incarnation's retirement (last-holder release, join assistance, the sweeps' retiring arms) | foreground: started by a group's last holder leaving; its retries, including a sweep of retiring entries that ambiguous deletes left, are unpaced too and may run back to back |
+| a teardown's direct deletes (awaited, no-wait, zero-record; the VACUOUS class and a teardown with no persisted record, since a discarding teardown transfers its consumers to this executor, paced above), the CONNECT path's and the retained observer's ephemeral deletes, a failed initialization's rollback, and a SUBSCRIBE rollback's affine unwind and other affine sites (a plain SUBSCRIBE rollback hands its source consumer to the retirement owner, paced above) | foreground: a client's own lifecycle, a definite absence that must precede a re-create, or the only actor that will ever name the consumer |
+
+Whether this keeps creates within their timeout on the store where issue #212 was seen is
+not established (`docs/CONFORMANCE.md`).
 
 **What the drive and the pass report**
 ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). These are the
@@ -15572,6 +15615,11 @@ mechanism 2) — but all of them accumulate. A periodic per-account sweep conver
 them
 (`internal/mqtt/orphan_qos2_sweep.go`), beside the existing session-expiry and
 orphaned-consumer sweeps.
+The orphaned-consumer sweep's RETIRED message consumers and derived-retired shared
+consumers and this sweep's orphaned PUBREL consumers are deleted paced, and a candidate
+refused a slot is skipped for a later sweep or rotation; finishing a shared incarnation's
+retiring entry is not paced (see "Background consumer deletes are paced" under "A discarded
+generation retires through its recovery owner").
 
 **Shared group consumers are classified by their group record, and shared release
 verdicts are executed on stable observation.** The orphaned-consumer sweep's record walk
@@ -15844,9 +15892,10 @@ the epoch: admission is refused against a spent name, nothing may adopt a consum
 standing under it, and no successor reuses it. That is why the arm carries **no
 quarantine, no reference gate and no instance fingerprint**: all three protected a
 construction window — a consumer provisioned before the record that names it — which a
-spent name does not have. A consumer resurrected under it is deleted the first time a pass
-reaches the name, and a later resurrection on a later rotation. The record is not re-read
-before the delete, since no supported transition revokes it.
+spent name does not have. A consumer resurrected under it is eligible for deletion the
+first time a pass reaches the name, and a later resurrection on a later rotation; the
+delete is paced, so a pass that finds no slot leaves it for a later rotation (issue #212).
+The record is not re-read before the delete, since no supported transition revokes it.
 
 Two checks remain per candidate. The session record is re-read as a conservative VETO: a
 record that still names the generation or the durable, or one that is unreadable or

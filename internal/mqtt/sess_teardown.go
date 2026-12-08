@@ -541,7 +541,7 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 		if t.transferLogical {
 			break // retired by the recovery executor through its resource (issue #107 7d)
 		}
-		if _, err := sess.jsa.deleteConsumer(mqttStreamName, dur, noWait); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+		if _, err := sess.jsa.deleteConsumer(mqttStreamName, dur, noWait, mqttDeleteForeground); isErrorOtherThan(err, JSConsumerNotFoundErr) {
 			return fmt.Errorf("unable to delete consumer %q for session %q: %v", dur, t.id, err)
 		}
 	}
@@ -562,7 +562,7 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 		// TRANSFERRED in a discarding generation (issue #107 7d): the executor disposes of it only once
 		// the affine readiness — the assertion these proofs are secured — stands.
 		if !t.transferLogical {
-			_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.pubRelDur, noWait)
+			_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.pubRelDur, noWait, mqttDeleteForeground)
 			if isErrorOtherThan(err, JSConsumerNotFoundErr) {
 				return fmt.Errorf("unable to delete consumer %q for session %q: %v", t.pubRelDur, t.id, err)
 			}
@@ -581,7 +581,7 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 		}
 	}
 	if t.q2AffDur != _EMPTY_ && !t.deferAffineDelete {
-		_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.q2AffDur, noWait)
+		_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.q2AffDur, noWait, mqttDeleteForeground)
 		if isErrorOtherThan(err, JSConsumerNotFoundErr) {
 			return fmt.Errorf("unable to delete affine QoS 2 consumer %q for session %q: %v", t.q2AffDur, t.id, err)
 		}

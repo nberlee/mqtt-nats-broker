@@ -488,7 +488,7 @@ func TestQ2AffOnBehalfRefusesSourceAckWhenConsumerVanishesAfterLookup(t *testing
 			// entered for THE claim under test, not for some other store.
 			vanished.Store(string(getHeader(mqttQ2AffClaimHeader, msg[:hdrLen])))
 			// Between step (2)'s lookup and step (3)'s store, which IS the finding.
-			if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, wDurable, false); err != nil {
+			if _, err := b.asm.jsa.deleteConsumer(mqttOutStreamName, wDurable, false, mqttDeleteForeground); err != nil {
 				t.Errorf("deleting the winner's affine consumer between the lookup and the store: %v", err)
 			}
 		}

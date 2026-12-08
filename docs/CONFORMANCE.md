@@ -1400,37 +1400,64 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   member was away) is decided but not retired until that obligation ends; with the stuck
   exchange, it stays for the generation's life.
 - **A late CREATE after a retirement** — a queued create landing once the name is RETIRED
-  — leaves an orphan the plain orphan sweep reclaims on a later pass; nothing can depend
-  on it. It consumes storage until then; it is not promised to exist only briefly.
+  — leaves an orphan the plain orphan sweep reclaims on a later pass that gets a paced
+  delete slot, which a persistently failing delete ahead of it can withhold without bound
+  (below, "Background consumer deletes are paced"); nothing can depend on it. It consumes
+  storage until then; it is not promised to exist only briefly.
 
 ### A discarded generation's retirement (issue #107 7d) — residuals
 
 - **Cleanup after a teardown is eventual, not prompt by promise.** The teardown kicks its
-  generation's recovery root and a bounded worker visits it at once (32 charged visits per
-  kick, a bounded set whose overflow is dropped; while the client has a foreground
-  authority operation announced, every visit is refused, uncharged and retried behind a
-  backoff); whatever it leaves is the periodic pass's, which
-  promises eventual visitation and no latency bound. A kick whose charged visits end
-  without Gone is reported at Warn, and a few named stalls (a refused periodic visit, a
-  withheld duty, owed work recovery does not perform, dropped kicks) at Debug. These
-  diagnostics are not exhaustive, and some stalls stay silent
-  ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211); see "What the
-  drive and the pass report" in `docs/ARCHITECTURE.md`). A stopping broker's prompt drive
-  can end with work outstanding (a session that ends with the shutdown is torn down while
-  the server stops). Each landed acceptance of the client is another bounded opportunity,
-  not a guarantee: it kicks every outstanding generation's root
-  ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). A client that
-  never returns, a full kick set, spent attempts, continuous foreground work, a successor
-  that dies before enqueueing, a Clean Start whose acceptance could not be resolved (its
-  CONNECT refused; the predecessor it may have discarded waits for a later landed acceptance,
-  while the generations already outstanding are still kicked), or a closed lifecycle
-  already holding 32 outstanding generations (its reopen would need a 33rd slot and is refused
-  before any kick) all leave the generation to the periodic pass. An acceptance by an
-  older broker of the same format kicks at most a Clean Start handoff's immediate
-  predecessor; the periodic pass covers the other outstanding generations and whatever
-  that kick leaves unfinished. Until then a torn-down session's source and PUBREL
-  consumers stand, retaining their streams' interest-retained traffic. Not
-  client-visible: nothing delivers from them.
+  generation's recovery root at once, and a bounded worker visits it (32 charged visits
+  per kick, a bounded set whose overflow is dropped; the first visit waits behind any
+  earlier root's wait for a paced delete slot, without a time bound ([issue
+  #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)); while the client has a
+  foreground authority operation announced, every visit is refused, uncharged and retried
+  behind a backoff); whatever it leaves is the periodic pass's, which promises eventual
+  visitation and no latency bound. A kick whose charged visits end without Gone is
+  reported at Warn, and a few named stalls (a refused periodic visit, a withheld duty,
+  owed work recovery does not perform, dropped kicks) at Debug. These diagnostics are not
+  exhaustive, and some stalls stay silent ([issue
+  #211](https://github.com/nberlee/mqtt-nats-broker/issues/211); see "What the drive and
+  the pass report" in `docs/ARCHITECTURE.md`). A stopping broker's prompt drive can end
+  with work outstanding (a session that ends with the shutdown is torn down while the
+  server stops). Each landed acceptance of the client is another bounded opportunity, not
+  a guarantee: it kicks every outstanding generation's root ([issue
+  #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). A client that never
+  returns, a full kick set, spent attempts, continuous foreground work, a successor that
+  dies before enqueueing, a Clean Start whose acceptance could not be resolved (its
+  CONNECT refused; the predecessor it may have discarded waits for a later landed
+  acceptance, while the generations already outstanding are still kicked), or a closed
+  lifecycle already holding 32 outstanding generations (its reopen would need a 33rd slot
+  and is refused before any kick) all leave the generation to the periodic pass. An
+  acceptance by an older broker of the same format kicks at most a Clean Start handoff's
+  immediate predecessor; the periodic pass covers the other outstanding generations and
+  whatever that kick leaves unfinished. Until then a torn-down session's source and PUBREL
+  consumers stand, retaining their streams' interest-retained traffic. Not client-visible:
+  nothing delivers from them.
+- **Background consumer deletes are paced, and whether that prevents the create timeouts
+  of [issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212) is not
+  established.** A broker issues one background consumer delete at a time (this executor's
+  cleanups, the retirement owner's, the orphan sweeps'), each at least 3 s after the
+  previous one returned (`docs/ARCHITECTURE.md`, "Background consumer deletes are paced").
+  A backlog therefore retires slowly: 127 deletes on one broker take at least 6 min 18 s,
+  and a delete left unanswered holds the slot for its effective JetStream API request
+  timeout (5 s by default), followed by the spacing. Until then each superseded consumer
+  keeps its stream's interest-retained traffic; nothing delivers from it. **A sweep-only
+  orphan can be starved without bound**: a consumer a queued create resurrected under a
+  retired name after its cleanup completed has no duty, only the sweeps, and each sweep
+  tries each candidate once without waiting. While another paced delete keeps failing
+  ahead of it on every sweep (each failure is warned), the orphan is skipped every time
+  and keeps its interest-retained traffic indefinitely; fair selection across and within
+  the sweeps is not built. The bound covers when this broker issues its requests, not when
+  they reach JetStream or how long the cluster takes to apply them; a peer broker's
+  deletes and every foreground delete (a teardown's direct deletes, where nothing was
+  admitted through the authority, a shared incarnation's retirement, a SUBSCRIBE
+  rollback's affine unwind) are unpaced; a plain SUBSCRIBE rollback's source consumer goes
+  through the paced retirement owner. 3 s is a starting value, not one measured on the
+  store where #212 was seen, and the item stays open until an owner trial on
+  representative storage shows creates completing within their timeout during a rolling
+  resubscribe while a comparable retirement backlog drains.
 - **The root's retirement deletes consumers and the obligation's `rel` and register; the
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) records go with the
   generation's own retirement.** Exchanges, duties, resources and closures of a discarded
@@ -5737,10 +5764,13 @@ Residuals and hard requirements:
   consumers are never deleted by the sweep. Such a consumer is one a crash left between
   that authorization and the executor's delete, or one a delayed CREATE resurrected under
   the spent name; nothing may adopt it, so the PUBRELs it holds have no session to deliver
-  them. **It is deleted on the first pass that reaches the name**, with no stable-
-  observation grace and no instance fingerprint, since a spent name has no construction
-  window to protect; the only vetoes are a session record that still names the generation
-  or the durable (or cannot be read) and a consumer config that does not match its name.
+  them. **It is eligible for deletion on the first pass that reaches the name**, with no
+  stable-observation grace and no instance fingerprint, since a spent name has no
+  construction window to protect; the only vetoes are a session record that still names the
+  generation or the durable (or cannot be read) and a consumer config that does not match
+  its name. The delete itself is paced: a pass that finds no slot skips the consumer, which
+  keeps its PUBRELs until a later rotation's pass gets one
+  ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
 - **A session record without a generation is rejected, not resumed.** Records
   written before generation-scoped naming existed carry no `gen`, and a CONNECT that
   finds one fails with recreate guidance rather than falling back to hash-only
@@ -7195,8 +7225,12 @@ acquisition, which is released unconditionally.
 **What the mechanism leaves, stated.**
 
 1. **A delayed `CONSUMER.CREATE` for a retired incarnation** — a create issued before the
-   incarnation retired and delivered after — exists until the orphan sweep's grace window,
-   when the sweep derives its retirement from the group record and deletes it. No member
+   incarnation retired and delivered after — becomes eligible once the orphan sweep's grace
+   window has passed, when the sweep derives its retirement from the group record; it is
+   deleted by a sweep that finds it still present and obtains the paced delete slot, so
+   while another paced delete keeps failing ahead of it, it can retain messages without
+   bound (the starvation residual under "Background consumer deletes are paced")
+   ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)). No member
    attaches to it: a later joiner mounts a fresh incarnation with its own name.
 2. **A `retiring` entry whose consumer delete was ambiguous waits for the sweep.** The
    leaver stops at the ambiguity and leaves the entry standing; the sweep's retirement pass

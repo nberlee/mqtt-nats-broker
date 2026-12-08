@@ -1019,8 +1019,14 @@ reproduced yet.
 
 - [ ] Retiring a backlog of superseded consumers does not starve the consumer creates of
   clients resubscribing during a rolling update: 127 deletions in one minute pushed
-  creates past their 5 s timeout and closed five clients' connections
-  ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
+  creates past their 5 s timeout and closed five clients' connections ([issue
+  #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)). Since 2026-12-08 a
+  broker's recovery, retirement-owner and orphan-sweep consumer deletes are paced: one at
+  a time, each at least 3 s after the previous one returned; a shared incarnation's
+  retirement and a client's own deletes are not (`docs/ARCHITECTURE.md`, 7d). The box
+  stays open until an owner trial on representative storage runs a rolling resubscribe
+  while a comparable retirement backlog drains, and creates complete within 5 s without
+  the disconnects.
 
 - [ ] Determine whether the fourteen session-record absences reported on 2026-11-18 were real
   or misreported ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)). The

@@ -114,7 +114,7 @@ func TestRecoveredTokenOverLostSourceIsRestored(t *testing.T) {
 	if ci, err := f.e.asm.jsa.lookupConsumer(mqttStreamName, testRealPubRelSrcDur); err != nil || ci == nil {
 		t.Fatalf("fixture: the source consumer must exist before it is deleted: %v", err)
 	}
-	if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false); err != nil {
+	if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("fixture: deleting the source consumer: %v", err)
 	}
 	p := testResumeOnPeerComplete(t, f, "node2-mf2b")

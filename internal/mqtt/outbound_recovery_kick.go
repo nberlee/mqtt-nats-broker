@@ -26,16 +26,21 @@ import (
 // instead of deleting them. The periodic recovery pass would retire them — eventually, at its own
 // cadence — and until then each one keeps its stream's interest-retained traffic. So the teardown
 // KICKS the root: this worker visits it with the pass's own visitRecoveryRoot, the same executor,
-// the same cursor, the same budget per visit. It is a CALLER, not a mechanism: nothing is correct
-// because it runs, and everything it leaves is the pass's.
+// the same cursor, the same budget per visit — except that a cleanup waiting for its paced delete
+// slot (issue #212) re-reads the authority once per slot retry, uncharged, so under slot contention
+// a kicked visit's store reads are not bounded by that budget. It is a CALLER, not a mechanism:
+// nothing is correct because it runs, and everything it leaves is the pass's.
 //
 // It is a FIXED, BOUNDED attempt and judges no progress. Each kick grants its root at most
 // mqttRecoveryKickMaxVisits CHARGED visits, served mqttRecoveryKickQuantum per turn, round-robin in
-// FIFO order across the roots that are due; the root leaves the set when it concludes or its
-// visits are spent. A root whose work is withheld, unreadable or contended therefore costs at most
-// that many visits and cannot starve another (one quantum per turn), and a kick that finds the set
-// full is dropped. Neither case loses anything: the root stays in the durable directory, which the
-// periodic pass walks with eventual visitation and no latency bound.
+// FIFO order across the roots that are due; the root leaves the set when it concludes or its visits
+// are spent. A root whose work is withheld, unreadable or contended therefore costs at most that
+// many visits and, between completed visits, cannot starve another (one quantum per turn), and a
+// kick that finds the set full is dropped. A visit waiting for a paced delete's slot (issue #212)
+// is not a completed visit: while other paced callers keep winning the slot it keeps waiting, and
+// every other root, the periodic pass aside, waits behind it without bound. Neither case loses
+// anything: the root stays in the durable directory, which the periodic pass walks with eventual
+// visitation and no latency bound.
 //
 // A VISIT ITS CLIENT'S FOREGROUND REFUSED IS NOT A VISIT (outbound_foreground_priority.go). An
 // attempt is uncharged exactly when a coordinator check inside it actually refused it — at the
@@ -44,8 +49,10 @@ import (
 // exempts nothing). A refused root ends its turn and goes back behind a NOT-BEFORE time,
 // mqttRecoveryKickBackoffMin doubling to mqttRecoveryKickBackoffMax and reset by a charged
 // visit, so a client that stays announced holds its own cleanup back and nobody else's. The
-// worker serves due roots only; it sleeps — outside its mutex — only when none is due, until the
-// earliest is or a new kick arrives, and a kick of a root already queued never postpones it.
+// worker serves due roots only; between visits it sleeps — outside its mutex — only when none is
+// due, until the earliest is or a new kick arrives, and a kick of a root already queued never
+// postpones it. WITHIN a visit it waits for a paced consumer delete's slot (issue #212,
+// consumer_delete_pace.go), spending no visit, and every other root waits behind it, due or not.
 //
 // Lifecycle: the worker is started by the first kick that finds none running and exits when the
 // set is empty or the server is shutting down; a later kick starts a fresh one. One per account.
@@ -440,7 +447,9 @@ func (as *mqttAccountSessionManager) visitKickedRoot(s *Server, k mqttRecoveryKi
 		return gone(fmt.Sprintf("root %d/%d names client %q epoch %q generation %q",
 			closed.RootShard, closed.RootOrd, root.ID, root.Epoch, root.Gen))
 	}
-	if as.visitRecoveryRoot(s, root, rootSeq, newMqttRecoveryBudget(), stop) {
+	b := newMqttRecoveryBudget()
+	b.awaitDeleteSlot = true
+	if as.visitRecoveryRoot(s, root, rootSeq, b, stop) {
 		return mqttRecoveryVisitRefused, _EMPTY_
 	}
 	return mqttRecoveryVisitCharged, fmt.Sprintf("visited root %d/%d", closed.RootShard, closed.RootOrd)

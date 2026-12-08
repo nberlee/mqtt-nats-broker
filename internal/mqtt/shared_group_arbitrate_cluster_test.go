@@ -85,7 +85,7 @@ func TestMQTTSharedGroupOwnershipArbitratedReplicated(t *testing.T) {
 	// by B.
 	sessA := testMQTTGetClient(t, b0.s, clientA).mqtt.sess
 	durable := mqttSharedNamesDurable(group, strings.ReplaceAll(topic, "/", "."), 1)
-	if _, err := sessA.jsa.deleteConsumer(mqttStreamName, durable, false); err != nil {
+	if _, err := sessA.jsa.deleteConsumer(mqttStreamName, durable, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting the group durable out of band: %v", err)
 	}
 

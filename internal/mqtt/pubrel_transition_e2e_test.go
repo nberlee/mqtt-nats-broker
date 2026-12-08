@@ -274,7 +274,7 @@ func TestMQTTPubRelConsumerIsVerifiedOnResume(t *testing.T) {
 
 	// Delete the durable out of band, exactly as an operator or an inactivity
 	// threshold would. The session record still names it.
-	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true); err != nil {
+	if _, err := sess.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the PUBREL consumer out of band: %v", err)
 	}
 	// The delete is confirmed, but a lookup issued immediately after it can still

@@ -516,7 +516,29 @@ func (jsa *mqttJSA) createDurableConsumer(cfg *CreateConsumerRequest) (*JSApiCon
 // licensed it at that moment. nil in production.
 var mqttTestConsumerDeleteRequestHookV atomic.Pointer[func(stream, consumer string)]
 
-func (jsa *mqttJSA) deleteConsumer(streamName, consName string, noWait bool) (*JSApiConsumerDeleteResponse, error) {
+// deleteConsumer deletes a consumer; with noWait it does not wait for the answer and returns nil.
+//
+// adm is the caller's disposition (consumer_delete_pace.go): a paced delete takes the broker's slot
+// here, immediately before its request, and is refused with errMQTTDeletePaced — nothing registered
+// or queued — when there is none. A paced no-wait delete is refused outright: its return says
+// nothing about the removal, so it could not govern the slot. Any other error is returned as itself.
+func (jsa *mqttJSA) deleteConsumer(streamName, consName string, noWait bool, adm mqttDeleteAdmission) (_ *JSApiConsumerDeleteResponse, err error) {
+	if adm == mqttDeletePaced {
+		if noWait {
+			return nil, fmt.Errorf("%w: a paced delete of %q is never no-wait", errMQTTRequestNotSent, consName)
+		}
+		if p := jsa.deletePacer(); p != nil {
+			reserved, ok := p.take(jsa.quitCh)
+			if !ok {
+				return nil, errMQTTDeletePaced
+			}
+			if reserved {
+				// THE RETURN GOVERNS THE SLOT: an issued delete starts the interval whatever it
+				// answered; one that sent nothing does not.
+				defer func() { p.release(!errors.Is(err, errMQTTRequestNotSent)) }()
+			}
+		}
+	}
 	if h := mqttTestConsumerDeleteRequestHookV.Load(); h != nil {
 		(*h)(streamName, consName)
 	}

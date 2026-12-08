@@ -1627,6 +1627,13 @@ func (as *mqttAccountSessionManager) sweepOrphanedConsumersBefore(s *Server, cut
 		}
 		return
 	}
+	paced := 0
+	defer func() {
+		if paced > 0 {
+			s.Debugf("MQTT orphaned consumer sweep left %d RETIRED consumer(s) for a later sweep: "+
+				"background consumer deletes are paced", paced)
+		}
+	}()
 	for dur := range candidates {
 		// A physical name's DELETE is authorized by its OWNERSHIP record, never by the mere
 		// absence of a session reference (issue #107 §5.1 point 5). This sweep's original defect was
@@ -1653,7 +1660,12 @@ func (as *mqttAccountSessionManager) sweepOrphanedConsumersBefore(s *Server, cut
 			// Missing (withheld) or LIVE (an obligation may still depend on it): not deletable.
 			continue
 		}
-		if _, err := as.jsa.deleteConsumer(mqttStreamName, dur, false); isErrorOtherThan(err, JSConsumerNotFoundErr) {
+		// PACED (issue #212): a refused delete is skipped, and the next sweep finds the same RETIRED
+		// name again. Waiting here would hold up the session expiry this goroutine also runs.
+		if _, err := as.jsa.deleteConsumer(mqttStreamName, dur, false, mqttDeletePaced); isDeletePaced(err) {
+			paced++
+			continue
+		} else if isErrorOtherThan(err, JSConsumerNotFoundErr) {
 			s.Warnf("MQTT orphaned consumer sweep: unable to delete consumer %q: %v", dur, err)
 			continue
 		}

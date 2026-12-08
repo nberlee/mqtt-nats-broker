@@ -238,7 +238,7 @@ func (jsa *mqttJSA) deleteEphemeralConsumerDefinite(stream, name string) error {
 		}
 		err := error(nil)
 		if send {
-			_, err = jsa.deleteConsumer(stream, name, false)
+			_, err = jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 		}
 		if override {
 			err = observed
@@ -276,13 +276,13 @@ func (jsa *mqttJSA) deleteEphemeralConsumerBestEffort(stream, name string) error
 			}
 			return observed
 		}
-		_, err := jsa.deleteConsumer(stream, name, false)
+		_, err := jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 		if override {
 			return observed
 		}
 		return err
 	}
-	_, err := jsa.deleteConsumer(stream, name, false)
+	_, err := jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
 	return err
 }
 

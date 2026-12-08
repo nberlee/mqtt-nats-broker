@@ -269,6 +269,9 @@ type mqttRetainedReclaim struct {
 // bound is only ever reached by answers newer than the copy's last wake.
 type mqttRetainedReclaimState struct {
 	withheld int
+	// notBefore defers a copy whose consumer delete found no paced slot (issue #212): the owner
+	// does not step it again before then, even while its siblings progress.
+	notBefore time.Time
 	// src is the source retirement's work item; nil for a retained copy. Only the owner goroutine
 	// reads or advances it once it is scheduled.
 	src *mqttSourceRetirement
@@ -318,6 +321,23 @@ func (sess *mqttSession) runRetainedReclaim() {
 		rc.mu.Unlock()
 		progressed := false
 		for _, k := range keys {
+			rc.mu.Lock()
+			deferred := false
+			if st := rc.pending[k]; st != nil && !st.notBefore.IsZero() {
+				// A COPY REFUSED A SLOT is stepped again only once the slot is due, checked here
+				// against the pacer itself: a step re-reads the store, and a delete still in flight
+				// or inside its interval would only refuse it again.
+				now := time.Now()
+				if now.Before(st.notBefore) {
+					deferred = true
+				} else if d := sess.jsa.deleteSlotDue(); d > 0 {
+					st.notBefore, deferred = now.Add(d), true
+				}
+			}
+			rc.mu.Unlock()
+			if deferred {
+				continue
+			}
 			// ONE ADMITTED ATTEMPT per step (outbound_foreground_priority.go). Refused once the
 			// server has stopped, which hands every copy to the restart's recovery.
 			if !sess.admitBackgroundAuthority() {
@@ -350,10 +370,14 @@ func (sess *mqttSession) runRetainedReclaim() {
 				delete(rc.pending, k)
 				progressed = true
 			case step == mqttReclaimProgress:
-				st.withheld = 0
+				st.withheld, st.notBefore = 0, time.Time{}
 				progressed = true
+			case errors.Is(err, errMQTTDeletePaced):
+				// Not a withholding: the slot's own time decides the retry, and it never counts toward
+				// dropping the copy.
+				st.notBefore = time.Now().Add(max(sess.jsa.deleteSlotDue(), mqttDeletePacePendingPoll.Get()))
 			default:
-				st.withheld++
+				st.withheld, st.notBefore = st.withheld+1, time.Time{}
 				if errors.Is(err, errMQTTRetainedMaterialNeeded) && st.withheld >= mqttRetainedStepAttempts {
 					delete(rc.pending, k)
 				}
@@ -363,14 +387,27 @@ func (sess *mqttSession) runRetainedReclaim() {
 		if !progressed {
 			// Everything withheld: wait before re-reading, capped.
 			min := -1
+			var earliest time.Time
 			rc.mu.Lock()
 			for _, st := range rc.pending {
+				if !st.notBefore.IsZero() && time.Now().Before(st.notBefore) {
+					if earliest.IsZero() || st.notBefore.Before(earliest) {
+						earliest = st.notBefore
+					}
+					continue
+				}
 				if min < 0 || st.withheld < min {
 					min = st.withheld
 				}
 			}
 			rc.mu.Unlock()
-			time.Sleep(mqttRetainedStepBackoff(min))
+			// THE EXISTING BACKOFF STILL CAPS THE SLEEP: a copy handed to the owner while it sleeps
+			// cannot wake it, so a paced copy's longer deferral must not hold a newcomer back.
+			d := mqttRetainedStepBackoff(max(min, 0))
+			if !earliest.IsZero() && time.Until(earliest) < d {
+				d = max(time.Until(earliest), 0)
+			}
+			time.Sleep(d)
 		}
 	}
 }

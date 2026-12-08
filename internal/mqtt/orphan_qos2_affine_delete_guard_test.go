@@ -233,8 +233,8 @@ func TestQ2AffineConsumerDeletesAreInventoried(t *testing.T) {
 					return true
 				}
 				sel, ok := call.Fun.(*ast.SelectorExpr)
-				// Only mqttJSA.deleteConsumer(stream, name, noWait). The package used to have
-				// mqttSession.deleteConsumer(cc *ConsumerConfig) too (deleted with issue #107 7c-lc's
+				// Only mqttJSA.deleteConsumer(stream, name, noWait, mqttDeleteForeground). The package used to have
+				// mqttSession.deleteConsumer(cc *ConsumerConfig, mqttDeleteForeground) too (deleted with issue #107 7c-lc's
 				// routes); the argument count still guards against any such method.
 				if !ok || sel.Sel.Name != "deleteConsumer" || len(call.Args) < 3 {
 					return true

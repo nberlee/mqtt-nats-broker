@@ -172,7 +172,7 @@ func TestDisplacedDisposalEndsOnlyOnBothFacts(t *testing.T) {
 		t.Parallel()
 		f, w := displacedDisposalRig(t, "displaced-exit-absent", true)
 		e := f.e
-		if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false); err != nil {
+		if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false, mqttDeleteForeground); err != nil {
 			t.Fatal(err)
 		}
 		if w.endIfDisplacedAndSourceSettled() || !disposalIndexed(e.sess, w) {

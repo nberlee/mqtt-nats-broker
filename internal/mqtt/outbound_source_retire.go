@@ -321,7 +321,11 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 		if r.Kind == mqttResourcePubRelConsumer {
 			stream = mqttOutStreamName
 		}
-		outcome, ok := sess.deleteRetiredConsumer(stream, r.Name)
+		outcome, ok, paced := sess.deleteRetiredConsumer(stream, r.Name)
+		if paced {
+			// NO SLOT (issue #212): nothing was sent; the owner retries this copy once one is due.
+			return mqttReclaimWithheld, fmt.Errorf("deleting %q: %w", r.Name, errMQTTDeletePaced)
+		}
 		if !ok {
 			// AN AMBIGUOUS DELETE RECORDS NOTHING: the duty stays open and the delete is repeated.
 			return mqttReclaimWithheld, fmt.Errorf("the delete of %q was unresolved", r.Name)
@@ -351,18 +355,21 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 // deleteRetiredConsumer performs the physical delete of a RETIRED consumer name and classifies its
 // own result, exactly as the affine executor does: removed, already gone, or unresolved (ok false,
 // which records nothing). A test seam may supply the observed outcome.
-func (sess *mqttSession) deleteRetiredConsumer(stream, name string) (mqttCleanupOutcome, bool) {
+func (sess *mqttSession) deleteRetiredConsumer(stream, name string) (_ mqttCleanupOutcome, ok, paced bool) {
 	var err error
 	if h := sess.testRetiredConsumerDelete.Load(); h != nil {
 		err = (*h)(stream, name)
 	} else {
-		_, err = sess.jsa.deleteConsumer(stream, name, false)
+		// PACED (issue #212): the retirement owner is a background worker with a later retry.
+		_, err = sess.jsa.deleteConsumer(stream, name, false, mqttDeletePaced)
 	}
 	switch {
 	case err == nil:
-		return mqttCleanupRemoved, true
+		return mqttCleanupRemoved, true, false
+	case isDeletePaced(err):
+		return _EMPTY_, false, true
 	case !isErrorOtherThan(err, JSConsumerNotFoundErr):
-		return mqttCleanupGone, true
+		return mqttCleanupGone, true, false
 	}
-	return _EMPTY_, false
+	return _EMPTY_, false, false
 }
