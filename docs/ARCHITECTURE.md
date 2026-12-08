@@ -15033,6 +15033,41 @@ request; an entry whose closure or root is already gone reads Gone at the worker
 most two reads. It is one more bounded opportunity, not a promise: what it leaves is still
 the periodic pass's.
 
+**What the drive and the pass report**
+([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). These are the
+diagnostics added for issue #211, next to the Debug lines recovery already wrote for a
+visit's failed or unconfirmed steps (an unreadable root, an unconfirmed certification or
+root removal, among others). They are not exhaustive: some stalls stay silent, such as a
+missing duty entry or an excluded cleanup kind. Each line is written by the worker or the
+pass with no lock held, never on the enqueuer's path, and after the action it reports: a
+concluded kick's key leaves the set before its line, and a refused periodic visit is
+kicked before its line. A kick is an enqueue on the CONNECT path, and a log line there
+could block it.
+
+- **Warn: a kick whose 32 charged visits end without Gone.** The line names the
+  generation, the client, the requested epoch and what the last charged visit met
+  (`closure unreadable`, `root unreadable`, or `visited root`). It is written once per
+  admitted kick, because the key's deletion is the latch. The worker checks for shutdown
+  last, immediately before writing it, and a shutdown begun before that check suppresses
+  it; one that begins while the logger is writing it does not. "Without observing Gone"
+  is exact: a visit can certify and delete the root on the 32nd visit and still be
+  charged.
+- **Debug: why a kick ended Gone.** The reasons are closure absent, root absent (the
+  normal end after a conclusion), or a root naming another client, epoch or generation,
+  with the observed identity.
+- **Debug: a periodic visit during which the client's foreground refused an attempt.**
+  Prompt recovery is requested for it.
+- **Debug: duties recovery does not act on.** A duty classified withheld is reported with
+  the verdict's reason, before the census split, so a resolved exchange the census sweeps
+  is reported too. So is owed work the executor declines (`deliver`, `release`, `drain`,
+  `provision`). Both are guarded by the logger's Debug level. Missing entries, excluded
+  cleanup kinds and the other early returns are not reported.
+- **Debug: a summary of the kicks the full set dropped.** It gives the count and the first
+  drop, at most once per 10 s per account. A drop is carried forward to the next worker
+  run, so it is reported even after the worker that saw it has exited.
+
+Nothing persisted or exchanged changes.
+
 **Teardown transfers rather than deletes.** `classifyTeardownGeneration`'s DISCARDING
 class hands the source, drain and PUBREL consumers to the executor exactly as it
 already handed the affine one; the PUBREC proofs are still secured first. A named

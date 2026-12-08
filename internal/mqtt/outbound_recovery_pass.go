@@ -264,7 +264,11 @@ func (as *mqttAccountSessionManager) walkRecoveryShard(s *Server, hdr *mqttDirSh
 				// resumes it as soon as that client is idle (the prompt drive visits only a
 				// discarding generation's root; any other is revisited on this walk's next
 				// cycle). A full prompt drive leaves it to this walk, as it leaves every kick.
+				// The kick first, the line after: a slow log sink must not delay the handoff.
 				as.kickRecoveryRoot(root.ID, root.Epoch, root.Gen)
+				s.Debugf("MQTT recovery pass: the foreground of client %q refused an attempt during the "+
+					"visit of generation %q (epoch %q) at root %d/%d; prompt recovery requested",
+					root.ID, root.Gen, root.Epoch, hdr.Shard, pos)
 			}
 		}
 		pos++

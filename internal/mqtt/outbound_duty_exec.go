@@ -107,6 +107,12 @@ func (as *mqttAccountSessionManager) executeRecoveryDuty(s *Server, root *mqttRe
 		return true
 	}
 	v := as.jsa.classifyOutstandingDutyIn(root.ID, root.Epoch, root.Gen, discarded, d.Entry)
+	if v.Disposition == mqttDutyWithheld && s.debugEnabled() {
+		// Before the census split, so a resolved exchange the census sweeps is reported too. An
+		// affine cleanup's prerequisites may still advance below, hence "classified".
+		s.Debugf("MQTT recovery: duty %d (%s) of generation %q of client %q (epoch %q) is classified "+
+			"withheld: %s", d.Ord, d.Entry.Kind, root.Gen, root.ID, root.Epoch, v.Why)
+	}
 	if d.Census {
 		// A RESOLVED DUTY IS NEVER RESOLVED AGAIN. MayResolve here means the obligation owes no
 		// discard work, which is the whole of what the census asks.
@@ -185,6 +191,10 @@ func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRe
 		return
 	default:
 		// deliver, release, drain and provision: WITHHELD by the rule above.
+		if s.debugEnabled() {
+			s.Debugf("MQTT recovery: duty %d (%s) of generation %q of client %q (epoch %q) owes %s, "+
+				"which recovery does not perform", d.Ord, d.Entry.Kind, root.Gen, root.ID, root.Epoch, v.Work)
+		}
 		return
 	}
 	if !b.spend(1) {
