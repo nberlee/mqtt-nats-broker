@@ -640,6 +640,15 @@ var testLongLivedBoundedContainers = map[string]int{
 //     startCustodyDispatcher), hinted by the acknowledgement advances (advanceExchangeAck,
 //     completeExchangeDrain): done when
 //     sess.custodyObserving is false and no hint is left.
+//   - outbound_release_holds.go noteReleaseOwed, the PACED hold release: an acknowledgement ending
+//     enters sess.releaseOwed and, below mqttReleaseOwedThreshold, runs as a batch only once
+//     mqttReleaseOwedDelay has passed, from a dispatcher tick that has no goroutine until it fires,
+//     so neither custodyObserving nor the goroutine scan sees it pending: done when
+//     sess.releaseOwed is empty.
+//   - outbound_custody_dispatcher.go noteCustodyReadLocked, a custody read that came back
+//     indeterminate: it queues a paced retry in sess.custodyRetry and the dispatcher can exit
+//     with the retry still due later, again with no goroutine and no hint left: done when
+//     sess.custodyRetry is empty.
 //   - retained_terminal_cleanup.go:115 (a terminal slot over a live source),
 //     pubrel_action.go:1355 / :1423 / :1822 (action reconcile, owed materialization, slot-only
 //     terminal), inflight_register.go:7502 (an unresolved PUBLISH drain), pubrel_intent_resolution.go:55
@@ -671,6 +680,7 @@ func (l *testLongLived) awaitQuiescent(t *testing.T, phase string) {
 			"sess.retainedCleanups": len(sess.retainedCleanups), "sess.custodyHints": len(sess.custodyHints),
 			"sess.pubRelRedrive": len(sess.pubRelRedrive), "sess.pubCompOwed": len(sess.pubCompOwed),
 			"sess.disposals": len(sess.disposals), "sess.srcAckOwed": len(sess.srcAckOwed),
+			"sess.releaseOwed": len(sess.releaseOwed), "sess.custodyRetry": len(sess.custodyRetry),
 		} {
 			if n != 0 {
 				why = append(why, fmt.Sprintf("%s=%d", name, n))
