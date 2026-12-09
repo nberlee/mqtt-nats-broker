@@ -325,7 +325,11 @@ func (c *client) mqttConnectTrace(cp *mqttConnectProto) string {
 func (s *Server) mqttProcessConnect(c *client, cp *mqttConnectProto, trace bool) (connErr error) {
 	// Where this CONNECT spends its time. Registered FIRST so it reports LAST, after every
 	// deferred cleanup, with the final error (read through the closure, not at defer time).
-	tl := newMQTTConnectTimeline(time.Now)
+	now := time.Now
+	if p := mqttTestConnectClockV.Load(); p != nil {
+		now = *p
+	}
+	tl := newMQTTConnectTimeline(now)
 	defer func() { mqttReportConnectTimeline(c, tl, connErr) }()
 	sendConnAck := func(rc byte, sessp bool, reasonStr string) bool {
 		// A delivered success CONNACK is recorded by mqttWriteConnAckFrame itself,

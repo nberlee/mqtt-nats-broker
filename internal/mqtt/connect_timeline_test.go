@@ -55,6 +55,56 @@ func TestConnectTimelineAttributesEachStep(t *testing.T) {
 	}
 }
 
+// The CONNECT's total starts where its first step does. A clock that moves between every read
+// (a goroutine descheduled between two reads) must not leave time before admit that the total
+// counts and no step does: the steps tile the total exactly.
+//
+// Mutation: reading the start from its own now() call, before admit opens, fails this test.
+func TestConnectTimelineStartsWithItsFirstStep(t *testing.T) {
+	clk := &testTimelineClock{t: time.Unix(1000, 0)}
+	ticking := func() time.Time {
+		clk.advance(2)
+		return clk.now()
+	}
+	tl := newMQTTConnectTimeline(ticking)
+	tl.begin("ownership")
+	tl.connAck()
+	line, _ := tl.report("c", nil, time.Hour)
+	want := `CONNECT from client "c": success CONNACK after 4.0ms; admit 2.0ms, ownership 2.0ms, after-connack 2.0ms`
+	if line != want {
+		t.Fatalf("report =\n %s\nwant\n %s", line, want)
+	}
+}
+
+// The reporter logs a CONNECT at the production threshold, 250 ms to its CONNACK, and not below
+// it. Read through the reporter itself, with no test threshold set, so the default it applies
+// is the one checked.
+func TestConnectTimelineReporterFlagsAtTheProductionThreshold(t *testing.T) {
+	if mqttTestSlowConnectThresholdV.Load() != nil {
+		t.Fatal("fixture: a test threshold is set")
+	}
+	got := map[string]bool{}
+	h := func(cid, _ string, slow bool) { got[cid] = slow }
+	prev := mqttTestConnectReportHookV.Load()
+	mqttTestConnectReportHookV.Store(&h)
+	t.Cleanup(func() { mqttTestConnectReportHookV.Store(prev) })
+	for _, tc := range []struct {
+		cid      string
+		ms       int
+		wantSlow bool
+	}{{"under", 249, false}, {"at", 250, true}} {
+		clk := &testTimelineClock{t: time.Unix(1000, 0)}
+		tl := newMQTTConnectTimeline(clk.now)
+		clk.advance(tc.ms)
+		tl.connAck()
+		mqttReportConnectTimeline(&client{mqtt: &mqtt{cid: tc.cid}}, tl, nil)
+		if slow, ok := got[tc.cid]; !ok || slow != tc.wantSlow {
+			t.Fatalf("a CONNECT acknowledged after %d ms: reported=%v slow=%v, want slow=%v",
+				tc.ms, ok, slow, tc.wantSlow)
+		}
+	}
+}
+
 // Each step reports the JetStream waits it made itself: its batches with their longest, and its
 // other requests. The longest is the step's own, not the CONNECT's: a step with one short batch
 // after another step's long one reports its own.

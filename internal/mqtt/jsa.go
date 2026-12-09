@@ -329,7 +329,8 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 	c := 0
 	responses := make([]*mqttJSAResponse, len(msgs))
 	start := time.Now()
-	defer func() { jsa.tally.record(false, time.Since(start)) }()
+	waitFrom := jsa.tally.clock() // the diagnostic tally's clock, apart from the deadline's
+	defer func() { jsa.tally.record(false, jsa.tally.clock().Sub(waitFrom)) }()
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	abandon := jsa.startupAbandonCh()
@@ -438,7 +439,8 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 	}
 
 	start := time.Now()
-	defer func() { jsa.tally.record(true, time.Since(start)) }()
+	waitFrom := jsa.tally.clock() // the diagnostic tally's clock, apart from the deadline's
+	defer func() { jsa.tally.record(true, jsa.tally.clock().Sub(waitFrom)) }()
 	t := time.NewTimer(wait)
 	defer t.Stop()
 	select {
