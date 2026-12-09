@@ -48,6 +48,17 @@ type mqttRequestTally struct {
 	mu         sync.Mutex
 	c          mqttRequestCounts
 	batchWaits []time.Duration // every batch's wait, in order: a step's longest is over its own
+	// now is the clock the waits are measured on: the timeline's own, so a wait and the step it
+	// falls in are read off one clock. Diagnostic only: no deadline is taken from it.
+	now func() time.Time
+}
+
+// clock reads the tally's clock, the real one when there is no tally or no clock.
+func (t *mqttRequestTally) clock() time.Time {
+	if t == nil || t.now == nil {
+		return time.Now()
+	}
+	return t.now()
 }
 
 type mqttRequestCounts struct {
@@ -109,8 +120,11 @@ type mqttConnectTimeline struct {
 
 func newMQTTConnectTimeline(now func() time.Time) *mqttConnectTimeline {
 	tl := &mqttConnectTimeline{now: now, count: map[string]int{}}
-	tl.start = now()
+	tl.tally.now = now
 	tl.open("admit", false)
+	// The CONNECT starts where its first step does, on the same clock read: the steps then tile
+	// the whole report, with no gap before admit charged to nothing.
+	tl.start = tl.spans[0].begin
 	return tl
 }
 

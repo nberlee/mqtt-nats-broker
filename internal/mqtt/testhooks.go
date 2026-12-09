@@ -490,6 +490,11 @@ var mqttTestStoreMsgResultHookV atomic.Pointer[func(subject string, resp *JSPubA
 // which CONNECTs are reported without depending on host load. nil in production.
 var mqttTestSlowConnectThresholdV atomic.Pointer[time.Duration]
 
+// mqttTestConnectClockV, when set, is the clock every CONNECT's timeline reads instead of
+// time.Now, so a test can put a known amount of time inside one step without sleeping and
+// without the host's own delays coming near it. nil in production.
+var mqttTestConnectClockV atomic.Pointer[func() time.Time]
+
 // mqttTestConnectReportHookV is called by every CONNECT's timeline reporter at its return, with
 // the rendered line and whether it was logged. nil in production.
 var mqttTestConnectReportHookV atomic.Pointer[func(clientID, line string, slow bool)]

@@ -16117,7 +16117,9 @@ the membership ownership CAS and the other checks and writes) and, after the CON
 `after-connack`. Every deferred cleanup is its own `cleanup:<name>` span, and the body
 step the function returned from is marked, with "(failed here)" when it returned an
 error. The reporter is the function's first defer, so it runs last and reads the final
-error.
+error. The steps tile the reported time: each opens on the clock read that closes the
+previous one, and the total starts on `admit`'s, so the steps up to the CONNACK (or all
+of them, without one) add up to it, give or take each printed value's rounding.
 
 A step that waited on JetStream through the views the CONNECT's ownership budget hands out
 (the session settlement read, the acceptance, the tenure and the bind) says how:
