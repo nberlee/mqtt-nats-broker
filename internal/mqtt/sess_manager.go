@@ -882,6 +882,11 @@ type sessionReconcileState struct {
 	// advances this, so the record-state backstop can re-fire any entry left with
 	// evictLatest > evictDecided. Guarded by as.mu.
 	evictDecided uint64
+	// evictSource names what carried the observation at evictLatest, for the
+	// eviction's diagnostic line only: a delivered record and who it says wrote it,
+	// a delivered record that did not decode, or the periodic ownership check.
+	// Nothing decides from it. Guarded by as.mu.
+	evictSource string
 }
 
 // pruneReconcileEntryLocked removes a client's reconciliation entry, and it is the

@@ -184,7 +184,7 @@ func (as *mqttAccountSessionManager) processSessionRecordDelivery(_ *subscriptio
 			ps = decoded
 		}
 	}
-	as.deliverSessionRecordObservation(cIDHash, seq, ps)
+	as.deliverSessionRecordObservation(cIDHash, seq, ps, false)
 }
 
 // mqttSessRecordHashFromSubject returns the client-ID hash a session-record subject
@@ -217,10 +217,12 @@ func mqttSessRecordHashFromSubject(domainTk, subject string) string {
 // whichever channel carried it.
 //
 // ps is the decoded record when it decoded, nil otherwise; it is used only for the
-// own-write spawn filter.
+// own-write spawn filter and the eviction's diagnostic line. byCheck says the
+// periodic ownership check, not the watch, made the observation.
 //
 // No lock held on entry.
-func (as *mqttAccountSessionManager) deliverSessionRecordObservation(cIDHash string, seq uint64, ps *mqttPersistedSession) {
+func (as *mqttAccountSessionManager) deliverSessionRecordObservation(cIDHash string, seq uint64,
+	ps *mqttPersistedSession, byCheck bool) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	// The delivery client has no server ref, so use the account JSA client's.
@@ -297,6 +299,7 @@ func (as *mqttAccountSessionManager) deliverSessionRecordObservation(cIDHash str
 		// The EVICTION trigger advances only here, on the resident branch.
 		if seq > st.evictLatest {
 			st.evictLatest = seq
+			st.evictSource = mqttEvictTriggerSource(ps, byCheck)
 		}
 		if st.evictRunning {
 			return
@@ -317,6 +320,7 @@ func (as *mqttAccountSessionManager) deliverSessionRecordObservation(cIDHash str
 	}
 	if seq > st.evictLatest {
 		st.evictLatest = seq
+		st.evictSource = mqttEvictTriggerSource(ps, byCheck)
 	}
 	// Flag and increment set synchronously, in delivery order, before the go: the flag
 	// coalesces the next observation onto this worker, and the increment keeps a

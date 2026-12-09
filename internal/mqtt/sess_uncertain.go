@@ -390,7 +390,7 @@ func (sess *mqttSession) resolveUncertainWriteInTx(tok recordTx) (mqttUncertainR
 		return mqttUncertainOurs, nil
 	}
 
-	verdict, seq := classifyAttemptReadback(smsg, err, pw, ackWID, ackPWID)
+	verdict, seq, decoded := classifyAttemptReadback(smsg, err, pw, ackWID, ackPWID)
 
 	switch verdict {
 	case mqttAttemptUnreadable:
@@ -408,6 +408,7 @@ func (sess *mqttSession) resolveUncertainWriteInTx(tok recordTx) (mqttUncertainR
 		// identifies a writer (issue #86). Do NOT adopt its sequence: doing so would turn our
 		// stale snapshot into a valid CAS and overwrite whatever has since been
 		// persisted.
+		sess.warnNotOurs(pw, smsg, decoded, err, ackWID, ackPWID, nil)
 		return mqttUncertainForeign, nil
 	case mqttAttemptForked:
 		// A body CLAIMING the parent of the record we were acknowledged for. Everything the
@@ -419,6 +420,7 @@ func (sess *mqttSession) resolveUncertainWriteInTx(tok recordTx) (mqttUncertainR
 		// CANDIDATE delta for the reconnect the 0x89 invites, not an account of what the
 		// survivor did — nothing here establishes which write displaced our base, or how
 		// many landed in between. See sess_fork_repair.go.
+		sess.warnNotOurs(pw, smsg, decoded, err, ackWID, ackPWID, nil)
 		sess.mintForkedGrant(ackWID, ackPWID)
 		return mqttUncertainForked, nil
 	default: // mqttAttemptAtBase, mqttAttemptGone
@@ -478,12 +480,16 @@ const (
 // foreign FAIL-SAFE (never adopted), not as a proof of another owner.
 //
 // The sequence returned is meaningful only for mqttAttemptOurs.
+//
+// It also returns the record it decoded to answer the lineage question (nil where it
+// decoded none), so the resolver's diagnostic line reports it without decoding the same
+// bytes again.
 func classifyAttemptReadback(smsg *StoredMsg, lerr error, pw *mqttPendingWrite,
-	ackWID, ackPWID string) (mqttAttemptReadback, uint64) {
+	ackWID, ackPWID string) (mqttAttemptReadback, uint64, *mqttPersistedSession) {
 
 	switch classifyRecordAgainstAttempt(smsg, lerr, pw.baseSeq) {
 	case mqttRecordAttemptUnreadable:
-		return mqttAttemptUnreadable, 0
+		return mqttAttemptUnreadable, 0, nil
 	case mqttRecordAttemptGone:
 		// Something released this session (a teardown, an expiry) — an absent subject names
 		// no releaser and no successor — but it does NOT prove the attempt is dead
@@ -507,23 +513,26 @@ func classifyAttemptReadback(smsg *StoredMsg, lerr error, pw *mqttPendingWrite,
 		// the post-rejection classification below. The at-base arm stays unreachable at
 		// 0 — stream sequences start at 1 — which is a property of the store, not an
 		// assumption of ours. See sess_takeover_redrive.go.
-		return mqttAttemptGone, 0
+		return mqttAttemptGone, 0, nil
 	case mqttRecordAttemptAtBase:
-		return mqttAttemptAtBase, 0
+		return mqttAttemptAtBase, 0, nil
 	default: // mqttRecordAttemptMoved
 		if smsg.Sequence > pw.baseSeq && mqttRecordDigest(smsg.Data) == pw.digest {
-			return mqttAttemptOurs, smsg.Sequence
+			return mqttAttemptOurs, smsg.Sequence, nil
 		}
 		// Foreign — and the lineage question is asked HERE, on the branch that has
 		// already reached that conclusion, and only above the base. A record BELOW it
 		// stays foreign whatever its identity says: a lower sequence means a reset or
 		// re-provisioned store, and that fail-safe is not the lineage rule's to relax.
 		// Decoded lazily, because the two branches above compare raw bytes.
-		if smsg.Sequence > pw.baseSeq &&
-			classifyRecordLineage(mqttDecodeSessionRecord(smsg), ackWID, ackPWID) == mqttLineageForked {
-			return mqttAttemptForked, 0
+		if smsg.Sequence <= pw.baseSeq {
+			return mqttAttemptForeign, 0, nil
 		}
-		return mqttAttemptForeign, 0
+		decoded := mqttDecodeSessionRecord(smsg)
+		if classifyRecordLineage(decoded, ackWID, ackPWID) == mqttLineageForked {
+			return mqttAttemptForked, 0, decoded
+		}
+		return mqttAttemptForeign, 0, decoded
 	}
 }
 
@@ -599,12 +608,13 @@ func (sess *mqttSession) reattemptUncertainWrite(tok recordTx, pw *mqttPendingWr
 	// Definitely rejected: this re-attempt is not the write that will decide, so the
 	// record that IS there does.
 	smsg, lerr := sess.jsa.loadSessionMsg(domainTk, cidHash)
-	verdict, seq := classifyAttemptReadback(smsg, lerr, pw, ackWID, ackPWID)
+	verdict, seq, decoded := classifyAttemptReadback(smsg, lerr, pw, ackWID, ackPWID)
 	switch verdict {
 	case mqttAttemptOurs:
 		// The original landed between the readback and the re-attempt.
 		return sess.settleLandedAttempt(tok, pw, seq), nil
 	case mqttAttemptForeign:
+		sess.warnNotOurs(pw, smsg, decoded, lerr, ackWID, ackPWID, err)
 		return mqttUncertainForeign, nil
 	case mqttAttemptForked:
 		// A body claiming our acknowledged record's parent, reached through the re-attempt's
@@ -612,6 +622,7 @@ func (sess *mqttSession) reattemptUncertainWrite(tok recordTx, pw *mqttPendingWr
 		// about a takeover nothing established, and its own mint: this is a SECOND
 		// classification of the same session, and a resolver that reached the verdict only
 		// here would otherwise leave the repair unrecorded. See sess_fork_repair.go.
+		sess.warnNotOurs(pw, smsg, decoded, lerr, ackWID, ackPWID, err)
 		sess.mintForkedGrant(ackWID, ackPWID)
 		return mqttUncertainForked, nil
 	case mqttAttemptGone:
@@ -629,6 +640,7 @@ func (sess *mqttSession) reattemptUncertainWrite(tok recordTx, pw *mqttPendingWr
 			return mqttUncertainUnresolved,
 				fmt.Errorf("the record of session %q is gone while a write for it is in process: %w", sess.id, err)
 		}
+		sess.warnNotOurs(pw, smsg, decoded, lerr, ackWID, ackPWID, err)
 		return mqttUncertainForeign, nil
 	default:
 		// At base or unreadable. At base after a rejection means a write for the
@@ -662,6 +674,33 @@ func (sess *mqttSession) settleLandedAttempt(tok recordTx, pw *mqttPendingWrite,
 // mqttTestResolveReattemptHookV fires after an ambiguous write has been classified
 // at-base and before its exact bytes are re-attempted. See reattemptUncertainWrite.
 var mqttTestResolveReattemptHookV atomic.Pointer[func(sess *mqttSession)]
+
+// warnNotOurs is the uncertain-write resolver's diagnostic line (issue #190), called on
+// exactly the arms that resolve our unresolved write as not ours (foreign or forked),
+// ahead of the vocabulary line the disposal prints. It logs the base the write was
+// attempted on, the re-attempt's CAS rejection when there was one (nil for the first
+// readback), what the readback read (decoded is the classifier's decode of it, readErr
+// its load error) and our lineage.
+func (sess *mqttSession) warnNotOurs(pw *mqttPendingWrite, smsg *StoredMsg, decoded *mqttPersistedSession,
+	readErr error, ackWID, ackPWID string, rejection error) {
+	s := sess.jsa.c.srv
+	if s == nil {
+		return
+	}
+	if readErr == nil && smsg != nil && smsg.Sequence <= pw.baseSeq {
+		// The classifier decodes only a record above the base, so a nil there already
+		// means undecodable. A record at or below the base it never decoded: decode it
+		// once, here, for the report.
+		decoded = mqttDecodeSessionRecord(smsg)
+	}
+	how := "the readback"
+	if rejection != nil {
+		how = fmt.Sprintf("the re-attempt was rejected (%v) and the readback", rejection)
+	}
+	s.Warnf("MQTT: session %q: its unresolved record write on base sequence %d is not ours: %s read %s; our lineage %s",
+		sess.id, pw.baseSeq, how, mqttDescribeRecordRead(smsg, decoded, readErr),
+		mqttDiagLineage(ackWID, ackPWID))
+}
 
 // resolutionAfterContinuations downgrades a resolved verdict to UNRESOLVED when the
 // continuations this resolution just ran left the session uncertain AGAIN.
@@ -2298,7 +2337,7 @@ func (as *mqttAccountSessionManager) reconcileResidentOwnership(s *Server, sess 
 	// cost latency rather than correctness, and it can only do so by declining to
 	// apply the same filter. It has already established the record moved past our own
 	// acknowledged sequence, which is the fact the filter exists to approximate.
-	as.deliverSessionRecordObservation(idHash, smsg.Sequence, nil)
+	as.deliverSessionRecordObservation(idHash, smsg.Sequence, nil, true)
 }
 
 // settleRejectionFromSweep probes one UNBOUND session's outstanding record rejection

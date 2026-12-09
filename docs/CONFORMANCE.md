@@ -4819,8 +4819,11 @@ What it does NOT do:
     and the absence read before its disposal line; its refusal logs the standing it
     evaluated, at most once per arm and none when it refused before evaluating it. The
     bound probe logs the packet, the base sequence, the CAS rejection and the readback
-    before its disposal line, and evaluates no standing. The eviction worker, CONNECT,
-    resolver and subscription-arbitration routes still log only the vocabulary line.
+    before its disposal line, and evaluates no standing. The record-watch eviction logs
+    the trigger, what carried it, our acknowledged sequence and what its reload read; the
+    uncertain-write resolver logs its base, any re-attempt rejection and its readback. The
+    CONNECT and subscription-arbitration routes' own rejection arms still log only the
+    vocabulary line; where they resolve an uncertain write, the resolver's line applies.
     **Even on the reporting routes, an operator cannot tell a removed record from one the
     store could not load**: both give `wrong last sequence: 0` and "no message"
     ([issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) /
