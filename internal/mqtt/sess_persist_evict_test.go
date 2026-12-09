@@ -89,7 +89,7 @@ func (e *testRejectionEnv) deliverRawRecordObservation(t *testing.T, seq uint64,
 			ps = decoded
 		}
 	}
-	e.asm.deliverSessionRecordObservation(e.idHash, seq, ps)
+	e.asm.deliverSessionRecordObservation(e.idHash, seq, ps, false)
 }
 
 // deliverThroughWatchCallback drives the real callback end to end — subject parsing,

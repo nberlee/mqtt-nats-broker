@@ -640,7 +640,7 @@ func TestClassifyAttemptReadbackShapes(t *testing.T) {
 		{"no error and no message", nil, nil, mqttAttemptUnreadable, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, seq := classifyAttemptReadback(tc.smsg, tc.lerr, pw, _EMPTY_, _EMPTY_)
+			got, seq, _ := classifyAttemptReadback(tc.smsg, tc.lerr, pw, _EMPTY_, _EMPTY_)
 			if got != tc.want || seq != tc.seq {
 				t.Fatalf("classifyAttemptReadback = (%v, %d), want (%v, %d)", got, seq, tc.want, tc.seq)
 			}
@@ -652,7 +652,7 @@ func TestClassifyAttemptReadbackShapes(t *testing.T) {
 	// could not be re-attempted; the create is conditional now, so the absent subject is
 	// arbitrated by re-sending it rather than guessed at from a read.
 	zero := &mqttPendingWrite{baseSeq: 0, digest: mqttRecordDigest(body)}
-	if got, _ := classifyAttemptReadback(nil, ApiErrors[JSNoMessageFoundErr], zero, _EMPTY_, _EMPTY_); got != mqttAttemptGone {
+	if got, _, _ := classifyAttemptReadback(nil, ApiErrors[JSNoMessageFoundErr], zero, _EMPTY_, _EMPTY_); got != mqttAttemptGone {
 		t.Fatalf("classifyAttemptReadback(gone, base 0) = %v, want gone", got)
 	}
 

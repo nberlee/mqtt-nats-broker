@@ -10084,6 +10084,20 @@ they observed, at Warn, ahead of that line. The wire reason is unchanged.
 - **The bound probe's disposal** (`mqttGateDispatchOnRejection`): the packet that drove it,
   the base the CAS named, the stream's rejection verbatim and the readback, before the
   disposal line. The probe evaluates no standing.
+- **The record-watch eviction** (`evictDecideOnce`), for a bound session: our acknowledged
+  sequence, generation and lineage; the trigger's sequence and what carried it (a delivered
+  record and the Origin it states, a delivered record that did not decode, or the periodic
+  ownership check); the sequence the decision was taken at, which a newer reload can raise
+  past the trigger; and what the worker's reload read (no record, which is the store's
+  explicit "no message"; a failed read with its error; an incomplete reply carrying
+  neither; an undecodable record; or its sequence, Origin and lineage), before the
+  disposal line.
+- **The uncertain-write resolver**, on exactly the arms that resolve our unresolved write
+  as not ours (foreign or forked): the base the write was attempted on, the re-attempt's
+  CAS rejection when there was one, what the readback read and our lineage.
+
+An Origin in these lines is what the record states, not a verified writer, and each
+record-supplied value is truncated to 64 bytes.
 
 These lines name the route and what the store answered, not the cause. A record that was
 removed and one the store could not load give the same answers: the server rejects the CAS

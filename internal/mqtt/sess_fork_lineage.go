@@ -110,6 +110,7 @@ package mqtt
 
 import (
 	"encoding/json"
+	"fmt"
 
 	"github.com/nats-io/nuid"
 )
@@ -277,6 +278,58 @@ func mqttDecodeSessionRecord(smsg *StoredMsg) *mqttPersistedSession {
 		return nil
 	}
 	return ps
+}
+
+// mqttDiagFieldMax bounds each record-supplied value a diagnostic line repeats, so a
+// malformed record cannot make one line record-sized.
+const mqttDiagFieldMax = 64
+
+// mqttDiagField quotes a record-supplied value for a diagnostic line, truncated.
+func mqttDiagField(v string) string {
+	if len(v) > mqttDiagFieldMax {
+		return fmt.Sprintf("%q...", v[:mqttDiagFieldMax])
+	}
+	return fmt.Sprintf("%q", v)
+}
+
+// mqttDiagLineage renders a WID/PWID pair for a diagnostic line.
+func mqttDiagLineage(wid, pwid string) string {
+	return mqttDiagField(wid) + "/" + mqttDiagField(pwid)
+}
+
+// mqttDescribeRecordRead renders what a disposal route read back for a session record,
+// for the Warn line that precedes the disposal (issue #190). smsg and err are the load's
+// own result; decoded is smsg's decode, nil when it did not decode (the caller decodes
+// once and passes it in). It describes the read and nothing more. Origin is what the
+// record states, not a verified writer. "no record" is reserved for the store's explicit
+// "no message" answer, which a removed record and one the store could not load can both
+// produce (docs/known-upstream-issues.md); any other error is a failed read, and a reply
+// carrying neither a message nor an error is an incomplete reply.
+func mqttDescribeRecordRead(smsg *StoredMsg, decoded *mqttPersistedSession, err error) string {
+	switch {
+	case err != nil && isErrorOtherThan(err, JSNoMessageFoundErr):
+		return fmt.Sprintf("a failed read (%v)", err)
+	case err != nil:
+		return "no record"
+	case smsg == nil:
+		return "an incomplete reply (no message and no error)"
+	case decoded == nil:
+		return fmt.Sprintf("an undecodable record at sequence %d", smsg.Sequence)
+	}
+	return fmt.Sprintf("a record at sequence %d with Origin %s and lineage %s",
+		smsg.Sequence, mqttDiagField(decoded.Origin), mqttDiagLineage(decoded.WID, decoded.PWID))
+}
+
+// mqttEvictTriggerSource names what carried an eviction trigger, for the same line.
+func mqttEvictTriggerSource(ps *mqttPersistedSession, byCheck bool) string {
+	switch {
+	case byCheck:
+		return "the periodic ownership check"
+	case ps == nil:
+		return "a delivered record that did not decode"
+	default:
+		return "a delivered record with Origin " + mqttDiagField(ps.Origin)
+	}
 }
 
 // mqttDisposalVocabulary is everything a displacement REPORTS: the DISCONNECT reason

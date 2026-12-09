@@ -458,7 +458,7 @@ func TestSessLowerSequenceSiblingIsReportedForeign(t *testing.T) {
 
 	t.Run("classifyAttemptReadback", func(t *testing.T) {
 		pw := &mqttPendingWrite{baseSeq: base, digest: mqttRecordDigest([]byte("other"))}
-		got, seq := classifyAttemptReadback(below, nil, pw, ackWID, ackPWID)
+		got, seq, _ := classifyAttemptReadback(below, nil, pw, ackWID, ackPWID)
 		if got != mqttAttemptForeign || seq != 0 {
 			t.Fatalf("a sibling BELOW the base stays foreign fail-safe: got (%v,%d)", got, seq)
 		}
@@ -473,7 +473,7 @@ func TestSessLowerSequenceSiblingIsReportedForeign(t *testing.T) {
 			t.Fatalf("classifyRejectedProbe above the base = %v, want forked", got)
 		}
 		pw := &mqttPendingWrite{baseSeq: base, digest: mqttRecordDigest([]byte("other"))}
-		if got, _ := classifyAttemptReadback(above, nil, pw, ackWID, ackPWID); got != mqttAttemptForked {
+		if got, _, _ := classifyAttemptReadback(above, nil, pw, ackWID, ackPWID); got != mqttAttemptForked {
 			t.Fatalf("classifyAttemptReadback above the base = %v, want forked", got)
 		}
 	})

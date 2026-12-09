@@ -116,7 +116,7 @@ type evictDecision struct {
 // found nothing. It is carried alongside the decoded ps because the digest arm
 // compares BYTES — the decoded form cannot answer "are these the bytes we sent".
 func (as *mqttAccountSessionManager) evictDecideOnce(cIDHash string, st *sessionReconcileState,
-	usable bool, ps *mqttPersistedSession, decisionSeq uint64, loaded *StoredMsg) (d evictDecision) {
+	usable bool, ps *mqttPersistedSession, decisionSeq uint64, loaded *StoredMsg, reload string) (d evictDecision) {
 
 	as.mu.Lock()
 	defer as.mu.Unlock()
@@ -281,6 +281,13 @@ func (as *mqttAccountSessionManager) evictDecideOnce(cIDHash string, st *session
 	ec := sess.c
 	if ec != nil {
 		as.addSessToFlappersLocked(sess.id)
+		// What this route observed, ahead of the vocabulary line every route shares
+		// (issue #190): the trigger and what carried it, the level decided at, our
+		// acknowledged position and lineage, and what the reload read (rendered before
+		// any lock was taken). It names the observations, not the cause.
+		ec.Warnf("MQTT: session %q: its record moved past acknowledged sequence %d of generation %q "+
+			"(trigger at sequence %d from %s; decided at sequence %d; the reload read %s; our lineage %s); evicting it",
+			sess.id, seqNow, sess.gen, st.evictLatest, st.evictSource, decisionSeq, reload, mqttDiagLineage(wid, pwid))
 		ec.Warnf("MQTT: session %q %s", sess.id, voc.logReason)
 		// Disassociate the client from the session so that on client close,
 		// nothing will be done with regards to cleaning up the session, such as
@@ -416,16 +423,23 @@ func (as *mqttAccountSessionManager) evictDisplacedOnRemotePersist(s *Server, cI
 		// when the record is BELOW the trigger or undecodable: the digest arm asks
 		// whether these are the bytes this session sent, which is a question about
 		// the load, not about the license.
+		//
+		// The record is decoded ONCE, whatever its sequence: the decision uses the decode
+		// only at or above the trigger, and the diagnostic line reports it either way.
 		var loaded *StoredMsg
+		var decoded *mqttPersistedSession
 		if err == nil && smsg != nil {
 			loaded = smsg
-			if smsg.Sequence >= target {
-				if ps = mqttDecodeSessionRecord(smsg); ps != nil {
-					usable = true
-					decisionSeq = smsg.Sequence
-				}
+			decoded = mqttDecodeSessionRecord(smsg)
+			if smsg.Sequence >= target && decoded != nil {
+				ps, usable, decisionSeq = decoded, true, smsg.Sequence
 			}
 		}
+
+		// The reload as the diagnostic line reports it, rendered here, outside every lock,
+		// from the load's own outcome: an absent record, a failed read and an incomplete
+		// reply are different observations even where the decision treats them alike.
+		reload := mqttDescribeRecordRead(smsg, decoded, err)
 
 		as.mu.RLock()
 		pauseAfter := as.testEvictPauseAfterLoad
@@ -438,7 +452,7 @@ func (as *mqttAccountSessionManager) evictDisplacedOnRemotePersist(s *Server, cI
 		// residency fresh; the sleeps run outside every lock.
 		var d evictDecision
 		for attempt := 0; ; attempt++ {
-			d = as.evictDecideOnce(cIDHash, st, usable, ps, decisionSeq, loaded)
+			d = as.evictDecideOnce(cIDHash, st, usable, ps, decisionSeq, loaded, reload)
 			if d.tokHeld {
 				// Full release, strictly AFTER the decision's as.mu section
 				// returned: endRecordTx can synchronously run the void-verdict

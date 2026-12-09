@@ -1031,8 +1031,11 @@ reproduced yet.
 - [ ] Determine whether the fourteen session-record absences reported on 2026-11-18 were real
   or misreported ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)). The
   candidate disposal routes are source-verified, and since 2026-11-25 Warn diagnostics record
-  each route's observations. The incident stays open until the owner supplies the
-  contemporaneous record and authority evidence and the first reconnects' results.
+  the deleted-record routes' observations (since 2026-12-08 the record-watch eviction's and
+  the uncertain-write resolver's too; CONNECT's and subscription arbitration's own
+  rejection arms still log only the disposal line). The incident stays open until the
+  owner supplies the contemporaneous record and authority evidence and the first
+  reconnects' results.
 
 - [x] The asynchronous errors nats.go reports for a per-client NATS connection are JSON
   records (a frozen WARN, a permission violation at DEBUG), a denied `$SYS.REQ.USER.INFO`
