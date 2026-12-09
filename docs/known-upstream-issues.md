@@ -383,6 +383,14 @@ sync, local NVMe, 300 samples per condition with every acknowledgement validated
 publish's median goes from 0.34 ms to 20 ms (p99 41 ms) while four other connections
 commit batches on the same stream. Local runs did not reproduce a 300 ms tail.
 
+**In CI.** On 2026-12-09 identical broker code, runner image, nats-server digest and Paho
+revision gave runs with no slow CONNECT and a green Paho job, and two runs with three and
+five slow CONNECTs, each dominated by one 250-580 ms batch request, and two and four new
+Paho failures respectively. That is consistent with this issue depending on the runner's
+storage, not proof of it: a batch request's time (`docs/ARCHITECTURE.md`, "A slow CONNECT
+names its steps") runs from enqueue to reply, so it also covers the broker's send queue,
+the transport and the reply's delivery.
+
 **Upstream.** To be reported by the owner; no matching issue was found in a search on
 2026-11-17 (#8810, group commit for `sync_interval: always`, is adjacent). The same
 ordering is on `main` at `fc69bed`. When a release syncs outside the stream-wide locks,
