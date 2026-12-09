@@ -15,16 +15,116 @@ Running one test per process lets the caller wrap each in a ``timeout``: several
 suite tests (e.g. test_payload_format, test_user_properties) busy-wait for their
 expected messages with no timeout and would otherwise hang the whole run.
 
+The CONNACK read is widened to CONNACK_READ_TIMEOUT seconds; every other read
+keeps the suite's own 0.3 s. The suite's client reads every packet through
+``getPacket``, which sets a 0.3 s socket timeout first, so a CONNACK slower than
+that failed whichever test was connecting, and a setUpClass cleanup that reconnects
+took the whole class down with it. 0.3 s is the harness's constant, not a protocol
+requirement, and this broker's CONNECT commits JetStream batches whose latency
+depends on the store (docs/known-upstream-issues.md, BATCH-SYNC-UNDER-STREAM-LOCK).
+Reads outside ``Client.connect`` are untouched: several tests use the 0.3 s timeout
+to show that a packet does NOT arrive. paho_driver_selftest.py checks both halves
+against the pinned suite revision.
+
 Exit status: 0 if the single test passed, 1 otherwise (failure, error, or an
 unknown test name). ``--list`` always exits 0.
 """
+import inspect
 import sys
+import threading
 import unittest
+
+# How long Client.connect waits for the CONNACK, in seconds.
+CONNACK_READ_TIMEOUT = 5.0
+
+
+class _ConnackSocket:
+    """A socket whose read timeout is never set below CONNACK_READ_TIMEOUT.
+
+    It records the timeout getPacket asked for, so the caller can put that back on
+    the socket once the CONNACK read is over: the widened value must not outlive the
+    read and slow the sends that follow it. Everything else, the ``[closed]`` test
+    getPacket makes on str() included, goes to the wrapped socket.
+    """
+
+    def __init__(self, sock):
+        self._sock = sock
+        self.requested = None
+        self.set_requested = False
+
+    def settimeout(self, value):
+        self.requested, self.set_requested = value, True
+        if value is not None and value < CONNACK_READ_TIMEOUT:
+            value = CONNACK_READ_TIMEOUT
+        self._sock.settimeout(value)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def __str__(self):
+        return str(self._sock)
+
+
+def widen_connack_read():
+    """Wrap the suite client's CONNACK read; return a function that undoes it.
+
+    ``mqtt.clients.V5.main`` calls ``MQTTV5.getPacket`` through the package
+    object it imported, so the package attribute is what is replaced, and the
+    replacement widens only on a thread that is inside ``Client.connect`` on a
+    fresh socket: the receiver thread, a CONNECT re-sent on an open socket and the
+    suite's own direct reads keep 0.3 s.
+    """
+    import mqtt.clients.V5.main as client_main
+
+    pkg = client_main.MQTTV5
+    orig_get_packet = pkg.getPacket
+    orig_connect = client_main.Client.connect
+    state = threading.local()
+
+    def get_packet(sock):
+        if not getattr(state, "connecting", False):
+            return orig_get_packet(sock)
+        proxy = _ConnackSocket(sock)
+        try:
+            return orig_get_packet(proxy)
+        finally:
+            if proxy.set_requested:
+                try:
+                    sock.settimeout(proxy.requested)
+                except OSError:
+                    pass  # the socket was closed under the read; nothing to restore
+
+    connect_signature = inspect.signature(orig_connect)
+
+    def connect(self, *args, **kwargs):
+        # Only a connect on a FRESH socket is widened. connect(newsocket=False)
+        # sends another CONNECT on a socket whose receiver thread may already be
+        # reading it, and a socket timeout is the socket's, not the thread's: the
+        # two would overwrite each other's. A fresh socket has no receiver until
+        # after its CONNACK.
+        bound = connect_signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        state.connecting = bool(bound.arguments.get("newsocket", True))
+        try:
+            return orig_connect(self, *args, **kwargs)
+        finally:
+            state.connecting = False
+
+    pkg.getPacket = get_packet
+    client_main.Client.connect = connect
+
+    def undo():
+        pkg.getPacket = orig_get_packet
+        client_main.Client.connect = orig_connect
+
+    return undo
 
 
 def _load(interop_dir, host, port):
     sys.path.insert(0, interop_dir)
     import client_test5  # noqa: E402  (path set above)
+
+    widen_connack_read()
 
     # setData() declares host/port global but does not assign them; set them here
     # so they survive into setUpClass. topic_prefix is likewise only assigned in

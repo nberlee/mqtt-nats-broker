@@ -88,12 +88,17 @@ delivery through the manifest";
 baselined: it has not failed on CI's storage, and a baseline entry would hide a regression
 there.
 
-A test can also fail intermittently with a `TimeoutError` in `connect`, when a clean-start
-CONNECT misses the suite's 0.3 s CONNACK read (see "CONNECT latency on an R1 file-backed
-session stream" under "Known deviations";
-[issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)). It is not
-baselined: the test is otherwise passing, and the failure is explained by an upstream
-defect.
+The suite reads every packet with a 0.3 s socket timeout. Our driver
+(`test/conformance/paho_driver.py`) widens only the CONNACK read of a `Client.connect`
+on a fresh socket, to 5 s: a CONNECT commits durable JetStream batches whose latency
+depends on the store (see "CONNECT latency on an R1 file-backed session stream" under
+"Known deviations"; [issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)),
+and 0.3 s is the harness's constant, not a protocol requirement. Every other read keeps
+0.3 s, because several tests use it to show that a packet does not arrive, and so does a
+CONNECT re-sent on an open socket, which a receiver thread may be reading.
+`paho_driver_selftest.py` checks the widening and each of those exclusions against the
+pinned revision before the suite runs. CI counts the broker's slow-CONNECT warnings (over
+250 ms) as an annotation.
 
 ### Broker behavior fixed to pass this suite
 
