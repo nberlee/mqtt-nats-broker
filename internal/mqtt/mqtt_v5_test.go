@@ -6520,6 +6520,10 @@ func TestMQTTv5SessionExpiryStaleTimerRecordState(t *testing.T) {
 
 			asm := testMQTTGetAccountSessionManager(t, s, "seh4probe")
 			hash := getHash("seh4")
+			// The pending expiry was observed above, but the close arms it while still holding
+			// the client-ID gate. A fire meeting that gate gives up without deciding anything,
+			// so the decision this test is about needs the close to have released it first.
+			testMQTTAwaitSessionGateFree(t, asm, "seh4")
 
 			// Rewrite the record (bumping the stream sequence past ours) as another
 			// server would, while this server still holds the session and its timer.
