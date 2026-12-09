@@ -6781,6 +6781,14 @@ func TestMQTTv5SessionExpiry(t *testing.T) {
 			t.Fatalf("Error writing DISCONNECT: %v", err)
 		}
 		c.Close()
+		// The broker must have PROCESSED the DISCONNECT, recording its override, before
+		// the reconnect: two connections are read concurrently, and a takeover that samples
+		// the session's connection before the override is recorded resumes it, since
+		// nothing it can observe says the session ended. Waiting for the client to be gone
+		// orders the reconnect after that connection's whole teardown. The takeover's
+		// honoring of an override already recorded is
+		// TestMQTTv5TakeoverHonorsBoundDisconnectExpiryZero.
+		testMQTTExpectSessionClientGone(t, s, "seo")
 		c2, r2 := testMQTTConnectRetryV5(t, &mqttV5ConnInfo{clientID: "seo"}, o.MQTT.Host, o.MQTT.Port, 3)
 		defer c2.Close()
 		if sp, _, _ := testMQTTReadConnAckV5(t, r2); sp {
