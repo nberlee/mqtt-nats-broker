@@ -66,6 +66,23 @@ func testMQTTExpectSessionClientGone(t testing.TB, s *Server, clientID string) {
 	})
 }
 
+// testMQTTAwaitSessionGateFree waits until nobody holds the client-ID gate of clientID.
+// A disconnect's teardown arms the session's expiry timer while it still holds the gate
+// and keeps holding it through the Will, so a pending expiry alone does not say the close
+// has finished: a test that drives the expiry itself waits for this too.
+func testMQTTAwaitSessionGateFree(t testing.TB, asm *mqttAccountSessionManager, clientID string) {
+	t.Helper()
+	checkFor(t, testMQTTTimeout, 10*time.Millisecond, func() error {
+		asm.mu.RLock()
+		_, held := asm.sessLocked[clientID]
+		asm.mu.RUnlock()
+		if held {
+			return fmt.Errorf("the client-ID gate of %q is still held", clientID)
+		}
+		return nil
+	})
+}
+
 // testMQTTOverrideRecord connects a v5 client with a CONNECT Session Expiry
 // Interval, subscribes it so the session has restorable state, sends a
 // DISCONNECT carrying the override, closes, and returns the persisted record.
