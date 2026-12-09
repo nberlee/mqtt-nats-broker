@@ -588,9 +588,19 @@ jobs:
           for _ in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/1883) 2>/dev/null && break; sleep 1; done
       - name: run Paho interoperability suite
         run: SUITES=paho ./test/conformance/run.sh
+      # The driver gives a CONNACK 5 s instead of the suite's 0.3 s (paho_driver.py), so a
+      # slow CONNECT no longer fails the job. It is still counted here, as an annotation
+      # rather than a failure: the broker warns of every CONNECT over 250 ms.
+      - name: count slow CONNECTs
+        if: always()
+        run: |
+          n=$(grep -c 'slow CONNECT' broker.log || true)
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "::warning title=slow CONNECTs::$n CONNECTs took over 250 ms (broker.log in paho-results)"
+          fi
       # Same reason as the conformance job: an intermittent Paho regression (test_subscribe_failure
       # and test_server_keep_alive on run 40584306314) left nothing to diagnose it with, and a
-      # green run's CONNECTs between the 250 ms slow line and the suite's 0.3 s window are logged.
+      # green run's slow CONNECTs are logged.
       - name: upload Paho results
         if: always()
         uses: actions/upload-artifact@v7
