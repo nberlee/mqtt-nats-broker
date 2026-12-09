@@ -4506,6 +4506,28 @@ func TestMQTTQoS2RetriesPubRel(t *testing.T) {
 	testMQTTExpectNothing(t, r)
 }
 
+// testMQTTExpectSubAckWait asserts the AckWait JetStream reports for the durable behind
+// clientID's subscription to filter.
+func testMQTTExpectSubAckWait(t *testing.T, s *Server, clientID, filter string, want time.Duration) {
+	t.Helper()
+	cli := testMQTTGetClient(t, s, clientID)
+	sess := cli.mqtt.sess
+	sess.mu.Lock()
+	cc := sess.cons[filter]
+	sess.mu.Unlock()
+	if cc == nil {
+		t.Fatalf("fixture: %q has no consumer for %q", clientID, filter)
+	}
+	ci, err := cli.mqtt.asm.jsa.lookupConsumer(mqttStreamName, cc.Durable)
+	if err != nil || ci == nil || ci.Config == nil {
+		t.Fatalf("reading the durable %q: info=%v err=%v", cc.Durable, ci, err)
+	}
+	if ci.Config.AckWait != want {
+		t.Fatalf("AckWait seem to have changed for existing subscription: the durable %q "+
+			"reports %v, want %v", cc.Durable, ci.Config.AckWait, want)
+	}
+}
+
 func TestMQTTAckWaitConfigChange(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -4557,16 +4579,20 @@ func TestMQTTAckWaitConfigChange(t *testing.T) {
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
 	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg1"))
-	start := time.Now()
 	fooPI := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg1"))
-	if dur := time.Since(start); dur < 200*time.Millisecond {
-		t.Fatalf("AckWait seem to have changed for existing subscription: %v", dur)
-	}
-	// Complete msg1 now that its redelivery interval is measured: left unacknowledged it keeps
+	// Complete msg1 now that its redelivery is observed: left unacknowledged it keeps
 	// being redelivered every 250 ms on "foo", and under -race that redelivery lands before the
 	// "bar" delivery the next assertions read.
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, fooPI)
 	testMQTTFlush(t, c, nil, r)
+	// The durable the restart resumed still carries the original AckWait. Asked of JetStream
+	// rather than timed on the client: the clock of a client-side measurement starts when a read
+	// RETURNS, while the server dates the next redelivery from when it SENT the last one, so the
+	// read's lag comes off every measured interval, and a delivery round trip on a loaded -race
+	// runner has exceeded 190 ms (issue #157). No wall-clock bound separates 250 ms from 10 ms in
+	// both directions. Asked after msg1 is acknowledged, so a slow lookup cannot queue
+	// further redeliveries ahead of the flush.
+	testMQTTExpectSubAckWait(t, s, "sub", "foo", 250*time.Millisecond)
 
 	// Create new subscription
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "bar", qos: 1}}, []byte{1})
@@ -4578,7 +4604,7 @@ func TestMQTTAckWaitConfigChange(t *testing.T) {
 	// tell them apart. Six can: under the preserved value the sixth is due 1500 ms after the
 	// delivery this clock starts behind, against about 400 ms under the new one.
 	const redeliveries = 6
-	start = time.Now()
+	start := time.Now()
 	for i := 0; i < redeliveries; i++ {
 		testMQTTCheckPubMsgNoAck(t, c, r, "bar", mqttPubQos1|mqttPubFlagDup, []byte("msg2"))
 	}
