@@ -6712,16 +6712,73 @@ The resume decision in `mqttProcessConnect`, the record restore in
 record-driven expiry, the sweep and a parked disconnect's deadline all ask it, and nothing
 else adds an interval to a stamp (`TestSessionExpiryHasOneDefinition`). The close arms its
 timer to that same deadline rather than to a relative interval: the fire re-reads the
-deadline and returns without re-arming when it is not yet due, so a timer earlier than the
-deadline would leave the cleanup to the periodic sweep. The fire's re-read asks
-`mqttSessionOverdue` itself, so a session that never expires, one with a zero interval and
-one with no disconnect stamp are never due there, whatever installed the timer: a close
-parked on an unresolved write keeps its stamp in the parked action rather than on the
-session ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). The cost
-is a session that can be resumed, with Session Present true, up to one second after its
+deadline and, when it is not yet due, re-arms it (see "Who may install a session-expiry
+deadline"), so a timer earlier than the deadline costs an extra callback. The fire's
+re-read asks `mqttSessionOverdue` itself, so a session that never expires, one with a zero
+interval and one with no disconnect stamp are never due there, whatever installed the
+timer: a close parked on an unresolved write keeps its stamp in the parked action rather
+than on the session
+([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). The cost is a
+session that can be resumed, with Session Present true, up to one second after its
 interval has elapsed measured from the sampled stamp; it is never ended early. A Will's
 `FireAt` is capped by the same interval from the close observation, which precedes the
 stamp, so a deadline derived from the stamp can no longer precede it.
+
+### Who may install a session-expiry deadline
+
+A pending expiry is one `pendingExpiries` entry per client ID hash
+([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231));
+`installExpiryLocked` and `dropExpiryLocked` are its only writers, pinned by a source
+census. Each writer installs under its own condition. The close and a deferred-disconnect
+discharge install this broker's own resident terms under the client-ID gate; the gate is
+local, so a peer can write a shorter deadline between their record transaction and their
+install, and the install then replaces a timer a sweep armed from the peer's record
+(`docs/CONFORMANCE.md`). A resident fire whose teardown met the drain ceiling restores the
+session and re-arms a retry after `mqttExpiryFireRetry` under the same gate. A superseded
+resident hands the record decision to one immediate timer in the same critical section
+that removes it and releases the gate. A fired record-route timer keeps its entry
+installed across its read and decides, consuming the entry, in one `as.mu` section, and
+installs only while it still holds its own token, so a cancel or a newer install during
+the read is never overwritten by it and an empty slot is not taken as proof the read is
+current. A record route that finds the session resident again does not decide from its
+read (the resident may have been restored from a newer record): it re-arms the same token
+after `mqttExpiryFireRetry`, and the resident route decides from the resident's own terms;
+a failed load re-arms the same token, backing off from `mqttExpiryFireRetry` to the sweep
+interval.
+
+A no-local reconcile worker holds no token. It is ordered against other workers by its
+watermark and skips a resident hash, and because a watch delivery can be late or lost it
+also samples a per-client count of slot writes before its read: a changed count, a sweep
+observation newer than its read (below), or an installed timer whose callback is already
+dispatched, means its read is not known to be the newest, and it installs an immediate
+fire under a fresh token instead of its own decision. Otherwise it replaces or cancels the
+entry from its read.
+
+The sweep holds no token either. It arms an absent slot from its walk snapshot, which can
+be stale, resident hash or not. A later visit that finds the record overdue, the hash not
+resident here, and an installed timer still pending (`Stop` succeeds) replaces it with an
+immediate fire, carrying its load backoff; a timer already dispatched is a reader in
+flight and is left to decide under its own token. Every installed entry the sweep leaves
+alone gets the record sequence it observed noted (`sweepSeen`; the sequence its own stamp
+landed at, when it stamped an unstamped record), and a reader whose own read is older and
+is not resident re-reads under the same token instead of deciding on its read: the sweep
+did not arm that record because the slot was occupied. A reconcile worker whose read is
+older hands off the same way. A resident's timer is never touched by the sweep: its own
+terms are authoritative while its record has not moved, and a record that moved past it is
+the ownership reconciliation's to evict (which cancels the timer, leaving the slot to a
+later pass).
+
+A fire can reach a resident that is not yet due without having been armed for its terms: a
+sweep arm from an older snapshot, an immediate fire or a retry (a sweep pull-forward, a
+reconcile hand-off, a superseded resident's hand-off, a held-gate retry) whose callback
+finds residency back (a CONNECT restored the session and refused before bind), or a record
+route's resident-again retry. The resident route claims the gate and consumes the entry,
+and its not-due exit (`settleNotDueResident`) then arms the resident's own deadline in the
+same `as.mu` section that releases the gate: only into an absent slot, and only when a
+deadline exists (a disconnect stamp and a finite, non-zero interval). An entry that
+appeared since the claim is left as its writer installed it; a later one is the
+stale-timer residual in `docs/CONFORMANCE.md`, an earlier one returns to this exit. A
+CONNECT waiting on the gate cancels the new entry like any other.
 
 ### The DISCONNECT lifetime override is a connection's OBLIGATION
 
@@ -9875,32 +9932,33 @@ the retirement owes no wait beyond the synchronous owner's return.
 - **Per timer fire**, never per timer delay. A pending expiry timer holds nothing —
   otherwise a ten-minute deadline would hold every clean-start reconnect off for ten
   minutes — and acquires when it fires, BEFORE it takes the client-ID gate, so a fire
-  against a retiring incarnation returns without ever holding the gate a retirement
-  needs. Each timer carries an immutable install token, and a fired timer that resolves a
-  session resident on this broker **keeps its entry installed until it has claimed the
-  gate**: the claim and the consume are one `as.mu` critical section
-  (`claimGateForExpiry`), so every cancel and every replacement of that deadline still
-  reaches a callback that has fired but not yet claimed
-  ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). A timer for a
-  session not resident here consumes its entry and decides from the record, as before; its
-  yield to a held gate without re-arming is the refused-restore residual in
-  `docs/CONFORMANCE.md`. A resuming CONNECT
-  cancels under its own gate, so its cancel either precedes the claim or waits for the
-  fire's gate; consuming the entry before the claim is what let a callback descheduled
-  across a resume expire a session the client had just resumed with a lifetime that never
-  ends. The claim resolves four ways. **Cancelled**: the entry is gone or carries another
-  token, so the deadline is someone else's. **Deferred**: the gate is held (the close holds
-  it across its Will right after arming the timer; a CONNECT holds it while deciding) or the
-  object is no longer resident; the same entry is re-armed, under the same token, for a
-  retry after `mqttExpiryFireRetry` (1 s), so the deadline is not dropped to the periodic
-  sweep and a later cancel still reaches the retry. **Moot**: the gate is free and a client
-  is bound, so the entry was installed after that CONNECT's cancel by a writer holding no
-  gate (the sweep's arm-if-absent from an older record snapshot); it is dropped, and the
-  connection's own close arms the next deadline. **Claimed**: the gate is held and the
-  entry consumed. A fire that finds its incarnation retiring retries through the same
-  token-conditional re-arm, so a re-mint's or a newer close's deadline is never replaced by
-  a retry of a deadline nobody owes. The retry has no fairness guarantee: contention at
-  every retry instant postpones the expiry for as long as it lasts.
+  against a retiring incarnation returns without ever holding the gate a retirement needs.
+  Each timer carries an immutable install token, and a fired timer that resolves a session
+  resident on this broker **keeps its entry installed until it has claimed the gate**: the
+  claim and the consume are one `as.mu` critical section (`claimGateForExpiry`), so every
+  cancel and every replacement of that deadline still reaches a callback that has fired
+  but not yet claimed ([issue
+  #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). A timer for a session
+  not resident here keeps its entry across its record read too, and decides under its
+  token (see "Who may install a session-expiry deadline"); its yield to a held gate,
+  consuming the entry, is the refused-restore residual in `docs/CONFORMANCE.md`. A
+  resuming CONNECT cancels under its own gate, so its cancel either precedes the claim or
+  waits for the fire's gate; consuming the entry before the claim is what let a callback
+  descheduled across a resume expire a session the client had just resumed with a lifetime
+  that never ends. The claim resolves four ways. **Cancelled**: the entry is gone or
+  carries another token, so the deadline is someone else's. **Deferred**: the gate is held
+  (the close holds it across its Will right after arming the timer; a CONNECT holds it
+  while deciding) or the object is no longer resident; the same entry is re-armed, under
+  the same token, for a retry after `mqttExpiryFireRetry` (1 s), so the deadline is not
+  dropped to the periodic sweep and a later cancel still reaches the retry. **Moot**: the
+  gate is free and a client is bound, so the entry was installed after that CONNECT's
+  cancel by a writer holding no gate (the sweep's arm-if-absent from an older record
+  snapshot); it is dropped, and the connection's own close arms the next deadline.
+  **Claimed**: the gate is held and the entry consumed. A fire that finds its incarnation
+  retiring retries through the same token-conditional re-arm, so a re-mint's or a newer
+  close's deadline is never replaced by a retry of a deadline nobody owes. The retry has
+  no fairness guarantee: contention at every retry instant postpones the expiry for as
+  long as it lasts.
 - **Per queued inbound job**, at its first session-observing step and in FIFO order, against
   the same connection tracker and with the packet's parking rule. A PUBLISH or PUBREL run
   inline uses its packet's lease; one queued on the inbound acknowledgement pipeline takes

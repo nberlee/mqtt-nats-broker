@@ -26,6 +26,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -6481,8 +6482,11 @@ func TestMQTTv5SessionExpiryStalePersistAck(t *testing.T) {
 // (DisconnectedAt==0, a takeover elsewhere) is left intact; a disconnected but
 // not-yet-due record is re-armed rather than cleaned early; a due one is cleaned
 // up (using the record's own sequence). Spec5 [3.1.2.11.2].
+//
+// The record-based decision is made by ONE fresh timer the stale fire hands it to (issue #231),
+// so the test joins that timer's fire, by its token, before asserting. Serial: the handoff and
+// exit seams are process-global.
 func TestMQTTv5SessionExpiryStaleTimerRecordState(t *testing.T) {
-	t.Parallel()
 	for _, test := range []struct {
 		name        string
 		disconnAt   func() int64 // newer record's DisconnectedAt (0 == connected)
@@ -6494,6 +6498,9 @@ func TestMQTTv5SessionExpiryStaleTimerRecordState(t *testing.T) {
 		{"due record is cleaned up", func() int64 { return time.Now().Unix() - 200 }, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			// A sweep can now pull the resident's timer forward on an overdue record, so the
+			// startup sweep is waited out before anything is planted.
+			awaitSweep := testStartupExpirySweeps(t)
 			o := testMQTTDefaultOptionsV5()
 			s := testMQTTRunServer(t, o)
 			defer testMQTTShutdownServer(s)
@@ -6502,6 +6509,7 @@ func TestMQTTv5SessionExpiryStaleTimerRecordState(t *testing.T) {
 			cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "seh4probe", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 			defer cp.Close()
 			testMQTTReadConnAckV5(t, rp)
+			awaitSweep(t, testMQTTGetAccountSessionManager(t, s, "seh4probe"))
 
 			// Persistent session with a long Session Expiry Interval; subscribe
 			// (creates a consumer), then disconnect so an expiry timer is armed and
@@ -6539,11 +6547,43 @@ func TestMQTTv5SessionExpiryStaleTimerRecordState(t *testing.T) {
 				WID: mqttNewRecordWID(), ExpiryInterval: 100, DisconnectedAt: test.disconnAt()}
 			b, err := json.Marshal(&ps)
 			require_NoError(t, err)
+			// This broker's watch would observe the planted write and evict the resident (and
+			// cancel its timer) on its own; the fire under test is what must decide.
+			testHoldResident(t, asm, "seh4")
 			_, err = asm.jsa.storeSessionMsg(asm.domainTk, hash, 0, b)
 			require_NoError(t, err)
 
-			// The stale timer fires.
+			var handoff atomic.Uint64
+			hh := func(h string, tok uint64) {
+				if h == hash {
+					handoff.Store(tok)
+				}
+			}
+			mqttTestExpiryHandoffHookV.Store(&hh)
+			defer mqttTestExpiryHandoffHookV.Store(nil)
+			exited := make(chan uint64, 16)
+			eh := func(h string, fired uint64) {
+				if h == hash {
+					exited <- fired
+				}
+			}
+			mqttTestExpiryFireExitHookV.Store(&eh)
+			defer mqttTestExpiryFireExitHookV.Store(nil)
+
+			// The stale timer fires, and hands the record decision to its successor.
 			asm.expireSession(s, hash)
+			succ := handoff.Load()
+			if succ == 0 {
+				t.Fatal("the stale fire did not hand the superseded record to a timer")
+			}
+			for joined := false; !joined; {
+				select {
+				case f := <-exited:
+					joined = f == succ
+				case <-time.After(testMQTTTimeout):
+					t.Fatal("the successor's fire never returned")
+				}
+			}
 
 			recordPresent := func() bool {
 				_, err := asm.jsa.loadSessionMsg(asm.domainTk, hash)

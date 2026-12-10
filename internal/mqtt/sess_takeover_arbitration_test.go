@@ -567,7 +567,7 @@ func TestSessSupersededAdoptionIsTerminalForRecordExpiry(t *testing.T) {
 	rival, restore := testSupersedeInAdoptionWindow(t, a, cid)
 	defer restore()
 	log := testCaptureWarnings(t, a)
-	a.asm.expireSessionFromRecord(a.s, getHash(cid))
+	a.asm.expireSessionFromRecord(a.s, getHash(cid), 0)
 	restore()
 
 	if rival() == _EMPTY_ {
@@ -682,7 +682,7 @@ func TestSupersededDiscardIsTerminalForTheExpiryCallers(t *testing.T) {
 			cid:  "term-fromrec",
 			warn: "session expiry cleanup",
 			run: func(t *testing.T, sess *mqttSession) {
-				a.asm.expireSessionFromRecord(a.s, sess.idHash)
+				a.asm.expireSessionFromRecord(a.s, sess.idHash, 0)
 			},
 		},
 		{

@@ -979,8 +979,13 @@ blocker: it reverses the 2026-10-23 "not an alpha precondition" disposition.
 Added 2026-12-10 at the user's request: a session-expiry deadline a stale record read can
 displace, found by issue #222's review and stated as a `docs/CONFORMANCE.md` residual.
 
-- [ ] A record-driven expiry re-arm must not replace a newer timer from a stale read,
-  and an overdue record behind an occupied slot must stay recoverable by a later sweep
+- [x] A session-expiry deadline is installed only by a writer that decides it: the record
+  route keeps its entry across its read and installs under its token, a reconcile worker
+  overtaken by a local read hands off to a fresh read, and a superseded resident hands off
+  to one tokened timer; a later sweep that finds an overdue record for a hash not resident
+  here and a still-pending timer pulls it forward to an immediate re-read; a fire that
+  finds a resident not yet due re-arms the resident's own deadline into an empty slot. A
+  resident's stale long timer is a stated residual. Done 2026-12-10
   ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)).
 
 ### 0.6 Findings from the first production deployment

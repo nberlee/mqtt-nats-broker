@@ -184,7 +184,7 @@ func TestQ2AffOrphanedSharedQoS2RecordSurvivesTimerExpiry(t *testing.T) {
 	})
 	seq, data := testLoadRawSessionMsg(t, asm, cid)
 
-	asm.expireSessionFromRecord(s, string(getHash(cid)))
+	asm.expireSessionFromRecord(s, string(getHash(cid)), 0)
 
 	gotSeq, gotData := testLoadRawSessionMsg(t, asm, cid)
 	if gotSeq != seq || !bytes.Equal(gotData, data) {
