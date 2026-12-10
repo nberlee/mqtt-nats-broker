@@ -314,6 +314,10 @@ var mqttTestBesideAuthorityPresendV atomic.Pointer[func(subj string)]
 // its bind, naming the client: the window an abandonment can win in. Nil in production.
 var mqttTestBeforeBindHookV atomic.Pointer[func(clientID string)]
 
+// mqttTestBeforeExpiryCancelHookV fires in an accepted CONNECT immediately before it cancels the
+// session's pending expiry, with the client-ID gate held. Nil in production.
+var mqttTestBeforeExpiryCancelHookV atomic.Pointer[func(clientID string)]
+
 // Test hook: when set, it is invoked at the start of deleteTeardownTargets, before the first
 // deletion and the inbound QoS 2 hold walk, on every teardown route that reaches it.
 var mqttTestTeardownDeletesHookV atomic.Pointer[func(t *mqttTeardownTarget)]

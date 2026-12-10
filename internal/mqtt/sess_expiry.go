@@ -183,6 +183,15 @@ func mqttSessionOverdue(disconnectedAt int64, interval uint32, now time.Time) bo
 // passed, by client ID hash. Nil in production.
 var mqttTestExpiryNotDueHookV atomic.Pointer[func(idHash string)]
 
+// mqttTestExpiryFireResolvedHookV observes a fired expiry that has resolved its resident
+// session and captured its tracker, before it acquires a lease or claims the client-ID gate:
+// the window in which a resume can run underneath it. Nil in production.
+var mqttTestExpiryFireResolvedHookV atomic.Pointer[func(idHash string)]
+
+// mqttTestExpiryFireExitHookV observes a fired expiry returning, whatever it decided. Nil in
+// production.
+var mqttTestExpiryFireExitHookV atomic.Pointer[func(idHash string)]
+
 // scheduleSessionExpiry arms a timer to clean up a disconnected client's session
 // once its MQTT 5.0 Session Expiry Interval elapses. The timer is keyed by the
 // client ID hash (the same token used in the session-persist stream) so both a
@@ -282,6 +291,9 @@ func (as *mqttAccountSessionManager) cancelSessionExpiryLocked(idHash string) bo
 // the identity check can prove it is still the installed one (issue #40 unit 1). A zero
 // token is a direct caller and skips the check.
 func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string, fired uint64) {
+	if h := mqttTestExpiryFireExitHookV.Load(); h != nil {
+		defer (*h)(idHash)
+	}
 	as.mu.Lock()
 	// nil map => account manager shutdown; the entry (if any) is being torn down.
 	if as.pendingExpiries == nil {
@@ -296,27 +308,31 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	}
 	// IDENTITY, not just presence: the map is keyed by client ID hash and a
 	// reconnect-and-redisconnect replaces the entry, so an already-fired callback
-	// that lost this lock would otherwise consume the REPLACEMENT's entry. Compared
-	// and deleted in one critical section (issue #40 unit 1). A zero token is a direct
-	// caller and keeps the presence-only behaviour.
-	//
-	// This is a narrowing, NOT the whole guard: a callback that passes here can still
-	// be delayed past a reconnect and a later disconnect, and what stops it acting on
-	// that newer deadline is the re-read below, under the gate.
+	// that lost this lock would otherwise consume the REPLACEMENT's entry (issue #40
+	// unit 1). A zero token is a direct caller and keeps the presence-only behaviour.
 	if fired != 0 && t.token != fired {
 		as.mu.Unlock()
 		return
 	}
-	// We own this expiry now; drop the timer entry so a concurrent reconnect's
-	// cancelSessionExpiry becomes a no-op.
-	t.timer.Stop()
-	delete(as.pendingExpiries, idHash)
 	sess, inMem := as.sessByHash[idHash]
-	as.mu.Unlock()
 	if !inMem {
+		// The record route decides from the persisted record, which a resume anywhere
+		// rewrites, so it consumes the entry here as it always has.
+		t.timer.Stop()
+		delete(as.pendingExpiries, idHash)
+		as.mu.Unlock()
 		as.expireSessionFromRecord(s, idHash)
 		return
 	}
+	// THE ENTRY STAYS INSTALLED until this fire claims the client-ID gate (issue #222).
+	// Every cancel of this deadline (a resuming CONNECT's, under ITS gate; an eviction's; a
+	// reconciliation's) and every replacement (a newer close's) acts on that entry, so as
+	// long as it is installed a cancel reaches this callback too. Consuming it here, before
+	// the claim, is what let a callback descheduled across a resume decide against terms it
+	// was never armed for: the resume's cancel found nothing, and the fire then expired a
+	// session the client had just resumed. claimGateForExpiry consumes it, in the same
+	// critical section that claims the gate, and only while it is still this fire's.
+	as.mu.Unlock()
 
 	// ACQUIRE BEFORE THE GATE (issue #40 unit 1). The lease proves this fire is acting
 	// for the incarnation it resolved, and taking it first is what keeps a fire
@@ -330,20 +346,16 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	sess.mu.Lock()
 	tr := sess.leases
 	sess.mu.Unlock()
+	if h := mqttTestExpiryFireResolvedHookV.Load(); h != nil {
+		(*h)(idHash)
+	}
 	selfLease, ok := tr.acquire()
 	if !ok {
-		// The incarnation is retiring or retired: this expiry is not its business.
-		//
-		// Re-arm ONLY if this fire's own view is still current — the session object
-		// is still the resident one AND its tracker is still the one we captured, so
-		// no re-mint happened underneath us — and only if no timer is installed. A
-		// bare re-arm here is a fresh session's data loss, not a nicety: a callback
-		// descheduled across a clean-start re-mint would otherwise REPLACE the new
-		// incarnation's legitimate deadline with a one-second one, and the retry would
-		// then expire a session that had just connected. Where the check refuses, the
-		// deadline is not lost: the periodic sweep re-arms a finite expiry from the
-		// persisted record, and a reopened incumbent arms its own on its next close.
-		as.rearmExpiryIfViewCurrent(s, idHash, sess, tr)
+		// The incarnation is retiring or retired: this expiry is not its business now.
+		// Retry later, and ONLY while this fire's own entry is still installed: a
+		// re-mint's CONNECT cancelled it, and a newer close replaced it with its own
+		// token, so neither can be overwritten by a retry of a deadline nobody owes.
+		as.deferExpiryFire(s, idHash, fired)
 		return
 	}
 	// DEFERRED IMMEDIATELY, before any exit below can be taken: an owner that leaks
@@ -351,19 +363,7 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	// retirement of this session would refuse. Promotion makes this idempotent, so
 	// the retirement path below is unaffected.
 	defer selfLease.release()
-	// Guard against a concurrent reconnect: lockSession(sess, nil) fails if a
-	// CONNECT is mid-processing or a client is bound — the reconnect then owns it.
-	if err := as.lockSession(sess, nil); err != nil {
-		return
-	}
-	// Re-check that no client re-bound before we acquired the session lock. The
-	// binding is the ownership gate's business, which this path holds, so it is
-	// decided here rather than inside the record transaction below.
-	sess.mu.Lock()
-	rebound := sess.c != nil
-	sess.mu.Unlock()
-	if rebound {
-		as.unlockSession(sess)
+	if as.claimGateForExpiry(s, sess, idHash, fired) != mqttExpiryClaimed {
 		return
 	}
 	// If the persisted record was bumped past our sequence, our in-memory copy is
@@ -439,10 +439,16 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	// destroy a session whose lifetime has not elapsed, its subscriptions and queued
 	// QoS state with it. The token identity narrows that window; the re-read closes it
 	// (issue #40 unit 1).
+	//
+	// And it asks the ONE definition of due. A session that never expires, one whose
+	// interval is zero (its close discards it, not a timer) and one with no disconnect
+	// stamp are never due here. The last is not hypothetical: a close parked on an
+	// unresolved write detaches the client and keeps the stamp in the parked action, not
+	// on the session, and a sweep can have installed a timer from an older record after
+	// the resume's cancel. Reading that session as due would evict the object the parked
+	// action's resolver needs (issue #222).
 	sess.mu.Lock()
-	notDue := sess.expiryInterval > 0 && sess.expiryInterval != mqttSessionNeverExpire &&
-		sess.disconnectedAt > 0 &&
-		time.Now().Before(mqttSessionExpiryDeadline(sess.disconnectedAt, sess.expiryInterval))
+	notDue := !mqttSessionOverdue(sess.disconnectedAt, sess.expiryInterval, time.Now())
 	sess.mu.Unlock()
 	if notDue {
 		if h := mqttTestExpiryNotDueHookV.Load(); h != nil {
@@ -468,7 +474,7 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 			// (the tracker was reopened). Restore residency and re-arm: the deadline
 			// is still owed and a later fire retries the whole discard.
 			as.addSession(sess, true)
-			as.scheduleSessionExpiry(s, idHash, mqttExpiryRetryAfterRetiring)
+			as.scheduleSessionExpiry(s, idHash, mqttExpiryFireRetry.Get())
 			s.Warnf("MQTT session expiry for %q deferred until its incarnation drains", sess.id)
 			return
 		}
@@ -936,28 +942,103 @@ func (s *Server) armPendingDiscardWorker(t *mqttIncarnationTracker, finisher fun
 	}()
 }
 
-// rearmExpiryIfViewCurrent re-arms a short expiry retry only when the caller's view
-// of the session is still the current one: the same resident object, still carrying
-// the tracker the caller captured, and with no timer already installed. Any of those
-// failing means somebody else owns this client ID's deadline now — a re-minted
-// incarnation, or a fresh timer armed by a newer close — and overwriting it would
-// hand a new session a deadline it never asked for (issue #40 unit 1).
-func (as *mqttAccountSessionManager) rearmExpiryIfViewCurrent(s *Server, idHash string,
-	sess *mqttSession, captured *mqttIncarnationTracker) {
+// mqttExpiryClaim is what a fired expiry's attempt on the client-ID gate resolved to.
+type mqttExpiryClaim int
 
-	sess.mu.Lock()
-	current := sess.leases
-	sess.mu.Unlock()
-	if current != captured {
-		return
-	}
+const (
+	// mqttExpiryClaimed: the gate is held by this fire and its entry consumed.
+	mqttExpiryClaimed mqttExpiryClaim = iota
+	// mqttExpiryCancelled: the entry is gone or carries another token. The deadline is
+	// someone else's now, or nobody's.
+	mqttExpiryCancelled
+	// mqttExpiryDeferred: the entry is still this fire's but the gate is held or the object
+	// is no longer the resident one; the same entry was re-armed for a retry.
+	mqttExpiryDeferred
+	// mqttExpiryMoot: the entry is still this fire's, the gate is free and a client is
+	// bound; the entry was dropped.
+	mqttExpiryMoot
+)
+
+// claimGateForExpiry decides, in ONE as.mu critical section, whether a fired expiry still
+// owns its deadline and, if so, claims the client-ID gate and consumes its entry together
+// (issue #222). Splitting those is the defect this closes: an entry consumed before the
+// claim can no longer be cancelled, so a resume that ran in between left the fire free to
+// decide against the resumed session's terms.
+//
+//   - CANCELLED when the entry is gone or replaced. A resuming CONNECT cancels under its own
+//     gate, so its cancel either precedes this section or waits for the gate this fire is
+//     about to hold; a newer close replaces the entry with its own token.
+//   - DEFERRED when the gate is held (the close's own teardown holds it across its Will, a
+//     CONNECT holds it while deciding) or the object is no longer resident: the same entry,
+//     same token, is re-armed for a retry here, so the deadline is not dropped to the
+//     periodic sweep, and a later cancel still reaches the retry.
+//   - MOOT when the gate is free and a client is bound. The CONNECT that bound it ran its
+//     cancel under the gate, so this entry was installed afterwards by a writer that holds
+//     no gate (the sweep's arm-if-absent from an older record snapshot); the connection's
+//     own close arms the next deadline. Retrying would spin once a second for the
+//     connection's whole life, so the entry is dropped.
+//
+// A zero token is a direct caller and matches whatever entry is installed.
+//
+// No lock held on entry.
+func (as *mqttAccountSessionManager) claimGateForExpiry(s *Server, sess *mqttSession,
+	idHash string, fired uint64) mqttExpiryClaim {
+
 	as.mu.Lock()
 	defer as.mu.Unlock()
+	if as.pendingExpiries == nil {
+		return mqttExpiryCancelled
+	}
+	t, ok := as.pendingExpiries[idHash]
+	if !ok || (fired != 0 && t.token != fired) {
+		return mqttExpiryCancelled
+	}
 	if as.sessByHash[idHash] != sess {
+		as.rearmExpiryRetryLocked(s, idHash, t)
+		return mqttExpiryDeferred
+	}
+	if _, held := as.sessLocked[sess.id]; held {
+		as.rearmExpiryRetryLocked(s, idHash, t)
+		return mqttExpiryDeferred
+	}
+	sess.mu.Lock()
+	bound := sess.c != nil
+	sess.mu.Unlock()
+	t.timer.Stop()
+	delete(as.pendingExpiries, idHash)
+	if bound {
+		return mqttExpiryMoot
+	}
+	as.sessLocked[sess.id] = struct{}{}
+	return mqttExpiryClaimed
+}
+
+// deferExpiryFire re-arms a fired expiry for a retry, but only while its own entry is still
+// installed: a cancel or a replacement since the fire means the deadline is no longer this
+// fire's to keep (issue #222).
+//
+// No lock held on entry.
+func (as *mqttAccountSessionManager) deferExpiryFire(s *Server, idHash string, fired uint64) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.pendingExpiries == nil {
 		return
 	}
-	if _, exists := as.pendingExpiries[idHash]; exists {
+	t, ok := as.pendingExpiries[idHash]
+	if !ok || (fired != 0 && t.token != fired) {
 		return
 	}
-	as.scheduleSessionExpiryLocked(s, idHash, mqttExpiryRetryAfterRetiring)
+	as.rearmExpiryRetryLocked(s, idHash, t)
+}
+
+// rearmExpiryRetryLocked re-arms an installed entry for a retry under its OWN token, so a
+// cancel or a replacement keeps reaching it exactly as it reached the original timer. The
+// retry is the callback's last scheduling act, so at most one callback is live per token.
+//
+// as.mu must be held, and t must be the installed entry for idHash.
+func (as *mqttAccountSessionManager) rearmExpiryRetryLocked(s *Server, idHash string, t mqttPendingExpiry) {
+	t.timer.Stop()
+	token := t.token
+	t.timer = time.AfterFunc(mqttExpiryFireRetry.Get(), func() { as.expireSessionFired(s, idHash, token) })
+	as.pendingExpiries[idHash] = t
 }

@@ -1618,6 +1618,9 @@ restoreSession:
 	//
 	// Cancel any pending session-expiry timer: this connection has resumed
 	// (or replaced) the session before it expired. Spec5 [3.1.2.11.2].
+	if h := mqttTestBeforeExpiryCancelHookV.Load(); h != nil {
+		(*h)(cid)
+	}
 	asm.cancelSessionExpiry(getHash(cid))
 	c.mu.Lock()
 	c.flags.set(connectReceived)

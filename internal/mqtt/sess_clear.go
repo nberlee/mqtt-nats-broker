@@ -124,11 +124,12 @@ var errMQTTClearDrainTimeout = errors.New("incarnation did not drain before the 
 // marker the orphan sweep finishes.
 var errMQTTTeardownClaimUnresolved = errors.New("the teardown claim could not be established")
 
-// mqttExpiryRetryAfterRetiring is how soon a session-expiry fire re-arms when it
-// meets an incarnation that is retiring: short, because the retirement either
-// completes (and the expiry is moot) or reopens (and the deadline is still owed),
-// and neither outcome should wait out another full interval.
-var mqttExpiryRetryAfterRetiring = time.Second
+// mqttExpiryFireRetry is how soon a session-expiry fire retries when it meets an
+// incarnation that is retiring, a held client-ID gate, or an object that is no longer
+// resident: short, because each of those either resolves the expiry (the retirement
+// completes, the CONNECT resumes and cancels it) or leaves the deadline still owed, and
+// neither should wait out another full interval or the periodic sweep.
+var mqttExpiryFireRetry = newMQTTKnob(time.Second)
 
 // mqttIncarnationDrainTimeout bounds the wait for the retiring incarnation's
 // admitted routes and queued effects to complete. It is on the order of the JS API
