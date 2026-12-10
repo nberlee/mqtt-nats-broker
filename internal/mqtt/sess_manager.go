@@ -143,6 +143,12 @@ type mqttAccountSessionManager struct {
 	// longer write that record and so its timer must not fire against it.
 	// Spec5 [3.1.2.11.2]. Guarded by mu.
 	pendingExpiries map[string]mqttPendingExpiry
+	// sweepSeen is, per client ID hash, the newest finite record sequence a sweep observed
+	// while it left an installed entry alone: a reader whose callback was already dispatched
+	// may have read an older record, and must not consume its entry on that read (issue
+	// #231). Cleared when the entry is consumed, dropped or re-read. Guarded by mu; nil until
+	// the first observation.
+	sweepSeen map[string]uint64
 	// expiryTokens mints mqttPendingExpiry install tokens under as.mu.
 	expiryTokens uint64
 	// recoveryShardCursor is where the next outbound-recovery pass starts its shard walk,
@@ -887,6 +893,13 @@ type sessionReconcileState struct {
 	// a delivered record that did not decode, or the periodic ownership check.
 	// Nothing decides from it. Guarded by as.mu.
 	evictSource string
+	// slotWrites counts every write to this client's pendingExpiries entry while this
+	// state exists (installExpiryLocked / dropExpiryLocked). A no-local reconcile worker
+	// samples it before reading the record: a changed count at its decision means some
+	// writer acted after the worker's read began, so the worker's read is not known to be
+	// the newest and it hands the decision to a fresh, token-protected read instead of
+	// applying its own (issue #231). Guarded by as.mu.
+	slotWrites uint64
 }
 
 // pruneReconcileEntryLocked removes a client's reconciliation entry, and it is the
@@ -1483,19 +1496,13 @@ func (as *mqttAccountSessionManager) removeSessFromFlappersLocked(clientID strin
 	// will be stopped on shutdown.
 }
 
-// storeSessionRecordCAS rewrites a session record expecting the given stream
+// mqttStoreSessionRecordCAS rewrites a session record expecting the given stream
 // sequence, so a concurrent writer (e.g. a reconnect elsewhere) wins and this
-// rewrite is dropped.
-func (as *mqttAccountSessionManager) storeSessionRecordCAS(ps *mqttPersistedSession, idHash string, seq uint64) error {
-	_, err := mqttStoreSessionRecordCAS(&as.jsa, as.domainTk, ps, idHash, seq)
-	return err
-}
-
-// mqttStoreSessionRecordCAS is storeSessionRecordCAS's body, on the JSA rather
-// than the account manager and returning the new sequence. The teardown claim
-// needs both: it runs from sess.clear(), which is handed no account context, and
-// it must know the sequence its marker landed at in order to release it. See
-// sess_teardown.go.
+// rewrite is dropped, and returns the sequence it landed at. On the JSA rather than
+// the account manager: the teardown claim runs from sess.clear(), which is handed no
+// account context, and must know the sequence its marker landed at in order to
+// release it (sess_teardown.go); the expiry sweep's stamp records it as the sequence
+// it observed (issue #231).
 func mqttStoreSessionRecordCAS(jsa *mqttJSA, domainTk string, ps *mqttPersistedSession, idHash string, seq uint64) (uint64, error) {
 	b, _ := json.Marshal(ps)
 	return mqttStoreSessionRecordCASBody(jsa, domainTk, b, idHash, seq)

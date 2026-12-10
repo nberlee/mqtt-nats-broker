@@ -1510,6 +1510,7 @@ func (as *mqttAccountSessionManager) sendJSAPIrequests(s *Server, c *client, acc
 			t.timer.Stop()
 		}
 		as.pendingExpiries = nil
+		as.sweepSeen = nil
 		// Drop reconciliation ordering state. Any worker still in flight holds its
 		// own *sessionReconcileState pointer and decrements it directly, and its
 		// map-identity check finds this nil map (delete on nil is a no-op), so

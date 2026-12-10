@@ -113,7 +113,7 @@ func TestMQTTv5StaleExpiryFireDoesNotExpireANeverExpireResume(t *testing.T) {
 	}
 	mqttTestExpiryFireResolvedHookV.Store(&fireHook)
 	defer mqttTestExpiryFireResolvedHookV.Store(nil)
-	exitHook := func(h string) {
+	exitHook := func(h string, _ uint64) {
 		if h == hash {
 			exitOnce.Do(func() { close(fireReturned) })
 		}

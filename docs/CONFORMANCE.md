@@ -4382,18 +4382,39 @@ missing-close- observation fallback is unchanged.
 - **A park's disconnect stamp is still dated at the park, not at the close**, so
   a slow ownership-gate spin dates it late. Pre-existing, unchanged, and subsumed
   by the first residual above.
-- **A stale record read can displace a newer session-expiry deadline.** The record-driven
-  expiry (a timer for a session not resident here, or a resident fire handing a superseded
-  copy to the record) re-arms a not-yet-due record by REPLACING whatever timer is installed.
-  A read that pauses across a local resume and a finite close, or a deferred-disconnect
-  discharge, therefore stops the newer, correct timer and installs one from its stale read:
-  an earlier stale timer then finds the resident not yet due and returns, and a later one
-  leaves an overdue record behind an occupied slot that every sweep skips. The expired
-  record and its consumers can linger past the deadline; a reconnect after it cannot resume
-  the expired session and can be accepted with Session Present false. The sequence check
-  that guards the record's deletion does not guard this timer write. Found by
-  [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)'s review and left at
-  baseline there; [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
+- **A stale timer can delay a session's expiry past its persisted deadline.** A record
+  read never replaces a newer deadline: a record-route fire keeps its entry across its
+  read and installs only under its own token, and a reconcile worker overtaken by a local
+  read hands its decision to a fresh one
+  ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)). What remains is
+  a deadline installed from a view a peer has since overtaken: a sweep's walk snapshot or
+  a fire's read that predates a peer shortening the deadline (with the watch delivery late
+  or lost), or a local close or deferred-disconnect discharge that installs its own
+  resident terms after a peer wrote a shorter deadline and a sweep armed it (the client-ID
+  gate is local, so it does not order a peer's write). That timer fires late, and the
+  expired record and its consumers can linger past the deadline; a reconnect after it
+  cannot resume the expired session and can be accepted with Session Present false. A
+  later sweep pulls the timer forward to an immediate re-read when it observes the record
+  overdue, the hash not resident here, and the timer still pending; a dispatched callback
+  proceeds under its token (re-reading when its read is older than the record the sweep
+  saw), and a held restore gate can defer the cleanup again (the
+  refused-restore residual below). While the hash remains resident the sweep leaves an
+  occupied slot alone. If a peer shortened the deadline and its watch delivery was missed,
+  ownership reconciliation can evict the displaced resident and cancel its timer, and a
+  subsequent sweep can then arm the empty slot; that path has no one-pass or wall-clock
+  bound (an open record transaction, an unresolved write or an eviction deferred on a held
+  gate each postpone it). If the record's sequence did not advance, as after a failed
+  local save, a stale long timer can survive repeated sweeps until it fires or residency
+  changes.
+- **A failed verification read can drop a deadline a sweep left to a reader.** A CONNECT
+  refused before bind can leave an unbound resident restored from a record with no
+  disconnect stamp. If an expiry reader is already in flight and a sweep concurrently
+  stamps the persisted record with a finite deadline, the sweep can leave the occupied
+  timer to that reader. If the subsequent resident callback claims the timer and its
+  verification read fails transiently, it uses the resident's unstamped terms and leaves
+  no timer armed. Cleanup can then pass the persisted deadline and wait for a later sweep
+  that reaches the record, even if the store recovers immediately
+  ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)).
 - **A timer re-armed from a peer's record while this broker still has the displaced client
   bound is dropped.** A fired expiry that finds its entry installed behind a bound client
   and a free gate drops it as installed after that client's CONNECT cancelled it
@@ -5825,17 +5846,18 @@ Residuals and hard requirements:
   the reserved `$MQTT.>` namespace is refused on the same terms and for the same
   reason (see the namespace section of `docs/ARCHITECTURE.md`).
 - **A refused restore can defer a due session expiry to a later sweep pass.** Every
-  refusal on that path returns while the client ID is still registered in the
-  in-process `sessLocked` map, and `expireSessionFromRecord` yields to that
-  registration without re-arming the one-shot timer it has already consumed. A
-  session whose deadline falls inside that window is therefore not expired at its
-  deadline. It is not stranded — the periodic `sweepSessionExpiries` re-arms an
-  absent timer for a due record — but the DELAY is not bounded by one sweep
-  interval either: `reconcileResidentRecordState` runs ahead of it on the same
-  goroutine and can hold the pass up (the unbounded-walk residual above). The window
-  is pre-existing and shared by every refusal on this path rather than specific to
-  one; deferring indefinitely would take a client holding a CONNECT in flight across
-  every pass, which gains it nothing, since every attempt is refused.
+  refusal on that path returns while the client ID is still registered in the in-process
+  `sessLocked` map, and `expireSessionFromRecord` yields to that registration, consuming
+  its timer entry in the same decision without re-arming it
+  ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231) left this yield as
+  it was). A session whose deadline falls inside that window is therefore not expired at
+  its deadline. It is not stranded — the periodic `sweepSessionExpiries` re-arms an absent
+  timer for a due record — but the DELAY is not bounded by one sweep interval either:
+  `reconcileResidentRecordState` runs ahead of it on the same goroutine and can hold the
+  pass up (the unbounded-walk residual above). The window is pre-existing and shared by
+  every refusal on this path rather than specific to one; deferring indefinitely would
+  take a client holding a CONNECT in flight across every pass, which gains it nothing,
+  since every attempt is refused.
 
 ### Inbound QoS 2 PUBREL is at-least-once across the unresolved move interval
 

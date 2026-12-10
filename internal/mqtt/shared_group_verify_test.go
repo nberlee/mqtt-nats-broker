@@ -335,7 +335,7 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		}
 		before := testLoadRawSessionRecord(t, e, cid)
 
-		e.asm.expireSessionFromRecord(e.s, getHash(cid))
+		e.asm.expireSessionFromRecord(e.s, getHash(cid), 0)
 
 		after := testLoadRawSessionRecord(t, e, cid)
 		if after == nil {
@@ -374,7 +374,7 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		testStoreSharedConsRecord(t, e, cid)
 		before := testLoadRawSessionRecord(t, e, cid)
 
-		e.asm.expireSessionFromRecord(e.s, getHash(cid))
+		e.asm.expireSessionFromRecord(e.s, getHash(cid), 0)
 
 		after := testLoadRawSessionRecord(t, e, cid)
 		if after == nil {

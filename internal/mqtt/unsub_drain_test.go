@@ -1396,7 +1396,7 @@ func TestMQTTDrainDurablesDeletedOnSessionExpiry(t *testing.T) {
 
 	asm := testMQTTGetGlobalASM(t, s)
 	checkFor(t, 10*time.Second, 100*time.Millisecond, func() error {
-		asm.expireSessionFromRecord(s, idHash)
+		asm.expireSessionFromRecord(s, idHash, 0)
 		if ci, err := sess.jsa.lookupConsumer(mqttStreamName, drainDur); err == nil && ci != nil {
 			return fmt.Errorf("the drained durable %q outlived the expired session", drainDur)
 		}

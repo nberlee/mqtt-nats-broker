@@ -67,9 +67,11 @@ func testExpiringEnvOf(t *testing.T, e *testDeferredEnv, beforePersist func()) (
 // that reads it arms a zero-delay timer, and that timer's callback can take the session gate
 // before the test's own fire. So the fixture waits out this manager's startup sweep, which
 // would otherwise read the record whenever it got to it, and claims the timer entry before
-// the record is written: a sweep arms only a hash that has none (sweepSessionExpiries). The
-// returned token is that entry's, for testFireOwnedExpiry. Serial: the sweep-pass hook is
-// process-global.
+// the record is written. The entry it claims with is one whose timer has already fired, which
+// is what the test's own fire is: a sweep arms only a hash that has none, and pulls forward only
+// a timer still PENDING for an overdue record, never one already dispatched
+// (sweepSessionExpiries, issue #231). The returned token is that entry's, for
+// testFireOwnedExpiry. Serial: the sweep-pass hook is process-global.
 func testOwnedExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredEnv, uint64) {
 	t.Helper()
 	awaitSweep := testStartupExpirySweeps(t)
@@ -77,8 +79,12 @@ func testOwnedExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredE
 	awaitSweep(t, e.asm)
 	var token uint64
 	testExpiringEnvOf(t, e, func() {
-		e.asm.scheduleSessionExpiry(e.s, e.sess.idHash, time.Hour)
-		token = e.pendingExpiryToken()
+		fired := time.NewTimer(0)
+		<-fired.C
+		e.asm.mu.Lock()
+		token = e.asm.nextExpiryToken()
+		e.asm.installExpiryLocked(e.sess.idHash, mqttPendingExpiry{timer: fired, token: token})
+		e.asm.mu.Unlock()
 	})
 	if token == 0 {
 		t.Fatal("fixture: the expiry timer entry was not armed before the record was written")
