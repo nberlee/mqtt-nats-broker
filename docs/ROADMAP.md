@@ -782,7 +782,7 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
   the fire's re-read asks `mqttSessionOverdue`. Record-driven expiry is unchanged. Done 2026-12-09;
   [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222). The record-driven
   re-arm's displacement of a newer deadline stays at baseline as a `docs/CONFORMANCE.md`
-  residual, its own issue drafted with this change.
+  residual, [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
 
 ### 0.4 Release-verification investigations
 
@@ -975,6 +975,13 @@ blocker: it reverses the 2026-10-23 "not an alpha precondition" disposition.
   generations and Will anchors on the authority, one-batch acceptance and teardown,
   `$MQTT_teardown` retired (seven streams), retired generations and lifecycles purged. Done
   2026-11-11 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
+
+Added 2026-12-10 at the user's request: a session-expiry deadline a stale record read can
+displace, found by issue #222's review and stated as a `docs/CONFORMANCE.md` residual.
+
+- [ ] A record-driven expiry re-arm must not replace a newer timer from a stale read,
+  and an overdue record behind an occupied slot must stay recoverable by a later sweep
+  ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)).
 
 ### 0.6 Findings from the first production deployment
 

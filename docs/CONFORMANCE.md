@@ -4393,7 +4393,7 @@ missing-close- observation fallback is unchanged.
   the expired session and can be accepted with Session Present false. The sequence check
   that guards the record's deletion does not guard this timer write. Found by
   [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)'s review and left at
-  baseline there; its own issue is drafted in that change's pull request.
+  baseline there; [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
 - **A timer re-armed from a peer's record while this broker still has the displaced client
   bound is dropped.** A fired expiry that finds its entry installed behind a bound client
   and a free gate drops it as installed after that client's CONNECT cancelled it
