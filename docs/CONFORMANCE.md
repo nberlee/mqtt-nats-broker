@@ -4169,39 +4169,37 @@ Residuals:
   discharge consumed. Pre-existing: making a parked Will durable earlier is Will-outbox
   scope, not purge scope.
 - **A refused discard's obligation is memory-only, so a crash in that window drops it.**
-  On a broker running this code, no discard runs on an unclassified
-  sequence: `clear` refuses unconditionally, at entry and again with the record fence
-  held. FIVE of the seven call sites are REFUSAL-AWARE, each acting on the sentinel
-  rather than destroying, and what each then does differs: the deferred discharge re-parks
-  its consumed action (pre-existing); CONNECT's clean start rejects without evicting; the
-  clean close and session expiry park the discard and restore residency only when the
-  shared helper ACCEPTS, failing closed to the historical evict-and-log when it declines;
-  and the pending-discard finisher, which completes a discard a drain ceiling parked,
-  parks it through the same helper on a session that is still resident, logging at
-  error level and evicting nothing when the helper declines.
-  The two remaining callers
-  that clear a transient object built from a record they just read have an unreachability
-  proof rather than a recovery, plus the same fail-closed refusal if that proof were ever
-  wrong; and the parking helper itself DECLINES for an already-parked action that is not
-  the discard-only shape (below). What remains is that the parked discard exists only in
+  On a broker running this code, no discard runs on an unclassified sequence: `clear`
+  refuses unconditionally, at entry and again with the record fence held. FIVE of the
+  seven call sites are REFUSAL-AWARE, each acting on the sentinel rather than destroying,
+  and what each then does differs: the deferred discharge re-parks its consumed action
+  (pre-existing); CONNECT's clean start rejects without evicting; the clean close and
+  session expiry park the discard and restore residency only when the shared helper
+  ACCEPTS, failing closed to the historical evict-and-log when it declines; and the
+  pending-discard finisher, which completes a discard a drain ceiling parked, parks it
+  through the same helper on a session that is still resident, logging at error level and
+  evicting nothing when the helper declines. The two remaining callers that clear a
+  transient object built from a record they just read have an unreachability proof rather
+  than a recovery, plus the same fail-closed refusal if that proof were ever wrong; and
+  the parking helper itself DECLINES for an already-parked action that is not the
+  discard-only shape (below). What remains is that the parked discard exists only in
   session memory, so there are exactly THREE ways to lose it, and every statement below is
   conditional on all three: a crash before the discharge; a remote persist, whose
   classifying eviction worker evicts the re-added object — correctly, since a record this
-  broker may no longer write is not its to delete. **Since
-  [issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86) the
-  obligation no longer
+  broker may no longer write is not its to delete. **Since [issue
+  #86](https://github.com/nberlee/mqtt-nats-broker/issues/86) the obligation no longer
   goes with it**: that eviction EXTRACTS the parked action and discharges its Will against
   the original deadline, so what this path loses is the discard obligation, not the Will.
   (The eviction is asynchronous, defers to a held ownership gate or record fence, and can
   be refused outright, which changes when the obligation is lost, not whether.) And the
-  helper DECLINING, which needs neither of the other two and whose reachability is
-  unknown. Absent all three, the next successful local classification retries the discard
-  and completes it. A remote persist has two orderings and neither is a guarantee:
-  arriving after the re-add it evicts, and arriving in the window between the caller's
-  `removeSession` and the re-add it takes the no-local-session branch and starts a
-  reconciliation worker that then finds the object resident and deliberately does nothing
-  — so convergence there is eventual, through the uncertainty classification calling the
-  object foreign, not immediate.
+  helper DECLINING, which needs neither of the other two and is reachable for at least one
+  shape (the declined-shape bullet below). Absent all three, the next successful local
+  classification retries the discard and completes it. A remote persist has two orderings
+  and neither is a guarantee: arriving after the re-add it evicts, and arriving in the
+  window between the caller's `removeSession` and the re-add it takes the no-local-session
+  branch and starts a reconciliation worker that then finds the object resident and
+  deliberately does nothing — so convergence there is eventual, through the uncertainty
+  classification calling the object foreign, not immediate.
   - For a v5 DISCONNECT that overrode a non-zero Session Expiry Interval to 0, the
     override is persisted as `Clean = true` with `ExpiryInterval = 0` **before** the
     discard is attempted
@@ -4289,13 +4287,25 @@ Residuals:
   therefore holds for a session while the broker that owns it holds it — which is the
   whole account, because every broker runs this tree (see the Compatibility boundary).
   Stated as scope, not as a rollout condition.
-- **A parked action that is not the discard-only shape has unknown reachability, and keeps
-  the historical evict-and-log outcome.** The shared recovery helper accepts an existing
-  obligation only when it already ends at disconnect AND carries no Will. Anything else —
-  a surviving lifetime, or an expiry-0 action owing a Will — declines: the action carries
-  no owner identity, so nothing there can prove whose deadline or whose Will a retarget would
-  overwrite. Whether those shapes can reach a discard caller at all is not established, and
-  the design deliberately does not depend on the answer.
+- **A parked action that is not the discard-only shape keeps the historical evict-and-log
+  outcome, and the finite DISCONNECT override reaches it.** The shared recovery helper
+  accepts an existing obligation only when it already ends at disconnect AND carries no
+  Will. Anything else — a surviving lifetime, or an expiry-0 action owing a Will —
+  declines: the action carries no owner identity, so nothing there can prove whose
+  deadline or whose Will a retarget would overwrite. One path is established: a finite
+  DISCONNECT override whose deadline passes while its write is unresolved is discharged by
+  copying the action's stamp and interval onto the resident session; if that backstop save
+  lands with its acknowledgement lost, the action is re-parked and the record carries the
+  overdue terms. With the timer slot empty, the expiry sweep arms an immediate fire from
+  that stamped record (it skips a resident only when the RECORD reads `DisconnectedAt ==
+  0`), and a fire that takes the free gate before the next classification evicts the
+  resident: `clear` refuses the unresolved write and the helper declines the finite
+  action, so the resolver loses the object carrying the pending write and any Will the
+  action carried. No crash is needed. A fire that met a held gate retries ([issue
+  #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)), so it can reach the same
+  state just after the gate is released. Whether the other declined shapes can reach a
+  discard caller is not established, and the design deliberately does not depend on the
+  answer.
 - **Recovery's opaque and duplicate-source reservations are never purged.** A register
   whose body cannot be read, and the loser of a duplicate claim on one source, are held
   as identifier reservations that carry no durable name — so no durable-keyed purge can
@@ -4372,6 +4382,27 @@ missing-close- observation fallback is unchanged.
 - **A park's disconnect stamp is still dated at the park, not at the close**, so
   a slow ownership-gate spin dates it late. Pre-existing, unchanged, and subsumed
   by the first residual above.
+- **A stale record read can displace a newer session-expiry deadline.** The record-driven
+  expiry (a timer for a session not resident here, or a resident fire handing a superseded
+  copy to the record) re-arms a not-yet-due record by REPLACING whatever timer is installed.
+  A read that pauses across a local resume and a finite close, or a deferred-disconnect
+  discharge, therefore stops the newer, correct timer and installs one from its stale read:
+  an earlier stale timer then finds the resident not yet due and returns, and a later one
+  leaves an overdue record behind an occupied slot that every sweep skips. The expired
+  record and its consumers can linger past the deadline; a reconnect after it cannot resume
+  the expired session and can be accepted with Session Present false. The sequence check
+  that guards the record's deletion does not guard this timer write. Found by
+  [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)'s review and left at
+  baseline there; its own issue is drafted in that change's pull request.
+- **A timer re-armed from a peer's record while this broker still has the displaced client
+  bound is dropped.** A fired expiry that finds its entry installed behind a bound client
+  and a free gate drops it as installed after that client's CONNECT cancelled it
+  ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). When the sweep
+  armed it from a PEER's newer disconnected record while this broker's displaced connection
+  is still bound and its eviction is delayed, that deadline is the peer's and is still owed.
+  The eviction cancels this broker's timer anyway; a later sweep re-arms the deadline from
+  the record once the slot is empty, not necessarily the next one. The baseline dropped the
+  same timer (its gate claim failed on the bound client after the entry was consumed).
 
 ### CONNECT latency on an R1 file-backed session stream — UPSTREAM DEFECT
 

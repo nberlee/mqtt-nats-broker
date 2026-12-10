@@ -779,48 +779,6 @@ func TestMQTTExpiryFireDoesNotLeakItsLease(t *testing.T) {
 	}
 }
 
-// A stale expiry callback must not stomp a FRESH incarnation's deadline. After the
-// callback consumed its own timer token it can be descheduled across a clean-start
-// re-mint and a new disconnect; resuming then, a bare re-arm would REPLACE the new
-// session's legitimate expiry with a one-second retry, and the retry would expire a
-// session that had just connected. The re-arm is therefore conditional on this fire's
-// view still being current — same resident object, same tracker, no timer installed.
-func TestMQTTStaleExpiryFireDoesNotStompAFreshDeadline(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "lease-stale-expiry")
-
-	e.sess.mu.Lock()
-	e.sess.c = nil
-	captured := e.sess.leases
-	e.sess.mu.Unlock()
-	e.asm.mu.Lock()
-	e.asm.sessByHash[e.sess.idHash] = e.sess
-	e.asm.mu.Unlock()
-
-	// The re-mint happens under the stale callback: its captured tracker is retired
-	// and the object now carries a fresh one.
-	if err := e.sess.clear(true); err != nil && !errors.Is(err, errMQTTClearSuperseded) {
-		t.Fatalf("the fixture's re-mint must run: %v", err)
-	}
-	// The fresh incarnation's own legitimate deadline, as a later close would arm it.
-	fresh := time.NewTimer(time.Hour)
-	e.asm.mu.Lock()
-	e.asm.pendingExpiries[e.sess.idHash] = mqttPendingExpiry{timer: fresh, token: 99}
-	e.asm.mu.Unlock()
-
-	// The stale fire resumes and finds its captured tracker retired.
-	e.asm.rearmExpiryIfViewCurrent(e.s, e.sess.idHash, e.sess, captured)
-
-	e.asm.mu.Lock()
-	entry := e.asm.pendingExpiries[e.sess.idHash]
-	e.asm.mu.Unlock()
-	if entry.timer != fresh || entry.token != 99 {
-		t.Fatal("a stale fire must not replace the fresh incarnation's deadline: doing " +
-			"so arms a one-second expiry on a session that just connected, and the " +
-			"retry then destroys its subscriptions and queued QoS state")
-	}
-}
-
 // Retirement CANCELS the bounded transmission wait. That wait is capped at the
 // phase-gate maximum — up to 30 seconds, well past the incarnation drain ceiling — so
 // without this a delivery admitted just before a clean-start takeover would hold its

@@ -6705,20 +6705,23 @@ The disconnect is stamped in whole Unix seconds (`disconnectedAt` in memory,
 `DisconnectedAt` on the record), so the real disconnect lies anywhere in `[stamp,
 stamp+1)`. Dating the expiry as `stamp + interval` would end a session up to a second
 before its Session Expiry Interval had elapsed (Spec5 [3.1.2.11.2]). One definition dates
-every expiry: `mqttSessionExpiryDeadline(stamp, interval)` is `stamp +
-interval + 1`, the first instant the interval is PROVEN to have elapsed, and
-`mqttSessionOverdue` asks it. The resume decision in `mqttProcessConnect`, the record
-restore in `createOrRestoreSessionWithin`, the fired timer's re-read, the remote
-reconciliation, the record-driven expiry, the sweep and a parked disconnect's deadline
-all ask it, and nothing else adds an interval to a stamp
-(`TestSessionExpiryHasOneDefinition`). The close arms its timer to that same deadline
-rather than to a relative interval: the fire re-reads the deadline and returns without
-re-arming when it is not yet due, so a timer earlier than the deadline would leave the
-cleanup to the periodic sweep. The cost is a session that can be resumed, with Session
-Present true, up to one second after its interval has elapsed measured from the sampled
-stamp; it is never ended early. A Will's `FireAt` is capped by the same interval from
-the close observation, which precedes the stamp, so a deadline derived from the stamp
-can no longer precede it.
+every expiry: `mqttSessionExpiryDeadline(stamp, interval)` is `stamp + interval + 1`, the
+first instant the interval is PROVEN to have elapsed, and `mqttSessionOverdue` asks it.
+The resume decision in `mqttProcessConnect`, the record restore in
+`createOrRestoreSessionWithin`, the fired timer's re-read, the remote reconciliation, the
+record-driven expiry, the sweep and a parked disconnect's deadline all ask it, and nothing
+else adds an interval to a stamp (`TestSessionExpiryHasOneDefinition`). The close arms its
+timer to that same deadline rather than to a relative interval: the fire re-reads the
+deadline and returns without re-arming when it is not yet due, so a timer earlier than the
+deadline would leave the cleanup to the periodic sweep. The fire's re-read asks
+`mqttSessionOverdue` itself, so a session that never expires, one with a zero interval and
+one with no disconnect stamp are never due there, whatever installed the timer: a close
+parked on an unresolved write keeps its stamp in the parked action rather than on the
+session ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). The cost
+is a session that can be resumed, with Session Present true, up to one second after its
+interval has elapsed measured from the sampled stamp; it is never ended early. A Will's
+`FireAt` is capped by the same interval from the close observation, which precedes the
+stamp, so a deadline derived from the stamp can no longer precede it.
 
 ### The DISCONNECT lifetime override is a connection's OBLIGATION
 
@@ -9873,15 +9876,31 @@ the retirement owes no wait beyond the synchronous owner's return.
   otherwise a ten-minute deadline would hold every clean-start reconnect off for ten
   minutes — and acquires when it fires, BEFORE it takes the client-ID gate, so a fire
   against a retiring incarnation returns without ever holding the gate a retirement
-  needs. Each timer carries an immutable install token, so a callback that fired and
-  then lost `as.mu` to a cancel-and-re-arm cannot consume the replacement's entry and
-  expire a session it never named; and a fire that finds its incarnation retiring
-  re-arms **only if its own view is still current** — same resident object, same
-  tracker, no timer already installed. An unconditional re-arm there is a fresh
-  session's data loss rather than a nicety: a callback descheduled across a re-mint
-  would replace the new incarnation's deadline with a one-second retry, and the retry
-  would expire a session that had just connected. Where the check refuses, the sweep
-  re-arms a finite expiry from the record.
+  needs. Each timer carries an immutable install token, and a fired timer that resolves a
+  session resident on this broker **keeps its entry installed until it has claimed the
+  gate**: the claim and the consume are one `as.mu` critical section
+  (`claimGateForExpiry`), so every cancel and every replacement of that deadline still
+  reaches a callback that has fired but not yet claimed
+  ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). A timer for a
+  session not resident here consumes its entry and decides from the record, as before; its
+  yield to a held gate without re-arming is the refused-restore residual in
+  `docs/CONFORMANCE.md`. A resuming CONNECT
+  cancels under its own gate, so its cancel either precedes the claim or waits for the
+  fire's gate; consuming the entry before the claim is what let a callback descheduled
+  across a resume expire a session the client had just resumed with a lifetime that never
+  ends. The claim resolves four ways. **Cancelled**: the entry is gone or carries another
+  token, so the deadline is someone else's. **Deferred**: the gate is held (the close holds
+  it across its Will right after arming the timer; a CONNECT holds it while deciding) or the
+  object is no longer resident; the same entry is re-armed, under the same token, for a
+  retry after `mqttExpiryFireRetry` (1 s), so the deadline is not dropped to the periodic
+  sweep and a later cancel still reaches the retry. **Moot**: the gate is free and a client
+  is bound, so the entry was installed after that CONNECT's cancel by a writer holding no
+  gate (the sweep's arm-if-absent from an older record snapshot); it is dropped, and the
+  connection's own close arms the next deadline. **Claimed**: the gate is held and the
+  entry consumed. A fire that finds its incarnation retiring retries through the same
+  token-conditional re-arm, so a re-mint's or a newer close's deadline is never replaced by
+  a retry of a deadline nobody owes. The retry has no fairness guarantee: contention at
+  every retry instant postpones the expiry for as long as it lasts.
 - **Per queued inbound job**, at its first session-observing step and in FIFO order, against
   the same connection tracker and with the packet's parking rule. A PUBLISH or PUBREL run
   inline uses its packet's lease; one queued on the inbound acknowledgement pipeline takes

@@ -776,14 +776,13 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
   the marked record; the orphan sweep is also licensed by a discarding closure. Done
   2026-11-01; [issue #155](https://github.com/nberlee/mqtt-nats-broker/issues/155).
 
-- [ ] A stale session-expiry fire for a client that has since resumed must not delete the
-  session. A fire consumes its timer entry before it claims the client-ID gate, so a later
-  cancel cannot stop it: if the resume negotiated never-expire and the client disconnects
-  before the old callback takes the gate, the callback expires the session, with its
-  subscriptions and queued QoS messages, on the ordinary resume path. A fire meeting a held
-  gate also drops its deadline to the 15-minute sweep. Two re-arm-after-refusal designs were
-  blocked in review; the fix makes a fire cancellable until it claims the gate
-  ([issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)).
+- [x] A fired session expiry for a resident session keeps its timer entry until it claims
+  the client-ID gate, in one critical section, so a resume's cancel reaches it; such a
+  fire meeting a held gate retries under its own token instead of dropping the deadline;
+  the fire's re-read asks `mqttSessionOverdue`. Record-driven expiry is unchanged. Done 2026-12-09;
+  [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222). The record-driven
+  re-arm's displacement of a newer deadline stays at baseline as a `docs/CONFORMANCE.md`
+  residual, its own issue drafted with this change.
 
 ### 0.4 Release-verification investigations
 
