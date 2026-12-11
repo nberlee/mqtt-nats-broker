@@ -2812,11 +2812,20 @@ func TestMQTTInflightRecoveryDropsVoidedTransmittedRegister(t *testing.T) {
 	}
 	restored.mu.Lock()
 	_, reserved := restored.pendingPublish[pi]
-	inflight := restored.receiveMaxOccupancyLocked()
 	restored.mu.Unlock()
 	if reserved {
 		t.Fatalf("identifier %d belongs to an abandoned consumer and must not be reserved", pi)
 	}
+	// The void's custody release reaches the ledger through the custody hint's dispatcher,
+	// after recovery returns, so it converges within the bound rather than at once.
+	waitFor(t, fmt.Sprintf("the voided delivery's custody to release identifier %d", pi), func() bool {
+		restored.mu.Lock()
+		defer restored.mu.Unlock()
+		return !restored.custody.holdsPI(pi)
+	})
+	restored.mu.Lock()
+	inflight := restored.receiveMaxOccupancyLocked()
+	restored.mu.Unlock()
 	// Exactly the burner's live delivery remains; the voided one holds no slot.
 	if inflight != 1 {
 		t.Fatalf("an abandoned delivery must consume no Receive Maximum slot, got %d in flight (want the burner alone)", inflight)
