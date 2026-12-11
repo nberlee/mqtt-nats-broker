@@ -16,26 +16,29 @@ import (
 // The orphan consumer sweep deletes plain consumers by the ABSENCE of a reference across the
 // whole record set, so a record it cannot decode must abort the record walk rather than be
 // skipped. Before issue #235 a record with a null consumer entry decoded, and the walk
-// dereferenced the entry and panicked.
+// dereferenced the entry and panicked; a shared entry is refused by the same decode.
 //
 // The candidate is a PLAIN durable under a RETIRED name, which the sweep deletes with no
-// record referencing it (the control arm proves it does), so the null-entry arm's survival is
-// the abort and nothing else. Mutations: remove the decode's nil check and the walk panics;
-// drop the entry instead of refusing and the walk reads the record as accounted for and
-// deletes the durable.
-func TestOrphanConsumerSweepAbortsOnANullConsumerRecord(t *testing.T) {
+// record referencing it (the control arm proves it does), so a refused arm's survival is the
+// abort and nothing else. (A shared-named bystander would prove nothing: the sweep routes
+// those to the group-record pass before it walks session records.) Mutations: remove a
+// decode check and that arm's walk panics or deletes; drop the entry instead of refusing and
+// the walk reads the record as accounted for and deletes the durable.
+func TestOrphanConsumerSweepAbortsOnAnUnsupportedConsumerRecord(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		name         string
 		cons         string
 		wantSurvived bool
 	}{
 		{name: "a null consumer entry aborts the walk", cons: `{"a/b":null}`, wantSurvived: true},
+		{name: "a shared entry aborts the walk", cons: `{"a/b":{"durable_name":"d","deliver_group":"q"}}`,
+			wantSurvived: true},
 		{name: "control: a valid record lets the sweep delete it", cons: `{"a/b":{"durable_name":"unrelated"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			e := testNewInflightEnv(t, "null-cons-orphan-"+strconv.FormatBool(tc.wantSurvived))
+			e := testNewInflightEnv(t, "unsupported-cons-orphan-"+strconv.Itoa(i))
 			cl := testClaimedSourceConsumer(t, e, "null.cons.orphan")
 			if step, err := testStepUntil(t, e.sess, testRetireItem(cl), 10); step != mqttReclaimDone {
 				t.Fatalf("the retirement did not finish: %v %v", step, err)

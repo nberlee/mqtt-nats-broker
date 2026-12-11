@@ -1290,8 +1290,8 @@ func TestOrphanSweepRetainsUnattributableInboundState(t *testing.T) {
 // The session-reference snapshot fails closed
 // ---------------------------------------------------------------------------
 
-// TestOrphanSweepReferenceSnapshotFailsClosed pins the FATAL class: a record whose
-// IDENTITY cannot be established hides references in EVERY class — the inbound and
+// TestOrphanSweepReferenceSnapshotFailsClosed pins the FATAL class: a record that does not
+// decode, or whose IDENTITY cannot be established, hides references in EVERY class — the inbound and
 // PUBREL references are derived from the id hash and the generation — so it aborts
 // the whole destructive pass. A hidden reference is a deleted live resource.
 //
@@ -1318,6 +1318,15 @@ func TestOrphanSweepReferenceSnapshotFailsClosed(t *testing.T) {
 		}},
 		{"record whose client ID does not hash back", func(t *testing.T, e *testOrphanEnv) {
 			testStoreRawSession(t, e, "impostor", &mqttPersistedSession{ID: "somebody-else", Gen: nuid.Next()})
+		}},
+		// A shape the record decode refuses hides its references like an undecodable record.
+		{"record with a null consumer entry", func(t *testing.T, e *testOrphanEnv) {
+			testStoreRawSession(t, e, "nullcons", &mqttPersistedSession{ID: "nullcons", Gen: mqttNewSessGen(),
+				Cons: map[string]*ConsumerConfig{"a/b": nil}})
+		}},
+		{"record with a shared consumer entry", func(t *testing.T, e *testOrphanEnv) {
+			testStoreRawSession(t, e, "sharedcons", &mqttPersistedSession{ID: "sharedcons", Gen: mqttNewSessGen(),
+				Cons: map[string]*ConsumerConfig{"a/b": {Durable: "d", DeliverGroup: "q"}}})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

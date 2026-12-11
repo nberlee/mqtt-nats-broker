@@ -194,9 +194,8 @@ func (as *mqttAccountSessionManager) sweepAcqReleaseVerdicts(s *Server) {
 	if err := as.walkSessionRecords(func(smsg *StoredMsg) error {
 		ps := &mqttPersistedSession{}
 		if uerr := json.Unmarshal(smsg.Data, ps); uerr != nil {
-			// Unreadable: nothing here is acted on. The record-shape refusals belong to the
-			// readers that would mutate the record; this one only executes what a readable
-			// record says.
+			// Unreadable, or a shape the decode refuses: nothing here is acted on. A verdict
+			// is authority only in a record this broker can interpret.
 			return nil
 		}
 		if len(ps.AcqReleases) == 0 {
