@@ -213,13 +213,26 @@ func TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot(t *testing.T
 	// The same-object entry and mapping the apply phase has to retire. Left in place
 	// rather than forgotten, which is what distinguishes this from the matrix above.
 	lostSourceHook(e, mqttInflightSourceLost)
+	// The withdrawal's custody release reaches the ledger through the custody dispatcher,
+	// which also removes a matching entry; it is held until recovery's own result is sampled.
+	releaseCustody := testHoldCustodyDispatcher(t, e.sess)
 	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatalf("recoverInflightRegisters: %v", err)
 	}
 
 	e.sess.mu.Lock()
-	after := e.sess.receiveMaxOccupancyLocked()
 	_, entry := e.sess.pendingPublish[pi]
+	e.sess.mu.Unlock()
+	releaseCustody()
+	if !entry {
+		waitFor(t, "the withdrawn exchange's custody to let go of the identifier", func() bool {
+			e.sess.mu.Lock()
+			defer e.sess.mu.Unlock()
+			return !e.sess.custody.holdsPI(pi)
+		})
+	}
+	e.sess.mu.Lock()
+	after := e.sess.receiveMaxOccupancyLocked()
 	e.sess.mu.Unlock()
 
 	if entry {

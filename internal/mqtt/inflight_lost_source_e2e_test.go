@@ -191,11 +191,28 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	}
 	sub.Close()
 
+	// CONNACK is not a custody barrier: the withdrawal's custody release reaches the ledger
+	// through the custody dispatcher, which also removes a matching entry; it is held until
+	// the resume's own result is sampled.
+	releaseCustody := testHoldCustodyDispatcher(t, sess)
+	// Deferred too: a failed reconnect must not leave the dispatcher held into the server's
+	// deferred shutdown, which runs before the helper's cleanup.
+	defer releaseCustody()
 	sub, subr = testInflightReconnect(t, o, clientID)
 	defer sub.Close()
 
 	sess.mu.Lock()
 	_, restored := sess.pendingPublish[pi]
+	sess.mu.Unlock()
+	releaseCustody()
+	if !restored {
+		waitFor(t, "the withdrawn exchange's custody to let go of the identifier", func() bool {
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			return !sess.custody.holdsPI(pi)
+		})
+	}
+	sess.mu.Lock()
 	charge := sess.receiveMaxOccupancyLocked()
 	sess.mu.Unlock()
 

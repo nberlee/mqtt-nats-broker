@@ -2367,43 +2367,149 @@ func TestMQTTInflightPubCompDuringABlockedPubRelWrite(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the blocked delivery never returned")
 	}
+	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 1 {
+		t.Fatalf("the returned duplicate still owes its PUBCOMP, got owed=%d", owed)
+	}
+	// With the ended exchange's custody hold gone, only the duplicate's debt holds the identifier.
+	// The custody dispatcher releases the identifier after the exchange ends, off this thread.
+	waitFor(t, "the custody ledger to release the identifier", func() bool {
+		e.sess.mu.Lock()
+		defer e.sess.mu.Unlock()
+		return !e.sess.custody.holdsPI(pi)
+	})
 	if testMintsPI(t, e.sess, pi) {
 		t.Fatalf("packet identifier %d must stay held until the duplicate's own PUBCOMP arrives", pi)
 	}
 	e.c.mqttProcessPubComp(pi)
+	// The custody dispatcher releases the identifier after the exchange ends, off this thread.
+	waitFor(t, "the custody ledger to release the identifier", func() bool {
+		e.sess.mu.Lock()
+		defer e.sess.mu.Unlock()
+		return !e.sess.custody.holdsPI(pi)
+	})
 	if !testMintsPI(t, e.sess, pi) {
 		t.Fatalf("packet identifier %d must be free once every transmitted copy was answered", pi)
 	}
 }
 
+// testHoldCustodyDispatcher holds every custody dispatcher run of sess that starts from now
+// on before its first unit, until the returned release (or the test's cleanup) lets it go, so
+// a test can sample what a synchronous route left before the dispatcher applies anything. A
+// run already in flight finishes first: it captured the seams before they were installed.
+func testHoldCustodyDispatcher(t *testing.T, sess *mqttSession) (release func()) {
+	t.Helper()
+	var once sync.Once
+	gate := make(chan struct{})
+	release = func() { once.Do(func() { close(gate) }) }
+	holding := false
+	sess.mu.Lock()
+	prev := sess.testCustodyDriver
+	seams := mqttCustodyDriverSeams{}
+	if prev != nil {
+		seams = *prev
+	}
+	inner := seams.iteration
+	seams.iteration = func(gen string, units []mqttCustodyUnit, census bool) {
+		sess.mu.Lock()
+		h := holding
+		sess.mu.Unlock()
+		if h {
+			<-gate
+		}
+		if inner != nil {
+			inner(gen, units, census)
+		}
+	}
+	sess.testCustodyDriver = &seams
+	sess.mu.Unlock()
+	t.Cleanup(func() {
+		release()
+		sess.mu.Lock()
+		sess.testCustodyDriver = prev
+		sess.mu.Unlock()
+	})
+	waitFor(t, "the custody dispatcher to go idle", func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.custodyObserving {
+			return false
+		}
+		holding = true
+		return true
+	})
+	return release
+}
+
 // EXECUTION 2, through the production route. The duplicate's own PUBCOMP must not be
 // able to land on a re-minted exchange: the identifier stays held until every
-// transmitted copy has been answered.
+// transmitted copy has been answered. The ended exchange's custody hold is released by
+// the custody dispatcher, off the connection's thread, so the duplicate's PUBCOMP can
+// arrive on either side of that release, and each ordering must consume its debt.
 func TestMQTTInflightStrayPubCompCannotTakeAReMintedIdentifier(t *testing.T) {
 	t.Parallel()
-	// ON THE REAL STORE (consult 26): an ordinary exchange's PUBCOMP is one authority batch.
-	e := testNewInflightEnv(t, "client-stray-pubcomp")
-	testReadyForRealPubRelDelivery(t, e)
-	testWireInflightEnv(t, e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
-	seed := testSeedRealPubRelReady(t, e)
-	pi := seed.pi
+	for _, tc := range []struct {
+		name string
+		// heldCustody holds the dispatcher before it releases the ended exchange's
+		// identifier, so the duplicate's PUBCOMP arrives while custody still holds it.
+		heldCustody bool
+	}{
+		{name: "the duplicate answers after the custody release"},
+		{name: "the duplicate answers while custody still holds the identifier", heldCustody: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// ON THE REAL STORE (consult 26): an ordinary exchange's PUBCOMP is one authority batch.
+			e := testNewInflightEnv(t, "client-stray-pubcomp")
+			testReadyForRealPubRelDelivery(t, e)
+			testWireInflightEnv(t, e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
+			seed := testSeedRealPubRelReady(t, e)
+			pi := seed.pi
+			custodyHolds := func() bool {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				return e.sess.custody.holdsPI(pi)
+			}
 
-	testDeliverPubRelAs(t, e, pi, seed.reply(1), seed.nonce)
-	testDeliverPubRelAs(t, e, pi, seed.reply(2), seed.nonce)
-	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 2 {
-		t.Fatalf("two transmitted copies owe two PUBCOMPs, got %d", owed)
-	}
+			releaseCustody := func() {}
+			if tc.heldCustody {
+				releaseCustody = testHoldCustodyDispatcher(t, e.sess)
+			}
 
-	e.c.mqttProcessPubComp(pi)
-	if testMintsPI(t, e.sess, pi) {
-		t.Fatalf("packet identifier %d was freed while the duplicate's PUBCOMP was still to come — "+
-			"that stray answer would acknowledge away a new exchange's PUBREL record", pi)
-	}
+			testDeliverPubRelAs(t, e, pi, seed.reply(1), seed.nonce)
+			testDeliverPubRelAs(t, e, pi, seed.reply(2), seed.nonce)
+			if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 2 {
+				t.Fatalf("two transmitted copies owe two PUBCOMPs, got %d", owed)
+			}
 
-	// The stray arrives. Now, and only now, the identifier is genuinely free.
-	e.c.mqttProcessPubComp(pi)
-	if !testMintsPI(t, e.sess, pi) {
-		t.Fatalf("packet identifier %d must be reusable once every transmitted copy was answered", pi)
+			e.c.mqttProcessPubComp(pi)
+			if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 1 {
+				t.Fatalf("the duplicate's PUBCOMP is still owed, got owed=%d", owed)
+			}
+			if tc.heldCustody {
+				if !custodyHolds() {
+					t.Fatal("fixture: the held dispatcher must leave the ended exchange's identifier in custody")
+				}
+			} else {
+				// With the ended exchange's custody hold gone, only the duplicate's debt holds
+				// the identifier.
+				waitFor(t, "the custody ledger to release the identifier", func() bool { return !custodyHolds() })
+			}
+			if testMintsPI(t, e.sess, pi) {
+				t.Fatalf("packet identifier %d was freed while the duplicate's PUBCOMP was still to come — "+
+					"that stray answer would acknowledge away a new exchange's PUBREL record", pi)
+			}
+
+			// The stray arrives. Now, and only now, the identifier is genuinely free.
+			e.c.mqttProcessPubComp(pi)
+			if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 0 {
+				t.Fatalf("the duplicate's PUBCOMP did not consume its debt, owed=%d", owed)
+			}
+			releaseCustody()
+			waitFor(t, "the custody ledger to release the identifier", func() bool { return !custodyHolds() })
+			if !testMintsPI(t, e.sess, pi) {
+				t.Fatalf("packet identifier %d must be reusable once every transmitted copy was answered", pi)
+			}
+		})
 	}
 }
 
