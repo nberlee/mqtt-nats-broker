@@ -156,6 +156,19 @@ func (rig *testRetainedAbandonRig) awaitRetainedCopyReclaimed(t *testing.T, payl
 	}
 }
 
+// awaitChargeReleased waits for the custody dispatcher, which applies the abandonment off the
+// connection's thread, to release the exchange's charge, and requires the identifier still held.
+func (rig *testRetainedAbandonRig) awaitChargeReleased(t *testing.T, lin string) {
+	t.Helper()
+	testCustodyEventually(t, "the abandonment releases its charge", func() bool {
+		held, released := rig.chargeOf(lin)
+		if !held {
+			t.Fatal("the abandonment released its identifier with its charge")
+		}
+		return released
+	})
+}
+
 // chargeOf reports whether the ledger holds the identifier, and whether its charge is released.
 func (rig *testRetainedAbandonRig) chargeOf(lin string) (held, released bool) {
 	rig.sess.mu.Lock()
@@ -183,9 +196,6 @@ func TestRetainedReplayTooLargeIsAbandonedQoS1(t *testing.T) {
 	assertRetainedArm(t, reg, x, mqttAbandonReasonPacketTooLarge)
 	testMQTTExpectNothing(t, rig.r)
 	rig.awaitRetainedCopyReclaimed(t, reg.Payload)
-	if held, released := rig.chargeOf(reg.Lin); !held || !released {
-		t.Fatalf("after the abandonment: identifier held %v (want true), charge released %v (want true)", held, released)
-	}
 	rig.sess.mu.Lock()
 	_, entry := rig.sess.pendingPublish[rig.pi]
 	rig.sess.mu.Unlock()
@@ -199,6 +209,7 @@ func TestRetainedReplayTooLargeIsAbandonedQoS1(t *testing.T) {
 	if binding == nil {
 		t.Fatal("the abandoned retained exchange installed no ACK binding")
 	}
+	rig.awaitChargeReleased(t, reg.Lin)
 
 	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, rig.pi)
 	deadline := time.Now().Add(10 * time.Second)
@@ -239,37 +250,81 @@ func TestRetainedReplayTooLargeIsAbandonedQoS1(t *testing.T) {
 // is reclaimed advances through the material-free abandoned arrow — the canonical PUBREL created
 // without the manifest — the PUBREL is emitted, and PUBCOMP removes the canonical and the register.
 func TestRetainedReplayTooLargeIsAbandonedQoS2(t *testing.T) {
-	rig := testRetainedAbandonUp(t, "ret-ab-q2", 2)
-	defer rig.done()
-	reg, x := rig.abandoned(t)
-	assertRetainedArm(t, reg, x, mqttAbandonReasonPacketTooLarge)
-	testMQTTExpectNothing(t, rig.r)
-	rig.awaitRetainedCopyReclaimed(t, reg.Payload)
+	// The custody dispatcher applies the abandonment's charge release off the connection's
+	// thread, so the late PUBREC can land on either side of it. Each ordering is forced: the
+	// dispatcher is held across the PUBREC in both, so what the PUBREC itself does to the charge
+	// is what the sample sees.
+	for _, tc := range []struct {
+		name string
+		// pendingRelease holds the dispatcher from before the resume, so the PUBREC arrives
+		// before custody has applied the abandonment.
+		pendingRelease bool
+	}{
+		{name: "the PUBREC follows the charge release"},
+		{name: "the PUBREC precedes the charge release", pendingRelease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			releaseCustody := func() {}
+			var hooks []func(*testRetainedAbandonRig)
+			var heldSess *mqttSession
+			if tc.pendingRelease {
+				hooks = append(hooks, func(rig *testRetainedAbandonRig) {
+					rig.asm.mu.RLock()
+					heldSess = rig.asm.sessions[rig.id]
+					rig.asm.mu.RUnlock()
+					releaseCustody = testHoldCustodyDispatcher(t, heldSess)
+				})
+			}
+			rig := testRetainedAbandonUpExpiring(t, "ret-ab-q2", 2, 60, hooks...)
+			defer rig.done()
+			defer func() { releaseCustody() }()
+			if tc.pendingRelease && rig.sess != heldSess {
+				t.Fatal("fixture: the resume must serve the session whose dispatcher is held")
+			}
+			reg, x := rig.abandoned(t)
+			assertRetainedArm(t, reg, x, mqttAbandonReasonPacketTooLarge)
+			testMQTTExpectNothing(t, rig.r)
+			rig.awaitRetainedCopyReclaimed(t, reg.Payload)
 
-	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, rig.pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, rig.pi)
-	subject := mqttInflightSubject(rig.idHash, rig.gen, rig.pi)
-	after, _, _ := rig.asm.loadInflightRecord(subject)
-	if after == nil || after.State != mqttInflightPubRelReady || after.RelSubj == _EMPTY_ {
-		t.Fatalf("the abandoned register after the late PUBREC is %+v", after)
-	}
-	if _, released := rig.chargeOf(reg.Lin); !released {
-		t.Fatal("a late PUBREC re-charged an abandoned exchange")
-	}
+			if !tc.pendingRelease {
+				rig.awaitChargeReleased(t, reg.Lin)
+				releaseCustody = testHoldCustodyDispatcher(t, rig.sess)
+			}
+			held, releasedBefore := rig.chargeOf(reg.Lin)
+			if !held || releasedBefore == tc.pendingRelease {
+				t.Fatalf("fixture: identifier held %v, charge released %v before the PUBREC", held, releasedBefore)
+			}
+			testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, rig.pi)
+			testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, rig.pi)
+			// The PINGRESP on the same connection: its read loop has returned from the PUBREC.
+			testMQTTFlush(t, rig.c, nil, rig.r)
+			subject := mqttInflightSubject(rig.idHash, rig.gen, rig.pi)
+			after, _, _ := rig.asm.loadInflightRecord(subject)
+			if after == nil || after.State != mqttInflightPubRelReady || after.RelSubj == _EMPTY_ {
+				t.Fatalf("the abandoned register after the late PUBREC is %+v", after)
+			}
+			if _, released := rig.chargeOf(reg.Lin); released != releasedBefore {
+				t.Fatalf("the late PUBREC changed the abandoned exchange's charge: released %v, then %v",
+					releasedBefore, released)
+			}
+			releaseCustody()
+			rig.awaitChargeReleased(t, reg.Lin)
 
-	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, rig.pi)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		x, _, _ = rig.asm.jsa.loadOutboundExchange(rig.id, rig.epoch, rig.gen, reg.Lin)
-		cur, _, _ := rig.asm.loadInflightRecord(subject)
-		_, relGone := rig.asm.jsa.loadLastMsgFor(mqttSessStreamName, after.RelSubj)
-		if x != nil && x.Phase == mqttExchangeTerminal && cur == nil && relGone != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after PUBCOMP: exchange %+v, register %+v, rel gone %v", x, cur, relGone != nil)
-		}
-		time.Sleep(50 * time.Millisecond)
+			testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, rig.pi)
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				x, _, _ = rig.asm.jsa.loadOutboundExchange(rig.id, rig.epoch, rig.gen, reg.Lin)
+				cur, _, _ := rig.asm.loadInflightRecord(subject)
+				_, relGone := rig.asm.jsa.loadLastMsgFor(mqttSessStreamName, after.RelSubj)
+				if x != nil && x.Phase == mqttExchangeTerminal && cur == nil && relGone != nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("after PUBCOMP: exchange %+v, register %+v, rel gone %v", x, cur, relGone != nil)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
 	}
 }
 

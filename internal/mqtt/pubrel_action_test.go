@@ -908,14 +908,18 @@ func TestTerminalReleaseFreesTheIdentifier(t *testing.T) {
 	}
 	e.sess.mu.Lock()
 	_, terminalReservationLeft := e.sess.pendingPubRel[pi]
-	_, deferredLeft := e.sess.deferred[deferredKey]
 	e.sess.mu.Unlock()
 	if terminalReservationLeft {
 		t.Errorf("the confirmed terminal cleanup left packet identifier %d reserved in memory", pi)
 	}
-	if deferredLeft {
-		t.Error("terminal reservation release did not wake the delivery parked at Receive Maximum")
-	}
+	// The custody dispatcher releases the identifier after the exchange ends, off this thread,
+	// and that release is what wakes the parked delivery.
+	waitFor(t, "terminal reservation release to wake the delivery parked at Receive Maximum", func() bool {
+		e.sess.mu.Lock()
+		defer e.sess.mu.Unlock()
+		_, deferredLeft := e.sess.deferred[deferredKey]
+		return !deferredLeft && !e.sess.custody.holdsPI(pi)
+	})
 	if !testMintsPI(t, e.sess, pi) {
 		t.Errorf("packet identifier %d was not released by the completed exchange", pi)
 	}
@@ -1269,6 +1273,14 @@ func TestCompletedExchangeLeavesNoPublishEntryOrMapping(t *testing.T) {
 	_, relLeft := e.sess.pendingPubRel[pi]
 	mapLeft := e.sess.cpending["SRC"][41] == pi
 	_, retirementLeft := e.sess.srcAckOwed[mqttDeferredKey{"SRC", 41}]
+	e.sess.mu.Unlock()
+	// The custody dispatcher releases the identifier after the exchange ends, off this thread.
+	waitFor(t, "the custody ledger to release the identifier", func() bool {
+		e.sess.mu.Lock()
+		defer e.sess.mu.Unlock()
+		return !e.sess.custody.holdsPI(pi)
+	})
+	e.sess.mu.Lock()
 	after := e.sess.receiveMaxOccupancyLocked()
 	e.sess.mu.Unlock()
 

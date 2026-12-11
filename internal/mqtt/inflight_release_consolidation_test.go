@@ -650,6 +650,14 @@ func TestMQTTDeferredSettlementExcludesOnlyARegisterBackedIdentifier(t *testing.
 			"delete may have been refused or never issued, and nothing has confirmed the "+
 			"subject empty", pi)
 	}
+	// The exclusion itself, read off the hold: the allocator probe alone could also be refused
+	// by a custody hold the dispatcher has not released yet.
+	e.sess.mu.Lock()
+	excluded := slotExclusionHeldLocked(e.sess.sendsInFlight[pi])
+	e.sess.mu.Unlock()
+	if !excluded {
+		t.Fatalf("identifier %d's settled denial installed no exclusion on its send hold", pi)
+	}
 
 	// THE SNAPSHOT ARM, and what it actually shows is STRUCTURAL. A retained snapshot owns no
 	// register until its admission lands, and it cannot reach the deferred-settlement path at
@@ -826,6 +834,14 @@ func TestMQTTTerminalCleanupHoldsAnUnconfirmedRelease(t *testing.T) {
 			// cleanup its authority (arm 3).
 			terminal, before := testRegisterAt(t, e, pi)
 			testAdvanceTerminalPair(t, e, subject, before.Sequence, terminal)
+			// The ended exchange's custody release reaches the ledger through the custody
+			// dispatcher; until it does the custody hold, not the exclusion under test, would
+			// decide both allocator probes below.
+			waitFor(t, "the ended exchange's custody to let go of the identifier", func() bool {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				return !e.sess.custody.holdsPI(pi)
+			})
 			// An exclusion to observe. Installed through the production helper, bound to
 			// this allocation, exactly as a removal site that could not confirm the slot
 			// would leave it.
@@ -943,6 +959,14 @@ func TestMQTTColdRecoveryDropReservesUntilItsDeleteIsProven(t *testing.T) {
 				t.Fatalf("recoverInflightRegisters: %v", err)
 			}
 
+			// Recovery's custody reconstruction reaches the ledger through the custody
+			// dispatcher, after recovery returns; until it does the allocator withholds for a
+			// reason that is not the one under test, in either arm.
+			waitFor(t, "the custody ledger to settle the identifier", func() bool {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				return !e.sess.custody.withholdsAllocation() && !e.sess.custody.holdsPI(pi)
+			})
 			if mintable := testInflightMints(t, e.sess, pi); mintable != tc.wantMintable {
 				t.Fatalf("identifier %d allocatable = %v, want %v (subject %q): a cold resume "+
 					"has no resident entry, so an unproven drop must leave the identifier "+
@@ -1110,6 +1134,15 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 				t.Fatalf("identifier %d is still tracked after its message expired", pi)
 			}
 
+			// Recovery's custody reconstruction and its release of the restored exchange reach
+			// the ledger through the custody dispatcher, after recovery returns. Until they do,
+			// the allocator withholds for a reason that is not the one under test, in either
+			// arm, so the probe runs once custody has settled.
+			waitFor(t, "the custody ledger to settle the identifier", func() bool {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				return !e.sess.custody.withholdsAllocation() && !e.sess.custody.holdsPI(pi)
+			})
 			if mintable := testInflightMints(t, e.sess, pi); mintable != tc.wantMintable {
 				t.Fatalf("identifier %d allocatable = %v, want %v: an expiry whose register "+
 					"delete did not land must leave the identifier reserved, and one whose "+
@@ -1152,17 +1185,46 @@ func TestMQTTRetainedTerminalSlotExcludesItsIdentifierButNotItsCapacity(t *testi
 	if lerr != nil || cur == nil || smsg == nil {
 		t.Fatalf("fixture: the register must be readable: rec=%+v err=%v", cur, lerr)
 	}
-	ref := mqttSlotRefFromRecord(subject, smsg.Sequence, cur)
-	if ref == nil {
+	publishRef := mqttSlotRefFromRecord(subject, smsg.Sequence, cur)
+	if publishRef == nil {
 		t.Fatal("fixture: the register must yield a reference")
 	}
+	// The exchange completed: its slot is pubrel_terminal, kept for a re-offering source.
+	seq, ok := e.sess.casInflightSlot(e.c, *publishRef, mqttInflightPublish, mqttSlotAdvancePhase,
+		func(next *mqttInflightRecord) {
+			next.State = mqttInflightPubRelTerminal
+			next.PubRelDurable, next.PubRelStreamSeq = "PUBREL", 9
+		})
+	if !ok {
+		t.Fatal("fixture: advancing the slot to pubrel_terminal")
+	}
+	terminal, _, lerr := e.asm.loadInflightRecord(subject)
+	if lerr != nil || terminal == nil || terminal.State != mqttInflightPubRelTerminal {
+		t.Fatalf("fixture: the terminal slot must be readable: rec=%+v err=%v", terminal, lerr)
+	}
+	ref := mqttSlotRefFromRecord(subject, seq, terminal)
+	if ref == nil {
+		t.Fatal("fixture: the terminal slot must yield a reference")
+	}
 
-	// A COLD resume: no entry and no hold, which is the state a restart leaves and the one
-	// in which nothing but this call can reserve the identifier.
+	// A COLD resume: no entry, no hold and an unreconstructed custody ledger, which is the
+	// state a restart leaves and the one in which nothing but this call can reserve the
+	// identifier. The completed exchange's terminal reservation is its only resident state and
+	// takes the only Receive Maximum slot. The dispatcher is held so no census rebuilds custody
+	// under the measurement.
+	testHoldCustodyDispatcher(t, e.sess)
 	e.forgetInMemory()
 	e.sess.mu.Lock()
 	e.sess.sendsInFlight = nil
+	e.sess.custody = newMQTTCustodyLedger(e.sess.gen)
+	e.sess.rmax = 1
+	installed := e.sess.installTerminalReservationLocked(*ref)
+	occupied := e.sess.receiveMaxOccupancyLocked()
 	e.sess.mu.Unlock()
+	if !installed || occupied != 1 {
+		t.Fatalf("fixture: the terminal reservation must install and take the only slot: "+
+			"installed %v, occupancy %d", installed, occupied)
+	}
 
 	e.sess.releaseRetainedTerminalReservation(e.c, *ref)
 
@@ -1171,8 +1233,23 @@ func TestMQTTRetainedTerminalSlotExcludesItsIdentifierButNotItsCapacity(t *testi
 			"was released: the register on %q is deliberately kept, so nothing has confirmed "+
 			"the identifier free", pi, subject)
 	}
-	// ...and the capacity really did come back: another identifier still allocates. Without
-	// this, "exclude everything" would satisfy the assertion above and wedge the session.
+	// The exclusion itself, read off the hold: the fixture's exchange is never ended, so its
+	// custody hold alone would also refuse the allocator probe above.
+	e.sess.mu.Lock()
+	excluded := slotExclusionHeldLocked(e.sess.sendsInFlight[pi])
+	e.sess.mu.Unlock()
+	if !excluded {
+		t.Fatalf("the retained terminal release installed no exclusion for identifier %d", pi)
+	}
+	// ...and the capacity really did come back: the slot is free, and another identifier still
+	// allocates. Without this, "exclude everything" would satisfy the assertion above and wedge
+	// the session.
+	e.sess.mu.Lock()
+	occupied = e.sess.receiveMaxOccupancyLocked()
+	e.sess.mu.Unlock()
+	if occupied != 0 {
+		t.Fatalf("the retained terminal release kept the completed exchange's Receive Maximum slot: occupancy %d", occupied)
+	}
 	e.sess.mu.Lock()
 	other := e.sess.trackPublishRetained(1)
 	e.sess.mu.Unlock()

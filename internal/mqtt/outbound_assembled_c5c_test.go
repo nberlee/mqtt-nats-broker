@@ -267,6 +267,14 @@ func TestUnitCIntentAdmissionMatrix(t *testing.T) {
 					t.Fatal("abandonment did not land")
 				}
 				e := f.e
+				// The custody dispatcher applies the abandonment's charge release off this thread,
+				// and a run still in flight when the arms below close dispatch stops with its work
+				// queued: the abandonment is settled and the dispatcher idle before any arm starts.
+				testCustodyEventually(t, "the abandonment settles its charge", func() bool {
+					e.sess.mu.Lock()
+					defer e.sess.mu.Unlock()
+					return !e.sess.custodyObserving && !e.sess.custody.chargesPI(f.pi)
+				})
 				t.Cleanup(func() {
 					e.s.closeWillDispatch()
 					e.s.willWorkerWG.Wait()
