@@ -217,12 +217,15 @@ func TestMQTTClassifyConsumerInfoResponse(t *testing.T) {
 // A shared group consumer config persisted in Cons is a shape this broker never writes:
 // buildPersistedSessionLocked skips every entry whose DeliverGroup is non-empty, because
 // SharedSubs is the sole authority. Under the compatibility boundary such a record is
-// REFUSED at every ingress rather than accommodated.
+// REFUSED, by the record decode, so every ingress meets it through its undecodable arm.
 //
-// One case per WIRING POINT, and each needs a POSITIVE oracle. "The call returned an
-// error" is not one: three of these ingresses continue past a bad record by design, so a
-// test that only checked a return value would pass with the refusal removed. What each
-// case asserts is the destructive thing that did NOT happen.
+// One case per reader that would act on it, and each needs a POSITIVE oracle. "The call
+// returned an error" is not one: several of these ingresses continue past a bad record by
+// design, so a test that only checked a return value would pass with the refusal removed.
+// What each case asserts is the destructive thing that did NOT happen. The orphan-consumer
+// sweep's abort is TestOrphanConsumerSweepAbortsOnAnUnsupportedConsumerRecord, the QoS 2
+// reference collection's TestOrphanSweepReferenceSnapshotFailsClosed, and the release-verdict
+// executors' TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord.
 func testStoreSharedConsRecord(t *testing.T, e *testInflightEnv, clientID string) {
 	t.Helper()
 	_, _, durable := mqttSharedNames("grp", "topic", 1)
@@ -309,44 +312,6 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		}
 	})
 
-	// The destructive consequence of the empty-DeliverGroup shape, end to end: without the
-	// refusal, record-driven expiry hands this entry to clear(), which reads it as
-	// session-private and deletes the group durable outright.
-	t.Run("record-driven expiry refuses an empty-DeliverGroup shared entry", func(t *testing.T) {
-		t.Parallel()
-		e := testNewInflightEnv(t, "ingress-emptydg-owner")
-		const cid = "ingress-emptydg"
-		_, _, groupDur := mqttSharedNames("grp", "topic", 1)
-		ps := &mqttPersistedSession{
-			Origin:         e.asm.jsa.id,
-			ID:             cid,
-			Gen:            mqttNewSessGen(),
-			SharedSubs:     map[string]mqttSharedMembership{"$share/grp/topic": testSharedMembership("$share/grp/topic", 1)},
-			Cons:           map[string]*ConsumerConfig{"$share/grp/topic": {Durable: groupDur}},
-			ExpiryInterval: 1,
-			DisconnectedAt: 1,
-		}
-		body, err := json.Marshal(ps)
-		if err != nil {
-			t.Fatalf("marshal: %v", err)
-		}
-		if _, err := e.asm.jsa.storeSessionMsg(e.asm.domainTk, getHash(cid), 0, body); err != nil {
-			t.Fatalf("store: %v", err)
-		}
-		before := testLoadRawSessionRecord(t, e, cid)
-
-		e.asm.expireSessionFromRecord(e.s, getHash(cid), 0)
-
-		after := testLoadRawSessionRecord(t, e, cid)
-		if after == nil {
-			t.Fatal("expiry DELETED a record carrying an unsupported shared shape, which means " +
-				"clear() also ran over its Cons and deleted the group durable")
-		}
-		if before.Sequence != after.Sequence || !bytes.Equal(before.Data, after.Data) {
-			t.Fatalf("expiry rewrote the record (seq %d -> %d)", before.Sequence, after.Sequence)
-		}
-	})
-
 	// INGRESS 1 - the CONNECT restore prologue. Its oracle is direct: the restore fails, so
 	// no session is ever built from the record. This also covers the overdue/retired branch,
 	// which builds its transient session from the same ps behind this check.
@@ -355,44 +320,23 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		e := testNewInflightEnv(t, "ingress-connect-owner")
 		const cid = "ingress-connect"
 		testStoreSharedConsRecord(t, e, cid)
+		before := testLoadRawSessionRecord(t, e, cid)
 		sess, _, err := e.asm.createOrRestoreSession(cid, e.s.getOpts())
 		if err == nil {
 			t.Fatalf("the restore accepted an unsupported record shape; session=%v", sess)
 		}
-		if !strings.Contains(err.Error(), "shared group consumer configuration") {
-			t.Fatalf("refused for the wrong reason: %v", err)
+		if !strings.Contains(err.Error(), "shared group consumer configuration") ||
+			!strings.Contains(err.Error(), "recreate the broker-owned JetStream state") {
+			t.Fatalf("refused for the wrong reason, or without the recovery: %v", err)
 		}
-	})
-
-	// INGRESS 2 - record-driven expiry. Its oracle is that the record is left UNCHANGED
-	// and UNCLAIMED: this path claims, rewrites and deletes what it acts on, so "it did not
-	// crash" proves nothing and only the record's own survival does.
-	t.Run("record-driven expiry", func(t *testing.T) {
-		t.Parallel()
-		e := testNewInflightEnv(t, "ingress-expiry-owner")
-		const cid = "ingress-expiry"
-		testStoreSharedConsRecord(t, e, cid)
-		before := testLoadRawSessionRecord(t, e, cid)
-
-		e.asm.expireSessionFromRecord(e.s, getHash(cid), 0)
-
 		after := testLoadRawSessionRecord(t, e, cid)
-		if after == nil {
-			t.Fatal("record-driven expiry DELETED a record whose shape this broker cannot interpret")
-		}
-		if !bytes.Equal(before.Data, after.Data) || before.Sequence != after.Sequence {
-			t.Fatalf("record-driven expiry rewrote the unsupported record (seq %d -> %d): refusing "+
-				"means leaving it exactly as found, since a rewrite normalizes a format nothing here "+
-				"understands", before.Sequence, after.Sequence)
-		}
-		var ps mqttPersistedSession
-		if err := json.Unmarshal(after.Data, &ps); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if ps.Teardown != nil {
-			t.Fatal("record-driven expiry CLAIMED a teardown on an unsupported record")
+		if after == nil || after.Sequence != before.Sequence || !bytes.Equal(after.Data, before.Data) {
+			t.Fatal("the refused restore touched the record it refused")
 		}
 	})
+
+	// INGRESS 2 - record-driven expiry: TestRecordDrivenExpiryRefusesASharedConsumerRecord, a
+	// serial test, since its control needs the record watch quiet.
 
 	// INGRESS 3 - the session-expiry sweep. Its oracle is that no DisconnectedAt stamp is
 	// written: that stamp is a full record write, and writing one normalizes the shape.
@@ -427,56 +371,25 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		if after == nil {
 			t.Fatal("the expiry sweep deleted an unsupported record")
 		}
+		// Read through the field decode: the record decode refuses this shape.
 		var got mqttPersistedSession
-		if err := json.Unmarshal(after.Data, &got); err != nil {
+		if err := json.Unmarshal(after.Data, (*mqttPersistedSessionFields)(&got)); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
 		if got.DisconnectedAt != 0 {
 			t.Fatalf("the expiry sweep STAMPED DisconnectedAt=%d on an unsupported record, which is a "+
 				"full record write and normalizes the shape", got.DisconnectedAt)
 		}
-		if before.Sequence != after.Sequence {
+		if before.Sequence != after.Sequence || !bytes.Equal(before.Data, after.Data) {
 			t.Fatalf("the expiry sweep rewrote the record (seq %d -> %d)", before.Sequence, after.Sequence)
 		}
 	})
 
-	// INGRESS 4 - the orphan-consumer sweep. Its oracle is an UNRELATED orphan that the
-	// scan would have deleted had it continued. Without that, "the sweep did not delete the
-	// shared durable" is satisfied by a sweep that simply skipped the record, which is the
-	// behaviour the refusal must NOT have: this walk deletes by absence of a reference, so a
-	// record it cannot account for has to abort the whole pass.
-	t.Run("orphan-consumer sweep aborts", func(t *testing.T) {
-		t.Parallel()
-		e := testNewInflightEnv(t, "ingress-orphan-owner")
-		const cid = "ingress-orphan"
-
-		orphan := mqttSharedConsumerDurablePrefix + "unreferencedorphan"
-		if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{
-			Stream: mqttStreamName,
-			Config: ConsumerConfig{
-				Durable: orphan, DeliverSubject: mqttSubPrefix + "orphan",
-				DeliverGroup: "$mqttshare.orphan", AckPolicy: AckExplicit,
-			},
-		}); err != nil {
-			t.Fatalf("creating the unrelated orphan: %v", err)
-		}
-		testStoreSharedConsRecord(t, e, cid)
-
-		// Age every candidate past the sweep's grace window, or nothing is eligible and
-		// the assertion below would hold for the wrong reason.
-		e.asm.sweepOrphanedConsumersBefore(e.s, time.Now().Add(2*mqttOrphanSweepGrace.Get()))
-
-		if ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, orphan); err != nil || ci == nil {
-			t.Fatalf("the unrelated orphan was DELETED (%v), so the sweep continued past a record "+
-				"it cannot interpret instead of aborting: it deletes by absence of a reference, and "+
-				"a record it cannot read may be the very thing referencing a candidate", err)
-		}
-	})
-
-	// INGRESS 5 - the common validator, driven through the reader that makes it DESTRUCTIVE.
+	// INGRESS 4 - the QoS 2 sweep's record reread, driven through the reader that makes it
+	// DESTRUCTIVE.
 	//
-	// discardAbsentWinnerClaim's call to mqttValidateSessionRecord is exactly what
-	// authorizes advanceQ2AffClaim(Discarded=true), so the oracle is the claim surviving:
+	// discardAbsentWinnerClaim's reread of the winner's record is exactly what authorizes
+	// advanceQ2AffClaim(Discarded=true), so the oracle is the claim surviving:
 	// still present, still claimed, not discarded. An earlier version of this case called
 	// the validator directly on an in-memory struct and asserted an error — which a
 	// holistic review correctly rejected, because a regression that removed the validator
@@ -485,7 +398,7 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 	//
 	// The control arm matters as much: the same fixture with a plain Cons entry MUST reach
 	// the discard, or "deferred" proves nothing about the shared entry.
-	t.Run("the common validator, via discardAbsentWinnerClaim", func(t *testing.T) {
+	t.Run("the winner reread, via discardAbsentWinnerClaim", func(t *testing.T) {
 		t.Parallel()
 
 		for _, tc := range []struct {
@@ -524,24 +437,22 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 					t.Fatalf("store claim: %v", err)
 				}
 
-				// The winner's record: interpretable except (in the first arm) for the one
-				// unsupported entry, and at a DIFFERENT affine generation, which is the
-				// state that would otherwise authorize the discard.
-				e.asm.mu.Lock()
-				e.asm.testSessionLoad = func(string) (*mqttPersistedSession, uint64, error) {
-					return &mqttPersistedSession{
-						ID:       winnerID,
-						Gen:      mqttNewSessGen(),
-						Q2AffGen: nuid.Next(),
-						Cons:     tc.cons,
-					}, 1, nil
-				}
-				e.asm.mu.Unlock()
-				t.Cleanup(func() {
-					e.asm.mu.Lock()
-					e.asm.testSessionLoad = nil
-					e.asm.mu.Unlock()
+				// The winner's record, STORED, so the reread passes through the record decode:
+				// interpretable except (in the first arm) for the one unsupported entry, and at
+				// a DIFFERENT affine generation, which is the state that would otherwise
+				// authorize the discard.
+				body, err := json.Marshal(&mqttPersistedSession{
+					ID:       winnerID,
+					Gen:      mqttNewSessGen(),
+					Q2AffGen: nuid.Next(),
+					Cons:     tc.cons,
 				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.asm.jsa.storeSessionMsg(e.asm.domainTk, idHash, 0, body); err != nil {
+					t.Fatalf("store the winner's record: %v", err)
+				}
 
 				got := e.asm.discardAbsentWinnerClaim(e.s, &mqttQ2AffInvEntry{
 					subject: subject, claim: claim, stored: time.Now(),

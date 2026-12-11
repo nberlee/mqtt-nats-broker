@@ -253,10 +253,12 @@ func classifySharedGroupConsumer(info *ConsumerInfo, settled bool, group, subjec
 // compatibility boundary an unsupported persisted shape is REFUSED rather than
 // accommodated — the same rule the reserved-namespace and affine-pair refusals apply.
 //
-// Refusing it is not bookkeeping. Such a record reaches `exists == true` in the resume arm
-// with no resident join behind it, which falsifies the invariant the charge accounting
-// rests on; and the expiry paths would CLAIM, rewrite and delete it, normalizing a shape
-// nothing here understands.
+// Refusing it is not bookkeeping. Such a record would reach `exists == true` in the resume
+// arm with no resident join behind it, which falsifies the invariant the charge accounting
+// rests on; the expiry paths would CLAIM, rewrite and delete it, normalizing a shape nothing
+// here understands; and the release-verdict executors would close and release acquisitions on
+// its say-so. Its one caller is the record decode (mqttPersistedSession.UnmarshalJSON), so no
+// typed reader ever sees such a record.
 func mqttSharedConsInRecord(ps *mqttPersistedSession) (string, bool) {
 	for sid, cc := range ps.Cons {
 		if cc == nil {
@@ -290,7 +292,7 @@ func mqttSharedConsInRecord(ps *mqttPersistedSession) (string, bool) {
 	return _EMPTY_, false
 }
 
-// mqttSharedConsRecordErr is the one refusal message, so every ingress says the same thing.
+// mqttSharedConsRecordErr is the record decode's refusal of the shape, naming the recovery.
 func mqttSharedConsRecordErr(clientID, sid string) error {
 	return fmt.Errorf("the record of %q carries a shared group consumer configuration for %q in Cons, "+
 		"a format this broker never writes: shared membership is held in SharedSubs alone. Stop this "+

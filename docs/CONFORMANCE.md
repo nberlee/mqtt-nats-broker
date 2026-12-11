@@ -5775,11 +5775,12 @@ classified by re-reading, never assumed; and a CONNECT that can interpret the re
 finishes a claim it finds before starting fresh, so a crashed teardown self-heals
 rather than leaking. A record the restore boundary refuses is not adopted by the
 CONNECT at all: a reserved-namespace record with a valid generation is still finished
-by the expiry path and the orphan sweep, but one with no valid generation is adopted by
-nothing and persists with its consumers until an operator resets the stream
-bundle — the
-pre-existing consequence of the generation refusal, since a generation-scoped deletion
-has no name to use.
+by the expiry path and the orphan sweep whenever it passes the checks those paths apply
+to any record (it decodes whole, so no null or shared consumer entry anywhere in `Cons`,
+and its affine QoS 2 pair validates; one that fails them is adopted by nothing), but one
+with no valid generation is adopted by nothing and persists with its consumers until an
+operator resets the stream bundle — the pre-existing consequence of the generation
+refusal, since a generation-scoped deletion has no name to use.
 
 The claim makes the generation noncurrent in the same atomic batch that marks the record
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133);
@@ -6614,24 +6615,26 @@ the affine items own.
 **What the verification establishes, and what it does not.** It is evidence about the
 durable's *configuration*. Ownership is the ownership write's to establish.
 
-**An unsupported record shape is refused rather than repaired.** A session record carrying
-a shared group consumer configuration in `Cons` is a format this broker never writes —
-shared membership is held in `SharedSubs` alone — and every path that reads one refuses it
-and leaves the record untouched: the CONNECT restore, both expiry paths, the
-orphan-consumer sweep, and the shared record validator. The same refusal meets a record
-whose `shared_subs` values are the pre-transfer numeric QoS rather than a membership
-carrying acquisition references. A record whose `cons` maps a subscription to `null` does
-not decode at all, so no reader takes a teardown target, deletion verdict or repair grant
-from it, and the record stays until the streams are recreated. The record watch still
-counts the write by its stream sequence, so a newer write can evict a resident session and
-discharge its Will as any observed remote write can
-([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). Neither shape
-authorizes a deletion by absence: the orphan-consumer sweep stops its plain-consumer
-deletion on either, and on a null entry the QoS 2 orphan sweep stops its reclamation too,
-though shared-consumer cleanup the orphan-consumer pass authorizes independently, from the
-group record, may already have run earlier in the same pass. The recovery is the
-compatibility boundary's: stop the account's brokers and reset the broker-owned `$MQTT_*`
-streams — all seven, which are one recreation unit. This is not a rolling upgrade.
+**An unsupported record shape is refused rather than repaired.** A session record whose
+`Cons` maps a subscription to `null`, or carries a shared group consumer configuration, is
+a format this broker never writes (shared membership is held in `SharedSubs` alone), and
+it does not decode at all
+([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). So no reader takes
+a teardown target, deletion verdict, release verdict or repair grant from it: the CONNECT
+is refused, both expiry paths, the QoS 2 orphan sweep's rereads and the verdict executors
+leave it untouched, and the record stays until the streams are recreated. A record whose
+`shared_subs` values are the pre-transfer numeric QoS rather than a membership carrying
+acquisition references does not decode either. Because the refusal comes first, a shaped
+record naming another client ID is refused rather than answered as an identifier
+collision. The record watch still counts the write by its stream sequence, so a newer
+write can evict a resident session and discharge its Will as any observed remote write
+can. No such record authorizes a deletion by absence: the orphan-consumer sweep stops its
+plain-consumer deletion, and the QoS 2 orphan sweep stops its reclamation after its
+teardown-adoption pass, though shared-consumer cleanup the orphan-consumer pass authorizes
+independently, from the group record, may already have run earlier in the same pass. The
+recovery is the compatibility boundary's: stop the account's brokers and reset the
+broker-owned `$MQTT_*` streams, all seven, which are one recreation unit. This is not a
+rolling upgrade.
 
 ### The retained index is ordered by stream sequence, and a lost application is repaired
 

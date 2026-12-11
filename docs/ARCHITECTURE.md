@@ -3533,20 +3533,23 @@ so the namespace is closed on every path a client can reach:
 - **SUBSCRIBE** to it is rejected with SUBACK `0x80` in both versions (5.0 also
   carries a reason string). This covers the whole prefix, not just the delivery
   subjects: a wildcard filter such as `#` already cannot match a `$`-topic
-  ([MQTT-4.7.2-1]), but an explicit `$MQTT/msgs/#` filter is not "reserved" by
-  that rule and would otherwise be honoured. A session **record** carrying such a
-  filter is **refused** at the restore boundary instead: only a development broker
-  predating this deny could have written one, there is no released persisted-state
-  contract to migrate from, and the CONNECT fails closed before anything derives a
-  consumer name from the record or rewrites it. The refusal names the offending
-  key and tells the operator to stop the account's brokers and recreate the
-  broker-owned `$MQTT_*` streams. It deliberately offers no work-around: moving the
-  client to another ID would leave this record and its consumers behind, and for the
-  generationless shape below nothing would ever reclaim them. A clean-start
-  CONNECT is refused too, because its discard would delete the record's consumers,
-  which is the same migration under another name. The record itself is not
-  quarantined: with a valid generation it is still expired and reaped as ordinary
-  state. The realistic record has **no** generation — this deny predates
+  ([MQTT-4.7.2-1]), but an explicit `$MQTT/msgs/#` filter is not "reserved" by that
+  rule and would otherwise be honoured. A session **record** carrying such a filter is
+  **refused** at the restore boundary instead: only a development broker predating
+  this deny could have written one, there is no released persisted-state contract to
+  migrate from, and the CONNECT fails closed before anything derives a consumer name
+  from the record or rewrites it. The refusal names the offending key and tells the
+  operator to stop the account's brokers and recreate the broker-owned `$MQTT_*`
+  streams. It deliberately offers no work-around: moving the client to another ID
+  would leave this record and its consumers behind, and for the generationless shape
+  below nothing would ever reclaim them. A clean-start CONNECT is refused too, because
+  its discard would delete the record's consumers, which is the same migration under
+  another name. The record itself is not quarantined: the reserved key alone does not
+  stop its reclamation, so with a valid generation it is expired and reaped as
+  ordinary state whenever it passes the remaining checks those paths apply to any
+  record (the whole record decodes, so no null or shared consumer entry anywhere in
+  `Cons`, and its affine QoS 2 pair validates); one that fails them is reclaimed by
+  nothing either. The realistic record has **no** generation — this deny predates
   generation-scoped naming, so a broker old enough to have written a reserved
   membership wrote no `gen` either — and such a record is reclaimed by nothing until
   the streams are recreated (see the teardown section). The reserved check therefore
@@ -5526,40 +5529,45 @@ that CONNECT. Self-repair now exists for exactly one verdict — an authoritativ
 recreated — while a non-canonical or unreadable durable still goes on refusing until the
 condition clears by any means. All of it is recorded in `docs/CONFORMANCE.md`.
 
-A record carrying a shared group consumer configuration in `Cons` is a shape this broker
-never writes, and is **refused** at every ingress that reads one rather than accommodated:
-the CONNECT restore prologue, record-driven expiry, the session-expiry sweep, the
-orphan-consumer sweep, and the shared record validator. The same refusal meets a record whose
-`shared_subs` values are the pre-transfer numeric QoS rather than a membership carrying
-acquisition references. The refusals divide by what each one protects. The two **expiry**
-paths would claim, rewrite and delete the record, normalizing a format nothing here
-understands, so they refuse to act on it — the session-expiry sweep only once the record is
-otherwise eligible for expiry processing, since a zero or never-expiring interval ends that
-pass before the shape is reached. The **delete-by-absence** reader decides what to destroy
-from the absence of a reference across the whole record set, so for it a partial view must
-never be reported as a complete one: the orphan-consumer sweep **aborts** its pass rather
-than skipping. (A group durable's deletion is authorized by the group record's arbitrated
-count, not by a scan: "A group durable is held by arbitration, not counted by a scan",
-below.)
+A session record whose `Cons` carries an entry no broker writes from valid session state
+is refused in the record decode itself
+([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)): a subscription
+mapped to `null`, or a shared group consumer configuration, recognised by any one of three
+marks (a `DeliverGroup`, a shared-subscription sid including its level-up companion, or a
+shared group durable name). The record builder dereferences every entry and skips every
+shared one on every save, because `SharedSubs` is the sole authority for shared
+membership; an earlier broker can still republish such an entry it finds stored,
+preserving it at a new sequence (its expiry sweep stamp, or either arm of a pending
+acceptance's abandonment). Refusing in the decode gives every typed reader its existing
+undecodable-record arm rather than a list of readers that must each remember a check; that
+list had missed the overdue CONNECT discard, record-driven expiry and the orphan sweep for
+the null entry, and both release-verdict executors for the shared one, which closed and
+released an acquisition on the record's say-so. The malformed body supplies no teardown
+target, deletion verdict, release verdict or repair grant to any reader: the CONNECT
+restore refuses the CONNECT (with stop-and-recreate guidance for the shared shape) and
+releases its client-ID gate, record-driven expiry and the expiry sweep leave the record
+alone, the two delete-by-absence walks abort (the plain orphan-consumer walk after any
+shared-consumer cleanup the same pass had already authorized independently, from the group
+record; the QoS 2 reference collection after the separate teardown-adoption pass, stopping
+reclamation), the QoS 2 sweep's winner reread defers, the teardown rereads fail closed,
+and the verdict sweep and the owner's verdict kick execute nothing. The record watch still
+counts the write as an observation by its stream sequence, so a newer write can evict a
+resident, cancel its local expiry timer and discharge its Will, as any observed remote
+write can. When the field decode succeeds and only a shape check refuses, the decoded
+value is left empty. An absent, empty or `null` `cons` map promises nothing and decodes as
+before.
 
-A record whose `cons` maps a subscription to `null` is refused one step earlier, in the
-record decode itself
-([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). A present entry
-promises a consumer configuration, and no broker creates one from valid session state: the
-record builder dereferences every entry on every save. (An earlier broker's expiry sweep
-can still rewrite such an entry it finds stored, preserving it at a new sequence.)
-Refusing it in the decode gives every typed reader its existing undecodable-record arm
-rather than a list of readers that must each remember a check, and the malformed body
-supplies no teardown target, deletion verdict or repair grant to any of them: the CONNECT
-restore refuses the CONNECT and releases its client-ID gate, record-driven expiry and the
-expiry sweep leave the record alone, the two delete-by-absence walks abort (the plain
-orphan-consumer walk, after any shared-consumer cleanup the same pass had already
-authorized independently, and the QoS 2 reference collection, which stops that sweep
-before reclamation), and the teardown rereads fail closed. The record watch still counts
-the write as an observation by its stream sequence, so a newer write can evict a resident,
-cancel its local expiry timer and discharge its Will, as any observed remote write can.
-When the field decode succeeds and only this check refuses, the decoded value is left
-empty. An absent, empty or `null` `cons` map promises nothing and decodes as before.
+The refusal comes first, so it also decides outcomes a later check used to: a shaped
+record that also names another client ID is refused as unsupported rather than answered as
+a client-identifier collision, and a shaped record that is not yet due, or never expires,
+is refused before the expiry decision rather than rearmed or passed over. A broker of the
+same format version that predates this refusal still meets the shared shape at its five
+former checkpoints only, so it can still execute a verdict from one; no broker writes the
+shape, so the two decide alike over every record built from valid session state. A record
+whose `shared_subs` values are the pre-transfer numeric QoS rather than a membership
+carrying acquisition references does not decode either, and meets the same arms. (A group
+durable's deletion is authorized by the group record's arbitrated count, not by a scan: "A
+group durable is held by arbitration, not counted by a scan", below.)
 
 ## A restored shared membership is arbitrated against the record
 
@@ -5993,9 +6001,9 @@ references, `up` being the level-up companion a `foo.>` filter acquires on the p
 A session entry alone authorizes neither serving nor recreating; its absence authorizes no
 release; a ledger entry may exist before the session entry commits; release requires durable
 settlement of the acquisition, never a comparison of two snapshots. A record whose
-`shared_subs` values are the old numeric QoS is a shape this broker no longer writes and is
-**refused** at every ingress that reads a record — the CONNECT restore, both expiry paths,
-the orphan sweeps, the shared record validator — and `mqttValidateRecordAffinePair` refuses
+`shared_subs` values are the old numeric QoS is a shape this broker no longer writes and does
+not decode, so it is **refused** by every reader through its undecodable-record arm, and
+`mqttValidateRecordAffinePair` refuses
 a membership whose references are malformed, a `foo.>` key without `up` or a `foo` key with
 one. No migration, no legacy reader (compatibility boundary).
 
@@ -9810,8 +9818,11 @@ in the reserved `$MQTT.>` namespace, or a missing or malformed generation: the C
 is refused without adopting the marker. What finishes it then depends on which refusal
 it was, and only one of the two is recoverable:
 
-- **Reserved namespace, generation valid**: the expiry path and the orphan sweep's
-  adoption both still act on the record — the deletions they issue are
+- **Reserved namespace, generation valid**: the reserved key alone does not stop
+  adoption. Provided the record passes the remaining checks those paths apply to any
+  record (it decodes whole, so no null or shared consumer entry anywhere in `Cons`, and
+  its affine QoS 2 pair validates), the expiry path and the orphan sweep's adoption both
+  still act on the record — the deletions they issue are
   generation-scoped and the record's generation is sound — so the marker is finished
   and the state is reclaimed without a CONNECT.
 - **No valid generation**: nothing adopts it. `expireSessionFromRecord` refuses to act
