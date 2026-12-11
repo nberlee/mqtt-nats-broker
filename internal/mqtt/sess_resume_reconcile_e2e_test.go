@@ -1304,9 +1304,11 @@ func TestMQTTReconcileNothingBeforeConnAck(t *testing.T) {
 // M9 is pinned by IMMEDIATE-state assertions on a finite-expiry session, not by
 // the reconnect (a bare-removeSession mutant's next reconnect also succeeds by
 // reloading the record): after the refusal, ordinary close bookkeeping must
-// have been suppressed for the conceded session — no expiry timer, no disconnect
-// save on top of the foreign record, and the client detached. The mutant runs
-// that bookkeeping and produces exactly those.
+// have been suppressed for the conceded session — no expiry timer of its own, no
+// disconnect save on top of the foreign record, and the client detached. The mutant
+// runs that bookkeeping and produces exactly those. The refused CONNECT's gate
+// release does start ONE record read (issue #234): it is the only timer minted, and
+// it settles on the foreign record without writing.
 //
 // The phase's replacement consumer is LIVE and decided by nobody: the disposing arm
 // hands nothing to retirement, because the record is not this object's. The orphan
@@ -1339,6 +1341,13 @@ func TestMQTTReconcileForeignWriteDuringPhase(t *testing.T) {
 
 	asm := testMQTTGetGlobalASM(t, s)
 	testReconcileDeleteConsumer(t, asm, oldDur)
+	// Every expiry timer minted from here on is counted, and the client's first callback is
+	// parked at its start, so an install cannot hide behind a callback that already settled.
+	exits := testWatchExpiryExits(t)
+	fireParked, fireRelease := exits.parkFirstStart(t, hash)
+	asm.mu.RLock()
+	baseline := asm.expiryTokens
+	asm.mu.RUnlock()
 
 	// Interleave the foreign write from INSIDE the save seam, immediately
 	// before the repair save issues its CAS — the exact window under test. The
@@ -1392,15 +1401,45 @@ func TestMQTTReconcileForeignWriteDuringPhase(t *testing.T) {
 	// Immediate state (M9): the stolen session is evicted and detached, no
 	// expiry timer was armed against it, and the foreign record is untouched —
 	// close bookkeeping for it was suppressed, not merely late.
+	for limit := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		asm.mu.RLock()
+		_, held := asm.sessLocked[cid]
+		asm.mu.RUnlock()
+		if !held {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("the refused CONNECT never released the client-ID gate")
+		}
+	}
 	asm.mu.RLock()
 	_, resident := asm.sessions[cid]
-	_, timer := asm.pendingExpiries[hash]
+	entry, timer := asm.pendingExpiries[hash]
+	minted := asm.expiryTokens - baseline
 	asm.mu.RUnlock()
 	if resident {
 		t.Fatal("the stolen session is still mapped")
 	}
+	// Exactly one timer was minted since the refused CONNECT began, and it is the one its gate
+	// release installed, parked at its start: none was armed against the stolen session.
+	if minted != 1 || !timer {
+		t.Fatalf("an expiry timer was armed against the stolen session: %d minted, installed=%v", minted, timer)
+	}
+	select {
+	case <-fireParked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the release's record read never started")
+	}
+	if _, ok := exits.firstEntry(hash, entry.token); !ok {
+		t.Fatalf("the installed token %d is not the parked release read", entry.token)
+	}
+	fireRelease()
+	exits.mustExit(t, hash, entry.token)
+	asm.mu.RLock()
+	_, timer = asm.pendingExpiries[hash]
+	asm.mu.RUnlock()
 	if timer {
-		t.Fatal("an expiry timer was armed against the stolen session")
+		t.Fatal("the release's read of the foreign record left an expiry timer armed")
 	}
 	sessObj.mu.Lock()
 	bound := sessObj.c != nil

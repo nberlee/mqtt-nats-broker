@@ -4397,8 +4397,10 @@ missing-close- observation fallback is unchanged.
   later sweep pulls the timer forward to an immediate re-read when it observes the record
   overdue, the hash not resident here, and the timer still pending; a dispatched callback
   proceeds under its token (re-reading when its read is older than the record the sweep
-  saw), and a held restore gate can defer the cleanup again (the
-  refused-restore residual below). While the hash remains resident the sweep leaves an
+  saw), and a held gate can defer the cleanup again (a CONNECT the expiry yielded to hands
+  the record to a fresh read at its release when it leaves no session resident; a refusal
+  that leaves one, or a holder that is not a CONNECT, is the refused-restore residual
+  below). While the hash remains resident the sweep leaves an
   occupied slot alone. If a peer shortened the deadline and its watch delivery was missed,
   ownership reconciliation can evict the displaced resident and cancel its timer, and a
   subsequent sweep can then arm the empty slot; that path has no one-pass or wall-clock
@@ -5845,19 +5847,33 @@ Residuals and hard requirements:
   versions, so the remedy is to recreate the store. A record carrying a subscription in
   the reserved `$MQTT.>` namespace is refused on the same terms and for the same
   reason (see the namespace section of `docs/ARCHITECTURE.md`).
-- **A refused restore can defer a due session expiry to a later sweep pass.** Every
-  refusal on that path returns while the client ID is still registered in the in-process
-  `sessLocked` map, and `expireSessionFromRecord` yields to that registration, consuming
-  its timer entry in the same decision without re-arming it
-  ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231) left this yield as
-  it was). A session whose deadline falls inside that window is therefore not expired at
-  its deadline. It is not stranded — the periodic `sweepSessionExpiries` re-arms an absent
-  timer for a due record — but the DELAY is not bounded by one sweep interval either:
+- **A refused restore that leaves the session resident, or a gate holder that is not a
+  CONNECT, can defer a record's expiry to a later sweep pass.** A record-driven expiry
+  that finds a due record while the client ID's gate is held yields and consumes its timer
+  entry, and a reconcile worker or a delivery that meets a resident session leaves the
+  record to it. A CONNECT holding the gate is marked for both, and when it releases the
+  gate with no session resident it hands the record to a fresh read ([issue
+  #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)). A CONNECT that refuses
+  while leaving a session resident hands nothing on (that session's own timer, its
+  ownership eviction and the sweep decide the record), and neither does a holder that is
+  not a CONNECT (a close's teardown, a resolver, a retirement finisher), whose yields mark
+  nothing. A deadline that falls inside such a window is therefore not met. It is not
+  stranded — the periodic `sweepSessionExpiries` re-arms an absent timer for a due record
+  — but the DELAY is not bounded by one sweep interval either:
   `reconcileResidentRecordState` runs ahead of it on the same goroutine and can hold the
-  pass up (the unbounded-walk residual above). The window is pre-existing and shared by
-  every refusal on this path rather than specific to one; deferring indefinitely would
-  take a client holding a CONNECT in flight across every pass, which gains it nothing,
-  since every attempt is refused.
+  pass up (the unbounded-walk residual above).
+- **A refused CONNECT's fresh read can delay a deadline it replaced.** The read a
+  CONNECT's release installs replaces whatever entry is installed, under a fresh token
+  ([issue #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)). If it replaced a
+  correct timer just before that timer's deadline and its record read fails with an error,
+  it backs off (with the replaced entry's backoff) and can fire after the deadline the
+  original timer would have met; the token keeps the obligation. A failed read that the
+  store reports as no record ([issue
+  #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)) settles the token
+  instead, and the deadline then waits for a later observation or sweep. A client whose
+  CONNECTs keep refusing, each holding a session, replaces each read before it settles or
+  meets a due read while holding the gate, so it can postpone its own session's expiry for
+  as long as it keeps doing so; every such attempt is refused, so it gains nothing by it.
 
 ### Inbound QoS 2 PUBREL is at-least-once across the unresolved move interval
 

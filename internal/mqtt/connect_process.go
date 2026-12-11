@@ -607,12 +607,15 @@ CHECK:
 		}
 	}()
 
-	// Register this client ID the "locked" map for the duration if this function.
+	// Register this client ID the "locked" map for the duration if this function, with its
+	// owed-expiry key, spent by the release below (issue #234).
 	asm.sessLocked[cid] = struct{}{}
+	asm.connectExpiryOwed[cid] = false
 	// And remove it on exit, regardless of error or not.
 	defer func() {
 		tl.cleanup("gate-release")
 		asm.mu.Lock()
+		asm.settleConnectExpiryOwedLocked(s, cid)
 		asm.releaseSessGateLocked(cid)
 		// The resident session, read in the same critical section as the release, for the
 		// void-verdict re-check below: this is a gate release like unlockSession's and owes
@@ -652,6 +655,10 @@ CHECK:
 	var resumePubs, resumeRels map[mqttPendingRef]struct{}
 	// Do we have an existing session for this client ID
 	es, exists := asm.sessions[cid]
+	if exists {
+		// Resident before this hold, so addSession will not mark it (issue #234).
+		asm.markConnectExpiryOwedLocked(cid)
+	}
 	asm.mu.Unlock()
 	formatError := func(err error) error {
 		return fmt.Errorf("%v for session %q", err, cid)
@@ -843,7 +850,9 @@ restoreSession:
 	restoreHook := asm.testRestoreEntry
 	asm.mu.RUnlock()
 	if restoreHook != nil {
-		restoreHook(cid)
+		if herr := restoreHook(cid); herr != nil {
+			return formatError(herr)
+		}
 	}
 	// The session is not in the map, but may be on disk, so try to recover
 	// or create the stream if not.

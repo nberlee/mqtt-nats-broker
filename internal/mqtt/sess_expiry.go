@@ -144,7 +144,8 @@ func (as *mqttAccountSessionManager) reconcileRemoteSessionExpiry(s *Server, idH
 	}
 	// Ownership guard: a local session appeared after the callback handed work off (a
 	// reconnect, possibly followed by a local re-disconnect that already armed the
-	// correct later timer). Its lifecycle owns the timer; leave it untouched.
+	// correct later timer). Its lifecycle owns the timer; leave it untouched. A refusing
+	// CONNECT settles what this return leaves (settleConnectExpiryOwedLocked).
 	if _, ok := as.sessByHash[idHash]; ok {
 		return
 	}
@@ -252,8 +253,9 @@ func (as *mqttAccountSessionManager) scheduleSessionExpiryLocked(s *Server, idHa
 }
 
 // armFreshExpiryLocked installs a new entry under a freshly minted token, carrying loadRetry
-// (non-zero only for a sweep pull-forward of an entry that was backing off a failed record
-// load). The caller has stopped or removed whatever was installed.
+// (non-zero only when it replaces an entry that was backing off a failed record load: a sweep
+// pull-forward, or a refused CONNECT's release, issue #234). The caller has stopped or removed
+// whatever was installed.
 //
 // as.mu must be held, and as.pendingExpiries must be non-nil.
 func (as *mqttAccountSessionManager) armFreshExpiryLocked(s *Server, idHash string, delay, loadRetry time.Duration) {
@@ -1287,9 +1289,9 @@ func (as *mqttAccountSessionManager) rearmExpiryRetryLocked(s *Server, idHash st
 //     because the slot was this fire's, so consuming it on the older read would leave the
 //     slot empty until the next sweep.
 //   - Otherwise the entry is consumed, together with what the record calls for: a not-yet-due
-//     record arms its remainder, computed now; a due one proceeds unless a CONNECT for the
-//     client holds the gate here, in which case it yields (the refused-restore residual in
-//     docs/CONFORMANCE.md) and a later sweep recovers it.
+//     record arms its remainder, computed now; a due one proceeds unless the client's gate is
+//     held here, in which case it yields, marking a CONNECT holder (settleConnectExpiryOwedLocked);
+//     a yield to any other holder is the refused-restore residual in docs/CONFORMANCE.md.
 //
 // No lock held on entry.
 func (as *mqttAccountSessionManager) settleRecordExpiry(s *Server, idHash string, fired uint64,
@@ -1338,15 +1340,17 @@ func (as *mqttAccountSessionManager) settleRecordExpiry(s *Server, idHash string
 		case mqttRecordExpiryNotYet:
 			as.scheduleSessionExpiryLocked(s, idHash, time.Until(deadline))
 		case mqttRecordExpiryDue:
-			// Yield to whoever holds this client ID's gate on this server (a CONNECT that succeeds
-			// resets the disconnect time; if one refuses while the overdue record still stands, a
-			// later sweep re-arms its expiry, the refused-restore residual). A SAMPLE, not a claim
+			// Yield to whoever holds this client ID's gate on this server; a CONNECT holder is
+			// marked so its refusal hands the record on (issue #234). A SAMPLE, not a claim
 			// (issue #233): a CONNECT that takes the gate right after it is arbitrated as a peer's
 			// CONNECT is. For an unmarked record the expiry makes a new teardown claim, conditioned
 			// on the record sequence read here, and a superseded claim exits before deleting
 			// anything; a marked record is adopted (finishAdoptedTeardown), whose finishers converge
 			// on the record. Holding the gate would order nothing either does not.
 			_, connecting := as.sessLocked[ps.ID]
+			if connecting {
+				as.markConnectExpiryOwedLocked(ps.ID)
+			}
 			return !connecting
 		}
 		return false
@@ -1355,4 +1359,40 @@ func (as *mqttAccountSessionManager) settleRecordExpiry(s *Server, idHash string
 		s.Warnf("MQTT session expiry: unable to load session record: %v", loadErr)
 	}
 	return proceed
+}
+
+// markConnectExpiryOwedLocked marks the CONNECT holding cid's gate as owed an expiry decision;
+// without such a hold there is no key and the mark is dropped (issue #234). as.mu must be held.
+func (as *mqttAccountSessionManager) markConnectExpiryOwedLocked(cid string) {
+	if _, held := as.connectExpiryOwed[cid]; held {
+		as.connectExpiryOwed[cid] = true
+	}
+}
+
+// settleConnectExpiryOwedLocked ends a CONNECT's hold on cid's gate, in the critical section
+// that releases it (issue #234). While the CONNECT held the gate, the paths that arm a record's
+// deadline deferred to it (a worker's residency return, a delivery's eviction branch, a due
+// record's yield); a CONNECT that was owed that decision and leaves no session resident owes
+// the record one fresh read. The read REPLACES any installed entry under a new token, keeping
+// its backoff, so a reader of the older record cannot consume the slot. A resident session's
+// record stays with its own lifecycle, eviction and sweep; an unowed hold (no session, no
+// yield) starts nothing, so a refusal on an unreadable store leaves no reads behind.
+//
+// as.mu must be held.
+func (as *mqttAccountSessionManager) settleConnectExpiryOwedLocked(s *Server, cid string) {
+	owed := as.connectExpiryOwed[cid]
+	delete(as.connectExpiryOwed, cid)
+	if !owed || as.pendingExpiries == nil {
+		return
+	}
+	idHash := getHash(cid)
+	if _, resident := as.sessByHash[idHash]; resident {
+		return
+	}
+	var loadRetry time.Duration
+	if old, ok := as.pendingExpiries[idHash]; ok {
+		old.timer.Stop()
+		loadRetry = old.loadRetry
+	}
+	as.armFreshExpiryLocked(s, idHash, 0, loadRetry)
 }

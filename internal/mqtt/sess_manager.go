@@ -131,8 +131,11 @@ type mqttAccountSessionManager struct {
 	// sessGateWaiters holds, per client ID, the channel the next release of its sessLocked gate
 	// closes; see sess_gate_wait.go.
 	sessGateWaiters map[string]chan struct{}
-	flappers        map[string]time.Time // When connection connects with client ID already in use
-	flapTimer       *time.Timer          // Timer to perform some cleanup of the flappers map
+	// connectExpiryOwed has a key exactly while a CONNECT holds that client ID's gate; true
+	// means it is owed an expiry decision. See settleConnectExpiryOwedLocked (issue #234).
+	connectExpiryOwed map[string]bool
+	flappers          map[string]time.Time // When connection connects with client ID already in use
+	flapTimer         *time.Timer          // Timer to perform some cleanup of the flappers map
 	// Delayed Wills are no longer tracked in memory here: they live on the durable
 	// $MQTT_willq outbox and are driven by the claim loop. See will_outbox.go.
 	// Pending session-expiry timers, keyed by MQTT client ID hash, that clean up a
@@ -684,8 +687,9 @@ type mqttAccountSessionManager struct {
 	// CONNECTs of this account, so a test reaches an expiry in milliseconds. Zero in production.
 	testOwnershipBudgetTotal time.Duration
 	// testRestoreEntry runs as a CONNECT enters its authoritative restore (after the settlement
-	// at the top of restoreSession). Nil in production.
-	testRestoreEntry func(id string)
+	// at the top of restoreSession), and an error it returns refuses the CONNECT there, before
+	// the restore. Nil in production.
+	testRestoreEntry func(id string) error
 	// testBoundarySettle observes every discard boundary's settlement run (prepareClear), with
 	// the number of steps it took. Nil in production.
 	testBoundarySettle func(id string, steps int)
@@ -1139,12 +1143,13 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	replicas := opts.MQTT.StreamReplicas
 	qname := fmt.Sprintf("[ACC:%s] MQTT ", accName)
 	as := &mqttAccountSessionManager{
-		sessions:        make(map[string]*mqttSession),
-		sessByHash:      make(map[string]*mqttSession),
-		sessLocked:      make(map[string]struct{}),
-		flappers:        make(map[string]time.Time),
-		pendingExpiries: make(map[string]mqttPendingExpiry),
-		reconcileWM:     make(map[string]*sessionReconcileState),
+		sessions:          make(map[string]*mqttSession),
+		sessByHash:        make(map[string]*mqttSession),
+		sessLocked:        make(map[string]struct{}),
+		connectExpiryOwed: make(map[string]bool),
+		flappers:          make(map[string]time.Time),
+		pendingExpiries:   make(map[string]mqttPendingExpiry),
+		reconcileWM:       make(map[string]*sessionReconcileState),
 		jsa: mqttJSA{mqttJSACore: &mqttJSACore{
 			id:      id,
 			c:       c,
@@ -2033,6 +2038,9 @@ func (as *mqttAccountSessionManager) addSession(sess *mqttSession, lock bool) {
 	}
 	as.sessions[sess.id] = sess
 	as.sessByHash[sess.idHash] = sess
+	// Only the gate-holding CONNECT publishes under a held CONNECT gate, so this marks it
+	// (issue #234).
+	as.markConnectExpiryOwedLocked(sess.id)
 	// RE-ENROL THE RECLAMATION CONTINUATION, because nonresidency is not terminal. This
 	// same object comes back here from the expiry fire's drain timeout, from the
 	// clean-disconnect drain timeout, and from refused-discard recovery — and a pass that

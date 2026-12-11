@@ -663,6 +663,14 @@ func TestSupersededResidentHandoffYieldsToAHeldRestoreGate(t *testing.T) {
 	if !e.recordPresent(t, cid) {
 		t.Fatal("the successor tore the record down under a restore's gate")
 	}
+	// The gate here is held by something other than a CONNECT, so the yield marks no CONNECT
+	// and leaves no owed-expiry key behind for a release that will never spend it (issue #234).
+	e.asm.mu.RLock()
+	_, keyed := e.asm.connectExpiryOwed[cid]
+	e.asm.mu.RUnlock()
+	if keyed {
+		t.Fatal("a yield to a gate holder that is not a CONNECT created an owed-expiry key")
+	}
 	e.releaseGate(cid)
 	e.asm.sweepSessionExpiries(e.s)
 	e.mustExpire(t, cid, testRecordExpiryTimeout, "a sweep once the gate was free")
