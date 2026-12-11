@@ -999,9 +999,8 @@ and issue #234 found outside those changes.
   installed entry; a refusal that leaves the session resident, and a yield to a gate holder
   that is not a CONNECT, stay a stated residual. Done 2026-12-11
   ([issue #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)).
-- [ ] A session record with a null consumer entry is refused wherever a record's shape is
-  checked, so the overdue CONNECT discard, the record-driven expiry and the orphan consumer
-  sweep never dereference it
+- [x] A session record with a null consumer entry does not decode, so every reader refuses
+  it through its undecodable-record arm. Done 2026-12-11
   ([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)).
 - [ ] A resident expiry fire that finds its record superseded discharges a parked disconnect's
   owed Will, as the ownership eviction it can overtake would, instead of removing the session

@@ -5542,6 +5542,25 @@ than skipping. (A group durable's deletion is authorized by the group record's a
 count, not by a scan: "A group durable is held by arbitration, not counted by a scan",
 below.)
 
+A record whose `cons` maps a subscription to `null` is refused one step earlier, in the
+record decode itself
+([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). A present entry
+promises a consumer configuration, and no broker creates one from valid session state: the
+record builder dereferences every entry on every save. (An earlier broker's expiry sweep
+can still rewrite such an entry it finds stored, preserving it at a new sequence.)
+Refusing it in the decode gives every typed reader its existing undecodable-record arm
+rather than a list of readers that must each remember a check, and the malformed body
+supplies no teardown target, deletion verdict or repair grant to any of them: the CONNECT
+restore refuses the CONNECT and releases its client-ID gate, record-driven expiry and the
+expiry sweep leave the record alone, the two delete-by-absence walks abort (the plain
+orphan-consumer walk, after any shared-consumer cleanup the same pass had already
+authorized independently, and the QoS 2 reference collection, which stops that sweep
+before reclamation), and the teardown rereads fail closed. The record watch still counts
+the write as an observation by its stream sequence, so a newer write can evict a resident,
+cancel its local expiry timer and discharge its Will, as any observed remote write can.
+When the field decode succeeds and only this check refuses, the decoded value is left
+empty. An absent, empty or `null` `cons` map promises nothing and decodes as before.
+
 ## A restored shared membership is arbitrated against the record
 
 The verification above establishes what a group durable *is*. It establishes nothing about
