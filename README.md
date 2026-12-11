@@ -141,6 +141,9 @@ docker run --rm --read-only --cap-drop ALL -p 1883:1883 -p 8080:8080 \
   ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.1-embedded
 ```
 
+Choose credentials nats-server reads as strings
+([the rule](docs/AUTHENTICATION.md#credentials-in-nats-configuration-variables)).
+
 In front of an existing NATS cluster, with `-stream-replicas` set to its JetStream
 cluster size:
 

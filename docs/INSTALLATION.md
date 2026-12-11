@@ -108,6 +108,8 @@ docker run --rm --read-only --cap-drop ALL -p 1883:1883 -p 8080:8080 \
   ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.1-embedded
 ```
 
+The four values are variables in that configuration, so each must parse as a string
+identical to itself ([the rule](AUTHENTICATION.md#credentials-in-nats-configuration-variables)).
 The image sets no stream replica count: `1` above is the one server its baked
 configuration runs, and a mounted cluster configuration takes the cluster size.
 

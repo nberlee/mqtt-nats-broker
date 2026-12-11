@@ -204,11 +204,14 @@ func namespace(t *testing.T) string {
 	})
 	kubectl(t, "label", "namespace", ns,
 		"pod-security.kubernetes.io/enforce=restricted", "pod-security.kubernetes.io/enforce-version=latest")
+	// Every generated credential is a letter prefix and a separator before hex: nats-server
+	// parses an expanded variable as a config value, so hex digits alone ("3456789012345678",
+	// "1234567e") read as a number and the account block refuses the server's own configuration.
 	kubectl(t, "-n", ns, "create", "secret", "generic", "mqtt-nats-broker-nats",
-		"--from-literal=user=svc-"+randSuffix(), "--from-literal=password="+randSuffix()+randSuffix(),
-		"--from-literal=default-user=anon-"+randSuffix(), "--from-literal=default-password="+randSuffix()+randSuffix())
+		"--from-literal=user=svc-"+randSuffix(), "--from-literal=password=p-"+randSuffix()+randSuffix(),
+		"--from-literal=default-user=anon-"+randSuffix(), "--from-literal=default-password=p-"+randSuffix()+randSuffix())
 	kubectl(t, "-n", ns, "create", "secret", "generic", "mqtt-nats-broker-routes",
-		"--from-literal=user=route", "--from-literal=password="+randSuffix()+randSuffix())
+		"--from-literal=user=route", "--from-literal=password=p-"+randSuffix()+randSuffix())
 	return ns
 }
 

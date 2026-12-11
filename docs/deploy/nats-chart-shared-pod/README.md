@@ -19,7 +19,9 @@ helm install nats nats/nats --version 2.15.1 -f values.yaml -f values-cluster.ya
 - **The Secret `mqtt-nats-broker-nats`** with `user`, `password`, `default-user` and
   `default-password`: the broker's service identity and the identity anonymous MQTT
   clients get. Both the nats container (whose account block references them) and the
-  broker read it.
+  broker read it. Every value in both Secrets is a NATS configuration variable, so it
+  must parse as a string identical to itself
+  ([the rule](../../AUTHENTICATION.md#credentials-in-nats-configuration-variables)).
 - **For the cluster, the Secret `mqtt-nats-broker-routes`** with `user` and `password`,
   the route credentials (URL-safe: letters, digits, `-`, `.`, `_`, `~`). The routes are
   authenticated, so reaching port 6222 is not joining the cluster; the credentials reach

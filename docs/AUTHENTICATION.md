@@ -97,6 +97,26 @@ service identity's grant.
   every shared subscription joins a queue group of that name, and a queue-scoped allow
   that matches the subject replaces a plain allow's verdict for queue subscriptions.
 
+## Credentials in NATS configuration variables
+
+The deployment assets this repository ships reference the broker's NATS credentials as
+variables in the NATS configuration: the embedded image's baked configuration, the
+Helm chart's NATS dependency and embedded topology, the shared-pod values and
+[`deploy/nats-auth/nats.conf`](deploy/nats-auth/nats.conf). nats-server parses an
+expanded variable as a configuration value, so each credential must parse as a string
+**identical to the credential itself**:
+
+- a value that reads as a number (`12345678`, `1234567e`) or a boolean (`on`, `true`)
+  is not a string, and the server refuses its configuration;
+- quote characters added to force a string are stripped by that parse, so the server
+  starts with a different password than the one the broker presents, and the broker
+  cannot authenticate.
+
+A literal prefix of letters and `-` followed by random hexadecimal digits is safe, for
+example `svc-3f9a...` for a user and `p-7c21...` for a password, and it is URL-safe for
+route credentials too. Other characters can be read differently: an unquoted value is
+still parsed for escapes, so a backslash in it changes the credential.
+
 ## Example: users and passwords
 
 [`deploy/nats-auth/nats.conf`](deploy/nats-auth/nats.conf) is a complete server
@@ -105,7 +125,8 @@ that may publish and subscribe on `public/#` and nowhere else, a device that may
 publish only its own sensor topics and read its own commands, and a dashboard that
 reads every sensor and sends commands; and a second account `OTHER` whose user the
 broker refuses. The passwords come from the
-environment. Run the broker against it:
+environment, under the rule [above](#credentials-in-nats-configuration-variables). Run
+the broker against it:
 
 ```sh
 mqtt-nats-broker -nats nats://nats:4222 -stream-replicas 1 \
