@@ -6796,6 +6796,34 @@ client retries. Neither order resumes the overdue generation. Holding the gate w
 nothing the claim does not, and would make a CONNECT wait for the claim's acknowledgement
 inside its ownership budget.
 
+While a CONNECT holds the client-ID gate, the paths that would arm a finite record's
+deadline defer to it: a no-local reconcile worker returns on the residency the CONNECT
+created, a delivery that meets that residency takes the eviction branch (which needs the
+gate), and a record-route fire of a due record yields to the gate, consuming its entry. A
+CONNECT that then refuses and removes the session owes the record what they deferred
+([issue #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)).
+`connectExpiryOwed` has a key exactly while a CONNECT holds a client ID's gate: the
+CONNECT inserts it when it registers the gate and marks it when the initial lookup finds a
+resident session; `addSession` marks it for every session published during the hold (a
+restore, a re-drive's restore, the fresh object of a provisional bind), since no other
+writer publishes a session under a held CONNECT gate; and the record route marks it when
+its due decision yields to the gate. Another gate holder has no key, so a yield to it
+marks nothing. The CONNECT's gate release spends the key in the critical section that
+releases the gate: when it was marked and no session is resident for the client ID
+(`sessByHash`, not the CONNECT's own object, which can still name the refused connection
+after its removal), it installs one immediate fire under a fresh token, replacing any
+installed entry and carrying its load backoff. A reader dispatched before the refusal may
+have read the older record the restore superseded, and its settlement then finds a token
+mismatch rather than consuming the slot on that read; the fresh fire decides under its own
+token like any other: it reads the record, or, when a later CONNECT has published a
+session by the time it runs, takes the resident route, which defers on that CONNECT's held
+gate after `mqttExpiryFireRetry` as every timer does and decides once the hold ends. A
+session still resident (a successful CONNECT's, one kept bound for a refused connection's
+close, or one a refusal left unbound) gets nothing, because its own lifecycle, its
+ownership eviction and the sweep decide its record; a hold that was never marked gets
+nothing, so a CONNECT refused on an unreadable store before it found or published any
+session leaves no read behind for a client ID this broker never saw.
+
 ### The DISCONNECT lifetime override is a connection's OBLIGATION
 
 A v5 DISCONNECT may replace the Session Expiry Interval (Spec5 [3.14.2.2.2]),
@@ -9956,8 +9984,10 @@ the retirement owes no wait beyond the synchronous owner's return.
   but not yet claimed ([issue
   #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)). A timer for a session
   not resident here keeps its entry across its record read too, and decides under its
-  token (see "Who may install a session-expiry deadline"); its yield to a held gate,
-  consuming the entry, is the refused-restore residual in `docs/CONFORMANCE.md`. A
+  token (see "Who may install a session-expiry deadline"); its yield to a held gate
+  consumes the entry and, when the holder is a CONNECT, marks it as owed the record, which
+  that CONNECT's release hands to a fresh read if it leaves no session resident; a yield to
+  any other holder is the refused-restore residual in `docs/CONFORMANCE.md`. A
   resuming CONNECT cancels under its own gate, so its cancel either precedes the claim or
   waits for the fire's gate; consuming the entry before the claim is what let a callback
   descheduled across a resume expire a session the client had just resumed with a lifetime
