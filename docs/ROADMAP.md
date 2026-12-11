@@ -991,6 +991,19 @@ displace, found by issue #222's review and stated as a `docs/CONFORMANCE.md` res
   after the decision is arbitrated by the teardown claim as a peer's is. Done 2026-12-10
   ([issue #233](https://github.com/nberlee/mqtt-nats-broker/issues/233)).
 
+Added 2026-12-11 at the user's request: two findings that the holistic reviews of issue #231
+and issue #233 found outside those changes.
+
+- [ ] A session-expiry fire that read a connected record keeps a peer's newer finite
+  disconnect, which the reconcile worker observed and then yielded to residency, so a
+  CONNECT that refuses before it commits does not leave the finite record without a timer
+  until the periodic sweep
+  ([issue #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)).
+- [ ] A session record with a null consumer entry is refused wherever a record's shape is
+  checked, so the overdue CONNECT discard, the record-driven expiry and the orphan consumer
+  sweep never dereference it
+  ([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)).
+
 ### 0.6 Findings from the first production deployment
 
 Added 2026-11-22 at the user's request: defects a 3-pod embedded deployment (NFS-backed
