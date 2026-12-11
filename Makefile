@@ -33,6 +33,12 @@ HELM_ENV := HELM_CACHE_HOME=$(CURDIR)/bin/helm-home/cache HELM_CONFIG_HOME=$(CUR
 HELM_DEP_BUILD = for i in 1 2 3; do $(HELM_ENV) bin/helm dependency build $(HELM_CHART) \
 	&& break; [ $$i -lt 3 ] || exit 1; echo "helm dependency build failed, retrying in 15 s" >&2; sleep 15; done
 HELM_CHART := charts/mqtt-nats-broker
+# A pinned tool's install resolves its whole dependency graph outside go.sum, so every module
+# is checked against the checksum database, which answered with HTTP/2 INTERNAL_ERRORs for
+# at least a minute on 2026-12-11 and failed both helm jobs. Four attempts, 20 s apart;
+# verification is unchanged and a persistent failure still fails the target.
+GO_INSTALL_TOOL = for i in 1 2 3 4; do GOBIN=$(CURDIR)/bin go install $(1) && break; \
+	[ $$i -lt 4 ] || exit 1; echo "go install $(1) failed, retrying in 20 s" >&2; sleep 20; done
 
 build: ## Build the binary for the host platform
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o mqtt-nats-broker ./cmd/mqtt-nats-broker
@@ -90,7 +96,7 @@ cluster-failover-tests: ## Run the 3-node JetStream tests (nodes run js_ack_fc_v
 	MQTTNB_CLUSTER_FAILOVER_TESTS=1 go test -race -run '^(TestEmbeddedClusterFormsAfterFirstProbeFails|TestEmbeddedServerHealthAnswersTheMetaReplica|TestReadinessFollowsTheMetaLeaderWhileServing)$$' ./cmd/mqtt-nats-broker/
 
 backup-cli-test: ## Run the documented backup and restore commands with the pinned natscli against a broker
-	GOBIN=$(CURDIR)/bin go install github.com/nats-io/natscli/nats@$(NATSCLI_VERSION)
+	$(call GO_INSTALL_TOOL,github.com/nats-io/natscli/nats@$(NATSCLI_VERSION))
 	MQTTNB_NATSCLI=$(CURDIR)/bin/nats go test -tags mqtt_fulltests -count=1 -run '^TestBackupRestoreWithNatsCLI$$' ./internal/mqtt/
 
 depproof: ## Dependency canary: JetStream write-contract regressions plus every mutation
@@ -136,11 +142,11 @@ image-smoke-embedded: ## Build the embedded-NATS image for the host platform and
 	MQTTNB_IMAGE_SMOKE_EMBEDDED_IMAGE=mqtt-nats-broker:smoke-embedded go test -count=1 -v -timeout 20m ./test/imagesmoke/
 
 kubernetes-render: ## Render docs/deploy/kubernetes (base and TLS overlay) with the pinned kustomize and check the output against the binary
-	GOBIN=$(CURDIR)/bin go install sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VERSION)
+	$(call GO_INSTALL_TOOL,sigs.k8s.io/kustomize/kustomize/v5@$(KUSTOMIZE_VERSION))
 	MQTTNB_KUSTOMIZE=$(CURDIR)/bin/kustomize go test -count=1 -v -run '^TestKubernetesManifestRender$$' ./cmd/mqtt-nats-broker/
 
 helm-check: ## Lint and render the Helm chart and the topology-3 NATS chart values with the pinned helm, and check the output against the binary
-	GOBIN=$(CURDIR)/bin go install helm.sh/helm/v4/cmd/helm@$(HELM_VERSION)
+	$(call GO_INSTALL_TOOL,helm.sh/helm/v4/cmd/helm@$(HELM_VERSION))
 	$(HELM_ENV) bin/helm repo add --force-update nats https://nats-io.github.io/k8s/helm/charts/
 	$(HELM_DEP_BUILD)
 	for f in $(HELM_CHART)/ci/*.yaml; do $(HELM_ENV) bin/helm lint --strict $(HELM_CHART) -f $$f || exit 1; done
@@ -180,7 +186,7 @@ release-version: ## Print the release version of the tag on stdin, or refuse a t
 # which is the image tag a default install pulls.
 helm-package: ## Package the Helm chart for the release tag TAG into bin/helm-package and check the archive
 	v=$$(printf '%s\n' '$(TAG)' | $(MAKE) -s release-version) || exit 1; \
-	GOBIN=$(CURDIR)/bin go install helm.sh/helm/v4/cmd/helm@$(HELM_VERSION) && \
+	{ $(call GO_INSTALL_TOOL,helm.sh/helm/v4/cmd/helm@$(HELM_VERSION)); } && \
 	$(HELM_ENV) bin/helm repo add --force-update nats https://nats-io.github.io/k8s/helm/charts/ && \
 	{ $(HELM_DEP_BUILD); } && \
 	rm -rf bin/helm-package && \
@@ -212,7 +218,7 @@ helm-publish: chart-registry-check helm-package ## Push the packaged chart to CH
 		go test -count=1 -v -run '^TestHelmChartPackage$$' ./cmd/mqtt-nats-broker/
 
 helm-smoke: helm-check ## Install the chart in a kind cluster, every topology, with both images built for the host (needs Docker)
-	GOBIN=$(CURDIR)/bin go install sigs.k8s.io/kind@$(KIND_VERSION)
+	$(call GO_INSTALL_TOOL,sigs.k8s.io/kind@$(KIND_VERSION))
 	arch=$$(go env GOARCH); want=$$(case $$arch in amd64) echo $(KUBECTL_SHA256_amd64);; arm64) echo $(KUBECTL_SHA256_arm64);; esac); \
 	if ! echo "$$want  bin/kubectl" | sha256sum -c --status 2>/dev/null; then \
 		curl -fsSL -o bin/kubectl https://dl.k8s.io/release/$(KUBECTL_VERSION)/bin/linux/$$arch/kubectl && \
