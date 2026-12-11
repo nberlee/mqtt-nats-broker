@@ -6620,12 +6620,18 @@ shared membership is held in `SharedSubs` alone — and every path that reads on
 and leaves the record untouched: the CONNECT restore, both expiry paths, the
 orphan-consumer sweep, and the shared record validator. The same refusal meets a record
 whose `shared_subs` values are the pre-transfer numeric QoS rather than a membership
-carrying acquisition references. The one path that decides by **absence of a reference**
-across the whole record set refuses in the way that withholds its destructive act, because
-it may not act on a partial view: the orphan-consumer sweep **aborts its whole pass**. The
-recovery is the compatibility boundary's: stop the account's brokers and reset the
-broker-owned `$MQTT_*` streams — all seven, which are one recreation unit. This is not a
-rolling upgrade.
+carrying acquisition references. A record whose `cons` maps a subscription to `null` does
+not decode at all, so no reader takes a teardown target, deletion verdict or repair grant
+from it, and the record stays until the streams are recreated. The record watch still
+counts the write by its stream sequence, so a newer write can evict a resident session and
+discharge its Will as any observed remote write can
+([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). Neither shape
+authorizes a deletion by absence: the orphan-consumer sweep stops its plain-consumer
+deletion on either, and on a null entry the QoS 2 orphan sweep stops its reclamation too,
+though shared-consumer cleanup the orphan-consumer pass authorizes independently, from the
+group record, may already have run earlier in the same pass. The recovery is the
+compatibility boundary's: stop the account's brokers and reset the broker-owned `$MQTT_*`
+streams — all seven, which are one recreation unit. This is not a rolling upgrade.
 
 ### The retained index is ordered by stream sequence, and a lost application is repaired
 

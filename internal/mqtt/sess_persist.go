@@ -23,6 +23,40 @@ import (
 	"strconv"
 )
 
+// mqttPersistedSessionFields is mqttPersistedSession without its methods, so its
+// UnmarshalJSON can run the ordinary decode without recursing into itself.
+type mqttPersistedSessionFields mqttPersistedSession
+
+// UnmarshalJSON refuses a record whose Cons maps a subscription to null.
+//
+// A present Cons entry promises a consumer configuration, and no broker creates one without
+// it: buildPersistedSessionLocked takes Cons from recordSelectionLocked, which dereferences
+// every entry on every save. (An earlier broker's expiry sweep can still rewrite one it found
+// stored, preserving it.) So a null entry is a shape the format does not define, and under
+// the compatibility boundary it is refused, never read around. Refusing it HERE, in the one
+// decode every typed reader passes through, gives each reader its existing undecodable-record
+// arm instead of an enumeration of readers that each must remember to check (issue #235: the
+// overdue CONNECT discard and record-driven expiry deadlocked on it, the orphan sweep
+// panicked). An absent, empty or null cons map promises nothing and decodes as before.
+//
+// The decode is in place, so a caller's pre-seeded field survives an omitted key exactly as
+// with the plain decode, and an ordinary decode error is returned as the plain decode returns
+// it. Only this refusal, which follows a successful field decode, resets the receiver, so
+// nothing can act on the content it refused.
+func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
+	if err := json.Unmarshal(b, (*mqttPersistedSessionFields)(ps)); err != nil {
+		return err
+	}
+	for sid, cc := range ps.Cons {
+		if cc == nil {
+			*ps = mqttPersistedSession{}
+			return fmt.Errorf("the session record carries a null consumer configuration for %q in cons, "+
+				"a format this broker never writes", sid)
+		}
+	}
+	return nil
+}
+
 // buildPersistedSessionLocked builds the on-stream persisted form of the session.
 // sess.mu must be held. Shared by save() and clear()'s pre-teardown snapshot, so the
 // teardown marker preserves the same full resumable state a save would write rather than a
