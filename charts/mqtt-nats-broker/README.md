@@ -45,6 +45,11 @@ helm install broker charts/mqtt-nats-broker -f charts/mqtt-nats-broker/ci/option
     --from-literal=default-user=<anonymous user> --from-literal=default-password=<anonymous password>
   ```
 
+  The dependency and the embedded topology read these values, and the route Secret's
+  below, as NATS configuration variables, so each must parse as a string identical to
+  itself ([the rule](../../docs/AUTHENTICATION.md#credentials-in-nats-configuration-variables)):
+  `svc-3f9a...` and `p-7c21...` are safe, `12345678` and `on` are not.
+
 - **Against a NATS you run**: JetStream enabled, `default_max_consumers` unlimited (-1),
   and every MQTT identity denied `$MQTT.>`, `$JS.>`, `$KV.>` and `$O.>` in both
   directions and allowed to publish `$SYS.REQ.USER.INFO` (`docs/ARCHITECTURE.md`, "What a
