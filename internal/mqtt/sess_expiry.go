@@ -1338,9 +1338,14 @@ func (as *mqttAccountSessionManager) settleRecordExpiry(s *Server, idHash string
 		case mqttRecordExpiryNotYet:
 			as.scheduleSessionExpiryLocked(s, idHash, time.Until(deadline))
 		case mqttRecordExpiryDue:
-			// Skip if a CONNECT for this client ID is being processed on this server; its
-			// save will reset the disconnect time (and the record delete is CAS-ed on the
-			// sequence just read, so a concurrent remote resume wins).
+			// Yield to whoever holds this client ID's gate on this server (a CONNECT that succeeds
+			// resets the disconnect time; if one refuses while the overdue record still stands, a
+			// later sweep re-arms its expiry, the refused-restore residual). A SAMPLE, not a claim
+			// (issue #233): a CONNECT that takes the gate right after it is arbitrated as a peer's
+			// CONNECT is. For an unmarked record the expiry makes a new teardown claim, conditioned
+			// on the record sequence read here, and a superseded claim exits before deleting
+			// anything; a marked record is adopted (finishAdoptedTeardown), whose finishers converge
+			// on the record. Holding the gate would order nothing either does not.
 			_, connecting := as.sessLocked[ps.ID]
 			return !connecting
 		}

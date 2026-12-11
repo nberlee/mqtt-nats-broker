@@ -987,6 +987,9 @@ displace, found by issue #222's review and stated as a `docs/CONFORMANCE.md` res
   finds a resident not yet due re-arms the resident's own deadline into an empty slot. A
   resident's stale long timer is a stated residual. Done 2026-12-10
   ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)).
+- [x] A record-driven expiry's unclaimed gate sample is refuted as a defect: a local CONNECT
+  after the decision is arbitrated by the teardown claim as a peer's is. Done 2026-12-10
+  ([issue #233](https://github.com/nberlee/mqtt-nats-broker/issues/233)).
 
 ### 0.6 Findings from the first production deployment
 

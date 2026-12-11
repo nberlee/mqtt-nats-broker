@@ -6780,6 +6780,22 @@ appeared since the claim is left as its writer installed it; a later one is the
 stale-timer residual in `docs/CONFORMANCE.md`, an earlier one returns to this exit. A
 CONNECT waiting on the gate cancels the new entry like any other.
 
+A record-route fire that decides a due record only SAMPLES the client-ID gate, yielding
+when it is held; it does not hold it through the teardown
+([issue #233](https://github.com/nberlee/mqtt-nats-broker/issues/233)). A CONNECT on this
+broker that takes the gate after the decision is arbitrated by the teardown claim exactly
+as a CONNECT on a peer broker is, since the gate is local and the claim is not. For an
+unmarked record with a positive disconnect stamp and a finite, non-zero interval whose
+deadline has passed, both readers agree it is overdue (`mqttSessionOverdue`). If the
+CONNECT's own discard of it lands first, the expiry's claim, conditioned on the authority
+and record sequences it read and bound to the generation it retires, is superseded before
+it deletes anything. If the expiry's claim lands first, the CONNECT's discard is
+superseded: if its re-drive budget admits another cycle it re-reads, then displaces or
+finishes the marker, or starts fresh on an absent record, and otherwise it fails and the
+client retries. Neither order resumes the overdue generation. Holding the gate would order
+nothing the claim does not, and would make a CONNECT wait for the claim's acknowledgement
+inside its ownership budget.
+
 ### The DISCONNECT lifetime override is a connection's OBLIGATION
 
 A v5 DISCONNECT may replace the Session Expiry Interval (Spec5 [3.14.2.2.2]),
