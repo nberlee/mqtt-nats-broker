@@ -406,12 +406,28 @@ func TestMQTTTeardownReservesAnOpenSendSectionInEveryOutcome(t *testing.T) {
 			// it would find no register at all and the assertion below would pass against a
 			// recovery that reserved nothing. That is how this arm first failed.
 			e.forgetInMemory()
+			// What recovery itself restored is sampled with the custody dispatcher held: it
+			// removes a matching entry when it releases custody, which would hide a wrong
+			// restore.
+			releaseCustody := testHoldCustodyDispatcher(t, e.sess)
 			if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 				t.Fatalf("recoverInflightRegisters: %v", err)
 			}
 			restored := e.sess
 			restored.mu.Lock()
 			_, restoredReserved := restored.pendingPublish[pi]
+			restored.mu.Unlock()
+			releaseCustody()
+			if tc.markerSurvives {
+				// The release reaches the custody ledger through the custody dispatcher, after
+				// recovery returns, so the charge converges within the bound rather than at once.
+				waitFor(t, "the released exchange's custody to let go of the identifier", func() bool {
+					restored.mu.Lock()
+					defer restored.mu.Unlock()
+					return !restored.custody.holdsPI(pi)
+				})
+			}
+			restored.mu.Lock()
 			restoredCharge := restored.receiveMaxOccupancyLocked()
 			l := restored.custody
 			custodyState := fmt.Sprintf("exchanges %d, admissions %d, uncertain subjects %v",

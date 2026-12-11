@@ -627,6 +627,11 @@ func TestMQTTReservedRecordRefusesRestore(t *testing.T) {
 		// setup seeds the fixture and returns the client ID plus every durable that
 		// must still exist afterwards.
 		setup func(t *testing.T, s *Server, o *Options, asm *mqttAccountSessionManager, waitSweepPass func(*mqttAccountSessionManager)) (string, []string)
+		// sharedCons marks the row whose reserved key sits in a SHARED consumer entry in
+		// Cons: the record decode refuses that shape before the namespace check is
+		// reached, so its diagnostic is the decode's (mqttSharedConsRecordErr), which
+		// carries the same recovery.
+		sharedCons bool
 	}{
 		{
 			// Plain filter with its consumer. A plain consumer IS persisted by
@@ -666,8 +671,9 @@ func TestMQTTReservedRecordRefusesRestore(t *testing.T) {
 			// migration was driven by the memberships alone and never reached this
 			// record at all, so here the durable-survival assertion discriminates
 			// against the validator mutations rather than against the purge.
-			name: "shared consumer entry only (old format)",
-			key:  sharedKey,
+			name:       "shared consumer entry only (old format)",
+			key:        sharedKey,
+			sharedCons: true,
 			setup: func(t *testing.T, s *Server, o *Options, asm *mqttAccountSessionManager, _ func(*mqttAccountSessionManager)) (string, []string) {
 				cid := "legacy-shared-cons-" + nuid.Next()
 				// A real consumer, not just the JSON: a direct record write stores
@@ -856,8 +862,9 @@ func TestMQTTReservedRecordRefusesRestore(t *testing.T) {
 				}
 			}
 			seq, data := testLoadRawSessionMsg(t, asm, cid)
+			// Through the field decode: the record decode refuses the shared-entry row.
 			seeded := &mqttPersistedSession{}
-			if err := json.Unmarshal(data, seeded); err != nil {
+			if err := json.Unmarshal(data, (*mqttPersistedSessionFields)(seeded)); err != nil {
 				t.Fatalf("decode seeded record: %v", err)
 			}
 			_, inSubs := seeded.Subs[tc.key]
@@ -908,6 +915,10 @@ func TestMQTTReservedRecordRefusesRestore(t *testing.T) {
 				"development broker; this format is not supported: stop this account's "+
 				"brokers and recreate the broker-owned JetStream state (the $MQTT_* "+
 				"streams)", cid, mqttPrefix, tc.key)
+			if tc.sharedCons {
+				want = fmt.Sprintf("unmarshal of session record at sequence %v: %v", seq,
+					mqttSharedConsRecordErr(cid, tc.key))
+			}
 			if err == nil || err.Error() != want {
 				t.Fatalf("createOrRestoreSession error:\n got: %v\nwant: %s", err, want)
 			}

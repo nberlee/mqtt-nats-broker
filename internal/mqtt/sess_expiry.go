@@ -885,14 +885,6 @@ func (as *mqttAccountSessionManager) expireSessionFromRecord(s *Server, idHash s
 		s.Warnf("MQTT session expiry: refusing to act on %q: %v", ps.ID, aerr)
 		return
 	}
-	// And a shared group consumer in Cons, for the same reason as the affine pair above but
-	// one step sharper: this path builds a transient session from ps and hands it to
-	// clear(), which walks Cons. A record whose shape this broker does not write is not one
-	// it may claim, rewrite or delete. See mqttSharedConsInRecord.
-	if sid, found := mqttSharedConsInRecord(ps); found {
-		s.Warnf("MQTT session expiry: refusing to act on %q: %v", ps.ID, mqttSharedConsRecordErr(ps.ID, sid))
-		return
-	}
 
 	if ps.Teardown != nil {
 		if err := as.finishAdoptedTeardown(ps, idHash, seq, s.getOpts()); err != nil {
@@ -986,14 +978,6 @@ func (as *mqttAccountSessionManager) sweepSessionExpiries(s *Server) {
 		// See mqttValidateRecordAffinePair.
 		if aerr := mqttValidateRecordAffinePair(ps, idHash); aerr != nil {
 			s.Warnf("MQTT session expiry sweep: refusing to act on the record of %q: %v", ps.ID, aerr)
-			return nil
-		}
-		// Same rule, same reason as the affine pair: the stamp below is a full record
-		// write, and writing an unsupported shape NORMALIZES it — the record would come
-		// back looking like something this broker authored. See mqttSharedConsInRecord.
-		if sid, found := mqttSharedConsInRecord(ps); found {
-			s.Warnf("MQTT session expiry sweep: refusing to act on the record of %q: %v",
-				ps.ID, mqttSharedConsRecordErr(ps.ID, sid))
 			return nil
 		}
 		if ps.DisconnectedAt == 0 {

@@ -23,6 +23,50 @@ import (
 	"strconv"
 )
 
+// mqttPersistedSessionFields is mqttPersistedSession without its methods, so its
+// UnmarshalJSON can run the ordinary decode without recursing into itself.
+type mqttPersistedSessionFields mqttPersistedSession
+
+// UnmarshalJSON refuses a record whose Cons carries an entry no broker writes: a subscription
+// mapped to null, or a SHARED group consumer configuration (mqttSharedConsInRecord).
+//
+// A present Cons entry promises a plain consumer configuration, and no broker creates any
+// other from valid session state: buildPersistedSessionLocked takes Cons from
+// recordSelectionLocked, which dereferences every entry and skips every shared one, because
+// SharedSubs is the sole authority for shared membership. (An earlier broker can still
+// republish such an entry it found stored, preserving it at a new sequence.) So both are
+// shapes the format does not define, and under the compatibility boundary they are refused,
+// never read around. Refusing them HERE, in the one decode every typed reader passes through,
+// gives each reader its existing undecodable-record arm instead of an enumeration of readers
+// that each must remember to check. The enumeration missed readers twice: the overdue CONNECT
+// discard and record-driven expiry deadlocked on a null entry and the orphan sweep panicked
+// (issue #235), and both release-verdict executors closed and released an acquisition on the
+// say-so of a shared entry's record. An absent, empty or null cons map promises nothing and
+// decodes as before.
+//
+// The decode is in place, so a caller's pre-seeded field survives an omitted key exactly as
+// with the plain decode, and an ordinary decode error is returned as the plain decode returns
+// it. Only a refusal, which follows a successful field decode, resets the receiver, so
+// nothing can act on the content it refused.
+func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
+	if err := json.Unmarshal(b, (*mqttPersistedSessionFields)(ps)); err != nil {
+		return err
+	}
+	for sid, cc := range ps.Cons {
+		if cc == nil {
+			*ps = mqttPersistedSession{}
+			return fmt.Errorf("the session record carries a null consumer configuration for %q in cons, "+
+				"a format this broker never writes", sid)
+		}
+	}
+	if sid, found := mqttSharedConsInRecord(ps); found {
+		id := ps.ID
+		*ps = mqttPersistedSession{}
+		return mqttSharedConsRecordErr(id, sid)
+	}
+	return nil
+}
+
 // buildPersistedSessionLocked builds the on-stream persisted form of the session.
 // sess.mu must be held. Shared by save() and clear()'s pre-teardown snapshot, so the
 // teardown marker preserves the same full resumable state a save would write rather than a

@@ -1612,17 +1612,9 @@ func (as *mqttAccountSessionManager) sweepOrphanedConsumersBefore(s *Server, cut
 	if err := as.walkSessionRecords(func(smsg *StoredMsg) error {
 		ps := &mqttPersistedSession{}
 		if err := json.Unmarshal(smsg.Data, ps); err != nil {
-			// An undecodable record may still reference candidates: abort.
+			// An undecodable record may still reference candidates: abort. That includes a
+			// shape this broker does not write, which the decode refuses (UnmarshalJSON).
 			s.Warnf("MQTT orphaned consumer sweep: unable to decode session record at sequence %v: %v", smsg.Sequence, err)
-			return errMQTTSessRecordUninterpretable
-		}
-		// A record whose shape this broker does not write is treated exactly like an
-		// undecodable one: ABORT the whole sweep, never skip the record. This walk decides
-		// what to DELETE by absence of a reference, so a record it cannot account for may
-		// well be referencing candidates — and a partial view must never be reported as a
-		// complete one. See mqttSharedConsInRecord.
-		if sid, found := mqttSharedConsInRecord(ps); found {
-			s.Warnf("MQTT orphaned consumer sweep: aborting, %v", mqttSharedConsRecordErr(ps.ID, sid))
 			return errMQTTSessRecordUninterpretable
 		}
 		for _, cc := range ps.Cons {
@@ -2272,17 +2264,6 @@ RESTORE:
 			"development broker; this format is not supported: stop this account's "+
 			"brokers and recreate the broker-owned JetStream state (the $MQTT_* "+
 			"streams)", clientID, mqttPrefix, key)
-	}
-
-	// A shared group consumer config in Cons is likewise an unsupported shape, refused
-	// here for the same reasons and in the same place: the teardown adoption and the
-	// overdue discard below both copy durable names straight out of Cons, and the resume
-	// would take it for a resident join it never made. See mqttSharedConsInRecord.
-	//
-	// This one refusal covers the overdue/retired branch further down too, which builds a
-	// transient session from the same ps.
-	if sid, found := mqttSharedConsInRecord(ps); found {
-		return nil, false, mqttSharedConsRecordErr(clientID, sid)
 	}
 
 	// A CLAIMED teardown must be FINISHED, never resumed and never overwritten: some
