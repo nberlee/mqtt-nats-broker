@@ -124,6 +124,15 @@ var errMQTTClearDrainTimeout = errors.New("incarnation did not drain before the 
 // marker the orphan sweep finishes.
 var errMQTTTeardownClaimUnresolved = errors.New("the teardown claim could not be established")
 
+// errMQTTClearRefusedBeforeClaim reports that a record-backed discard did not retire its object
+// because no teardown claim could be established: the boundary's authority read could not be
+// answered, or (for a discard whose caller can restore it, keepOnIndeterminate) the claim itself
+// ended indeterminate. The reset follows the claim, so nothing was mutated: the object, its record
+// and any parked action stand as they were, and the caller re-parks, restores or keeps the discard
+// pending. A reset before the claim left a removed object and an unmarked record a restore
+// resumed as the expired generation (issue #238).
+var errMQTTClearRefusedBeforeClaim = errors.New("the discard boundary read no claimable authority")
+
 // mqttExpiryFireRetry is how soon a session-expiry fire retries when it meets an
 // incarnation that is retiring, a held client-ID gate, or an object that is no longer
 // resident: short, because each of those either resolves the expiry (the retirement
@@ -196,6 +205,20 @@ func (sess *mqttSession) clearInnerReleasing(noWait bool, selfLease *mqttLease,
 		t.reopen()
 		return err
 	}
+	// A discard whose caller can restore or re-park its object (the deferred discard, the overdue
+	// expiry, the transient record-only objects: no onCeiling) keeps the object intact when no
+	// teardown claim can be established, refused at an unanswerable boundary read before anything
+	// is mutated, or returned intact by an indeterminate claim (issue #238). A caller that owes the
+	// discard (the clean close, onCeiling) keeps the terminal reset and its stated residual
+	// (issue #186).
+	keep := onCeiling == nil
+	if keep && p.unclaimableBoundary() {
+		p.abort()
+		t.reopen()
+		return fmt.Errorf("refusing to discard session %q (authority reads %v): %w",
+			sess.id, p.auth.status, errMQTTClearRefusedBeforeClaim)
+	}
+	p.keepOnIndeterminate = keep
 	sess.mu.Lock()
 	permit, perr := sess.retireIncarnationLocked()
 	sess.mu.Unlock()
@@ -204,7 +227,11 @@ func (sess *mqttSession) clearInnerReleasing(noWait bool, selfLease *mqttLease,
 		t.reopen()
 		return fmt.Errorf("refusing to discard session %q: %w", sess.id, perr)
 	}
-	return p.destroyReleasing(permit, noWait, onRetirementDurable)
+	derr := p.destroyReleasing(permit, noWait, onRetirementDurable)
+	if errors.Is(derr, errMQTTClearRefusedBeforeClaim) {
+		t.reopen()
+	}
+	return derr
 }
 
 // resetForReuseLocked re-mints this object as a FRESH incarnation for a caller that
@@ -384,6 +411,12 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 type mqttPreparedClear struct {
 	sess *mqttSession
 	tok  recordTx
+	// keepOnIndeterminate makes a teardown claim that could not be established leave the
+	// object as it was, returning errMQTTClearRefusedBeforeClaim, rather than resetting it: set by
+	// clearInnerReleasing for a caller with no onCeiling (the deferred discard, the overdue
+	// expiry, the transient record-only objects), whose object may hold a parked action. The
+	// clean close, its pending finisher and the detached retirements keep the terminal reset.
+	keepOnIndeterminate bool
 	// auth is the authority as the discard boundary LAST read it, after settling any proposal
 	// that stood (issue #107 8a). Every later decision of this discard — destroy's retirement
 	// receipt, the clean-start handoff-versus-destroy choice — reads THIS load and never a
@@ -428,6 +461,15 @@ func (sess *mqttSession) prepareClear() (*mqttPreparedClear, error) {
 	return p, nil
 }
 
+// unclaimableBoundary reports whether the boundary's authority read could not be answered
+// (indeterminate, corrupt, body-less), so a teardown claim would be indeterminate before anything
+// is submitted. An ABSENT authority is not one: the clean start decides that itself (P2,
+// docs/ARCHITECTURE.md), and the claim reports a retired lifecycle as superseded.
+func (p *mqttPreparedClear) unclaimableBoundary() bool {
+	return p.authRead && p.auth.status != mqttOutboundAbsent &&
+		(p.auth.status != mqttOutboundValid || p.auth.rec == nil)
+}
+
 // settleDiscardAuthority is the discard boundary's ONE authority read: the authority the
 // teardown claim will CAS. Acceptances are one batch each (issue #133), so no proposal can
 // stand for it to settle; the claim then reads SERVING at this generation (it claims), or
@@ -453,10 +495,13 @@ func (sess *mqttSession) settleDiscardAuthority() (mqttAuthorityLoad, bool) {
 	// reads what the discard displaces.
 	load := sess.jsa.loadOutboundAuthority(sess.id, sess.asm.sessStreamEpoch)
 	sess.asm.mu.RLock()
-	hook := sess.asm.testBoundarySettle
+	hook, replace := sess.asm.testBoundarySettle, sess.asm.testBoundaryAuthority
 	sess.asm.mu.RUnlock()
 	if hook != nil {
 		hook(sess.id, 0)
+	}
+	if replace != nil {
+		load = replace(sess.id, load)
 	}
 	return load, true
 }
@@ -502,11 +547,25 @@ func (p *mqttPreparedClear) destroy(permit mqttRetirementPermit, noWait bool) er
 // rest, so the teardown keeps the gate until then.
 func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait bool, onRetirementDurable func()) error {
 	sess, tok := p.sess, p.tok
-	defer permit.tr.resolveRetired()
+	// RETIRING until a claim that could not be established is returned intact: only a
+	// retirement resolves the tracker and bumps the record epoch; an intact return ends the
+	// transaction in the same epoch and leaves admission to its caller (issue #238).
+	retiring := true
+	defer func() {
+		if retiring {
+			permit.tr.resolveRetired()
+		}
+	}()
 	// Released on EVERY exit path, including the error returns below, after which
 	// the in-memory state is already reset and old writers must be dead anyway.
 	defer func() {
-		if err := sess.endRecordTxNewGeneration(tok); err != nil {
+		var err error
+		if retiring {
+			err = sess.endRecordTxNewGeneration(tok)
+		} else {
+			err = sess.endRecordTx(tok)
+		}
+		if err != nil {
 			sess.jsa.c.Errorf("MQTT: %v", err)
 		}
 	}()
@@ -520,6 +579,9 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	// the scan below and leave a `claimed` record naming a generation that no
 	// longer exists — which contenders would honor forever, stalling a live
 	// message on a dead session. See qos2_shared_affine.go.
+	sess.mu.Lock()
+	q2AffWasReady := sess.q2AffReady
+	sess.mu.Unlock()
 	q2AffGen, q2AffDur := sess.closeQ2AffAndDrain()
 
 	// Same fence for the INBOUND QoS 2 release, and for the same reason: a PUBREL
@@ -555,8 +617,9 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	if l := len(sess.cons); l > 0 {
 		durs = make([]string, 0, l)
 	}
-	for sid, cc := range sess.cons {
-		delete(sess.cons, sid)
+	// COLLECTED, not deleted: the entries go with the reset, once the claim has decided that
+	// this object is retired.
+	for _, cc := range sess.cons {
 		// A shared group consumer is not owned by this session alone; it is
 		// released (deleted only if no other member remains) after our record is
 		// gone, below. Spec5 [4.8.2].
@@ -578,8 +641,27 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 		pubRelDur = sess.pubRelConsumer.Durable
 	}
 
-	sess.resetForReuseLocked(permit, mqttNewSessGen(), 0)
 	sess.mu.Unlock()
+
+	// THE RESET, taken once the claim decided the object is retired (won, superseded, or no
+	// record to claim), never before: a claim that could not be established then leaves the
+	// object, its record and any parked action as they were (issue #238).
+	retire := func() {
+		sess.mu.Lock()
+		for sid := range sess.cons {
+			delete(sess.cons, sid)
+		}
+		sess.resetForReuseLocked(permit, mqttNewSessGen(), 0)
+		sess.mu.Unlock()
+	}
+	intact := func(cause error) error {
+		retiring = false
+		sess.mu.Lock()
+		sess.q2AffClosing = false
+		sess.q2AffReady = q2AffWasReady
+		sess.mu.Unlock()
+		return fmt.Errorf("discarding session %q: %v: %w", id, cause, errMQTTClearRefusedBeforeClaim)
+	}
 
 	target := &mqttTeardownTarget{
 		id: id, idHash: idHash, gen: retiringGen,
@@ -605,6 +687,7 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	// A SERVING authority with seq == 0 would be the forbidden SERVING-with-no-record state;
 	// this arm never discards an authorized generation on the strength of an absent record.
 	if seq == 0 {
+		retire()
 		return sess.deleteTeardownTargets(target, noWait)
 	}
 
@@ -617,6 +700,10 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	// different again and does fail, so the caller fails closed rather than proceeding
 	// as though a teardown had run. See sess_teardown.go and sess_takeover_redrive.go.
 	if !p.authRead {
+		if p.keepOnIndeterminate {
+			return intact(errors.New("the discard boundary read no authority"))
+		}
+		retire()
 		return fmt.Errorf("discarding session %q: the discard boundary read no authority, so no generation can be claimed", id)
 	}
 	// THE CLAIM IS THE CLOSE (teardown_claim.go): the marker, the discarding closure and the
@@ -624,9 +711,15 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	markerSeq, nonce, claim, err := sess.claimTeardown(tok, &ps, seq, retiringWID, p.auth, ret)
 	switch claim {
 	case mqttTeardownClaimWon:
+		retire()
 	case mqttTeardownClaimSuperseded:
+		retire()
 		return fmt.Errorf("discarding session %q: %w", id, errMQTTClearSuperseded)
 	default:
+		if p.keepOnIndeterminate {
+			return intact(err)
+		}
+		retire()
 		return fmt.Errorf("%w: %w", errMQTTTeardownClaimUnresolved, err)
 	}
 

@@ -393,6 +393,9 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 		as.mu.Unlock()
 		return
 	}
+	// The backoff this entry carries from earlier failed fires (record loads, unclaimable
+	// discards), read while the entry is still this fire's.
+	priorRetry := t.loadRetry
 	sess, inMem := as.sessByHash[idHash]
 	if !inMem {
 		// The record route keeps the entry installed across its read too, and decides under
@@ -413,6 +416,15 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	// session the client had just resumed. claimGateForExpiry consumes it, in the same
 	// critical section that claims the gate, and only while it is still this fire's.
 	as.mu.Unlock()
+
+	// ADMITTED as a Will worker for the whole fire, as the eviction is: both of its removals may
+	// take the resident's parked action, and shutdown must not pass Phase 3 while one holds it
+	// undischarged. A fire refused admission touches nothing, so the action stays parked on the
+	// resident for shutdown's own discharge (dischargeParkedWillsAtShutdown, issue #238).
+	if !s.admitWillWorker() {
+		return
+	}
+	defer s.willWorkerWG.Done()
 
 	// ACQUIRE BEFORE THE GATE (issue #40 unit 1). The lease proves this fire is acting
 	// for the incarnation it resolved, and taking it first is what keeps a fire
@@ -492,13 +504,6 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	if h := mqttTestExpireDecisionHookV.Load(); h != nil {
 		(*h)(sess, loadedSeq, seq, superseded)
 	}
-	// Released WITHOUT ending the generation — nothing was mutated — and before clear(),
-	// which opens a transaction of its own because it ends the generation. An ambiguity
-	// armed in that gap lands on clear()'s entry or in-fence refusal, so both branches
-	// converge on the sentinel and the recovery below.
-	if terr := sess.endRecordTx(tok); terr != nil {
-		s.Errorf("MQTT: %v", terr)
-	}
 	if superseded {
 		// Our copy is stale: drop it and hand off to the record-based path, which guards
 		// against a concurrent CONNECT itself (its connecting check and a sequence-CAS'd
@@ -508,8 +513,25 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 		// it cannot meet its predecessor's gate. This fire consumed its own entry at the claim,
 		// so an inline read here would be the one record read with nothing installed to prove
 		// it still owns the deadline.
+		//
+		// The record transaction stays open through the removal: the decision read the
+		// write as certain, and an off-readLoop save that lost its response could otherwise
+		// make it uncertain between the decision and the removal.
+		//
+		// A PARKED DISCONNECT goes with the resident (issue #238). Its Will is the closing
+		// connection's and nothing else holds it: the record route decides from the record,
+		// and the eviction that would have taken the action finds no resident once this
+		// removal lands. So it is taken in the same as.mu section that deresidents the
+		// session, exactly as the eviction takes it (as.mu -> sess.mu), which makes the two
+		// mutually exclusive, and its Will is discharged once every lock, the record token
+		// and the gate are released. Only the Will: its expiry and discard belong to the
+		// record route, which reads the authoritative record and may be looking at a
+		// successor's session.
 		as.mu.Lock()
 		as.removeSession(sess, false)
+		sess.mu.Lock()
+		action := sess.takeDeferredDisconnectLocked()
+		sess.mu.Unlock()
 		var handoff uint64
 		if as.pendingExpiries != nil {
 			as.scheduleSessionExpiryLocked(s, idHash, 0)
@@ -517,11 +539,29 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 		}
 		as.releaseSessGateLocked(sess.id)
 		as.mu.Unlock()
+		if terr := sess.endRecordTx(tok); terr != nil {
+			s.Errorf("MQTT: %v", terr)
+		}
 		as.handoffVoidVerdictsOnGateRelease(sess)
 		if h := mqttTestExpiryHandoffHookV.Load(); h != nil && handoff != 0 {
 			(*h)(idHash, handoff)
 		}
+		if action != nil {
+			// The same probe the eviction's tail fires, under the same contract: no lock,
+			// no record token and no ownership gate held.
+			if h := mqttTestWillPhaseProbeV.Load(); h != nil {
+				(*h)(sess, as)
+			}
+			s.dischargeDeferredWill(as, sess, action)
+		}
 		return
+	}
+	// Released WITHOUT ending the generation — nothing was mutated — and before clear(),
+	// which opens a transaction of its own because it ends the generation. An ambiguity
+	// armed in that gap lands on clear()'s entry or in-fence refusal, so both branches
+	// converge on the sentinel and the recovery below.
+	if terr := sess.endRecordTx(tok); terr != nil {
+		s.Errorf("MQTT: %v", terr)
 	}
 
 	// THE DEADLINE IS RE-READ HERE, and the placement is the point: past the
@@ -557,17 +597,65 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 	// CONNECT cannot restore the (possibly stale) persisted record and race the
 	// teardown. Delete the session state (consumers, record), matching the
 	// clean-disconnect path in mqttHandleClosedClient.
+	//
+	// A parked action rides the resident through this PROVISIONAL removal: a drain timeout puts
+	// the resident back, and so does a refused discard parked in its place, and the action stays
+	// with it. Every other exit is final, and there the action is taken and its Will discharged
+	// once the gate is released (issue #238).
+	var owed *mqttDeferredDisconnect
+	defer func() {
+		if owed != nil {
+			if h := mqttTestWillPhaseProbeV.Load(); h != nil {
+				(*h)(sess, as)
+			}
+			s.dischargeDeferredWill(as, sess, owed)
+		}
+	}()
 	defer as.unlockSession(sess)
+	final := true
+	defer func() {
+		if final {
+			sess.mu.Lock()
+			owed = sess.takeDeferredDisconnectLocked()
+			sess.mu.Unlock()
+		}
+	}()
 	as.removeSession(sess, true)
 	// This fire's own lease is PROMOTED by the retirement below, so the drain does
 	// not wait on the caller performing it; the deferred release above then becomes
 	// an idempotent no-op (issue #40 unit 1).
 	if err := sess.clearInner(true, selfLease, nil, nil); err != nil {
+		if errors.Is(err, errMQTTClearRefusedBeforeClaim) {
+			// No teardown claim could be established (the store did not answer): nothing was
+			// deleted and the object is intact, so it is restored with its parked action. The
+			// cause is the store, not a drain, and it may persist, so the re-arm backs off as a
+			// failed record load does, capped at the sweep interval, and only the first failure
+			// in a run warns (issue #238).
+			final = false
+			as.addSession(sess, true)
+			next := mqttNextExpiryLoadRetry(priorRetry)
+			as.mu.Lock()
+			// nil map => the account manager is shutting down: nothing is re-armed.
+			if as.pendingExpiries != nil {
+				if old, ok := as.pendingExpiries[idHash]; ok {
+					old.timer.Stop()
+				}
+				as.armFreshExpiryLocked(s, idHash, next, next)
+			}
+			as.mu.Unlock()
+			if priorRetry == 0 {
+				s.Warnf("MQTT session expiry for %q deferred: its teardown claim could not be established: %v", sess.id, err)
+			} else {
+				s.Debugf("MQTT session expiry for %q still deferred (retry in %v): %v", sess.id, next, err)
+			}
+			return
+		}
 		if errors.Is(err, errMQTTClearDrainTimeout) {
 			// An admitted route or a queued effect of this incarnation is still
 			// outstanding, so nothing was deleted and the object is admissible again
 			// (the tracker was reopened). Restore residency and re-arm: the deadline
 			// is still owed and a later fire retries the whole discard.
+			final = false
 			as.addSession(sess, true)
 			as.scheduleSessionExpiry(s, idHash, mqttExpiryFireRetry.Get())
 			s.Warnf("MQTT session expiry for %q deferred until its incarnation drains", sess.id)
@@ -596,6 +684,7 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 		disconnectedAt := sess.disconnectedAt
 		sess.mu.Unlock()
 		if errors.Is(err, errMQTTClearRefusedUnresolved) && s.reparkRefusedDiscard(as, sess, disconnectedAt) {
+			final = false
 			s.Warnf("MQTT session expiry for %q found the record state unresolved; the discard stays parked until it is classified", sess.id)
 			return
 		}
@@ -624,9 +713,20 @@ func (s *Server) pendingDiscardFinisher(asm *mqttAccountSessionManager,
 			if !captured.isRetirementPending() {
 				return
 			}
-			if err := asm.lockSession(sess, nil); err == nil {
+			switch asm.lockPendingDiscard(sess, captured) {
+			case mqttPendingDiscardLockClaimed:
 				s.finishPendingDiscard(asm, sess, captured)
 				asm.unlockSession(sess)
+				return
+			case mqttPendingDiscardLockGone:
+				// The object is no longer the client ID's resident: as finishPendingDiscard does,
+				// its retirement is resolved, and the gate it would claim is a replacement's.
+				if _, ok := captured.takeRetirementPending(); ok {
+					captured.resolveRetired()
+				}
+				return
+			case mqttPendingDiscardLockSuperseded:
+				// Re-minted onto another tracker, or bound: not this finisher's to touch.
 				return
 			}
 			select {
@@ -1379,4 +1479,44 @@ func (as *mqttAccountSessionManager) settleConnectExpiryOwedLocked(s *Server, ci
 		loadRetry = old.loadRetry
 	}
 	as.armFreshExpiryLocked(s, idHash, 0, loadRetry)
+}
+
+type mqttPendingDiscardLock int
+
+const (
+	mqttPendingDiscardLockBusy mqttPendingDiscardLock = iota
+	mqttPendingDiscardLockClaimed
+	mqttPendingDiscardLockSuperseded
+	mqttPendingDiscardLockGone
+)
+
+// lockPendingDiscard claims the client-ID gate for a pending discard only while sess is still
+// the client ID's resident, unbound, and still on the tracker that owes it, all checked in the
+// critical section that claims the gate: a finisher that outlived its object never holds the
+// gate a replacement session needs. A held gate is busy (checked first: the parking close holds it
+// across the window in which the object is deresidented); then a non-resident object is gone, a
+// re-minted or bound one superseded.
+func (as *mqttAccountSessionManager) lockPendingDiscard(sess *mqttSession,
+	captured *mqttIncarnationTracker) mqttPendingDiscardLock {
+
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	// A HELD GATE FIRST: the clean close that parked this discard holds the gate while it has
+	// deresidented the object and until it restores residency, and a CONNECT installing a
+	// replacement holds it too; either way the answer is to wait, and to read residency only
+	// once the gate is free.
+	if _, held := as.sessLocked[sess.id]; held {
+		return mqttPendingDiscardLockBusy
+	}
+	if as.sessions[sess.id] != sess || as.sessByHash[sess.idHash] != sess {
+		return mqttPendingDiscardLockGone
+	}
+	sess.mu.Lock()
+	current, bound := sess.leases == captured, sess.c != nil
+	sess.mu.Unlock()
+	if !current || bound {
+		return mqttPendingDiscardLockSuperseded
+	}
+	as.sessLocked[sess.id] = struct{}{}
+	return mqttPendingDiscardLockClaimed
 }

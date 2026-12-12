@@ -627,10 +627,9 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
 - [x] A takeover destroys only an ARMED Will: `mqttSettleWillOnTakeover` leaves an
   owed-now Will to the teardown and consumes an owed-delayed one into the outbox with its
   close-anchored deadline, and the deferred-disconnect park's take moved inside its
-  commit. Done 2026-10-12. A disposal meeting both a parked action and a live client still
-  completes only one of the two Wills:
-  [issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127), kept as a
-  `docs/CONFORMANCE.md` residual rather than a roadmap item.
+  commit. Done 2026-10-12. The two-Will disposal
+  ([issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127)) lost its route
+  when a resume began taking a settled parked action at the bind (issue #238).
 
 - [x] `subsBarrier.wait` waits only for the `processSubs` entries live at its sample, so
   later SUBSCRIBEs can no longer extend its generation; deliberately no elapsed-time
@@ -1002,9 +1001,9 @@ and issue #234 found outside those changes.
 - [x] A session record with a null consumer entry does not decode, so every reader refuses
   it through its undecodable-record arm. Done 2026-12-11
   ([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)).
-- [ ] A resident expiry fire that finds its record superseded discharges a parked disconnect's
-  owed Will, as the ownership eviction it can overtake would, instead of removing the session
-  without it ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
+- [x] Every removal of a resident accounts for a parked disconnect's Will: a resume
+  re-drives it through its owner, both expiry branches and shutdown discharge it. Done 2026-12-12
+  ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
 
 ### 0.6 Findings from the first production deployment
 

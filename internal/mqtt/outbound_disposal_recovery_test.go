@@ -188,7 +188,10 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 						if !sess.isSeqUncertain() {
 							t.Fatal("ambiguous save lost its existing resolver ownership")
 						}
-						sess.resolveUncertainNow(e.c)
+						// A live resolution: the fixture closed Will dispatch as a setup shortcut, and
+						// resolution, admitted as a Will worker (issue #238), concludes nothing behind
+						// a closed gate, as at shutdown. Open for this call only.
+						testWithDispatchOpen(e.s, func() { sess.resolveUncertainNow(e.c) })
 						testUnitCDisposalOwned(t, next)
 						if next.recovery.saved {
 							t.Fatal("local readback activated a refused resume")

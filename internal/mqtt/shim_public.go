@@ -265,6 +265,7 @@ func (s *Server) runShutdown() {
 
 	// Phase 3: wait for publisher workers (and tracked control ops) to complete.
 	s.willWorkerWG.Wait()
+	s.dischargeParkedWillsAtShutdown()
 
 	// Phase 3b: close the PUBLISH send barrier and join every admitted section, then make
 	// one last attempt at any drain that never resolved. Both run while the JSA request

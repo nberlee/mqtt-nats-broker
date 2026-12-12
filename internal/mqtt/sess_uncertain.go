@@ -776,6 +776,16 @@ func (sess *mqttSession) resolveUncertainNow(c *client) mqttUncertainResolution 
 	// itself and would fail against the one already held here.
 	gated := false
 	if asm := sess.asm; asm != nil {
+		// ADMITTED as a Will worker, as resolveUncertainSession is: this is the route a delivery
+		// callback, a drain finalizer or a custody worker takes to a parked action, and none of
+		// them is joined by shutdown otherwise (dischargeParkedWillsAtShutdown, issue #238).
+		// Refused, it concludes nothing, as a held gate does.
+		if jc := asm.jsa.c; jc != nil && jc.srv != nil {
+			if !jc.srv.admitWillWorker() {
+				return mqttUncertainUnresolved
+			}
+			defer jc.srv.willWorkerWG.Done()
+		}
 		// Claimed as the session's CURRENT owner — the bound client, or nobody for
 		// an unbound one — which is the same claim reconcileResidentRecordState makes.
 		// Sampling it cannot go stale unnoticed: lockSession re-checks the owner
@@ -1435,6 +1445,21 @@ func (sess *mqttSession) takeDeferredDisconnect() *mqttDeferredDisconnect {
 // believe they owed its Will.
 //
 // sess.mu must be held.
+// takeParkedWillLocked takes only the Will of the parked action, leaving its lifetime
+// obligation parked for its resolver: a copy carrying the Will is returned and the parked
+// action keeps everything else. Nil when nothing is parked or it owes no Will.
+//
+// Session lock held on entry.
+func (sess *mqttSession) takeParkedWillLocked() *mqttDeferredDisconnect {
+	a := sess.deferredDisconnect
+	if a == nil || a.will == nil {
+		return nil
+	}
+	will := *a
+	a.will = nil
+	return &will
+}
+
 func (sess *mqttSession) takeDeferredDisconnectLocked() *mqttDeferredDisconnect {
 	action := sess.deferredDisconnect
 	sess.deferredDisconnect = nil
@@ -1610,6 +1635,14 @@ func (s *Server) mqttDeferDisconnectEx(c *client, asm *mqttAccountSessionManager
 //
 // No lock held on entry.
 func (s *Server) resolveUncertainSession(asm *mqttAccountSessionManager, sess *mqttSession) mqttUncertainResolution {
+	// ADMITTED as a Will worker: resolution may take the parked action and discharge or re-park
+	// it, and graceful shutdown must join that before it discharges what is still parked
+	// (dischargeParkedWillsAtShutdown, issue #238). Refused once shutdown closed Will dispatch:
+	// nothing is concluded.
+	if !s.admitWillWorker() {
+		return mqttUncertainUnresolved
+	}
+	defer s.willWorkerWG.Done()
 	res, err := sess.resolveUncertainWrite()
 	switch res {
 	case mqttUncertainUnresolved:
@@ -1763,7 +1796,9 @@ func (s *Server) applyDeferredDisconnect(asm *mqttAccountSessionManager, sess *m
 			case errors.Is(err, errMQTTClearRefusedUnresolved):
 				s.reparkDeferredDisconnect(sess, action)
 				return
-			case errors.Is(err, errMQTTClearDrainTimeout):
+			case errors.Is(err, errMQTTClearDrainTimeout), errors.Is(err, errMQTTClearRefusedBeforeClaim):
+				// A boundary that read no claimable authority deleted nothing either.
+				//
 				// An admitted route or a queued effect of this incarnation is still
 				// outstanding, so nothing was deleted and the tracker was reopened. The
 				// obligation is still owed: re-park it exactly as the unresolved refusal
@@ -2148,6 +2183,7 @@ func (as *mqttAccountSessionManager) reconcileResidentRecordState(s *Server) {
 		// Sampled here and RE-READ inside the fence by the probe itself; this is only
 		// the candidate test.
 		rejected := sess.recordRejectionPendingLocked()
+		parked := sess.deferredDisconnect != nil
 		sess.mu.Unlock()
 		if txOpen {
 			// A writer is mid-transaction. save() publishes seqUncertain BEFORE it
@@ -2184,6 +2220,21 @@ func (as *mqttAccountSessionManager) reconcileResidentRecordState(s *Server) {
 			}
 			as.unlockSession(sess)
 			continue
+		}
+		// A SETTLED parked action on an unbound resident: re-driven through its owner, since
+		// nothing else retries a discard that re-parked without a CONNECT (redriveSettledPark).
+		//
+		// One re-drive per pass, then the ownership check as for any resident: a discard that
+		// keeps re-parking (its drain keeps timing out) must not hide a peer's newer record
+		// whose watch eviction was missed.
+		if parked && owner == nil && !rejected {
+			as.redriveSettledPark(s, sess)
+			as.mu.RLock()
+			still := as.sessions[sess.id] == sess
+			as.mu.RUnlock()
+			if !still {
+				continue
+			}
 		}
 		if rejected {
 			// A BOUND armed session is the one shape settleRejectionFromSweep cannot
@@ -2349,6 +2400,12 @@ func (as *mqttAccountSessionManager) reconcileResidentOwnership(s *Server, sess 
 //
 // Runs from the periodic sweep goroutine. No lock held on entry.
 func (as *mqttAccountSessionManager) settleRejectionFromSweep(s *Server, sess *mqttSession) {
+	// ADMITTED as a Will worker, as resolution is: a foreign verdict disposes the session and
+	// discharges its parked action.
+	if !s.admitWillWorker() {
+		return
+	}
+	defer s.willWorkerWG.Done()
 	if err := as.lockSessionForRecordRejection(sess); err != nil {
 		return
 	}
@@ -2549,4 +2606,32 @@ func (sess *mqttSession) saveClassifiedDetail(tok recordTx) (saveOutcome, mqttSe
 	wasUncertain := sess.isSeqUncertain()
 	detail, err := sess.saveWithDetail(tok)
 	return sess.classifySave(wasUncertain, err), detail, err
+}
+
+// redriveSettledPark re-drives a SETTLED parked action on an unbound resident through its owner,
+// applyDeferredDisconnect, as a resuming CONNECT does: a discard that could not complete re-parks
+// its action (its incarnation did not drain, or no teardown claim could be established), and
+// nothing else retries it without a CONNECT, since resolution acts only on an unresolved write and
+// the expiry sweep skips an expiry-zero record. Admitted as a Will worker, under the client-ID
+// gate, with residency, binding and settledness re-checked before the take (issue #238).
+func (as *mqttAccountSessionManager) redriveSettledPark(s *Server, sess *mqttSession) {
+	if !s.admitWillWorker() {
+		return
+	}
+	defer s.willWorkerWG.Done()
+	// Residency and binding are checked in the critical section that claims the gate: a stale
+	// snapshot pointer must never hold the gate a replacement session needs.
+	if err := as.lockUnboundResident(sess, "its parked action's re-drive yields"); err != nil {
+		return
+	}
+	defer as.unlockSession(sess)
+	sess.mu.Lock()
+	settled := sess.c == nil && !sess.seqUncertain && sess.deferredDisconnect != nil
+	sess.mu.Unlock()
+	if !settled {
+		return
+	}
+	if action := sess.takeDeferredDisconnect(); action != nil {
+		s.applyDeferredDisconnect(as, sess, action)
+	}
 }

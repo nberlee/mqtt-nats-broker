@@ -225,6 +225,12 @@ func (sess *mqttSession) claimTeardown(tok recordTx, ps *mqttPersistedSession, s
 			fmt.Errorf("refusing to claim the teardown of session %q: %w", ps.ID, terr)
 	}
 	switch {
+	case al.status == mqttOutboundAbsent && sess.retiredInLifecycleRegistry(ret.Gen, al):
+		// The lifecycle was reclaimed: a claim of this generation that landed was adopted and
+		// finished by a peer, which released the record's authority and retired the lifecycle.
+		// That is a complete outcome, not an unknown one; read as indeterminate, a discard that
+		// keeps its object would refuse every CONNECT for a generation already gone (issue #238).
+		return 0, _EMPTY_, mqttTeardownClaimSuperseded, nil
 	case al.status == mqttOutboundAbsent:
 		return 0, _EMPTY_, mqttTeardownClaimIndeterminate,
 			fmt.Errorf("refusing to claim the teardown of session %q: its record stands with no authority, which no acceptance writes", ps.ID)
@@ -1004,4 +1010,15 @@ func (as *mqttAccountSessionManager) settleAdoptedAuthority(id string) (mqttAuth
 	default:
 		return load, fmt.Errorf("%w: the authority reads %v", errMQTTClosingUnlicensed, load.status)
 	}
+}
+
+// retiredInLifecycleRegistry reports whether the lifecycle registry positively records gen's
+// lifecycle as retired, for an authority read al that cannot say (absent). Unresolved standing is
+// not retirement.
+func (sess *mqttSession) retiredInLifecycleRegistry(gen string, al mqttAuthorityLoad) bool {
+	if sess.asm == nil {
+		return false
+	}
+	st, _ := sess.asm.genStandingFromLoad(sess.idHash, gen, al)
+	return st == mqttGenRetired
 }

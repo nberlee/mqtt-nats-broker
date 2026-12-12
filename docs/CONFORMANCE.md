@@ -468,8 +468,12 @@ otherwise unchanged (a failed write is logged and not retried).
 **A discard whose authority read cannot be answered claims nothing.** Every discard reads
 the client's authority once at its boundary (`mqttPreparedClear.auth`), and the teardown
 claim is composed from that read. A store that cannot answer leaves no claim to compose:
-the discard fails with the record unmarked and the generation still current, so nothing is
-deleted and the discard's caller decides again (an expiry on its next pass). A clean-start
+the discard is refused at the boundary, before it resets the object
+(`errMQTTClearRefusedBeforeClaim`,
+[issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)), so the record stays
+unmarked, the generation current and the object as it was; nothing is deleted and the
+discard's caller decides again (a deferred discard re-parks its action, an expiry restores
+the resident and retries). A clean-start
 CONNECT
 refuses before anything is detached (the client retries), because taking the discard arm
 there would mark the record from the object's memory.
@@ -1949,28 +1953,19 @@ expiry below.
 **A takeover no longer destroys an owed-delayed Will; what it leaves.** The takeover tail
 consumes an owed-delayed Will into the outbox (`mqttSettleWillOnTakeover`), so a delay
 that had already run out is published and a reconnect within it suppresses through the
-Will's anchor. Three limits remain, all pre-existing in kind:
+Will's anchor. One limit remains, pre-existing in kind:
 
 - *Between the take and a confirmed create the Will is in memory only.* A crash in that
   interval loses it, as it does for every delayed Will between its consumption and its
   enqueue; and the enqueue's two fail-safe exits still publish without the delay, as
   residual 8 states.
-- *An earlier connection's parked action outranks this connection's lifetime.* When a
-  connection closes under an unresolved write onto a session that already carries a
-  parked action of an EARLIER connection (a drain-timeout repark followed by a resume),
-  the first action keeps its deadlines. This connection's Will is now discharged from
-  its own baseline (`parkClose`'s occupied outcome) where it used to be taken and dropped,
-  but its lifetime obligations — the disconnect stamp and the expiry it would have
-  parked — are still not recorded.
-- *[issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127): a
-  disposal that meets both a parked action and a live client completes one of
-  the two Wills.* `disposeCaptured` and `disposeForeignStateLocked` share one selection,
-  keyed by the licence: a licensed disposal with a live client settles the live Will and
-  leaves the parked action's Will undischarged; otherwise the parked action is discharged
-  and the live client's Will is left unconsumed. Both Wills are owed. Reachable through the
-  same drain-timeout repark and resume; T1b reaches `disposeCaptured`. Accepted as a
-  residual, not a roadmap item: a fix needs `mqttForeignDisposition` to carry and complete
-  both obligations, with `applyWill` and the disposal fixtures reworked.
+
+A session never carries a parked action while bound: a resuming CONNECT re-drives a
+settled one through its owner and refuses one still parked at the bind
+([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)), so no close parks
+onto an earlier connection's action and no disposal meets both a parked action and
+a live client; the occupied park and the two-Will disposal
+([issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127)) have no route.
 
 **Residual 9 - an affine QoS 2 copy whose group cannot be derived is withheld at
 a bounded rate, not disposed of.** The affine delivery guard recovers its queue
@@ -4300,8 +4295,11 @@ Residuals:
   that stamped record (it skips a resident only when the RECORD reads `DisconnectedAt ==
   0`), and a fire that takes the free gate before the next classification evicts the
   resident: `clear` refuses the unresolved write and the helper declines the finite
-  action, so the resolver loses the object carrying the pending write and any Will the
-  action carried. No crash is needed. A fire that met a held gate retries ([issue
+  action, so the resolver loses the object carrying the pending write. The action's Will
+  is not lost with it: the eviction is the fire's final exit, which takes the action and
+  discharges its Will
+  ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)); its lifetime
+  terms go with the object. No crash is needed. A fire that met a held gate retries ([issue
   #222](https://github.com/nberlee/mqtt-nats-broker/issues/222)), so it can reach the same
   state just after the gate is released. Whether the other declined shapes can reach a
   discard caller is not established, and the design deliberately does not depend on the
@@ -5024,10 +5022,7 @@ What it does NOT do:
   measured from the original deadline. Retained `uncertainLanded` continuations are also
   not cleared, and stay reachable while the old object is referenced, with no fixed
   reclamation bound. Both are PRE-EXISTING on the foreign path and rare: they need an
-  ambiguous write and then a foreign verdict. This does not claim every parked or live
-  Will is preserved; the
-  [issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127) overlap
-  is stated separately.
+  ambiguous write and then a foreign verdict.
 - **The bound 0x89 close leaves the session resident with its marker armed.** For a
   never-expiring session the object survives the close and the state terminates after one
   failed pre-CONNACK reconnect (whose accept save CASes against the forked record and is
