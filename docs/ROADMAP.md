@@ -1057,14 +1057,11 @@ reproduced yet.
 - [x] Paced each broker's background consumer deletes. Done 2026-12-08
   ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
 
-- [ ] Determine whether the fourteen session-record absences reported on 2026-11-18 were real
-  or misreported ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)). The
-  candidate disposal routes are source-verified, and since 2026-11-25 Warn diagnostics record
-  the deleted-record routes' observations (since 2026-12-08 the record-watch eviction's and
-  the uncertain-write resolver's too; CONNECT's and subscription arbitration's own
-  rejection arms still log only the disposal line). The incident stays open until the
-  owner supplies the contemporaneous record and authority evidence and the first
-  reconnects' results.
+- [x] Reproduced the 0x89 ownership-unsettled disposals in production: after the network
+  reset a client's connection, the client reconnected to a peer broker, and the stale
+  broker's record watch observed the peer's session record and correctly evicted its
+  local session; the 2026-11-18 and 2026-12-08 occurrences match that shape. Done
+  2026-12-12 ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)).
 
 - [x] The asynchronous errors nats.go reports for a per-client NATS connection are JSON
   records (a frozen WARN, a permission violation at DEBUG), a denied `$SYS.REQ.USER.INFO`
