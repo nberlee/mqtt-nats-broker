@@ -1876,12 +1876,70 @@ Two refinements keep the guarantee tight:
   |---|---|---|
   | session resolved (ungated), still bound | left in the slot | the ordinary gated teardown the caller retries into |
   | rebound to another client | left in the slot | the takeover tail |
-  | detached | left in the slot | the owning disposal, subject to [issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127) when it also carries a parked action |
+  | detached | left in the slot | the owning disposal |
   | an earlier connection's action already parked, still bound | taken into this connection's own action | `dischargeDeferredWill`, outside the locks, on this connection's baseline |
 
-  That is totality for the takeover and park handoff, not global Will completion: a
-  disposal that meets both a parked action and a live client completes one of the two
-  Wills ([issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127), `docs/CONFORMANCE.md`).
+  The last row is defensive: a session never carries a parked action while bound (below),
+  so no close meets one, and no disposal meets both a parked action and a live client
+  ([issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127)).
+
+  *A parked action leaves the session only by a take, and every removal accounts for it*
+  ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)). It holds the
+  only copy of its closing connection's Will, on the resident alone, so:
+  - a resuming CONNECT re-drives a SETTLED action through its owner,
+    `applyDeferredDisconnect`, as the unresolved door re-drives an unresolved one, at most
+    once per CONNECT across both: the owner applies the close's own lifetime (writing what
+    it ends with, never a synthetic discard's zero), discards or arms the expiry, and
+    discharges the Will. Then one branch: discarded, a fresh restore; re-parked (the
+    incarnation did not drain, or no teardown claim could be established), the CONNECT is
+    refused with the action, Will included, still parked; the owner's own write left
+    unresolved, the CONNECT is refused as unresolved, and whether the action is still
+    parked depends on where that write was: a discard's ended-lifetime write re-parks
+    it, while a surviving session's disconnect save has already armed the expiry and
+    discharged the Will, so its resolver settles only the write; applied, the ordinary
+    resume of what survives. The periodic resident reconciliation re-drives a
+    settled action on an unbound resident the same way (admitted, under the gate, once
+    per pass, the ownership check still following for a resident it re-parks), since
+    nothing else retries a discard that re-parked without a CONNECT: resolution acts only
+    on an unresolved write and the expiry sweep skips an expiry-zero record. At the bind,
+    in the critical section that binds, a
+    parked action (one a close parked on an unresolved write after those checks) refuses
+    the CONNECT;
+  - a discard whose object may still hold a parked action (the deferred discard, the
+    overdue expiry clear) gives it up only once its teardown claim is won or superseded:
+    the reset follows the claim, never precedes it. A boundary authority read that cannot
+    be answered, or a claim that cannot be established (a failed read before submission,
+    or a submission whose outcome is unknown), returns the object as it was
+    (`errMQTTClearRefusedBeforeClaim`): the record transaction ends in the same epoch, the
+    QoS 2 fences reopen, the tracker reopens with its promoted lease debt settled, and the
+    caller re-parks the action or restores the resident (the expiry re-arming with a
+    capped backoff). A reset before the claim left a removed object and an unmarked record
+    a restore resumed as the expired generation. A claim that landed with its reply lost
+    is classified by the retry, whose boundary reads the authority no longer serving the
+    generation (superseded), or absent with the lifecycle registry recording the
+    generation's lifecycle retired (superseded: a peer finished and reclaimed it). The
+    clean close and its pending-discard finisher hold no parked action (the close
+    discharged its Will before its discard) and keep the terminal reset and its stated
+    residual (`docs/CONFORMANCE.md`, issue #186), as do the retirements that already
+    detached their client (the clean start, the gone-record retirement);
+  - the ownership eviction and the superseded expiry fire take it in the `as.mu` section
+    that removes the resident; the overdue expiry clear, whose removal is provisional,
+    takes it only on a final exit (a drain timeout or a refused discard parked in its
+    place restores the resident with its action);
+  - every party that may take a parked action off the client path is admitted as a Will
+    worker, as the eviction is: the expiry fire, resolution (`resolveUncertainSession`,
+    and `resolveUncertainNow`, the route of delivery callbacks, drain finalizers and
+    custody workers) and the sweep's rejection settlement. Graceful shutdown's Phase 3
+    joins those running, and one refused admission touches nothing.
+    `TestEveryParkedActionTakerIsJoinedByShutdown` lists every take with its join;
+  - after Phase 3, shutdown discharges the Will of any action still parked on a resident
+    (`dischargeParkedWillsAtShutdown`), leaving its lifetime terms parked as before, since
+    nothing in this process resolves them any more.
+
+  Every taker discharges only the Will (`dischargeDeferredWill`): an immediate one is
+  published, a delayed one is enqueued with its close-anchored deadline for the anchor to
+  decide. `TestEveryResidentRemovalAccountsForAParkedAction` lists every removal of a
+  resident with its reason; a crash still loses a parked action (`docs/CONFORMANCE.md`).
 
   *The enqueue's outcomes are classified per EXIT, never by error value.* Six of them:
   durability confirmed; the destination unavailable — the service account not
@@ -6767,6 +6825,16 @@ older hands off the same way. A resident's timer is never touched by the sweep: 
 terms are authoritative while its record has not moved, and a record that moved past it is
 the ownership reconciliation's to evict (which cancels the timer, leaving the slot to a
 later pass).
+
+A resident fire that finds its record moved past the resident's acknowledged sequence,
+with the resident's own write certain, removes the resident and hands the record decision
+to one fresh timer, keeping the record transaction open through the removal so the write
+cannot turn uncertain between decision and removal. A disconnect parked on that resident
+is taken in the same `as.mu` section that deresidents it, as the ownership eviction takes
+it, so exactly one of the two holds it, and only its Will is discharged, once every lock,
+the record token and the gate are released (the removal rule above, issue #238): the
+parked expiry and discard belong to the record route, which reads the authoritative
+record and may be looking at a successor's session.
 
 A fire can reach a resident that is not yet due without having been armed for its terms: a
 sweep arm from an older snapshot, an immediate fire or a retry (a sweep pull-forward, a

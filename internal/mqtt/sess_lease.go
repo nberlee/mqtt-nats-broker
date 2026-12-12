@@ -267,6 +267,11 @@ func (t *mqttIncarnationTracker) reopen() {
 		return
 	}
 	t.state = trackerOpen
+	// A PROMOTED lease is already released (its own release is a no-op from then on), so its
+	// count is the aborted cycle's debt: settled here, or the reopened tracker carries an owner
+	// nobody will ever release. Live, unpromoted owners are kept (issue #238).
+	t.owners -= t.promoted
+	t.promoted = 0
 	t.reopened = true
 	close(t.decided)
 	t.closing = make(chan struct{})

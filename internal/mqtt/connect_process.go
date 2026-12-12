@@ -817,6 +817,11 @@ CHECK:
 	// decides again. Session Present and the resumed in-flight sets are recomputed from
 	// that read too: carried over, they would report a session present that the second
 	// pass discarded, and re-send deliveries belonging to a dead incarnation.
+	// A parked deferred disconnect is re-driven through its owner at most ONCE per CONNECT,
+	// across the unresolved door and the settled one below: a discard that re-parks (its
+	// incarnation did not drain, or its boundary read no claimable authority) is refused,
+	// not retried inside this CONNECT (issue #238).
+	redriven := false
 restoreSession:
 	tl.begin("session")
 	// A RESIDENT OBJECT THE AUTHORITY HAS LEFT BEHIND. If the authority now serves a generation
@@ -872,6 +877,7 @@ restoreSession:
 	// resolveUncertainSession so exactly one of them acts; the client ID is already
 	// in sessLocked, which is what excludes the retry pass. See sess_uncertain.go.
 	if exists && es.isSeqUncertain() {
+		redriven = true
 		switch s.resolveUncertainSession(asm, es) {
 		case mqttUncertainForeign, mqttUncertainForked:
 			// A record exists that is not ours and that nothing established an owner for,
@@ -1033,6 +1039,52 @@ restoreSession:
 		es.mu.Unlock()
 		if parkedUncertain {
 			return formatError(fmt.Errorf("session record state is unresolved"))
+		}
+		// A SETTLED parked action (its write resolved, its discard re-parked by a clear that did
+		// not complete) is re-driven through its owner, applyDeferredDisconnect, exactly as the
+		// unresolved door above re-drives an unresolved one: the owner applies the close's own
+		// lifetime, writes what it ends with, discards or arms the expiry, and discharges the
+		// Will. A copy of that decision here would have to mirror every clause of the owner,
+		// and each one it missed resumed an expired session (issue #238). Then one branch:
+		// discarded -> a fresh restore; unresolved or re-parked -> refused, the action still
+		// parked; applied -> the ordinary resume of what survives.
+		es.mu.Lock()
+		settledPark := bound == nil && es.deferredDisconnect != nil && !es.seqUncertain
+		es.mu.Unlock()
+		if settledPark {
+			if redriven {
+				if c.mqtt.proto == mqttProtoLevel5 {
+					sendConnAck(mqttReasonServerBusy, false, "session is still completing in-flight work")
+				}
+				return formatError(fmt.Errorf("session is still completing in-flight work"))
+			}
+			redriven = true
+			if action := es.takeDeferredDisconnect(); action != nil {
+				s.applyDeferredDisconnect(asm, es, action)
+			}
+			asm.mu.RLock()
+			resident := asm.sessions[cid] == es
+			asm.mu.RUnlock()
+			if !resident {
+				if aerr := rd.admitCycle(); aerr != nil {
+					return formatError(aerr)
+				}
+				es, exists, sessp = nil, false, false
+				resumePubs, resumeRels = nil, nil
+				goto restoreSession
+			}
+			if es.isSeqUncertain() {
+				return formatError(fmt.Errorf("session record state is unresolved"))
+			}
+			es.mu.Lock()
+			reparked := es.deferredDisconnect != nil
+			es.mu.Unlock()
+			if reparked {
+				if c.mqtt.proto == mqttProtoLevel5 {
+					sendConnAck(mqttReasonServerBusy, false, "session is still completing in-flight work")
+				}
+				return formatError(fmt.Errorf("session is still completing in-flight work"))
+			}
 		}
 		if bound != nil {
 			if ov := bound.mqttLifetimeOverride(); ov != nil && mqttSessionIsCleanForExpiry(*ov) {
@@ -1288,6 +1340,14 @@ restoreSession:
 		// (issue #40 unit 1).
 		if ec == nil && capsule != nil {
 			ec = capsule.client
+		}
+		// A session never carries a parked action while bound (issue #238). A settled one was
+		// re-driven through its owner above; one parked since, by a close that met an unresolved
+		// write after those checks, belongs to its resolver, so the CONNECT is refused here, in
+		// the critical section that binds, as the parked-uncertain check refuses it.
+		if es.deferredDisconnect != nil {
+			es.mu.Unlock()
+			return formatError(fmt.Errorf("session record state is unresolved"))
 		}
 		es.c = c
 		// Ownership has just moved, so every hold scoped to the PREDECESSOR — an

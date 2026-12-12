@@ -44,6 +44,22 @@ func testReopenDispatchForCustody(t *testing.T, e *testInflightEnv) {
 	e.awaitCustodyDispatcherIdle(t)
 }
 
+// testWithDispatchOpen runs fn with the will-dispatch gate open, restoring the gate's prior state
+// after: for a step that models live behaviour (an admitted resolution) inside a fixture that
+// closed the gate as a setup shortcut. Only the flag moves; no worker is started.
+func testWithDispatchOpen(s *Server, fn func()) {
+	s.willDispatchMu.Lock()
+	was := s.willDispatchClosed
+	s.willDispatchClosed = false
+	s.willDispatchMu.Unlock()
+	defer func() {
+		s.willDispatchMu.Lock()
+		s.willDispatchClosed = was
+		s.willDispatchMu.Unlock()
+	}()
+	fn()
+}
+
 func testUnitCDisposalOwned(t *testing.T, w *mqttDisposal) {
 	t.Helper()
 	sess := w.sess

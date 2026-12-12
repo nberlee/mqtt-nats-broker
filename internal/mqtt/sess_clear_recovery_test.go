@@ -534,6 +534,10 @@ func TestMQTTExpiryReEntryLeavesTheParkedDiscardUntouched(t *testing.T) {
 
 // T9b: every OTHER parked shape declines, keeping today's evict-and-log.
 //
+// The eviction is FINAL, so the declined action is not left on the evicted object, where
+// nothing would ever reach it: the fire takes it on that exit and discharges only its Will,
+// terms untouched (issue #238).
+//
 // The helper recognises only the shape it would have written itself — ends at disconnect
 // AND no Will. A parked action carries no owner identity, so nothing here can prove whose
 // deadline or whose Will a retarget would overwrite. No existing layer enforces that
@@ -545,7 +549,8 @@ func TestMQTTExpiryReEntryLeavesTheParkedDiscardUntouched(t *testing.T) {
 // residency while the discard the caller actually owed is silently dropped. The residency
 // assertion is what discriminates it.
 func TestMQTTExpiryDeclinesRecoveryForAnyOtherParkedShape(t *testing.T) {
-	t.Parallel()
+	// Serial: the owned-expiry fixture waits out the manager's startup sweep through a
+	// process-global hook, so the fire this test drives is the only one that acts.
 	shapes := map[string]*mqttDeferredDisconnect{
 		"a surviving lifetime": {
 			disconnectedAt: time.Now().Unix() - 600,
@@ -559,22 +564,52 @@ func TestMQTTExpiryDeclinesRecoveryForAnyOtherParkedShape(t *testing.T) {
 	}
 	for name, action := range shapes {
 		t.Run(name, func(t *testing.T) {
-			e, _ := testExpiringEnv(t, "client-expiry-decline-"+name, "expiry.decline")
+			e, token := testOwnedExpiringEnv(t, "client-expiry-decline-"+name, "expiry.decline")
+			watch, err := e.s.nrc.SubscribeSync("will.topic")
+			if err != nil || e.s.nrc.Flush() != nil {
+				t.Fatalf("subscribe to the Will's delivery subject: %v", err)
+			}
+			t.Cleanup(func() { _ = watch.Unsubscribe() })
 			testMarkUncertain(e.sess, e.sess.seq, testAmbiguousBody(e.sess, "ambiguous"))
+			terms := *action
 			if !e.sess.deferDisconnect(action) {
 				t.Fatal("park the pre-existing action")
 			}
 
-			testFireExpiry(t, e)
+			testFireOwnedExpiry(t, e, token)
 
-			if got := e.parkedAction(); got != action {
-				t.Fatalf("the pre-existing action must be untouched, got %+v", got)
-			}
 			if action.expiryInterval == 0 && action.will == nil {
 				t.Fatal("the fixture is the discard-only shape, so it proves nothing")
 			}
 			if e.resident() {
 				t.Fatal("a declined recovery keeps today's outcome: the session stays evicted")
+			}
+			if action.disconnectedAt != terms.disconnectedAt || action.expiryInterval != terms.expiryInterval {
+				t.Fatalf("the declined action's terms were rewritten: %+v, was %+v", *action, terms)
+			}
+			if got := e.parkedAction(); got != nil {
+				t.Fatalf("the final eviction left the declined action on an object nothing reaches: %+v", got)
+			}
+			// An ORDERED marker on the same subject and connection: the fire was synchronous, so
+			// anything it published precedes the barrier.
+			if err := e.s.nrc.Publish("will.topic", []byte("barrier")); err != nil {
+				t.Fatalf("publish the barrier: %v", err)
+			}
+			first, err := watch.NextMsg(testRejectionWait)
+			if err != nil {
+				t.Fatalf("read the first delivery: %v", err)
+			}
+			if action.will == nil {
+				if string(first.Data) != "barrier" {
+					t.Fatalf("an action with no Will published one: %q", first.Data)
+				}
+				return
+			}
+			if string(first.Data) != "bye" {
+				t.Fatalf("the evicted action's Will must be discharged before the barrier, got %q", first.Data)
+			}
+			if next, err := watch.NextMsg(testRejectionWait); err != nil || string(next.Data) != "barrier" {
+				t.Fatalf("the evicted action's Will was published twice, or the barrier was lost: %v %v", next, err)
 			}
 		})
 	}

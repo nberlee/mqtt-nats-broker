@@ -693,6 +693,9 @@ type mqttAccountSessionManager struct {
 	// testBoundarySettle observes every discard boundary's settlement run (prepareClear), with
 	// the number of steps it took. Nil in production.
 	testBoundarySettle func(id string, steps int)
+	// testBoundaryAuthority replaces the authority a discard boundary read (prepareClear), so a
+	// test can make that one read fail while every other read stands. Nil in production.
+	testBoundaryAuthority func(id string, load mqttAuthorityLoad) mqttAuthorityLoad
 	// testCertified observes every connection this account's CONNECT path certifies closed on a
 	// refusal, with the certificate. Nil in production.
 	testCertified func(c *client, cert *mqttCloseCert)
@@ -1844,6 +1847,13 @@ func (as *mqttAccountSessionManager) lockSessionForVoidHandoff(sess *mqttSession
 //
 // No lock held on entry.
 func (as *mqttAccountSessionManager) lockSessionForRecordRejection(sess *mqttSession) error {
+	return as.lockUnboundResident(sess, "its record-rejection probe yields")
+}
+
+// lockUnboundResident claims the client-ID gate for sess only while sess is still the client ID's
+// resident object and unbound, in the critical section that claims it: a stale pointer from a
+// snapshot never holds the gate a replacement session needs. what names the yielding caller.
+func (as *mqttAccountSessionManager) lockUnboundResident(sess *mqttSession, what string) error {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	fail := as.sessions[sess.id] != sess
@@ -1855,7 +1865,7 @@ func (as *mqttAccountSessionManager) lockSessionForRecordRejection(sess *mqttSes
 		}
 	}
 	if fail {
-		return fmt.Errorf("session %q is in use; its record-rejection probe yields", sess.id)
+		return fmt.Errorf("session %q is in use; %s", sess.id, what)
 	}
 	as.sessLocked[sess.id] = struct{}{}
 	return nil
