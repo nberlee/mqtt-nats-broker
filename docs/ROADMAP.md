@@ -1839,6 +1839,13 @@ them in order where a later lint change depends on an earlier cleanup.
   order of magnitude; QoS 2 is unchanged
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
+- [ ] Decide what ends a PUBLISH action whose broker was killed between a flush's batched
+  acquisition and its writes: up to 16 QoS 1/2 deliveries per subscription are then never
+  sent to the resumed session (`docs/CONFORMANCE.md`, "A batched acquisition raises the
+  population per crash"). Decide whether to keep this residual or change the acquisition,
+  taking the outcome of the item above into account
+  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
+
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
   at a time (about 22 reads beside three durable commits); the reads that do not depend
   on each other can be issued together, shortening the CONNECT on slow storage and the
