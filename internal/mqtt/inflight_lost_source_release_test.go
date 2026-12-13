@@ -311,7 +311,7 @@ func TestMQTTInflightLostSourcePossiblyAttemptedKeepsItsSourceMapping(t *testing
 // What separates them is whether marker cleanup is INITIATED at all.
 // reapRegisterWithVerdictGated returns false for mqttSlotDeleteNeverTransmitted when the
 // record has moved under the classify snapshot, and that false is what gates the
-// reapMarkerCaptureFirst call. So the discriminating observation is the marker LOAD: it
+// reapOwnMarkerCaptureFirst call. So the discriminating observation is the marker LOAD: it
 // must never happen. Recovery's own marker phase reads through loadInflightRecordsMulti,
 // not this hook, so a load arriving here came from the cleanup and nothing else.
 //
@@ -349,7 +349,7 @@ func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) 
 		return cur, smsg, err
 	}
 	// The discriminating observation. Its RETURN is immaterial — the oracle is the count —
-	// and reapMarkerCaptureFirst is the only thing in this fixture that can reach it.
+	// and reapOwnMarkerCaptureFirst is the only thing in this fixture that can reach it.
 	e.asm.testInflightMarkerLoad = func(subj string) (*StoredMsg, error) {
 		if subj == markerSubject {
 			markerLoads++

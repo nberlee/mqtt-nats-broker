@@ -1824,11 +1824,10 @@ them in order where a later lint change depends on an earlier cleanup.
   single route; reads that never resolve are a residual in `docs/CONFORMANCE.md`. Done
   2026-12-13 ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
 
-- [ ] Make a cancelled allocation's confirmation reap only a marker it can attribute to
-  that allocation: its cancelled arm reaps the marker the settlement loaded at that
-  marker's sequence even when it names another allocation, and capture-first beside an
-  absent sibling, so another allocation's marker on the subject can be deleted (issue
-  drafted, not yet filed).
+- [x] A pass settling one allocation of its own (the cancelled confirmation, the
+  voided-register cleanup, recovery's drop) reaps only a marker naming that allocation,
+  never another allocation's marker on the subject. Done 2026-12-13, found by and fixed
+  with [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
 
 - [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
   each PUBACK an authority advance, which keeps the original packet identifier across a

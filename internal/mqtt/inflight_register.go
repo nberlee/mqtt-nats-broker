@@ -4481,10 +4481,10 @@ func (sess *mqttSession) voidRegistersOnStream(c *client, voided []mqttVoidedReg
 		}
 		if sess.reapRegisterWithVerdictGated(v.seq, true, slot, mqttSlotDeleteNeverTransmitted, lic) {
 			// The register half is proven; the marker half follows (N-5.8), capture first:
-			// a never-transmitted pair's marker is present by construction, and it is
-			// deleted only if its sibling is now authoritatively absent (row 24).
+			// a never-transmitted pair's marker is present by construction, and only a
+			// marker naming this voided allocation is reaped (reapOwnMarkerCaptureFirst).
 			if slot != nil {
-				sess.asm.reapMarkerCaptureFirst(c, mqttMarkerCallerCleanup, slot.name.subject, false)
+				sess.asm.reapOwnMarkerCaptureFirst(c, mqttMarkerCallerCleanup, slot.name.subject, v.nonce)
 			}
 			continue
 		}
@@ -6505,6 +6505,12 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 						sess.forgetVoidedReg(nonce)
 					}
 					proven = true
+					// Our register is gone (a peer removed the withdrawal's tombstone before the
+					// door reread it) or another exchange holds the subject: the marker half
+					// follows exactly as after a door delete.
+					if slot != nil && (outcome == mqttRegCancelAbsent || outcome == mqttRegCancelSuperseded) {
+						sess.reapCancelledAllocationMarker(c, slot.name.subject, nonce, markerSeq)
+					}
 				}
 			} else {
 				// Provably gone — but "the delete returned nil" is NOT that proof (issue #106,
@@ -6529,15 +6535,9 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 					}
 				}
 				proven = true
-				// The register half is proven, so the marker half follows (N-5.8): at the
-				// sequence step 3 captured, or — a register-only replacement, whose marker
-				// was authoritatively absent — by capturing whatever is there first.
+				// The register half is proven, so the marker half follows (N-5.8).
 				if slot != nil {
-					if markerSeq != 0 {
-						sess.asm.reapMarkerCaptured(c, mqttMarkerCallerCleanup, slot.name.subject, nonce, markerSeq)
-					} else {
-						sess.asm.reapMarkerCaptureFirst(c, mqttMarkerCallerCleanup, slot.name.subject, false)
-					}
+					sess.reapCancelledAllocationMarker(c, slot.name.subject, nonce, markerSeq)
 				}
 			}
 		}
@@ -6644,6 +6644,21 @@ func mqttOwnOccupantCancellation(ref mqttInflightSlotRef, cur *mqttInflightRecor
 // production.
 var mqttTestClaimRecoveredHook = new(mqttKnob[func(in []mqttRecoveredInflightReg)])
 
+// reapCancelledAllocationMarker is the cancelled confirmation's marker half, and it reaps
+// only a marker attributed to the cancelled allocation `nonce`: at the sequence step 3
+// captured for it (markerSeq names this allocation by construction, settleLandedRegister),
+// or, holding none (a register-only replacement, a fence, or a marker read that did not
+// resolve), by capturing what stands and reaping it only when its body names `nonce`.
+// Another allocation's marker on the subject, beside its register or alone, is never this
+// settlement's to reap.
+func (sess *mqttSession) reapCancelledAllocationMarker(c *client, subject, nonce string, markerSeq uint64) {
+	if markerSeq != 0 {
+		sess.asm.reapMarkerCaptured(c, mqttMarkerCallerCleanup, subject, nonce, markerSeq)
+		return
+	}
+	sess.asm.reapOwnMarkerCaptureFirst(c, mqttMarkerCallerCleanup, subject, nonce)
+}
+
 // subjectHoldsOwnPendingFence reports whether pi's subject in generation gen holds the pending
 // cancellation fence of allocation nonce. A read that does not resolve answers false, which
 // keeps the caller on its conservative (preserving) path.
@@ -6710,7 +6725,13 @@ func (sess *mqttSession) settleLandedRegister(c *client, l mqttLandedRegister, s
 		}
 		// The allocation is no longer ours to reserve — cancelled under us — so the landed
 		// register is settled by the confirmation's own ladder, which finds the entry gone.
-		return sess.confirmInflightRegister(c, l, load.seq, false)
+		// Only a marker naming this allocation hands its sequence on: the confirmation reaps
+		// at that sequence as ours.
+		var ownMarkerSeq uint64
+		if mqttMarkerNamesAllocation(load, nonce) {
+			ownMarkerSeq = load.seq
+		}
+		return sess.confirmInflightRegister(c, l, ownMarkerSeq, false)
 	}
 }
 
@@ -12194,9 +12215,11 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// The disposition carried on the drop is what keeps the two apart at the fence:
 		// mqttSlotDeleteNeverTransmitted refuses a same-exchange rewrite and so does not
 		// reach this cleanup at all, which is correct, because a register this pass
-		// declined to delete must not have its marker reaped out from beside it.
+		// declined to delete must not have its marker reaped out from beside it. Only the
+		// dropped allocation's own marker is reaped: one naming a successor that took the
+		// subject since the walk is the orphan sweep's (N-9.6).
 		if sess.reapRegisterWithVerdictGated(rd.seq, false, rd.ref, rd.disp, mqttLicenceOf(c)) && rd.ref != nil {
-			as.reapMarkerCaptureFirst(c, mqttMarkerCallerResume, rd.ref.name.subject, false)
+			as.reapOwnMarkerCaptureFirst(c, mqttMarkerCallerResume, rd.ref.name.subject, rd.ref.nonce)
 		}
 		// The exclusion installed for this candidate in the apply phase is lifted HERE and
 		// only against a CONFIRMED ABSENCE of its subject — never against the delete's own

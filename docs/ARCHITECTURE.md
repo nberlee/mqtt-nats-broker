@@ -7600,9 +7600,21 @@ the sibling, a fire-and-forget register delete that has not yet landed is still 
 that read, classifies as a live same-exchange sibling and *preserves* the marker. So that
 one delete is CONFIRMED before the reap, and a delete that cannot be confirmed reaps no
 marker at all: both halves are left to the sweep rather than acted on without proof.
-Recovery's drop loop is deliberately different — it keeps a fire-and-forget delete for an
-unverdicted nonce and reaps opportunistically, so its marker is removed only where the
-sibling reads authoritatively absent. `$MQTT_sess` therefore requires
+A pass that settles ONE allocation of its own (the cancelled confirmation, the
+voided-register cleanup and recovery's drop) reaps only a marker attributed to that
+allocation: at the sequence captured for it, or, holding none, by capturing what stands
+and reaping it only when its body names the allocation (`reapOwnMarkerCaptureFirst`). That
+attribution check comes first and preserves a marker it cannot attribute without
+consulting `mqttDecideMarker`; the table then decides the sibling question and every
+marker delete. Another allocation's marker on the subject, beside its register or alone,
+is its owner's or the orphan sweep's. The passes that act on an occupant they classified
+(the store retry, whose create-only write needs the subject clear, the ladder's terminal
+arms, the sweep, the teardown) reap a stale marker whatever it names. Recovery's drop loop
+is deliberately different in one more way: it keeps a fire-and-forget delete for an
+unverdicted nonce (a pending fence's delete is always confirmed) and reaps
+opportunistically, so its own marker is removed only where the sibling reads
+authoritatively absent or names another exchange, and kept beside a same-exchange one.
+`$MQTT_sess` therefore requires
 `AllowAtomicPublish` (the pair
 is one batch), refused at startup if absent — the seven broker-owned streams are one
 recreation unit
