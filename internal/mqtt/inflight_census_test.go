@@ -240,7 +240,7 @@ var mqttCensusManifest = []mqttCensusRow{
 		why: "a different source whose own source is provably complete is reapable, but only from a state where reaping frees nothing",
 	},
 	{
-		id: "C04w", kind: censusEdge, fn: "runInflightAdmission",
+		id: "C04w", kind: censusEdge, fn: "settleOwnLandedRegister",
 		sink: "reapObservedRegister", status: censusLive,
 		test:     "TestOwnWriteEndedIsNotAdopted",
 		mutation: "M17", oracle: "entry membership and slot presence after the ladder",
@@ -824,6 +824,13 @@ var mqttCensusManifest = []mqttCensusRow{
 		test:     "TestMQTTInflightStoreRefusesLiveForeignRegister",
 		mutation: "N21-C02r", oracle: "the store-attempt outcome",
 		why: "the store-conflict loop's read, on which every arm below it acts",
+	},
+	{
+		id: "C02b", kind: censusEdge, fn: "settleBatchItemByReRead",
+		sink: "loadInflightRecord", status: censusLive,
+		test:     "TestABatchItemWhoseReReadFindsAnotherAllocationTouchesNothing",
+		mutation: "a non-adopt verdict handed to the single ladder", oracle: "the admission-write count and the other allocation's record",
+		why: "a landed batch item's re-read after a failed read-back: only a record of its own nonce is settled (the ladder's adopt arm), any other answer abandons without touching the slot",
 	},
 	{
 		id: "C56", kind: censusEdge, fn: "runInflightAdmission",

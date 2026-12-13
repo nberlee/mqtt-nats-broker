@@ -1819,17 +1819,16 @@ them in order where a later lint change depends on an earlier cleanup.
   failed second pass is a residual in `docs/CONFORMANCE.md`. Done 2026-12-13
   ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
 
-- [ ] Settle a cancelled delivery whose multi-delivery admission batch landed before its
-  tombstoned register was read back: `settleLandedBatch` hands the failed read-back to a
-  fresh single ladder, whose entry check releases the allocation as if nothing had been
-  written (`releaseCancelledReservation`), retiring its verdict while the exchange stays
-  at Publish, its custody holding the identifier, the source consumer and the Receive
-  Maximum charge. The handling must keep the fact that the batch wrote the register, and a
-  two-delivery regression test must see the second exchange reach `WithdrawnUnsent`, its
-  register and marker removed, and the first delivery settle normally
-  (`docs/CONFORMANCE.md`, "A cancelled, never-transmitted obligation can retain its source
-  consumer too";
-  [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+- [x] A landed batch item whose read-back fails is settled from a re-read of its slot,
+  never re-admitted, so a cancelled item's tombstone ends its exchange as on the
+  single route; reads that never resolve are a residual in `docs/CONFORMANCE.md`. Done
+  2026-12-13 ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+
+- [ ] Make a cancelled allocation's confirmation reap only a marker it can attribute to
+  that allocation: its cancelled arm reaps the marker the settlement loaded at that
+  marker's sequence even when it names another allocation, and capture-first beside an
+  absent sibling, so another allocation's marker on the subject can be deleted (issue
+  drafted, not yet filed).
 
 - [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
   each PUBACK an authority advance, which keeps the original packet identifier across a

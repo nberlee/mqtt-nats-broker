@@ -2147,9 +2147,10 @@ func (sess *mqttSession) voidRegNonceLocked(nonce string) {
 	sess.voidedRegNonces[nonce] = sess.voidedRegsRev
 }
 
-// releaseCancelledReservation frees an identifier a consumer teardown withdrew, for the one
-// caller that can prove THIS ATTEMPT never wrote a register for its nonce: the admission
-// ladder's entry check, which runs BEFORE any CAS is issued. (The cancellation's own pending
+// releaseCancelledReservation frees an identifier a consumer teardown withdrew, for the
+// callers that can prove THIS ATTEMPT never wrote a register for its nonce: the admission
+// ladder's entry check and the batch's preamble, which both run BEFORE any CAS is issued. A
+// landed batch item never comes here (settleBatchItemByReRead): the batch wrote it. (The cancellation's own pending
 // FENCE may carry the nonce; it is disposed of under its provenance rule and is no
 // admission's register — issue #90. Whether an earlier, paused attempt can still land after the
 // fence is gone is issue #121's residual.) With no write attempted here there is nothing this
@@ -5972,48 +5973,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 			return false
 		case mqttSlotDispAdoptLandedWrite:
-			// OUR OWN WRITE, SINCE ENDED BY SOMEONE ELSE. A tombstone carrying our nonce while our
-			// own allocation is NOT cancelled is not our cancel-pending sparse record (that one is
-			// adopted below, and the confirmation's cancelled arm settles it): another
-			// continuation — a withdrawal of the obligation this write admitted — ended it after
-			// our response was lost. Adopting it would confirm an entry for an exchange no
-			// acquisition may ever serve. The tombstone is reaped through the gated door (which
-			// finds the exchange ended, or withdraws it first), and this allocation is abandoned
-			// whether or not the reap succeeds: the identifier stays excluded until a confirmed
-			// absence, and the source re-offers under a FRESH lineage.
-			if cur.Cancelled && !sess.ownAllocationCancelled(pi, nonce) {
-				if !sess.reapObservedRegister(c, subject, smsg.Sequence, cur, mqttSlotDeleteNeverTransmitted) {
-					c.Warnf("MQTT: the ended in-flight register on %q for client %q could not be reaped now; "+
-						"its identifier stays excluded until recovery removes it", subject, sess.id)
-					// The door refused: nothing proves the obligation ended (a cancellation is a
-					// decision, not an ending), so an un-ended exchange of this allocation may stand
-					// and the abandonment keeps its source under the admitting licence (issue #99 WP5).
-					sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
-					return false
-				}
-				// The door destroyed our register, which it does for this Publish-state tombstone
-				// only once endUnsentBeforeDestroy read its exchange ENDED or ended it itself
-				// (WithdrawnUnsent). Nothing is left for a continuity record to refuse or
-				// withdraw (WP5's "ended -> remove"), so the abandonment carries the zero licence,
-				// which authorizes nothing and installs none: the source is deferred and re-offered
-				// under a fresh lineage.
-				sess.abandonInflightRegister(mqttDestroyLicence{}, pi, jsDur, sseq, nonce)
-				return false
-			}
-			// Our own write, whose response we lost. This is the whole reason the nonce
-			// exists: the sequence cannot tell us this, since the subject is reused.
-			// cur.QoS, not rec.QoS: the nonce identifies this ALLOCATION, never an
-			// immutable record body. markInflightRegisterCancelledPending can write a
-			// sparse record carrying this same nonce with a hardcoded QoS 1, and this arm
-			// is ordered before the Cancelled classification below, so the record that
-			// actually exists is the only thing that may be threaded back. (Where it is
-			// such a tombstone the confirmation refuses anyway, so this costs nothing --
-			// but asserting the two are equal would be a false premise in the code.)
-			//
-			// The lost attempt's MODE decides what landed beside it: a pair, whose marker
-			// step 3 now loads; or a register alone, which records a transmitted exchange.
-			return sess.settleLandedRegister(c, mqttLandedRegister{gen: gen, pi: pi, jsDur: jsDur, sseq: sseq,
-				regSeq: smsg.Sequence, nonce: rec.Nonce, lin: cur.Lin, qos: cur.QoS}, subject, landedRegisterOnly)
+			return sess.settleOwnLandedRegister(c, gen, pi, jsDur, sseq, nonce, subject, cur, smsg, landedRegisterOnly)
 		case mqttSlotDispReapCancelledThenRetry:
 			// A PURE cancellation tombstone. It records a delivery that was NEVER
 			// transmitted, so the identifier it names is free by construction and this
@@ -6339,6 +6299,59 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 	}
 	sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 	return false
+}
+
+// settleOwnLandedRegister is the ladder's adopt arm: cur, read at smsg on subject, carries this
+// allocation's nonce, so a write of this allocation landed there, in mode registerOnly. It is the
+// whole of what an admission may conclude from a landing it did not see acknowledged, and both
+// routes that meet one settle it here: the ladder after a failed write, and a landed batch item
+// whose read-back failed (settleBatchItemByReRead).
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settleOwnLandedRegister(c *client, gen string, pi uint16, jsDur string, sseq uint64, nonce,
+	subject string, cur *mqttInflightRecord, smsg *StoredMsg, registerOnly bool) bool {
+	// OUR OWN WRITE, SINCE ENDED BY SOMEONE ELSE. A tombstone carrying our nonce while our
+	// own allocation is NOT cancelled is not our cancel-pending sparse record (that one is
+	// adopted below, and the confirmation's cancelled arm settles it): another
+	// continuation — a withdrawal of the obligation this write admitted — ended it after
+	// our response was lost. Adopting it would confirm an entry for an exchange no
+	// acquisition may ever serve. The tombstone is reaped through the gated door (which
+	// finds the exchange ended, or withdraws it first), and this allocation is abandoned
+	// whether or not the reap succeeds: the identifier stays excluded until a confirmed
+	// absence, and the source re-offers under a FRESH lineage.
+	if cur.Cancelled && !sess.ownAllocationCancelled(pi, nonce) {
+		if !sess.reapObservedRegister(c, subject, smsg.Sequence, cur, mqttSlotDeleteNeverTransmitted) {
+			c.Warnf("MQTT: the ended in-flight register on %q for client %q could not be reaped now; "+
+				"its identifier stays excluded until recovery removes it", subject, sess.id)
+			// The door refused: nothing proves the obligation ended (a cancellation is a
+			// decision, not an ending), so an un-ended exchange of this allocation may stand
+			// and the abandonment keeps its source under the admitting licence (issue #99 WP5).
+			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+			return false
+		}
+		// The door destroyed our register, which it does for this Publish-state tombstone
+		// only once endUnsentBeforeDestroy read its exchange ENDED or ended it itself
+		// (WithdrawnUnsent). Nothing is left for a continuity record to refuse or
+		// withdraw (WP5's "ended -> remove"), so the abandonment carries the zero licence,
+		// which authorizes nothing and installs none: the source is deferred and re-offered
+		// under a fresh lineage.
+		sess.abandonInflightRegister(mqttDestroyLicence{}, pi, jsDur, sseq, nonce)
+		return false
+	}
+	// Our own write, whose response we lost. This is the whole reason the nonce
+	// exists: the sequence cannot tell us this, since the subject is reused.
+	// cur.QoS, not rec.QoS: the nonce identifies this ALLOCATION, never an
+	// immutable record body. markInflightRegisterCancelledPending can write a
+	// sparse record carrying this same nonce with a hardcoded QoS 1, and this arm
+	// is ordered before the Cancelled classification below, so the record that
+	// actually exists is the only thing that may be threaded back. (Where it is
+	// such a tombstone the confirmation refuses anyway, so this costs nothing --
+	// but asserting the two are equal would be a false premise in the code.)
+	//
+	// The landed attempt's MODE (registerOnly) decides what landed beside it: a pair, whose marker
+	// step 3 now loads; or a register alone, which records a transmitted exchange.
+	return sess.settleLandedRegister(c, mqttLandedRegister{gen: gen, pi: pi, jsDur: jsDur, sseq: sseq,
+		regSeq: smsg.Sequence, nonce: nonce, lin: cur.Lin, qos: cur.QoS}, subject, registerOnly)
 }
 
 // mqttInflightWrite performs one attempt's durable write for an in-flight admission, in the mode

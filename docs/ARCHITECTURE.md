@@ -11845,13 +11845,18 @@ concludes nothing, so nothing is retried or split and every participant is aband
 the ladder abandons on exhaustion, each keeping the continuity record its unsettled
 attempt owes. Only then: a landed batch reads each register back by nonce (the commit
 acknowledgement names the authority member) and settles it as the ladder does; a delivery
-whose read-back fails takes the single ladder under the reservation the batch opened,
-whose classifier adopts its standing register. A never-landed batch refused positively
-stale reads each register subject: all empty, it is re-attempted whole under the budget
-and the contention extension; one occupied, it splits there, the deliveries before it
-admitted first as a batch, the occupant through the single ladder (whose classifier
-decides the slot), the rest after it. Any other refusal hands the first delivery to the
-single ladder and re-attempts the rest.
+whose read-back fails is settled from a re-read of the subject the batch wrote, never
+re-admitted ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)). The
+re-read is classified as the ladder classifies: a record of its own nonce takes the
+ladder's adopt arm (`settleOwnLandedRegister`), so a tombstone of its own cancellation is
+settled exactly as on the single route; any other answer takes the ladder's exhaustion
+exit and touches no record (a cancelled item keeps its void verdict), and a read that does
+not resolve is read again, up to three re-reads while the delivery callback lasts. A
+never-landed batch refused positively stale reads each register subject: all empty, it is
+re-attempted whole under the budget and the contention extension; one occupied, it
+splits there, the deliveries before it admitted first as a batch, the occupant through
+the single ladder (whose classifier decides the slot), the rest after it. Any other
+refusal hands the first delivery to the single ladder and re-attempts the rest.
 
 **The acquisition is batched too** (`outbound_acquisition_batch.go`). After admission
 every admitted delivery's send section is opened (`openPublishSection`: the wire QoS from
@@ -11968,8 +11973,8 @@ step's own refusal or exhaustion already leaves:
   group to re-offer.
 
 Settling a landed batch is not fresh work: `settleLandedBatch` runs to its end whatever
-the lifecycle says, and the ladder a failed read-back falls back to always makes its first
-attempt, which adopts the landed register by nonce.
+the lifecycle says and writes nothing afresh; a failed read-back's first re-read always
+runs, and only its further re-reads stop with the lifecycle.
 
 **Every flush ends the step before it.** An offer that does not join the collector flushes
 it before acting (`unlockAndFlush`), and that flush runs the earlier deliveries'
@@ -12495,10 +12500,10 @@ door's freshness fence would preserve registers it was asked to destroy while re
 the continuation unblocked. A read-back that finds our own register already TOMBSTONED (a
 withdrawal landed between the batch and the read) is not a settlement: it is reported as a
 write the ladder re-reads, and its adopt arm abandons the allocation exactly as for a lost
-response. The multi-delivery batch route does not have that arm: a batch item whose
-read-back fails is handed to a fresh single ladder, whose entry check does not know the
-batch wrote, so a cancelled item is released as if nothing had been written; that gap is
-stated in `docs/CONFORMANCE.md` and tracked in `docs/ROADMAP.md` §2.
+response. A multi-delivery batch item whose read-back fails reaches the same arm when
+its re-read returns the classifier's own-nonce adopt verdict, and the exhaustion exit
+otherwise, never the ladder's entry check: that check releases a cancelled allocation on
+the proof that nothing was written, which the batch's landed write refutes.
 
 **A cancelled allocation's own tombstone can move the register after the read-back
 ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When the
