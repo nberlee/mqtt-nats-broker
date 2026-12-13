@@ -321,11 +321,16 @@ func TestRecoveryKickIsBoundedAndFair(t *testing.T) {
 	defer restore()
 	e.asm.kickRecoveryRoot(e.id, e.epoch, "withheld")
 	e.asm.kickRecoveryRoot(e.id, e.epoch, "actionable")
+	// The actionable root concludes and leaves; the withheld one spends its allowance and waits for
+	// its retry (issue #211), the only key left queued.
 	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
-		e.asm.recoveryKick.mu.Lock()
-		defer e.asm.recoveryKick.mu.Unlock()
-		if e.asm.recoveryKick.running || len(e.asm.recoveryKick.queue) != 0 {
-			return errors.New("the worker still has roots queued")
+		rk := &e.asm.recoveryKick
+		rk.mu.Lock()
+		defer rk.mu.Unlock()
+		withheld := rk.keys[mqttRecoveryKickKey{id: e.id, epoch: e.epoch, gen: "withheld"}]
+		if _, held := rk.keys[mqttRecoveryKickKey{id: e.id, epoch: e.epoch, gen: "actionable"}]; held ||
+			withheld == nil || !withheld.retryWait || len(rk.queue) != 1 {
+			return errors.New("the worker has not settled: the actionable root held or the withheld one not waiting")
 		}
 		return nil
 	})

@@ -1416,34 +1416,50 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
 
 ### A discarded generation's retirement (issue #107 7d) — residuals
 
-- **Cleanup after a teardown is eventual, not prompt by promise.** The teardown kicks its
-  generation's recovery root at once, and a bounded worker visits it (32 charged visits
-  per kick, a bounded set whose overflow is dropped; the first visit waits behind any
-  earlier root's wait for a paced delete slot, without a time bound ([issue
+- **Cleanup after a teardown is eventual, not prompt by promise.** The teardown kicks
+  its generation's recovery root at once, and a bounded worker visits it (32 charged
+  visits per kick, a bounded set whose overflow is dropped; the first visit waits behind
+  any earlier root's wait for a paced delete slot, without a time bound ([issue
   #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)); while the client has a
-  foreground authority operation announced, every visit is refused, uncharged and retried
-  behind a backoff); whatever it leaves is the periodic pass's, which promises eventual
-  visitation and no latency bound. A kick whose charged visits end without Gone is
-  reported at Warn, and a few named stalls (a refused periodic visit, a withheld duty,
-  owed work recovery does not perform, dropped kicks) at Debug. These diagnostics are not
-  exhaustive, and some stalls stay silent ([issue
-  #211](https://github.com/nberlee/mqtt-nats-broker/issues/211); see "What the drive and
-  the pass report" in `docs/ARCHITECTURE.md`). A stopping broker's prompt drive can end
-  with work outstanding (a session that ends with the shutdown is torn down while the
-  server stops). Each landed acceptance of the client is another bounded opportunity, not
-  a guarantee: it kicks every outstanding generation's root ([issue
+  foreground authority operation announced, a visit its coordinator refuses is uncharged
+  and retried behind a backoff, while a closure or root read that fails before that
+  check is charged and can exhaust the allowance). A kick whose 32 charged visits end
+  without Gone retries its root behind a backoff of 1 minute doubling to 15 minutes, for
+  as long as the broker runs: at most 32 charged visits per 15 minutes once the backoff
+  has grown. A fresh kick (a reconnect, a later acceptance) of a root WAITING for its
+  retry makes it due at once with a fresh allowance of 32; one that lands while the root
+  is mid-allowance adds nothing. A retry being visited holds its slot and the worker as
+  any kicked root does. What the drive does not hold (a root dropped or evicted at its
+  cap, or not kicked since the broker started) is the periodic pass's, which promises
+  eventual visitation and no latency bound. That pass reaches a root only after two
+  waits: its shard's turn (a broker opens at most 8 of the 64 shards per sweep tick,
+  from shard 0 after a start, so shard 46 opens no earlier than the sixth tick, about 90
+  minutes at the default interval), and then one opening per up to 16 ordinals between
+  the shard's position and the root, retired ordinals included; scanning a shard's
+  cycle, ordinals 1 through its captured horizon, takes at least `ceil(Horizon / 16)`
+  openings plus the one that wraps it (`docs/ARCHITECTURE.md`, "What reaching a root
+  costs the pass"). A kick whose charged visits end without Gone is reported at Warn on
+  the first exhaustion of an admission (later ones at Debug), and a few named stalls (a
+  refused periodic visit, a withheld duty, owed work recovery does not perform, dropped
+  kicks) at Debug. These diagnostics are not exhaustive, and some stalls stay silent
+  ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211); see "What the
+  drive and the pass report" in `docs/ARCHITECTURE.md`). A stopping broker's prompt
+  drive can end with work outstanding (a session that ends with the shutdown is torn
+  down while the server stops). Each landed acceptance of the client is another bounded
+  opportunity, not a guarantee: it kicks every outstanding generation's root ([issue
   #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). A client that never
-  returns, a full kick set, spent attempts, continuous foreground work, a successor that
-  dies before enqueueing, a Clean Start whose acceptance could not be resolved (its
-  CONNECT refused; the predecessor it may have discarded waits for a later landed
-  acceptance, while the generations already outstanding are still kicked), or a closed
-  lifecycle already holding 32 outstanding generations (its reopen would need a 33rd slot
-  and is refused before any kick) all leave the generation to the periodic pass. An
-  acceptance by an older broker of the same format kicks at most a Clean Start handoff's
-  immediate predecessor; the periodic pass covers the other outstanding generations and
-  whatever that kick leaves unfinished. Until then a torn-down session's source and PUBREL
-  consumers stand, retaining their streams' interest-retained traffic. Not client-visible:
-  nothing delivers from them.
+  returns, a full kick set (a fresh kick dropped, or a waiting retry evicted for one),
+  continuous foreground work, a successor that dies before enqueueing, a Clean Start
+  whose acceptance could not be resolved (its CONNECT refused; the predecessor it may
+  have discarded waits for a later landed acceptance, while the generations already
+  outstanding are still kicked), or a closed lifecycle already holding 32 outstanding
+  generations (its reopen would need a 33rd slot and is refused before any kick) all
+  leave the generation to the periodic pass. An acceptance by an older broker of the
+  same format kicks at most a Clean Start handoff's immediate predecessor; the periodic
+  pass covers the other outstanding generations and whatever that kick leaves
+  unfinished. Until then a torn-down session's source and PUBREL consumers stand,
+  retaining their streams' interest-retained traffic. Not client-visible: nothing
+  delivers from them.
 - **Background consumer deletes are paced, and consumer creates can still time out while a
   backlog drains ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).**
   A broker issues one background consumer delete at a time (this executor's

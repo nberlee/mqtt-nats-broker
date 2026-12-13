@@ -732,7 +732,7 @@ func TestFloorAdvancementAdmitsAfterThePositionDeletes(t *testing.T) {
 
 // TestUnreadableKickedClosureIsChargedUnderAnAnnouncement: a kicked root whose closure cannot be
 // read is charged on every attempt — the read fails before the visit's entry, and a standing
-// announcement exempts nothing — so the key exhausts its allowance and leaves the prompt drive.
+// announcement exempts nothing — so the key exhausts its allowance and waits for its retry.
 func TestUnreadableKickedClosureIsChargedUnderAnAnnouncement(t *testing.T) {
 	t.Cleanup(setMQTTSessionExpirySweepInterval(time.Hour))
 	e, done := testNewEnv(t, "fg-bad-closure")
@@ -768,9 +768,14 @@ func testKickExhaustsUnderAnnouncement(t *testing.T, e *testOutboundEnv) {
 	defer h.release()
 	e.asm.kickRecoveryRoot(e.id, e.epoch, testGen)
 	checkFor(t, 20*time.Second, 5*time.Millisecond, func() error {
-		if testKickQueued(e.asm, e.id, e.epoch, testGen) {
+		rk := &e.asm.recoveryKick
+		rk.mu.Lock()
+		st := rk.keys[mqttRecoveryKickKey{id: e.id, epoch: e.epoch, gen: testGen}]
+		waiting := st != nil && st.retryWait
+		rk.mu.Unlock()
+		if !waiting {
 			ch, rf, _ := outcomes.get(testGen)
-			return fmt.Errorf("the key is still queued after %d charged and %d refused attempts", ch, rf)
+			return fmt.Errorf("the key is not waiting for its retry after %d charged and %d refused attempts", ch, rf)
 		}
 		return nil
 	})

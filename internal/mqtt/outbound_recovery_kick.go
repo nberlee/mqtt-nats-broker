@@ -57,10 +57,20 @@ import (
 // Lifecycle: the worker is started by the first kick that finds none running and exits when the
 // set is empty or the server is shutting down; a later kick starts a fresh one. One per account.
 //
+// A KICK THAT SPENDS ITS VISITS RETRIES ITS ROOT (issue #211). Handing it to the periodic pass is
+// handing it to a walk that reaches it only on its shard's turn and one opening per 16 ordinals,
+// retired ones included ("What reaching a root costs the pass", docs/ARCHITECTURE.md), so the key
+// stays in the set, WAITING (retryWait) behind a backoff from mqttRecoveryKickRetryMin doubling to
+// mqttRecoveryKickRetryMax, and is served again with a fresh allowance. Only a waiting key reacts to
+// what follows: a fresh kick of it makes it due now, and at the cap a fresh kick of another root
+// evicts the waiting key due last, which the periodic pass then owns. A key in a later quantum of its
+// retry, in a foreground-refusal backoff, or being visited is not waiting, and holds its slot as any
+// kicked root does.
+//
 // WHAT IT REPORTS (issue #211), all of it written by the worker with no lock held, never by the
-// enqueuer, which runs on the CONNECT path where even a log line can block. A kick that ends with
-// its charged visits spent and no Gone observed WARNS once: its key's deletion is the latch, so a
-// later kick of the same root is a new kick. Why a visit ended Gone is Debug, and so is a summary
+// enqueuer, which runs on the CONNECT path where even a log line can block. A kick whose charged
+// visits end without Gone WARNS on the first exhaustion of its admission and logs later ones at
+// Debug; an eviction ends the admission, so a later kick of the same root is a new one. Why a visit ended Gone is Debug, and so is a summary
 // of the kicks the set dropped while full, rate-limited and carried forward to the next worker run
 // so a drop is reported even if the worker that admitted its neighbours has exited.
 
@@ -91,12 +101,26 @@ type mqttRecoveryKickKey struct {
 	id, epoch, gen string
 }
 
-// mqttRecoveryKickState is one queued root's standing: the charged visits it has had, and the
-// not-before time and backoff its last refusal set.
+// mqttRecoveryKickRetryMin and mqttRecoveryKickRetryMax bound the delay before an exhausted kick
+// retries its root: the first retry waits the minimum, each later exhaustion doubles it, capped at
+// the sweep interval. Knobs only so a test can drive retries in bounded time.
+var (
+	mqttRecoveryKickRetryMin = newMQTTKnob(time.Minute)
+	mqttRecoveryKickRetryMax = newMQTTKnob(15 * time.Minute)
+)
+
+// mqttRecoveryKickState is one queued root's standing: the charged visits it has had in this
+// allowance, the not-before time and backoff its last refusal set, and its retry: how often its
+// allowance ran out (history, never a predicate), the backoff of its last retry, and whether it is
+// WAITING for that retry (the only state a fresh kick or an eviction acts on).
 type mqttRecoveryKickState struct {
 	visits    int
 	notBefore time.Time
 	backoff   time.Duration
+
+	exhaustions  int
+	retryBackoff time.Duration
+	retryWait    bool
 }
 
 // mqttRecoveryKick is the account's prompt-drive state.
@@ -141,6 +165,10 @@ var mqttTestRecoveryKickVisitV atomic.Pointer[func(id, gen string) mqttRecoveryV
 // mqttTestRecoveryKickOutcomeV, when set, observes every attempt's outcome. Nil in production.
 var mqttTestRecoveryKickOutcomeV atomic.Pointer[func(id, gen string, out mqttRecoveryVisitOutcome)]
 
+// mqttTestRecoveryKickSleepV, when set, is called by the worker as it goes to sleep with nothing due,
+// with no lock held and the delay it will wait. Nil in production.
+var mqttTestRecoveryKickSleepV atomic.Pointer[func(wait time.Duration)]
+
 // mqttTestRecoveryKickTurnEndV, when set, is called after a turn's bookkeeping, with no lock held
 // and before its lines are written. Nil in production.
 var mqttTestRecoveryKickTurnEndV atomic.Pointer[func(id, gen string)]
@@ -172,21 +200,38 @@ func (as *mqttAccountSessionManager) kickRecoveryRoots(id, epoch string, gens ..
 			continue
 		}
 		k := mqttRecoveryKickKey{id: id, epoch: epoch, gen: gen}
-		if _, queued := rk.keys[k]; queued {
+		if st, queued := rk.keys[k]; queued {
 			held = true
+			if st.retryWait {
+				// A FRESH KICK OF A WAITING ROOT: due now with a fresh allowance, and the worker is
+				// woken, since it may be asleep on this very key's retry not-before.
+				st.retryWait, st.visits, st.notBefore = false, 0, time.Time{}
+				select {
+				case rk.wakeLocked() <- struct{}{}:
+				default:
+				}
+			}
 			continue
 		}
 		// THE CAP COUNTS EVERY HELD ROOT, the one the worker is visiting included: its slot is
 		// reserved while it is out of the queue, so a kick landing meanwhile cannot take it and
 		// a requeue always finds it.
 		if len(rk.keys) >= mqttRecoveryKickCap {
-			// FULL: the periodic pass owns it, as it owns everything this worker leaves. Counted
-			// for the worker's summary; nothing is logged here, on the caller's path.
+			// FULL. A waiting retry yields its slot to a fresh kick: the one due last is evicted
+			// and handed to the periodic pass, so the drop counted is the EVICTED key. With none
+			// waiting the fresh kick is the drop, as before retries existed. Counted for the
+			// worker's summary; nothing is logged here, on the caller's path.
+			dropped := k
+			if victim, ok := rk.evictWaitingLocked(); ok {
+				dropped = victim
+			}
 			if rk.capDropped == 0 {
-				rk.capFirst = k
+				rk.capFirst = dropped
 			}
 			rk.capDropped++
-			continue
+			if dropped == k {
+				continue
+			}
 		}
 		rk.keys[k] = &mqttRecoveryKickState{}
 		rk.queue = append(rk.queue, k)
@@ -220,6 +265,31 @@ func (as *mqttAccountSessionManager) kickRecoveryRoots(id, epoch string, gens ..
 		defer s.grWG.Done()
 		as.runRecoveryKick(s)
 	})
+}
+
+// evictWaitingLocked removes the queued key WAITING for its retry whose not-before is latest, and
+// reports it. A key that is not waiting (a fresh kick, a later quantum of a retry, a refusal backoff,
+// the key being visited, one this call promoted) is never a candidate. False when none waits.
+//
+// Lock held on entry.
+func (rk *mqttRecoveryKick) evictWaitingLocked() (mqttRecoveryKickKey, bool) {
+	at := -1
+	for i, k := range rk.queue {
+		st := rk.keys[k]
+		if st == nil || !st.retryWait {
+			continue
+		}
+		if at < 0 || st.notBefore.After(rk.keys[rk.queue[at]].notBefore) {
+			at = i
+		}
+	}
+	if at < 0 {
+		return mqttRecoveryKickKey{}, false
+	}
+	victim := rk.queue[at]
+	rk.queue = append(rk.queue[:at:at], rk.queue[at+1:]...)
+	delete(rk.keys, victim)
+	return victim, true
 }
 
 // wakeLocked returns the wake channel, making it.
@@ -279,6 +349,9 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 			// NOTHING IS DUE: sleep until the earliest is, a new root arrives, or shutdown.
 			wake := rk.wakeLocked()
 			rk.mu.Unlock()
+			if h := mqttTestRecoveryKickSleepV.Load(); h != nil {
+				(*h)(wait)
+			}
 			t := time.NewTimer(wait)
 			select {
 			case <-wake:
@@ -290,6 +363,9 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 		}
 		k := rk.queue[i]
 		rk.queue = append(rk.queue[:i:i], rk.queue[i+1:]...)
+		if st := rk.keys[k]; st != nil {
+			st.retryWait = false
+		}
 		rk.mu.Unlock()
 
 		if h := mqttTestRecoveryKickHookV.Load(); h != nil && !(*h)(k.id, k.gen) {
@@ -335,17 +411,28 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 
 		rk.mu.Lock()
 		st := rk.keys[k]
-		exhausted := 0
+		exhausted, exhaustions := 0, 0
+		var retryIn time.Duration
 		switch {
 		case st == nil:
-		case concluded || st.visits >= mqttRecoveryKickMaxVisits:
-			// THE KEY'S DELETION IS THE ONCE LATCH: a later kick of this root is a new kick.
-			// A turn that ends while the server stops was cut, not exhausted, so it reports
-			// nothing.
-			if !concluded && !stop() {
-				exhausted = st.visits
-			}
+		case concluded:
+			exhaustions = st.exhaustions
 			delete(rk.keys, k)
+		case st.visits >= mqttRecoveryKickMaxVisits && stop():
+			// A turn that ends while the server stops was cut, not exhausted, so it reports
+			// nothing; the stopping worker clears the set.
+			delete(rk.keys, k)
+		case st.visits >= mqttRecoveryKickMaxVisits:
+			// EXHAUSTED: re-armed behind a growing backoff rather than handed to the periodic
+			// pass, and WAITING until the worker takes it again or a fresh kick promotes it.
+			exhausted = st.visits
+			st.exhaustions++
+			exhaustions = st.exhaustions
+			st.retryBackoff = min(max(2*st.retryBackoff, mqttRecoveryKickRetryMin.Get()), mqttRecoveryKickRetryMax.Get())
+			retryIn = st.retryBackoff
+			st.visits, st.backoff, st.retryWait = 0, 0, true
+			st.notBefore = time.Now().Add(st.retryBackoff)
+			rk.requeueLocked(k, false)
 		case refused:
 			st.backoff = min(max(2*st.backoff, mqttRecoveryKickBackoffMin.Get()), mqttRecoveryKickBackoffMax.Get())
 			st.notBefore = time.Now().Add(st.backoff)
@@ -359,6 +446,9 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 			(*h)(k.id, k.gen)
 		}
 		if concluded && goneWhy != _EMPTY_ {
+			if exhaustions > 0 {
+				goneWhy = fmt.Sprintf("%s, after %d exhausted allowances", goneWhy, exhaustions)
+			}
 			s.Debugf("MQTT recovery kick of generation %q of client %q (epoch %q) ended: %s", k.gen, k.id, k.epoch, goneWhy)
 		}
 		// Checked at delivery, not at the bookkeeping above: the cutoff is this check, the last
@@ -366,9 +456,15 @@ func (as *mqttAccountSessionManager) runRecoveryKick(s *Server) {
 		// suppresses the line, where a rollout's teardown would read as a stalled retirement; one
 		// that begins while the logger is writing it does not.
 		if exhausted > 0 && !s.isShuttingDown() {
-			s.Warnf("MQTT recovery kick of generation %q of client %q (epoch %q) used its %d charged "+
-				"visits without observing Gone (last visit: %s); the periodic recovery pass owns what "+
-				"remains", k.gen, k.id, k.epoch, exhausted, lastNote)
+			if exhaustions == 1 {
+				s.Warnf("MQTT recovery kick of generation %q of client %q (epoch %q) used its %d charged "+
+					"visits without observing Gone (last visit: %s); retrying in %v, the periodic recovery "+
+					"pass remains the fallback", k.gen, k.id, k.epoch, exhausted, lastNote, retryIn)
+			} else {
+				s.Debugf("MQTT recovery kick of generation %q of client %q (epoch %q) used its %d charged "+
+					"visits without observing Gone again (%d times; last visit: %s); retrying in %v",
+					k.gen, k.id, k.epoch, exhausted, exhaustions, lastNote, retryIn)
+			}
 		}
 	}
 }
