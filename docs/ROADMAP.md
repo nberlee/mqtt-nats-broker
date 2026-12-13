@@ -1814,12 +1814,21 @@ them in order where a later lint change depends on an earlier cleanup.
   the measured CONNECT slowdown during a predecessor's reclamation; adopters and the
   sweep keep width 32 (`docs/ARCHITECTURE.md`). Done 2026-11-07.
 
-- [ ] End the exchange of a late admission whose register a cancellation tombstone replaced
-  after the admission captured its sequence: the reap at that sequence is refused, so no
-  withdrawal ends it, and its hold kept a downgraded subscription's source consumer
-  seconds later in a forced interleaving; how long it lasts is unknown
+- [x] A late admission whose register its own cancellation tombstone moved after the
+  read-back is withdrawn and removed by its confirmation's second pass through the door; a
+  failed second pass is a residual in `docs/CONFORMANCE.md`. Done 2026-12-13
+  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
+
+- [ ] Settle a cancelled delivery whose multi-delivery admission batch landed before its
+  tombstoned register was read back: `settleLandedBatch` hands the failed read-back to a
+  fresh single ladder, whose entry check releases the allocation as if nothing had been
+  written (`releaseCancelledReservation`), retiring its verdict while the exchange stays
+  at Publish, its custody holding the identifier, the source consumer and the Receive
+  Maximum charge. The handling must keep the fact that the batch wrote the register, and a
+  two-delivery regression test must see the second exchange reach `WithdrawnUnsent`, its
+  register and marker removed, and the first delivery settle normally
   (`docs/CONFORMANCE.md`, "A cancelled, never-transmitted obligation can retain its source
-  consumer too"; [issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
+  consumer too").
 
 - [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
   each PUBACK an authority advance, which keeps the original packet identifier across a

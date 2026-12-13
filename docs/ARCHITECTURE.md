@@ -12495,7 +12495,31 @@ door's freshness fence would preserve registers it was asked to destroy while re
 the continuation unblocked. A read-back that finds our own register already TOMBSTONED (a
 withdrawal landed between the batch and the read) is not a settlement: it is reported as a
 write the ladder re-reads, and its adopt arm abandons the allocation exactly as for a lost
-response.
+response. The multi-delivery batch route does not have that arm: a batch item whose
+read-back fails is handed to a fresh single ladder, whose entry check does not know the
+batch wrote, so a cancelled item is released as if nothing had been written; that gap is
+stated in `docs/CONFORMANCE.md` and tracked in `docs/ROADMAP.md` §2.
+
+**A cancelled allocation's own tombstone can move the register after the read-back
+([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When the
+allocation was cancelled while its batch was in flight, the cancelling packet's tombstone
+writer can rewrite the landed register as an occupant cancellation after the read-back:
+before the confirmation's door loads it (the freshness fence then preserves the moved
+record) or inside the door's withdrawal (whose commit then loses its register
+expectation). The confirmation's cancelled arm therefore re-reads a register its
+never-transmitted reap could not remove, once, and hands the door the record at its
+current sequence again (`ownCancellationMovedUnder`), but only when it is that rewrite:
+this allocation's own ordinary occupant cancellation, the transmission counter the
+reference holds, no action token, publish-phase (`mqttOwnOccupantCancellation`; never the
+slot-only class or a pending fence), read before an authority that still serves the
+deciding connection's generation and tenure. Tenures never return and a successor's
+recovery acts only after its acceptance moved the authority, so the adopted record was
+written under this connection's tenure, never by a successor, and a displaced confirmation
+decides exactly as before. The adoption licenses nothing: only the sequence moves, and the
+door re-proves the destruction on the record, withdrawing the exchange on its standing
+marker before it deletes the tombstone, so the end state is that of the opposite order
+(exchange `WithdrawnUnsent`, register and marker gone). If the second pass is refused too,
+the existing fallback runs unchanged; what that leaves is stated in `docs/CONFORMANCE.md`.
 
 **Admission is pinned to the connection's own entitlement.** `admitInflightPublish` captures
 the entitlement the CONNECT accept loop recorded on the connection, once, and every attempt

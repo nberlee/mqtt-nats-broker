@@ -1367,22 +1367,27 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   the consumer is then retired); the added cost is the retained consumer. Not
   client-visible.
 - **A cancelled, never-transmitted obligation can retain its source consumer too
-  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When a
-  downgrade cancels an allocation whose admission write is still in flight, the admission
-  can commit after the packet's save. In the order observed, the admission captured its
-  register's sequence, the packet's cancellation tombstone then replaced that register,
-  and the admission's reap at the captured sequence was refused, so no withdrawal ended
-  the exchange: it stayed at Publish, its hold kept the downgraded subscription's source
-  consumer, and the retirement was withheld. A tombstone that lands before the admission
-  reads its register's sequence back may instead be adopted as the withdrawal's evidence;
-  that order was not observed. Observed still held seconds later in a forced interleaving;
-  how long it lasts, and whether the generation's discard bounds it, is not established.
-  In the opposite order (the admission withdraws its exchange before the tombstone
-  lands) the fixture observed the consumer retired shortly after. The cancelled delivery
-  was never sent and is not redelivered. The exchange left at Publish may also keep its
-  Receive Maximum charge for as long, which at a small Receive Maximum would withhold new
-  QoS 1/2 deliveries; the forced run did not measure that. The tracking entry is in
-  `docs/ROADMAP.md` §2 "Performance and resource audits".
+  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When a packet
+  cancels an allocation whose admission write is still in flight and its cancellation
+  tombstone replaces the landed register after the admission read the register's sequence
+  back, the admission's confirmation hands the register to the gated door again at its new
+  sequence, which withdraws the exchange on its standing unsent marker and deletes the
+  register (`docs/ARCHITECTURE.md`, "A cancelled allocation's own tombstone can move the
+  register after the read-back"). That second pass is bounded and can fail: the authority
+  read that admits it can be unreadable, or both of its withdrawal attempts can lose to
+  other authority commits of the same session. A multi-delivery admission batch reaches
+  the same state on a healthy store: when an allocation is cancelled while the batch write
+  is in flight and its tombstone lands before that item's register is read back, the
+  batch's fallback drops the allocation's entry and retires its void verdict, while the
+  tombstoned register and its unsent marker still stand and the exchange's custody keeps
+  its packet identifier. In both cases the exchange stays at Publish, its hold keeps the
+  downgraded subscription's source consumer (the retirement is withheld) and it keeps its
+  Receive Maximum charge, which at a small Receive Maximum withholds new QoS 1/2
+  deliveries. An accepted resume attempts the withdrawal while the marker stands; the hold
+  and the charge last until a recovery withdrawal succeeds or the generation is discarded.
+  A withdrawal whose landing is unknown is retried by the custody dispatcher as on every
+  other route. The cancelled delivery was never sent and is not redelivered. The batch
+  order is tracked in `docs/ROADMAP.md` §2 "Performance and resource audits".
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session

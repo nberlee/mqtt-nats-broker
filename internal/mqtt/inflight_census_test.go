@@ -873,6 +873,15 @@ var mqttCensusManifest = []mqttCensusRow{
 			"must never be destroyed by the remembered sequence",
 	},
 	{
+		id: "C55b", kind: censusEdge, fn: "confirmInflightRegister",
+		sink: "reapRegisterWithVerdictGated", status: censusLive,
+		test:     "TestACancellationTombstoneOverALateAdmissionEndsItsExchange",
+		mutation: "M1", oracle: "the admitted exchange still at Publish after the tombstone moved its register",
+		why: "the second pass of the same reap, at the sequence the allocation's own occupant " +
+			"cancellation moved the register to (issue #207); adopted only after a fresh read under " +
+			"an authority still serving this tenure, and the door re-proves the destruction",
+	},
+	{
 		id: "X01", kind: censusExemption, fn: "reconcileOrphanInflight",
 		sink: "deleteInflightRegister", status: censusLive,
 		test:     "TestOrphanSweepRetainsAnUnlicensedRegister",
