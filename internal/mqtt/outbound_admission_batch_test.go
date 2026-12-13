@@ -1472,15 +1472,15 @@ func TestAdmissionBatchUnresolvedOutcomeAbandonsEveryParticipant(t *testing.T) {
 	t.Fatalf("fixture: no batch settled unresolved (%d events)", len(*evs))
 }
 
-// TestAdmissionBatchFailedReadBackTakesTheLadder: a landed batch whose register read-back fails for
-// one participant settles that participant through the single ladder, which adopts its standing
-// register by nonce; it is delivered in its position.
-func TestAdmissionBatchFailedReadBackTakesTheLadder(t *testing.T) {
+// TestAdmissionBatchFailedReadBackIsSettledByItsReRead: a landed batch whose register read-back fails
+// for one participant settles that participant from a re-read of its slot, which adopts its
+// standing register by nonce; it is delivered in its position.
+func TestAdmissionBatchFailedReadBackIsSettledByItsReRead(t *testing.T) {
 	rig := newTestBatchRig(t, "ab-readback", 1, nil)
 	sess := rig.sess()
 	var target atomic.Value // the register subject whose read-back fails once
 	var failed atomic.Bool
-	var singles atomic.Int32
+	var reReads atomic.Int32
 	mqttTestAdmissionBatchSettledHook.Set(func(s *mqttSession, nonces []string, v mqttTransitionVerdict) {
 		if s != sess || len(nonces) < 3 || v != mqttTransitionLanded || target.Load() != nil {
 			return
@@ -1493,10 +1493,10 @@ func TestAdmissionBatchFailedReadBackTakesTheLadder(t *testing.T) {
 		}
 		s.mu.Unlock()
 	})
-	mqttTestAdmissionBatchSingleHook.Set(func(*mqttSession, string) { singles.Add(1) })
+	mqttTestAdmissionBatchReReadHook.Set(func(*mqttSession, string) { reReads.Add(1) })
 	t.Cleanup(func() {
 		mqttTestAdmissionBatchSettledHook.Set(nil)
-		mqttTestAdmissionBatchSingleHook.Set(nil)
+		mqttTestAdmissionBatchReReadHook.Set(nil)
 	})
 	sess.asm.mu.Lock()
 	sess.asm.testInflightLoad = func(subject string) (*mqttInflightRecord, *StoredMsg, error) {
@@ -1517,8 +1517,8 @@ func TestAdmissionBatchFailedReadBackTakesTheLadder(t *testing.T) {
 	if !failed.Load() {
 		t.Fatalf("fixture: no read-back failed")
 	}
-	if singles.Load() == 0 {
-		t.Fatalf("the participant whose read-back failed did not take the single ladder")
+	if reReads.Load() == 0 {
+		t.Fatalf("the participant whose read-back failed was not settled from a re-read")
 	}
 }
 

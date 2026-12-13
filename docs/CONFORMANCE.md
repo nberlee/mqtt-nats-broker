@@ -1375,20 +1375,20 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   register (`docs/ARCHITECTURE.md`, "A cancelled allocation's own tombstone can move the
   register after the read-back"). That second pass is bounded and can fail: the authority
   read that admits it can be unreadable, or both of its withdrawal attempts can lose to
-  other authority commits of the same session. A multi-delivery admission batch reaches
-  the same state on a healthy store: when an allocation is cancelled while the batch write
-  is in flight and its tombstone lands before that item's register is read back, the
-  batch's fallback drops the allocation's entry and retires its void verdict, while the
-  tombstoned register and its unsent marker still stand and the exchange's custody keeps
-  its packet identifier. In both cases the exchange stays at Publish, its hold keeps the
-  downgraded subscription's source consumer (the retirement is withheld) and it keeps its
-  Receive Maximum charge, which at a small Receive Maximum withholds new QoS 1/2
-  deliveries. An accepted resume attempts the withdrawal while the marker stands; the hold
-  and the charge last until a recovery withdrawal succeeds or the generation is discarded.
-  A withdrawal whose landing is unknown is retried by the custody dispatcher as on every
-  other route. The cancelled delivery was never sent and is not redelivered. The batch
-  order is tracked in `docs/ROADMAP.md` §2 "Performance and resource audits"
-  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+  other authority commits of the same session. A multi-delivery admission batch whose
+  cancelled item cannot be read back at all reaches the same state: when an allocation
+  is cancelled while the batch write is in flight and the store fails that item's
+  read-back and its re-reads (up to three, fewer once the delivery callback has
+  ended), the item takes the admission's exhaustion exit, which keeps its void verdict
+  and leaves its register and unsent marker for recovery but does not end its exchange
+  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)). In both
+  cases the exchange stays at Publish, its hold keeps the downgraded subscription's
+  source consumer (the retirement is withheld) and it keeps its Receive Maximum
+  charge, which at a small Receive Maximum withholds new QoS 1/2 deliveries. An
+  accepted resume attempts the withdrawal while the marker stands; the hold and the
+  charge last until a recovery withdrawal succeeds or the generation is discarded. A
+  withdrawal whose landing is unknown is retried by the custody dispatcher as on every
+  other route. The cancelled delivery was never sent and is not redelivered.
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session

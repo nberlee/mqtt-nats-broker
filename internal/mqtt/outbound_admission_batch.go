@@ -56,6 +56,10 @@ var mqttTestAdmissionBatchSettledHook = new(mqttKnob[func(sess *mqttSession, non
 // ladder, before the ladder runs. Nil in production.
 var mqttTestAdmissionBatchSingleHook = new(mqttKnob[func(sess *mqttSession, nonce string)])
 
+// mqttTestAdmissionBatchReReadHook observes a landed batch item whose read-back failed, before it is
+// re-read. Nil in production.
+var mqttTestAdmissionBatchReReadHook = new(mqttKnob[func(sess *mqttSession, nonce string)])
+
 // admitInflightPublishBatch admits fresh, ordinary (non-shared, not drain-claimed) deliveries of one
 // subscription, in their order, and reports for each whether it may be sent.
 //
@@ -426,22 +430,69 @@ func (sess *mqttSession) settleBatchAttempt(gen string, items []*mqttBatchAdmiss
 // settleLandedBatch settles every register of a landed batch in order, as the ladder settles its
 // own landed write: the register is read back by its nonce (the batch's acknowledgement names its
 // authority member, not a register), and the send state derived from what landed. A delivery whose
-// read-back fails takes the single ladder under its reservation, whose create meets the standing
-// register and whose classifier adopts it by nonce.
+// read-back fails is settled from a re-read of its slot (settleBatchItemByReRead), never handed to
+// a fresh ladder: the batch's write is that delivery's landed attempt.
 //
-// SETTLEMENT, NOT FRESH WORK: it runs to the end whatever life says, and the fallback ladder's first
-// attempt always runs (it adopts what landed); only that ladder's retries stop with life.
+// SETTLEMENT, NOT FRESH WORK: it runs to the end whatever life says, and writes nothing beyond what
+// settling a landing writes; only a repeated re-read stops with life.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) settleLandedBatch(c *client, gen string, items []*mqttBatchAdmission, life *mqttDeliveryLifecycle) {
 	for _, it := range items {
 		seq, err := sess.landedRegisterSeq(it.subject, it.nonce)
 		if err != nil {
-			sess.admitBatchDeliverySingly(c, gen, it, life)
+			it.stored = sess.settleBatchItemByReRead(c, gen, it, life)
+			it.done = true
 			continue
 		}
 		it.stored = sess.settleLandedRegister(c, mqttLandedRegister{gen: gen, pi: it.pi, jsDur: it.jsDur,
 			sseq: it.sseq, regSeq: seq, nonce: it.nonce, lin: it.rec.Lin, qos: it.rec.QoS}, it.subject, false)
 		it.done = true
 	}
+}
+
+// settleBatchItemByReRead settles a landed batch item whose register could not be read back as its
+// live register: unreadable, ended by a withdrawal or by its own cancellation's tombstone, or
+// replaced. The batch WROTE this allocation's register, so the item is past the point where the
+// ladder's entry check could release it as unwritten (releaseCancelledReservation); and it may have
+// been cancelled or displaced since, so nothing may be admitted for it afresh. What it may conclude
+// is only what the landing left, attributed by its nonce: the subject the batch wrote is re-read and
+// classified as the ladder classifies; a record of its own nonce is settled by the ladder's adopt arm
+// (settleOwnLandedRegister), and a definite other outcome takes the ladder's exhaustion exit, which
+// touches no record. A read that does not resolve is read again, as the ladder would, while the
+// delivery callback lasts: abandoning a live delivery the store still holds would let its re-offer
+// reach the client behind the deliveries after it.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settleBatchItemByReRead(c *client, gen string, it *mqttBatchAdmission, life *mqttDeliveryLifecycle) bool {
+	if h := mqttTestAdmissionBatchReReadHook.Get(); h != nil {
+		h(sess, it.nonce)
+	}
+	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
+		if attempt > 0 && life.over() {
+			break
+		}
+		cur, smsg, lerr := sess.asm.loadInflightRecord(it.subject)
+		if lerr != nil {
+			continue
+		}
+		obs := mqttSlotObservation{
+			occupant:             cur,
+			subjectNamesOccupant: mqttInflightRecordMatchesSubject(cur, it.subject),
+		}
+		if smsg == nil {
+			obs.resp = mqttSlotSubjectAbsent
+		} else {
+			obs.resp, obs.seq = mqttSlotSubjectPresent, smsg.Sequence
+		}
+		v := mqttClassifyInflightSlot(obs, mqttAllocationIntent{pi: it.pi, dur: it.jsDur, sseq: it.sseq, nonce: it.nonce})
+		if v.disposition == mqttSlotDispAdoptLandedWrite {
+			return sess.settleOwnLandedRegister(c, gen, it.pi, it.jsDur, it.sseq, it.nonce, it.subject, cur, smsg, false)
+		}
+		break
+	}
+	c.Warnf("MQTT: the admitted in-flight register for packet identifier %d of client %q could not be "+
+		"read back as this delivery's; it is withheld until the source re-offers it", it.pi, sess.id)
+	sess.abandonInflightRegister(mqttLicenceOf(c), it.pi, it.jsDur, it.sseq, it.nonce)
+	return false
 }
