@@ -1821,6 +1821,15 @@ them in order where a later lint change depends on an earlier cleanup.
   (`docs/CONFORMANCE.md`, "A cancelled, never-transmitted obligation can retain its source
   consumer too"; [issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
 
+- [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
+  each PUBACK an authority advance, which keeps the original packet identifier across a
+  crash ([MQTT-4.4.0-1]); an online R1 benchmark observed about 11 JetStream API requests
+  and about 60 NATS messages in each direction per MQTT message, near 100 msg/s. Prototype
+  a QoS 1 path with in-memory identifiers checkpointed with the session, measure it, and
+  adopt it as the only QoS 1 behavior, its crash window a residual, only if it gains an
+  order of magnitude; QoS 2 is unchanged
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
+
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
   at a time (about 22 reads beside three durable commits); the reads that do not depend
   on each other can be issued together, shortening the CONNECT on slow storage and the
