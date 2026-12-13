@@ -124,6 +124,40 @@ func testAwaitKickIdle(t *testing.T, as *mqttAccountSessionManager, id, epoch, g
 	})
 }
 
+// testAwaitKickRearmed waits until an exhausted kick's key is back in the set, WAITING for its
+// retry, and then until the worker has written whatever that turn reports: a sentinel root kicked
+// behind it is served by the same single worker only after the exhausted turn's log delivery, and
+// the tests' visit hooks answer Gone for any root they do not script.
+func testAwaitKickRearmed(t *testing.T, as *mqttAccountSessionManager, id, epoch, gen string) {
+	t.Helper()
+	checkFor(t, 20*time.Second, 2*time.Millisecond, func() error {
+		rk := &as.recoveryKick
+		rk.mu.Lock()
+		defer rk.mu.Unlock()
+		if st := rk.keys[mqttRecoveryKickKey{id: id, epoch: epoch, gen: gen}]; st == nil || !st.retryWait {
+			return errors.New("the exhausted kick is not waiting for its retry")
+		}
+		return nil
+	})
+	as.kickRecoveryRoot(id, epoch, "delivery-sentinel")
+	testAwaitKickGone(t, as, id, epoch, "delivery-sentinel")
+}
+
+// testAwaitKickGone waits until the prompt drive no longer holds the key, whether or not its worker
+// keeps running for other roots.
+func testAwaitKickGone(t *testing.T, as *mqttAccountSessionManager, id, epoch, gen string) {
+	t.Helper()
+	checkFor(t, 20*time.Second, 2*time.Millisecond, func() error {
+		rk := &as.recoveryKick
+		rk.mu.Lock()
+		defer rk.mu.Unlock()
+		if _, held := rk.keys[mqttRecoveryKickKey{id: id, epoch: epoch, gen: gen}]; held {
+			return errors.New("the prompt drive still holds the key")
+		}
+		return nil
+	})
+}
+
 const testExhaustedPhrase = "used its 32 charged visits without observing Gone"
 
 func TestAnExhaustedRecoveryKickWarnsOnce(t *testing.T) {
@@ -177,7 +211,11 @@ func TestAnExhaustedRecoveryKickWarnsOnce(t *testing.T) {
 			who := testKickIdentity(e.id, e.epoch, testGen)
 
 			e.asm.kickRecoveryRoot(e.id, e.epoch, testGen)
-			testAwaitKickIdle(t, e.asm, e.id, e.epoch, testGen)
+			if tc.goneAt != 0 {
+				testAwaitKickIdle(t, e.asm, e.id, e.epoch, testGen)
+			} else {
+				testAwaitKickRearmed(t, e.asm, e.id, e.epoch, testGen)
+			}
 			ch, _, gone := outcomes.get(testGen)
 			if tc.goneAt != 0 {
 				if ch != mqttRecoveryKickMaxVisits-1 || gone != 1 {
@@ -201,14 +239,24 @@ func TestAnExhaustedRecoveryKickWarnsOnce(t *testing.T) {
 				t.Fatalf("the kick ended after %d charged and %d gone visits, want exactly %d charged", ch, gone, mqttRecoveryKickMaxVisits)
 			}
 			if w := log.warns(who); len(w) != 1 || !strings.Contains(w[0], testExhaustedPhrase) ||
-				!strings.Contains(w[0], "(last visit: test visit)") {
-				t.Fatalf("an exhausted kick must warn exactly once, naming its visits and last visit: %q", w)
+				!strings.Contains(w[0], "(last visit: test visit)") || !strings.Contains(w[0], "retrying in") {
+				t.Fatalf("an exhausted kick must warn exactly once, naming its visits, last visit and retry: %q", w)
 			}
-			// A later kick of the same root is a new kick: one more warning, not zero and not two.
+			// A later kick of the same root promotes the waiting retry within the same admission: its
+			// second exhaustion is reported at Debug, not as a second warning.
 			e.asm.kickRecoveryRoot(e.id, e.epoch, testGen)
-			testAwaitKickIdle(t, e.asm, e.id, e.epoch, testGen)
-			if w := log.warns(who); len(w) != 2 {
-				t.Fatalf("two exhausted kicks gave %d warnings, want 2: %q", len(w), w)
+			checkFor(t, 20*time.Second, 2*time.Millisecond, func() error {
+				if ch, _, _ := outcomes.get(testGen); ch < 2*mqttRecoveryKickMaxVisits {
+					return fmt.Errorf("%d charged visits, want %d", ch, 2*mqttRecoveryKickMaxVisits)
+				}
+				return nil
+			})
+			testAwaitKickRearmed(t, e.asm, e.id, e.epoch, testGen)
+			if w := log.warns(who); len(w) != 1 {
+				t.Fatalf("two exhaustions of one admission gave %d warnings, want 1: %q", len(w), w)
+			}
+			if d := log.debugs(who, "without observing Gone again (2 times"); len(d) != 1 {
+				t.Fatalf("the second exhaustion must be reported once at Debug: %q", log.debugs(who))
 			}
 		})
 	}
@@ -302,7 +350,7 @@ func TestAKickedVisitNamesWhyItEnded(t *testing.T) {
 			log := testCaptureRecoveryLog(t, e)
 			who := testKickIdentity(e.id, e.epoch, testGen)
 			e.asm.kickRecoveryRoot(e.id, e.epoch, testGen)
-			testAwaitKickIdle(t, e.asm, e.id, e.epoch, testGen)
+			testAwaitKickRearmed(t, e.asm, e.id, e.epoch, testGen)
 			if w := log.warns(who, testExhaustedPhrase, note); len(w) != 1 {
 				t.Fatalf("an exhausted kick must name what its last visit met (%q): %q", note, log.warns(who))
 			}
@@ -655,7 +703,7 @@ func TestAnExhaustionWarningNeverHoldsTheKickSet(t *testing.T) {
 		t.Fatal("a kick blocked while the exhaustion warning was being written")
 	}
 	once.Do(func() { close(releaseHandler) })
-	testAwaitKickIdle(t, e.asm, e.id, e.epoch, "other")
+	testAwaitKickGone(t, e.asm, e.id, e.epoch, "other")
 }
 
 func TestAConcludedKickFreesItsSlotBeforeSayingWhy(t *testing.T) {
@@ -751,7 +799,7 @@ func TestAnExhaustedRecoveryKickWarnsAtTheDefaultLevel(t *testing.T) {
 	who := testKickIdentity(e.id, e.epoch, testGen)
 
 	e.asm.kickRecoveryRoot(e.id, e.epoch, testGen)
-	testAwaitKickIdle(t, e.asm, e.id, e.epoch, testGen)
+	testAwaitKickRearmed(t, e.asm, e.id, e.epoch, testGen)
 	if w := log.warns(who, testExhaustedPhrase); len(w) != 1 {
 		t.Fatalf("at the default level an exhausted kick must warn exactly once: %q", log.warns(who))
 	}

@@ -14044,6 +14044,23 @@ A walker's own cycle is only ever one it read from a COMMITTED header, so a stor
 below it
 is unreachable rather than merely unhandled.
 
+#### What reaching a root costs the pass
+
+A root ordinal is never reused (`Hi` never decreases), so a shard keeps every ordinal it
+ever allocated, and the walk pays for each one. Every ordinal from the header's `Next`,
+retired ones included, costs one point read, one budget unit and one of the at most 16
+ordinals an opening visits, and a cycle wraps back to ordinal 1. A broker opens at most 8
+of the 64 shards per sweep tick, from a cursor that starts at 0 when the broker starts,
+and a pass can end earlier on its budget or its readiness attempt. Reaching a root
+therefore costs a wait for its shard's turn (shard 46 opens no earlier than the sixth
+tick after a start, about 90 minutes at the default interval) and then one opening per
+up to 16 ordinals between the shard's position and the root: a walk from ordinal 1 to a
+root at ordinal 2440 needs at least 153 openings of its shard, and that full-cycle cost
+grows with every generation the shard enrolls
+([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). This is why an
+exhausted kick retries its root rather than handing it here ("A kick that spends its
+visits retries its root").
+
 #### Bounded work, with capacity reserved for progress
 
 One budget covers the work a pass does, counted in UNITS rather than in raw store
@@ -14910,7 +14927,8 @@ A refused visit is resumed, not charged. The prompt drive (`outbound_recovery_ki
 counts an attempt against its kick's 32 visits unless a coordinator check inside that
 attempt actually refused it; a closure or root it cannot read before the visit's entry
 keeps its charge (an announcement standing then exempts nothing), so a persistently
-unreadable key still exhausts and leaves. A refused key ends its turn and is requeued
+unreadable key still exhausts its allowance, and then waits for its retry ("A kick that
+spends its visits retries its root"). A refused key ends its turn and is requeued
 behind a not-before time, 50 ms doubling to 1 s and reset by a charged visit; the worker
 serves due keys in FIFO order with its per-quantum fairness, sleeps outside its mutex
 between visits only when none is due, and a new kick of a queued key never postpones it.
@@ -15241,9 +15259,24 @@ behind a not-before backoff, see the foreground-priority section), 8 per FIFO tu
 the due roots, a bounded set whose overflow is dropped. The cap counts every root the
 drive holds, the one being visited included, so a kick landing while the worker holds a
 root cannot take that root's slot, and putting a root back after its turn (a refused one
-especially, which has visits left) never drops it. It judges no progress;
-whatever it leaves is the periodic pass's, which promises eventual visitation and no
-latency bound.
+especially, which has visits left) never drops it. It judges no progress.
+
+**A kick that spends its visits retries its root**
+([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). Handing an
+exhausted root to the periodic pass hands it to a walk that reaches it only on its shard's
+turn and one opening per 16 ordinals, retired ones included ("What reaching a root costs
+the pass"). So the key stays in the set, WAITING behind a retry backoff (1 minute,
+doubling to 15 minutes, the sweep interval), and is served again with a fresh allowance of
+32. Only a waiting key reacts to what follows. A fresh kick of it (a reconnect, a later
+acceptance) makes it due at once and wakes the worker. At the cap a fresh kick of another
+root evicts the waiting key due last, which is then the periodic pass's and is what the
+drop summary reports, so at capacity a fresh root is admitted whenever a queued key is
+waiting. A key in a later quantum of its retry, in a foreground-refusal backoff, or being
+visited is not waiting: it holds its slot and the worker as any kicked root does,
+including a visit's wait for a paced delete slot. The retry state is in memory: a restart
+loses it, and what a kick does not hold (a root dropped or evicted at the cap, or one no
+broker kicked since its start) is the periodic pass's, which promises eventual visitation
+and no latency bound.
 
 **The successor's acceptance is a caller too**
 ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)). The drive lives
@@ -15323,16 +15356,18 @@ kicked before its line. A kick is an enqueue on the CONNECT path, and a log line
 could block it.
 
 - **Warn: a kick whose 32 charged visits end without Gone.** The line names the
-  generation, the client, the requested epoch and what the last charged visit met
-  (`closure unreadable`, `root unreadable`, or `visited root`). It is written once per
-  admitted kick, because the key's deletion is the latch. The worker checks for shutdown
+  generation, the client, the requested epoch, what the last charged visit met
+  (`closure unreadable`, `root unreadable`, or `visited root`) and the retry's delay. It
+  is written on the first exhaustion of an admission; later exhaustions of the same
+  admission (a promoted or automatic retry) are Debug, with their count. An eviction ends
+  the admission, and each broker has its own. The worker checks for shutdown
   last, immediately before writing it, and a shutdown begun before that check suppresses
   it; one that begins while the logger is writing it does not. "Without observing Gone"
   is exact: a visit can certify and delete the root on the 32nd visit and still be
   charged.
 - **Debug: why a kick ended Gone.** The reasons are closure absent, root absent (the
   normal end after a conclusion), or a root naming another client, epoch or generation,
-  with the observed identity.
+  with the observed identity, and how many allowances it exhausted before.
 - **Debug: a periodic visit during which the client's foreground refused an attempt.**
   Prompt recovery is requested for it.
 - **Debug: duties recovery does not act on.** A duty classified withheld is reported with

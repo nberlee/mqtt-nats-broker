@@ -1051,8 +1051,18 @@ reproduced yet.
   (keepalive, expiry and displacement endings, several session modes) retired within the
   prompt drive's allowance. Since 2026-12-08 a kick that spends its charged visits without
   observing Gone warns, and a few named stalls are reported at Debug
-  (`docs/ARCHITECTURE.md`, 7d). The item stays open until a recurrence is captured with
-  the records the issue lists.
+  (`docs/ARCHITECTURE.md`, 7d). The 2026-12-12 recurrence (a cold start) showed a kick
+  that spent its charged visits handing the generation to the periodic pass, which could
+  not reach its shard before the client's next reconnect, whose kick later reported the
+  closure absent. The pass's two delays, its shard's turn (shard 46 opens no earlier than
+  about 90 minutes after a start) and one opening per up to 16 ordinals including retired
+  ones (a walk from ordinal 1 to ordinal 2440 needs at least 153 openings), are stated in
+  `docs/ARCHITECTURE.md`, "What reaching a root costs the pass"; changing the walk was
+  traced to starving roots it reaches today. Since 2026-12-13 an exhausted kick retries its
+  root behind a backoff of 1 to 15 minutes instead of handing it to the pass. Why that
+  kick spent its visits, what retired the generation and the 2026-12-06 cause are not
+  established. The item stays open until a recurrence is captured with the records the
+  issue lists.
 
 - [x] Paced each broker's background consumer deletes. Done 2026-12-08
   ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
