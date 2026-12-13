@@ -1829,6 +1829,12 @@ them in order where a later lint change depends on an earlier cleanup.
   never another allocation's marker on the subject. Done 2026-12-13, found by and fixed
   with [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
 
+- [x] The residual for a recovery drop whose register delete never lands is restated from
+  the code in `docs/CONFORMANCE.md`: the identifier stays out of fresh allocation while
+  the record stands, and a same-identifier DUP=0 restore follows only where no withdrawal
+  landed, of a PUBLISH its standing marker proves unsent. Done 2026-12-13, found
+  by the review of [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
+
 - [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
   each PUBACK an authority advance, which keeps the original packet identifier across a
   crash ([MQTT-4.4.0-1]); an online R1 benchmark observed about 11 JetStream API requests

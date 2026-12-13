@@ -7864,9 +7864,10 @@ edge reaches again would never be re-examined — and because `bumpPI` skips a r
 identifier, accumulated exclusions eventually cover the identifier space and stop QoS 1/2
 delivery to the session outright. `exclusion_reclaim.go` re-attempts **the same proof** on
 a bounded cycle while connected: `confirmSlotReleased` on each bound subject, a lift only
-on `mqttReleaseEstablishedAbsent`, through the same `liftIdentifierExclusionLocked` with
-the same capture-before-read instance protocol. It writes nothing durable and acquires no
-authority.
+on `mqttReleaseEstablishedAbsent` for every subject the exclusion binds, through the same
+`liftIdentifierExclusionLocked` with the same capture-before-read instance protocol. Over
+ordinary subjects it only polls; the one record it removes is an identified pending
+cancellation fence, disposed of through the gated door (the fence step below).
 
 **The install is the arm.** `excludeIdentifierLocked` schedules the continuation at its
 single exit, so every install site is covered by construction rather than site by site —
