@@ -836,8 +836,16 @@ func TestWSUpgradeFailuresReleaseSetup(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			if n := wsClientCount(s); n != 0 || readers.Load() != 0 {
-				t.Fatalf("registered=%d readers=%d", n, readers.Load())
+			// closeConnection closes the transport and only then removes the client from
+			// s.clients, so the socket's close is observed before the deregistration lands.
+			for wsClientCount(s) != 0 {
+				if time.Now().After(deadline) {
+					t.Fatalf("the failed setup left its client registered (registered=%d)", wsClientCount(s))
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if n := readers.Load(); n != 0 {
+				t.Fatalf("the failed setup started %d readers", n)
 			}
 			done := s.BeginShutdown()
 			_ = l.Close() // shutdown closes only the listeners it owns
