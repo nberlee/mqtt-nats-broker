@@ -1828,7 +1828,8 @@ them in order where a later lint change depends on an earlier cleanup.
   two-delivery regression test must see the second exchange reach `WithdrawnUnsent`, its
   register and marker removed, and the first delivery settle normally
   (`docs/CONFORMANCE.md`, "A cancelled, never-transmitted obligation can retain its source
-  consumer too").
+  consumer too";
+  [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
 
 - [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
   each PUBACK an authority advance, which keeps the original packet identifier across a

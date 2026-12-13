@@ -1387,7 +1387,8 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   and the charge last until a recovery withdrawal succeeds or the generation is discarded.
   A withdrawal whose landing is unknown is retried by the custody dispatcher as on every
   other route. The cancelled delivery was never sent and is not redelivered. The batch
-  order is tracked in `docs/ROADMAP.md` §2 "Performance and resource audits".
+  order is tracked in `docs/ROADMAP.md` §2 "Performance and resource audits"
+  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session
