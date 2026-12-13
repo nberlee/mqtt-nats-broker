@@ -2316,10 +2316,12 @@ generic delete failure, since the store may have recorded the deletion before fa
   exclusion is re-tested on a bounded cycle, and it is lifted as soon as every subject it
   binds is CONFIRMED ABSENT. **What is not promised**: any bound on how long a standing
   durable record holds an identifier, and any convergence guarantee at all. The pass
-  polls —
-  it writes nothing durable and cannot make a record go away — so an exclusion whose record
-  never disappears is retested forever and never lifts. A pass is bounded in subject reads
-  rather than identifiers, and its cycle length scales with the accumulated distinct
+  polls ordinary subjects and lifts only on a confirmed absence of every subject the
+  exclusion binds; the one record it removes is an identified pending cancellation fence,
+  disposed of through the gated door. It cannot make any other record go away, so an
+  exclusion whose record never disappears is retested forever and never lifts. A pass
+  budgets subject reads but processes whole identifiers, so the last identifier's binds can
+  take it past the budget, and its cycle length scales with the accumulated distinct
   restrictions, so the capped retry delay is **not** a capped reclamation latency.
 
   **What does lift one**, so the boundary is not mistaken for "nothing ever lifts": terminal
@@ -2333,8 +2335,8 @@ generic delete failure, since the store may have recorded the deletion before fa
   occupying the subject deliberately does not lift: that is the case the
   exclusion exists for. Everything below is what neither route reaches.
 
-  Of the five cases that had no prompt release, **the reclamation pass reaches three**,
-  and none of the five needs a crash or a peer:
+  Of the six cases that had no prompt release, **the reclamation pass reaches three**,
+  and none of the six needs a crash or a peer:
 
   - **A landed delete whose confirmation failed.** REACHED. The register is gone but the
     absence was never proven, and recovery reconciles through records it OBSERVES — a
@@ -2365,13 +2367,25 @@ generic delete failure, since the store may have recorded the deletion before fa
     with no in-memory entry to carry the obligation. Nothing lifts it while that record
     stands, which is the correct direction: the client may still be holding the identifier.
 
+  - **A recovery drop of an ordinary record whose delete did not land, or was refused.**
+    NOT REACHED while the record stands. Recovery excludes every drop candidate's
+    identifier before allocation opens and lifts it only on the subject's confirmed
+    absence; the pass deletes no ordinary record, so a surviving tombstone or pair keeps
+    the identifier from fresh allocation until a later resume's drop lands, or until a
+    later resume installs the surviving exchange, which adopts its own exclusion and keeps
+    the identifier occupied by that exchange (the "Second residual" below). A surviving
+    pending fence is different: the pass's fence step can delete it and lift the exclusion
+    while the session is connected.
+
   Storage is proportional to the accumulated **distinct** restrictions rather than to the
   65,535 map entries, since differing exchanges and generation-bearing subjects are separate
   constituents and only exact duplicates are suppressed. The asymmetry that ordered this
   work stands: an identifier held too long is an availability cost, where an identifier
   exposed while an exchange still owns it is a lost or duplicated message.
 
-  **The reclamation pass reclaims IDENTIFIERS, never VERDICTS.** A void verdict
+  **The reclamation pass reclaims IDENTIFIERS, not VERDICTS**, with one exception: its
+  fence step's confirmed delete forgets a verdict naming that fence once the subject is
+  confirmed absent, as every gated delete does. A void verdict
   retained because a foreign shared claim did not provably supersede ours is kept
   indefinitely, and a verdict whose register later disappears is kept too — an absence
   observed at scan time cannot exclude a late CAS, so unseen verdicts are deliberately
@@ -2408,26 +2422,17 @@ generic delete failure, since the store may have recorded the deletion before fa
   `endSendWith` settles it, so the memory release and the capacity coming back are not the
   same moment.
 
-  **The release rests on a classified snapshot, not on confirmed durable relinquishment**,
-  and there is no within-generation fence against a concurrent sender. Worked: broker A
-  holds a send token with the marker still present; B reads the marker, classifies the
-  source non-reofferable and releases the identifier in memory; B's register delete then
-  fails or is declined on a rewrite; A confirms its intent, deleting the marker, and
-  writes. B's local release was unlicensed, and the surviving record is now marker-absent,
-  so B's next recovery reserves it as possibly-attempted rather than repeating the drop.
-  The end state is fail-closed — the identifier ends reserved, never reused — but the
-  intermediate release was not proven. `condemnSendLocked` protects a LOCAL active
-  section's reservation until it settles; it is not cross-broker authority. This window is
-  equally reachable through `Complete` after a TTL expiry and is
-  [issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s, not
-  [issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)'s.
-
-  **The store path still refuses that identifier while the pair survives.** Until a
-  recovery pass deletes it, `storeInflightRegister` meets the stranded record, classifies
-  its source `Lost` rather than Complete and fails closed, so an allocation that wraps onto
-  that identifier is abandoned and re-offered under a different one. The cost is one
-  abandoned allocation and one AckWait-paced retry per wrap, ended by the next successful
-  recovery cleanup rather than by the incarnation.
+  **A marker-proven recovery drop rests on a classified snapshot, not on confirmed durable
+  relinquishment.** Recovery classifies the record it read. If the register has since
+  been rewritten, the stale delete preserves it; if the delete fails and the record
+  stands, the identifier stays excluded from fresh allocation, since recovery excluded it
+  before allocation opened and only a confirmed absence lifts that. The allocator skips
+  an excluded identifier, so wrapping the identifier space makes no admission attempt
+  against that occupant. The next recovery classifies what it finds.
+  `condemnSendLocked` protects a LOCAL active section's reservation until it settles; it is
+  not cross-broker authority. This window is equally reachable through `Complete` after a
+  TTL expiry and is [issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s,
+  not [issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)'s.
 
 **Residual, not a defect.** When a message that WAS transmitted is redelivered under a
 FRESH identifier — the drain re-offering a completion whose acknowledgement save failed,
@@ -2467,30 +2472,70 @@ durable, 64 durables), or one arriving after a restart (the record is in memory)
 not affected: its retirement suppression carries the exchange past the source
 acknowledgement (`TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate`).
 
-**Second residual: a pair whose register delete never lands is re-offered as unsent.**
-Recovery's drop loop deletes an unverdicted register fire-and-forget and reaps its own
-marker only where the sibling reads authoritatively absent or names another exchange
-(never a marker naming another allocation), so a register delete that fails
-permanently leaves the **pair** intact, and a resume before the sweep restores that
-identifier as never-transmitted and re-offers it with DUP=0. The orphan-marker sweep is
-not a backstop for this shape: it reaps a marker whose register is absent or belongs to
-another exchange, and it likewise preserves a same-exchange pair, so it cannot delete the
-marker while the register survives beside it. The consequence is bounded to a duplicate
-delivery flagged as a first transmission, which §3.3.1.1 already tolerates (DUP is not a
-receiver-side dedup signal) and which QoS 2's packet-identifier exchange protects
-outright. Terminal cleanup is the path where this is NOT tolerated — it confirms the
-register delete before reaping, and reaps nothing if that delete cannot be proven.
+**Second residual: a recovery drop whose register delete never lands keeps its identifier
+from fresh allocation while the record stands.** Recovery drops a cancelled register whose
+own unsent marker stands with no recovered output token, a marker-proven register (its own
+marker, no recovered output token) over a source nothing can re-offer, and a pending
+cancellation fence. Every candidate's identifier is excluded before allocation opens and
+lifted only on the subject's confirmed absence, so no drop hands an identifier out before
+its record is gone. What a delete that never lands leaves depends on how far the gated door
+got:
 
-Two qualifications after
-[issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104). Over a
-source that can never be **re-offered** the
-duplicate-delivery consequence usually cannot arise at all, because nothing remains to
-offer the source — but "usually" is the honest word: a payload already dispatched to a
-callback is not retracted by the consumer's deletion, so an outstanding sender can still
-put those bytes on the wire. And a marker-proven drop reaches this residual by a second
-route: its delete is declined outright on a same-exchange rewrite, deliberately, and it
-then leaves the marker alone as well, so the pair stays intact for the next resume rather
-than becoming a half-torn pair.
+- **After the withdrawal** (an ordinary register at Publish). The door first ends the
+  exchange as `WithdrawnUnsent` and rewrites the register as this allocation's
+  cancellation tombstone, then deletes the tombstone: fire-and-forget for an unverdicted
+  nonce, confirmed for a verdicted one. A delete that never lands leaves the tombstone
+  and its marker over an exchange that owes no further delivery, and recovery sends
+  nothing further for the withdrawn exchange under that identifier. The next resume
+  finds a cancelled register with its own marker and drops it again; a verdicted one
+  keeps its verdict until its delete is proven.
+- **Refused, or the withdrawal never landed.** The door refuses when the exchange cannot
+  be read or is missing, when the marker no longer reads as this allocation's (absent,
+  unreadable, or naming another allocation), or when the register moved, and it returns
+  without deleting when both of its withdrawal attempts resolve as never landed. The
+  pair stands as it was, its exchange at Publish keeping its Receive Maximum charge (at a
+  Receive Maximum of 1 that alone stops new QoS 1/2 admissions), and the next resume
+  classifies it afresh. A cancelled or verdicted register with its own marker goes back on
+  the drop list whatever its source. An uncancelled, unverdicted register whose source is
+  still classified as never re-offered is dropped again. One whose source state cannot be
+  read is treated as possibly re-offered: with its own marker standing and no recovered
+  output token it is installed as unsent under the same identifier; restoring it emits
+  nothing, and a payload that later reaches it is sent with DUP=0, which is correct,
+  because the standing marker proves that PUBLISH never went out. Over a source that can
+  never be re-offered, the payload that could reach it is one already dispatched to a
+  callback, which the consumer's deletion does not retract
+  ([issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)). A register
+  whose marker is gone, or which carries a recovered output token, is reserved as possibly
+  attempted and its next send carries DUP=1. An ordinary register without its exchange is
+  a shape admission never writes: with a complete inventory that excludes its lineage,
+  recovery reserves it opaque; where a surviving duty still names the missing exchange,
+  the inventory is unresolved, which is custody uncertainty, and recovery may hold the
+  register provisionally with its source mapping. Either way new outbound QoS 1/2
+  allocation is withheld for the session.
+- **A withdrawal whose landing is unknown.** Its batch writes the tombstone and
+  `WithdrawnUnsent` together, so the record is either the tombstone over an ended exchange
+  (as after the withdrawal, above) or the pair as it was, with its exchange at Publish
+  keeping its Receive Maximum charge. The withdrawal is owed to the custody dispatcher,
+  which retries it while the session is connected.
+- **A pending fence.** Its delete is always confirmed, and a fence that survives is retried
+  by the reclamation pass's fence step while the session is connected.
+- **Experimental affine (slot-only, chapter P).** There is no exchange to withdraw, so a
+  delete that never lands leaves the pair. The next resume checks the affine copy against
+  its source first: a complete source keeps the register a marker-proven drop; a live
+  source proving the exact copy goes on to the ordinary cancellation and marker
+  classification, so a genuine cancellation is dropped again; a lost or unreadable source,
+  or a live one naming another copy, makes the source's group unowned, which is a
+  recovery-opaque reservation that removes its source mapping and withholds new outbound
+  QoS 1/2 allocation for the session.
+
+A marker-proven drop's delete is also declined outright on a same-exchange rewrite,
+deliberately, and it then leaves the marker alone, so the next resume reclassifies the
+rewritten record rather than meeting a half-torn pair. The identifier's cost while the
+record stands is stated under "Identifier exclusion outlives the entry" above. The
+orphan-marker sweep is not a backstop for any of these: it reaps a marker whose register is
+absent or belongs to another exchange, and it preserves a same-exchange pair. Terminal
+cleanup is the path where a lost delete is NOT tolerated: it confirms the register delete
+before reaping, and reaps nothing if that delete cannot be proven.
 
 The experimental affine QoS 2 path shares the one derivation site, so it inherits the fix;
 its own parked ordering defect (below) is unrelated. See
