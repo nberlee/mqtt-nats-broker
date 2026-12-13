@@ -53,8 +53,14 @@ func setPreflightLookupHook(t *testing.T, v func(scan int, stream string, presen
 	setStartupSeam(t, &mqttTestPreflightLookupHookV, v)
 }
 
-func setJSSendPublishHook(t *testing.T, v func(subject string)) {
-	setStartupSeam(t, &mqttTestJSSendPublishHookV, v)
+// setJSSendPublishHook sees only the publications of the broker self holds once it is set:
+// another test's broker still winding down publishes through the same process-wide seam.
+func setJSSendPublishHook(t *testing.T, self *atomic.Pointer[Server], v func(subject string)) {
+	setStartupSeam(t, &mqttTestJSSendPublishHookV, func(s *Server, subject string) {
+		if s != nil && s == self.Load() {
+			v(subject)
+		}
+	})
 }
 
 // startupFastBackoff shortens Start's first backoff, so a retry costs milliseconds.
@@ -991,7 +997,8 @@ func TestAFailedAttemptsSenderFinishesBeforeTheNextAttemptPublishes(t *testing.T
 	var released time.Time
 	var earlyPublishes []string
 	parked := make(chan struct{})
-	setJSSendPublishHook(t, func(subject string) {
+	var self atomic.Pointer[Server]
+	setJSSendPublishHook(t, &self, func(subject string) {
 		if strings.Contains(subject, "CONSUMER.CREATE."+mqttRetainedMsgsStreamName) && parking.CompareAndSwap(false, true) {
 			close(parked)
 			// Past the 1 s request timeout and the first backoff.
@@ -1012,6 +1019,7 @@ func TestAFailedAttemptsSenderFinishesBeforeTheNextAttemptPublishes(t *testing.T
 		}
 	})
 	s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", func(o *Options) { o.MQTT.JSAPITimeout = time.Second })
+	self.Store(s)
 	if err := startWithin(t, s, context.Background(), 60*time.Second); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1083,7 +1091,9 @@ func TestStartRecognisesAnObserverCreateAppliedAfterTheNextDelete(t *testing.T) 
 			var events []string
 			record := func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
 			var injected atomic.Bool
-			setJSSendPublishHook(t, func(subject string) {
+			var self atomic.Pointer[Server]
+			self.Store(s)
+			setJSSendPublishHook(t, &self, func(subject string) {
 				if strings.Contains(subject, "CONSUMER.CREATE."+mqttRetainedMsgsStreamName) && injected.CompareAndSwap(false, true) {
 					injectObserverOccupant(t, url, name, owner)
 				}
@@ -1396,12 +1406,14 @@ func TestADefinitePublishRefusalEndsStartupAfterItsWaiterGaveUp(t *testing.T) {
 	var backoffs atomic.Int32
 	setStartupBackoffHook(t, func(int, error) { backoffs.Add(1) })
 	var held atomic.Bool
-	setJSSendPublishHook(t, func(subject string) {
+	var self atomic.Pointer[Server]
+	setJSSendPublishHook(t, &self, func(subject string) {
 		if strings.Contains(subject, "STREAM.CREATE.") && held.CompareAndSwap(false, true) {
 			time.Sleep(2 * time.Second) // past the 1 s request timeout
 		}
 	})
 	s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", func(o *Options) { o.MQTT.JSAPITimeout = time.Second })
+	self.Store(s)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	err := startWithin(t, s, ctx, 60*time.Second)

@@ -1480,8 +1480,9 @@ func mqttJSARequestHeader(accName string) []byte {
 // No lock held on entry.
 // mqttTestJSSendPublishHookV runs in the send-queue publisher immediately before each queued
 // message is published, in queue order, so a test can delay a publication it has already
-// enqueued. nil in production.
-var mqttTestJSSendPublishHookV atomic.Pointer[func(subject string)]
+// enqueued. It names the publishing broker: the seam is process-wide, and a test's claim is
+// about its own broker. nil in production.
+var mqttTestJSSendPublishHookV atomic.Pointer[func(s *Server, subject string)]
 
 // done is closed when the loop has returned, so a failed initialization attempt can wait
 // until nothing it queued can still be published (init_retry.go).
@@ -1527,7 +1528,7 @@ func (as *mqttAccountSessionManager) sendJSAPIrequests(s *Server, c *client, acc
 			pmis := sendq.pop()
 			for _, r := range pmis {
 				if h := mqttTestJSSendPublishHookV.Load(); h != nil {
-					(*h)(r.subj)
+					(*h)(s, r.subj)
 				}
 				jsa.observeRequest(mqttJSARequestEvent{Kind: mqttJSARequestSent, Subject: r.subj, Reply: r.reply, Body: r.msg})
 				var nsize int

@@ -3223,6 +3223,9 @@ func TestMQTTPersistedSession(t *testing.T) {
 	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+	// The restore gate opens after the CONNACK and QoS 0 is dropped until it does
+	// (docs/ARCHITECTURE.md, "The restore gate"): flush so the publishes below follow it.
+	testMQTTFlush(t, c, nil, r)
 
 	nc = natsConnect(t, s.ClientURL())
 	defer nc.Close()

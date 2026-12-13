@@ -1245,7 +1245,7 @@ func TestAnOverdueSessionIsNotResumedOnThePeer(t *testing.T) {
 func TestTheDeleteObserverCatchesADeleteThatBypassedTheSeam(t *testing.T) {
 	// Not parallel: the publication seam is process-wide.
 	const bypass = testConsumerDeletePrefix + mqttOutStreamName + ".f105_bypass_durable"
-	delayPublish := func(subject string) {
+	delayPublish := func(_ *Server, subject string) {
 		if subject == bypass {
 			time.Sleep(300 * time.Millisecond)
 		}

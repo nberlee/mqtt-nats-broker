@@ -39,7 +39,7 @@ func testHoldDeleteAnswers(t *testing.T) (release func()) {
 	t.Helper()
 	gate := make(chan struct{})
 	var once sync.Once
-	h := func(subject string) {
+	h := func(_ *Server, subject string) {
 		if strings.Contains(subject, ".CONSUMER.DELETE.") {
 			<-gate
 		}
