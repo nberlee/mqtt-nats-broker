@@ -3808,7 +3808,10 @@ Residuals:
   a-time send left at most one. Each is the state described above (token, action record and
   standing unsent marker, normally no persisted certificate) and ends the same ways; no
   recovery specific to it exists. A connection that closes instead (a certified close,
-  graceful shutdown) ends every section, or its certificate clears them.
+  graceful shutdown) ends every section, or its certificate clears them. A two-broker
+  failover test that kills the serving broker reaches this state in about one run of three
+  to ten, and the stranded deliveries are then never sent to the resumed session
+  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
   **The single acquisition still decides a lost response by reading the register.** A
   retransmission's, a retained delivery's or a lone delivery's acquisition whose response
