@@ -957,13 +957,30 @@ func (as *mqttAccountSessionManager) siblingObservation(regSubject, markerNonce 
 }
 
 // reapMarkerCaptureFirst is operation "reap" for a caller holding NO marker sequence of its
-// own: the store retry, the ladder's Cancelled and Complete arms, the sweep's marker arm and
-// the generation teardown. It CAPTURES the marker — sequence and body — and only then reads
+// own that acts on an occupant it classified: the store retry (whose create-only CAS needs a
+// stale lone marker cleared), the ladder's Cancelled and Complete arms, the sweep's marker arm
+// and the generation teardown. It CAPTURES the marker — sequence and body — and only then reads
 // the sibling, so the delete it may issue addresses exactly the record it observed and can
 // tear nothing a rival committed after the sibling read (rows 24-28; row 24a when nothing
 // is there). A capture that does not resolve completes nothing: the marker is left to the
 // next pass.
 func (as *mqttAccountSessionManager) reapMarkerCaptureFirst(c *client, caller, regSubject string, confirm bool) mqttMarkerDisposition {
+	return as.reapMarkerCaptureFirstFor(c, caller, regSubject, _EMPTY_, false, confirm)
+}
+
+// reapOwnMarkerCaptureFirst is the same reap for a pass settling ONE allocation of its own
+// (`owner`, a register's Nonce): the cancelled confirmation, the voided-register cleanup and
+// recovery's drop. It reaps only a marker attributed to that allocation. A marker naming
+// another allocation, or none it can decode, is not this settlement's to reap whatever stands
+// beside it (its owner's cleanup or the orphan sweep reaps it), so it is preserved.
+func (as *mqttAccountSessionManager) reapOwnMarkerCaptureFirst(c *client, caller, regSubject, owner string) mqttMarkerDisposition {
+	return as.reapMarkerCaptureFirstFor(c, caller, regSubject, owner, true, false)
+}
+
+// reapMarkerCaptureFirstFor is the one capture-first body. owned restricts the reap to a
+// marker naming `owner` (mqttMarkerNamesAllocation, which an empty owner never satisfies).
+func (as *mqttAccountSessionManager) reapMarkerCaptureFirstFor(c *client, caller, regSubject, owner string,
+	owned, confirm bool) mqttMarkerDisposition {
 	load := as.loadInflightMarker(caller, regSubject)
 	if load.kind == mqttInflightResponseIndeterminate {
 		mqttWarnf(c, "MQTT: the unsent marker beside %q could not be read, so nothing is reaped", regSubject)
@@ -976,6 +993,9 @@ func (as *mqttAccountSessionManager) reapMarkerCaptureFirst(c *client, caller, r
 		mk = load.observe(mqttMarkerReloaded, _EMPTY_)
 		sibling = mqttRegisterObservation{kind: mqttRegisterUnobserved}
 	} else {
+		if owned && !mqttMarkerNamesAllocation(load, owner) {
+			return mqttMarkerPreserveMarker
+		}
 		sibling = as.siblingObservation(regSubject, load.nonceOf())
 	}
 	return as.executeReap(c, caller, regSubject, sibling, mk, confirm)

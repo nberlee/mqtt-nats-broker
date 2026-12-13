@@ -2468,8 +2468,9 @@ not affected: its retirement suppression carries the exchange past the source
 acknowledgement (`TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate`).
 
 **Second residual: a pair whose register delete never lands is re-offered as unsent.**
-Recovery's drop loop deletes an unverdicted register fire-and-forget and reaps its marker
-only where the sibling reads authoritatively absent, so a register delete that fails
+Recovery's drop loop deletes an unverdicted register fire-and-forget and reaps its own
+marker only where the sibling reads authoritatively absent or names another exchange
+(never a marker naming another allocation), so a register delete that fails
 permanently leaves the **pair** intact, and a resume before the sweep restores that
 identifier as never-transmitted and re-offers it with DUP=0. The orphan-marker sweep is
 not a backstop for this shape: it reaps a marker whose register is absent or belongs to
