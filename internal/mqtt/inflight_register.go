@@ -6412,7 +6412,7 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 		// as complete — so a lost delete leaves an identifier reserved with no later pass
 		// able to resolve it. Recovery's marker-proven drop (issue #104) is not that pass for
 		// this shape: it releases a register whose MARKER still proves non-transmission,
-		// and a cancelled allocation is exactly the case where that evidence is gone.
+		// and it runs only at a resume, while this register needs settling now.
 		//
 		// proven means SOME durable rung of the ladder holds: the register is gone, or it
 		// is tombstoned, or its nonce verdict landed on the session record. The
@@ -6450,18 +6450,25 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 					dur: jsDur, sseq: sseq,
 				}
 			}
-			if deleted := sess.reapRegisterWithVerdictGated(regSeq, true, slot,
-				mqttSlotDeleteNeverTransmitted, mqttLicenceOf(c)); !deleted {
+			deleted := sess.reapRegisterWithVerdictGated(regSeq, true, slot,
+				mqttSlotDeleteNeverTransmitted, mqttLicenceOf(c))
+			if !deleted && slot != nil {
+				// Our own packet's cancellation tombstone may have moved the register after the
+				// admission read its sequence back (issue #207): the door was handed the stale one.
+				if moved, ok := sess.ownCancellationMovedUnder(*slot, regSeq, mqttLicenceOf(c)); ok {
+					deleted = sess.reapRegisterWithVerdictGated(moved.seq, true, &moved,
+						mqttSlotDeleteNeverTransmitted, mqttLicenceOf(c))
+				}
+			}
+			if !deleted {
 				derr := fmt.Errorf("the landed register could not be identity- and phase-confirmed as never transmitted")
-				// The delete is what this path wants, and it could not be proven. So the fact
-				// is made DURABLE instead: a cancellation tombstone on the record itself,
-				// which for THIS path is the only thing that can tell a later resume the
-				// delivery was never transmitted — the marker proof issue #104 uses is not
-				// available here, the cancellation having consumed it. Without the tombstone
-				// the surviving register is indistinguishable from a started delivery, and —
-				// since the consumer that would classify its source is deleted in the same
-				// breath — its identifier would be reserved,
-				// and its Receive Maximum slot consumed, for the life of the session.
+				// The delete is what this path wants, and it could not be proven. So the
+				// cancellation DECISION is made durable instead: a cancellation tombstone on
+				// the record itself, or failing that the nonce verdict. Neither proves the
+				// delivery was never transmitted; a later resume still withdraws it only on
+				// the matching unsent marker with no live action (issue #104), and without
+				// either record the surviving register would read as a started delivery whose
+				// identifier and Receive Maximum slot stay held for the life of the session.
 				outcome, merr := sess.markInflightRegisterCancelled(c, pi, jsDur, sseq, regSeq, nonce, mqttLicenceOf(c))
 				if merr != nil {
 					// Neither register-stream rung could be proven — one storage domain, so
@@ -6573,6 +6580,50 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 	}
 	sess.mu.Unlock()
 	return true
+}
+
+// ownCancellationMovedUnder decides whether the cancelled confirmation may hand the gated door the
+// register again at the sequence it now stands at, after the door refused the sequence the admission
+// read back (seq). The cancelling packet's tombstone can replace the register between that read-back
+// and the confirmation — before the door's load (its freshness fence preserves the moved record) or
+// inside the door's withdrawal (whose commit loses its exact expectation) — and nothing else ends
+// the admitted exchange then: it stays at Publish holding its source and its Receive Maximum charge
+// (issue #207).
+//
+// The moved record is adopted only as that rewrite: this allocation's own ORDINARY occupant
+// cancellation with the transmission counter unchanged (mqttOwnOccupantCancellation), read BEFORE
+// an authority that still serves this connection's tenure. Tenures never return and a successor's
+// recovery acts only after its acceptance moved the authority, so the record was written under this
+// tenure, never by a successor. The adoption licenses nothing: the door re-proves the destruction
+// on the record, withdrawing on its marker evidence before it deletes. Only the sequence moves; the
+// counter stays the reference's.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) ownCancellationMovedUnder(ref mqttInflightSlotRef, seq uint64, lic mqttDestroyLicence) (mqttInflightSlotRef, bool) {
+	as := sess.asm
+	if as == nil || sess.jsa == nil || !lic.entOK || lic.ent.isZero() {
+		return ref, false
+	}
+	cur, smsg, err := as.loadInflightRecord(ref.name.subject)
+	if err != nil || smsg == nil || smsg.Sequence == seq || !mqttOwnOccupantCancellation(ref, cur) {
+		return ref, false
+	}
+	auth, _, aerr := sess.jsa.servingAuthority(sess.id, as.sessStreamEpoch)
+	if aerr != nil || auth.Gen != lic.ent.Gen || auth.Tenure != lic.ent.Tenure {
+		return ref, false
+	}
+	ref.seq = smsg.Sequence
+	return ref, true
+}
+
+// mqttOwnOccupantCancellation reports whether cur is ref's own allocation rewritten as an ordinary
+// OCCUPANT cancellation and nothing else: same identity, the ordinary class with its lineage, still
+// publish-phase, no live action, and the transmission counter the reference holds. A pending fence,
+// the slot-only class, an acquisition or any other rewrite is not it.
+func mqttOwnOccupantCancellation(ref mqttInflightSlotRef, cur *mqttInflightRecord) bool {
+	return cur != nil && ref.matchesRecord(cur) && !mqttDurIsSlotOnlyClass(cur.Dur) && cur.Lin != _EMPTY_ &&
+		cur.State == mqttInflightPublish && cur.Cancelled && cur.CancelOrigin == mqttCancelOriginOccupant &&
+		cur.ActionToken == _EMPTY_ && cur.Acq == ref.acq
 }
 
 // mqttTestClaimRecoveredHook observes every batch the affine claim pass receives, so a fixture can
