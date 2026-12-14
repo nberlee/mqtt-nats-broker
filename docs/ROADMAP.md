@@ -1841,20 +1841,31 @@ them in order where a later lint change depends on an earlier cleanup.
   landed, of a PUBLISH its standing marker proves unsent. Done 2026-12-13, found
   by the review of [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
 
-- [ ] Decide what a QoS 1 delivery durably costs. Each one writes an in-flight register and
-  each PUBACK an authority advance, which keeps the original packet identifier across a
-  crash ([MQTT-4.4.0-1]); an online R1 benchmark observed about 11 JetStream API requests
-  and about 60 NATS messages in each direction per MQTT message, near 100 msg/s. Prototype
-  a QoS 1 path with in-memory identifiers checkpointed with the session, measure it, and
-  adopt it as the only QoS 1 behavior, its crash window a residual, only if it gains an
-  order of magnitude; QoS 2 is unchanged
+- [x] Decided what a QoS 1 delivery durably costs: a prototype with in-memory QoS 1
+  identifiers, a fenced whole-map session checkpoint and confirmed source settlement cleared
+  the order-of-magnitude gate on standalone and R3, measured as paired drain-rate gains for
+  one subscriber's 2,000-message backlog after a reconnect (14-58x confirming serially,
+  87-178x pipelined). Done 2026-12-14
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
+
+- [ ] Adopt the QoS 1 fast path as the only QoS 1 behavior: packet identifiers and in-flight
+  state in memory, checkpointed with the session under an expected-sequence fence and
+  reconciled on restore against each consumer's acknowledgement state, source settlement
+  confirmed, and no per-delivery register or authority advance. Its own plan settles the clean
+  takeover (quiesce, final transfer and the old owner's fence before identifier reuse,
+  outstanding confirmations included), the format break as a refusal or a migration, and the
+  crash window as an explicit [MQTT-4.4.0-1] residual in `docs/CONFORMANCE.md`; the design
+  is measured again as built, the clean takeover of an active owner with confirmations
+  outstanding is measured on its own, and the owner's external benchmark is run against
+  it. QoS 2 is unchanged
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
 - [ ] Decide what ends a PUBLISH action whose broker was killed between a flush's batched
   acquisition and its writes: up to 16 QoS 1/2 deliveries per subscription are then never
   sent to the resumed session (`docs/CONFORMANCE.md`, "A batched acquisition raises the
-  population per crash"). Decide whether to keep this residual or change the acquisition,
-  taking the outcome of the item above into account
+  population per crash"). The adoption above would remove the QoS 1 half, since a fast-path
+  delivery holds no durable action token; decide whether to keep the QoS 2 residual or change
+  its acquisition
   ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
