@@ -1375,20 +1375,41 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   register (`docs/ARCHITECTURE.md`, "A cancelled allocation's own tombstone can move the
   register after the read-back"). That second pass is bounded and can fail: the authority
   read that admits it can be unreadable, or both of its withdrawal attempts can lose to
-  other authority commits of the same session. A multi-delivery admission batch whose
-  cancelled item cannot be read back at all reaches the same state: when an allocation
-  is cancelled while the batch write is in flight and the store fails that item's
-  read-back and its re-reads (up to three, fewer once the delivery callback has
-  ended), the item takes the admission's exhaustion exit, which keeps its void verdict
-  and leaves its register and unsent marker for recovery but does not end its exchange
-  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)). In both
-  cases the exchange stays at Publish, its hold keeps the downgraded subscription's
-  source consumer (the retirement is withheld) and it keeps its Receive Maximum
-  charge, which at a small Receive Maximum withholds new QoS 1/2 deliveries. An
-  accepted resume attempts the withdrawal while the marker stands; the hold and the
-  charge last until a recovery withdrawal succeeds or the generation is discarded. A
-  withdrawal whose landing is unknown is retried by the custody dispatcher as on every
-  other route. The cancelled delivery was never sent and is not redelivered.
+  other authority commits of the same session. Until a recovery withdrawal succeeds or the
+  generation is discarded, the exchange stays at Publish, its hold keeps the downgraded
+  subscription's source consumer (the retirement is withheld) and it keeps its Receive
+  Maximum charge, which at a small Receive Maximum withholds new QoS 1/2 deliveries; an
+  accepted resume attempts the withdrawal while the marker stands. A withdrawal whose
+  landing is unknown is retried by the custody dispatcher as on every other route. Nothing
+  is sent for the cancelled exchange itself.
+
+  A multi-delivery admission batch whose cancelled item cannot be read back at all queues
+  that retry itself ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+  When an allocation is cancelled while the batch write is in flight (its cancelled
+  reservation stands, or a drain's staging left only its void verdict) and the store
+  fails that item's read-back and its re-reads (up to three, fewer once the delivery
+  callback has ended), the item takes the admission's exhaustion exit: it keeps its void
+  verdict, leaves register, marker and exchange untouched, and queues a withdrawal for the
+  custody dispatcher under the admitting connection's licence while the session is
+  connected. A landed withdrawal ends the exchange and releases the source-consumer edge,
+  and the custody ledger drops the charge once it observes the ending; a staged verdict's
+  parked reservation still counts toward Receive Maximum until the verdict is saved, and
+  the tombstone, the marker and the identifier's exclusion are left to recovery. The
+  dispatcher retires the retry only when it has evidence that this connection no longer
+  owes the withdrawal, and keeps it when the evidence remains inconclusive, subject to the
+  store's false no-message answer described in
+  [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) above; once it
+  retires (another tenure serves, or another allocation's marker or register stands), the
+  exchange waits for recovery as above. The retry is in memory: after
+  a crash before it lands, a saved verdict or a landed tombstone lets recovery attempt the
+  withdrawal while this allocation's unsent marker stands, but a verdict that was only
+  staged can be lost with it, and recovery may then restore the register as an ordinary
+  delivery and send it.
+
+  The single admission ladder queues no such retry: a single create that lands and whose
+  read-back and later reads all fail reaches its exhaustion exit without the second pass
+  above, and its cancelled exchange keeps the hold and the charge until a recovery
+  withdrawal or the generation's discard.
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session

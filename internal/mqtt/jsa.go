@@ -973,7 +973,7 @@ func (jsa *mqttJSA) loadLastMsgFor(streamName string, subject string) (*StoredMs
 		}
 	}
 	if r, ok := jsa.prefetched.take(streamName, subject); ok {
-		return r.Message, r.ToError()
+		return mqttLastMsgReply(r.Message, r.ToError())
 	}
 	mreq := &JSApiMsgGetRequest{LastFor: subject}
 	req, err := json.Marshal(mreq)
@@ -985,7 +985,24 @@ func (jsa *mqttJSA) loadLastMsgFor(streamName string, subject string) (*StoredMs
 		return nil, err
 	}
 	lmr := lmri.(*JSApiMsgGetResponse)
-	return lmr.Message, lmr.ToError()
+	return mqttLastMsgReply(lmr.Message, lmr.ToError())
+}
+
+// errMQTTAnswerlessMsgGet is a message-get reply that carried neither a message nor an error.
+var errMQTTAnswerlessMsgGet = errors.New("the message-get reply carried neither a message nor an error")
+
+// mqttLastMsgReply is loadLastMsgFor's one contract for a reply: an API error is returned as it
+// came (an explicit no-message answer stays that answer); a message is returned with no error; a
+// reply carrying neither is an unread result, never an absence, so no caller can take a
+// successful read without a message for "nothing stands".
+func mqttLastMsgReply(msg *StoredMsg, err error) (*StoredMsg, error) {
+	if err != nil {
+		return nil, err
+	}
+	if msg == nil {
+		return nil, errMQTTAnswerlessMsgGet
+	}
+	return msg, nil
 }
 
 // loadMsgsMulti loads messages by EXACT sequence in one pipelined batch, preserving the

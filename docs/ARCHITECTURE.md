@@ -11863,8 +11863,22 @@ re-admitted ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249
 re-read is classified as the ladder classifies: a record of its own nonce takes the
 ladder's adopt arm (`settleOwnLandedRegister`), so a tombstone of its own cancellation is
 settled exactly as on the single route; any other answer takes the ladder's exhaustion
-exit and touches no record (a cancelled item keeps its void verdict), and a read that does
-not resolve is read again, up to three re-reads while the delivery callback lasts. A
+exit, and a read that does not resolve is read again, up to three re-reads while the
+delivery callback lasts. The exhaustion exit leaves the durable register, marker and
+exchange untouched. A live item takes its abandonment. An item whose cancellation is known
+there (its cancelled reservation stands, or a drain's staging left only its void verdict)
+keeps its void verdict and, because the batch wrote its register, queues a withdrawal
+retry for the custody dispatcher under the admitting connection's licence, never replacing
+a retry already queued for the obligation. The dispatcher withdraws only after re-verifying
+the same allocation and lineage, a withdrawable Publish exchange, the allocation's unsent
+marker and the deciding entitlement; a successful withdrawal writes the cancellation
+tombstone, ends the exchange as `WithdrawnUnsent` and releases its source-consumer edge,
+and observing the ended exchange releases the custody charge. The dispatcher retires the
+retry only when it has evidence that this connection no longer owes the withdrawal, and
+keeps it when the evidence remains inconclusive, subject to the store's false no-message
+answer ([issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)). A message-get
+reply that carries neither a message nor an error is an unread result for every caller of
+`loadLastMsgFor`, never an absence. A
 never-landed batch refused positively stale reads each register subject: all empty, it is
 re-attempted whole under the budget and the contention extension; one occupied, it
 splits there, the deliveries before it admitted first as a batch, the occupant through

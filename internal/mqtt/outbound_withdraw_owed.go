@@ -54,6 +54,25 @@ type mqttWithdrawOwed struct {
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) recordWithdrawOwed(gen, subject, nonce, lin string, regSeq uint64, lic mqttDestroyLicence) {
+	sess.putWithdrawOwed(gen, subject, nonce, lin, regSeq, lic, true)
+}
+
+// recordWithdrawOwedUnlessPending records an owed withdrawal only where none is recorded for the
+// obligation yet. It is for a producer that observed nothing fresher than what a record already
+// standing carries: a landed batch item whose reads never resolved queues the retry from a
+// delivery callback that may run late, and overwriting a retry recorded meanwhile would replace
+// a successor's licence with this callback's.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) recordWithdrawOwedUnlessPending(gen, subject, nonce, lin string, lic mqttDestroyLicence) {
+	sess.putWithdrawOwed(gen, subject, nonce, lin, 0, lic, false)
+}
+
+// putWithdrawOwed is the one recorder behind both: replace says whether a record already standing
+// for the obligation is replaced.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) putWithdrawOwed(gen, subject, nonce, lin string, regSeq uint64, lic mqttDestroyLicence, replace bool) {
 	if sess == nil || sess.asm == nil || !lic.entOK || lic.ent.isZero() || gen == _EMPTY_ ||
 		subject == _EMPTY_ || nonce == _EMPTY_ || lin == _EMPTY_ {
 		return
@@ -63,7 +82,7 @@ func (sess *mqttSession) recordWithdrawOwed(gen, subject, nonce, lin string, reg
 		regSeq: regSeq, lic: lic.withAdmission(nil),
 	}
 	sess.mu.Lock()
-	if sess.gen == gen {
+	if sess.gen == gen && (replace || sess.withdrawOwed[lin] == nil) {
 		if sess.withdrawOwed == nil {
 			sess.withdrawOwed = make(map[string]*mqttWithdrawOwed)
 		}

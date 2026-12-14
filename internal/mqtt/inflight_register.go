@@ -6851,7 +6851,12 @@ func (sess *mqttSession) ownAllocationCancelled(pi uint16, nonce string) bool {
 //
 // lic is the licence of the admitting connection whose ladder gives up (its callers'
 // mqttLicenceOf(c), read before the session lock): a continuity record's withdrawal carries it.
-func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint16, jsDur string, sseq uint64, nonce string) {
+//
+// It reports whether THIS allocation's cancellation is known, decided under the same lock as the
+// abandonment: its own cancelled reservation is here, or no live entry of its nonce remains and its
+// void verdict stands (a drain's staging records the verdict and removes the entry). A caller that
+// knows its write landed owes such an allocation a withdrawal retry; every other caller ignores it.
+func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint16, jsDur string, sseq uint64, nonce string) (cancelled bool) {
 	// A late NAK the withholding owes is published after the unlock (registered first, so it
 	// runs after the deferred unlock below).
 	var lateNAK string
@@ -6884,8 +6889,13 @@ func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint
 				ack.regPending = false
 				sess.parkSettledVoidReservationLocked(nonce, pi)
 			}
+			return true
 		}
-		return
+		if ack == nil || ack.regNonce != nonce {
+			_, voided := sess.voidedRegNonces[nonce]
+			return voided
+		}
+		return false
 	}
 	ackSubject := ack.jsAckSubject
 	// The ordinary abandonment: the entry goes, and with it any local record of what this
@@ -6906,6 +6916,7 @@ func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint
 	if sess.recordWithheldAttemptLocked(jsDur, sseq, ackSubject, ack.origin) == mqttWithheldNAKOwed {
 		lateNAK = ackSubject
 	}
+	return false
 }
 
 // mqttStagedRelease is a recovery release the resume decided on, held until the resume has
