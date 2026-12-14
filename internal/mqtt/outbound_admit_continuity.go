@@ -46,8 +46,8 @@ import "time"
 //     restores the landed obligation itself) supersedes it: a restored entry of the same
 //     allocation retires the record (here, and in trackPublish, which then serves the entry).
 //
-// Each unit takes ONE of these steps - settle, classify, or withdraw - so each stays within its
-// own dispatcher row (the 152 per-pass bound holds).
+// Each unit takes ONE of these steps - settle, classify, or withdraw - never two in one
+// dispatcher row.
 //
 // What it is NOT: evidence. It refuses offers; it authorizes no output and ends nothing on its
 // own say-so.
@@ -158,7 +158,8 @@ func (sess *mqttSession) runAdmissionContinuityUnit(gen string, c *mqttAdmission
 	withdrawDue := c.withdrawDue
 	sess.mu.Unlock()
 	// ONE APPLICABLE STEP PER UNIT, each within its own dispatcher row (WP4 cost): settle the
-	// attempt (<= 5 per attempt), OR classify (2 reads), OR withdraw (one withdrawUnsent, <= 19).
+	// attempt (as the admission target settles it), OR classify (2 reads, plus the absence
+	// proof when the exchange is gone), OR withdraw (one withdrawUnsent).
 	switch {
 	case superseded:
 		// A resume restored this allocation's own entry: the entry owns the delivery now.

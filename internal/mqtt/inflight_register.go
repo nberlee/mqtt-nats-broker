@@ -5787,7 +5787,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 		// identifier would be reserved by a record nothing can act on.
 		mqttWarnf(c, "MQTT: refusing to store an in-flight register for packet identifier %d of "+
 			"client %q: %v", pi, sess.id, verr)
-		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+		sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 		return false
 	}
 
@@ -5839,7 +5839,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 		// and nothing was sent, so the allocation's identifier is freed rather than excluded, and the
 		// offer is withheld for AckWait rather than re-offered at once.
 		if errors.Is(err, errMQTTReceiptPressure) {
-			sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+			sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		}
 		landedRegisterOnly := registerOnly
@@ -5940,7 +5940,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 		case mqttSlotDispAbandonedHeld:
 			c.Warnf("MQTT: refusing packet identifier %d for client %q: %q holds an abandoned "+
 				"delivery's disposal record, kept until the generation is discarded", pi, sess.id, subject)
-			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		case mqttSlotDispRefuse:
 			// THREE SHAPES, ONE OUTCOME: withdraw this allocation and touch nothing. They
@@ -5970,7 +5970,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				// exchange, so neither rewriting it nor installing a PUBLISH-side
 				// retirement is legal. Withdraw and leave it untouched.
 			}
-			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		case mqttSlotDispAdoptLandedWrite:
 			return sess.settleOwnLandedRegister(c, gen, pi, jsDur, sseq, nonce, subject, cur, smsg, landedRegisterOnly)
@@ -6002,7 +6002,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			if !sess.reapObservedRegister(c, subject, smsg.Sequence, cur, mqttSlotDeleteNeverTransmitted) {
 				c.Errorf("MQTT: unable to reap a cancelled in-flight register on %q for client %q",
 					subject, sess.id)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// The register is gone; a marker the tombstone's own pair left behind is met
@@ -6018,7 +6018,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			if !sess.reapObservedRegister(c, subject, smsg.Sequence, cur, mqttSlotDeletePendingFence) {
 				c.Warnf("MQTT: unable to dispose of a pending cancellation fence on %q for client %q",
 					subject, sess.id)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// A fence has no marker of its own; a stray left by an earlier pair is met under
@@ -6051,7 +6051,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 					sess.scheduleTerminalRegisterRelease(c, cur.PI, *tref, false)
 				}
 			}
-			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		case mqttSlotDispAdoptRetirement:
 			// The occupant proves THIS identifier's exchange for THIS very source is past
@@ -6089,7 +6089,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				// The post-CAS settle ladder, NOT releaseCancelledReservation, whose
 				// documented proof ("no CAS was ever issued") this loop has already
 				// spent. The ladder covers every residue an ordinary abandon does.
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				// The retirement is the client's PUBREC: protocol evidence that the
 				// occupant's PUBLISH was received. Its marker, if one survived, is cleaned
 				// under that operation — reload-acquired, so only a body naming the
@@ -6120,7 +6120,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 					mqttRegisterObservation{kind: mqttRegisterOurs, seq: smsg.Sequence}, mqttMarkerObservation{}); verr != nil || v.disposition != mqttMarkerRefuse {
 					c.Errorf("MQTT: the marker boundary did not refuse a phase-gated occupant on %q: %v %v", subject, v.disposition, verr)
 				}
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// The occupant's MARKER decides the shape of the replacement (rows 15-17): a
@@ -6143,7 +6143,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				occupantMarker.observe(mqttMarkerReloaded, cur.Nonce))
 			if verr != nil {
 				c.Errorf("MQTT: replacing the in-flight register on %q for client %q: %v", subject, sess.id, verr)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// THE TWO REPLACEMENT MODES DECIDE THE LINEAGE, and they decide it OPPOSITE ways,
@@ -6182,8 +6182,14 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				// cur.Lin, not rec.Lin: this reservation stands over the OCCUPANT, so it
 				// must name the occupant's obligation. The failed proposal's lineage would
 				// identify an exchange this entry is not reserving.
-				sess.installMarkerOpaqueReservation(c, pi, jsDur, sseq, nonce, mqttEvidenceFromRecord(gen, cur), cur.QoS, smsg.Sequence, subject,
-					"the unsent marker beside a same-delivery occupant could not be read", true)
+				installed, refused := sess.installMarkerOpaqueReservation(c, pi, jsDur, sseq, nonce, mqttEvidenceFromRecord(gen, cur), cur.QoS,
+					smsg.Sequence, subject, "the unsent marker beside a same-delivery occupant could not be read", true)
+				if !installed && !refused {
+					// The entry is no longer this live allocation. An earlier pair replacement of
+					// its fresh lineage may still be unsettled and land: a cancelled allocation
+					// keeps the withdrawal it may owe.
+					sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
+				}
 				return false
 			}
 			c.Debugf("MQTT: replacing an in-flight register for the same delivery on %q written elsewhere", subject)
@@ -6228,7 +6234,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				// another broker this record is that delivery's only durable identity.
 				c.Warnf("MQTT: refusing packet identifier %d for client %q: %q still names delivery %s/%d",
 					pi, sess.id, subject, cur.Dur, cur.Seq)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// Provably finished: a register whose delete was lost. Reaping must be
@@ -6276,13 +6282,13 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 					"names a complete delivery %s/%d but cannot be proven never transmitted, "+
 					"so the identifier it holds is reserved rather than reused",
 					pi, sess.id, subject, cur.Dur, cur.Seq)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			if !sess.reapObservedRegister(c, subject, smsg.Sequence, cur, mqttSlotDeleteComplete) {
 				c.Errorf("MQTT: unable to reap a stale in-flight register on %q for client %q",
 					subject, sess.id)
-				sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 				return false
 			}
 			// The register is gone; its marker, if the lost delete left one, is met under
@@ -6297,7 +6303,9 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 		c.Errorf("MQTT: unable to record the in-flight register for packet identifier %d of client %q: %v",
 			pi, sess.id, lastErr)
 	}
-	sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+	// Exhausted or stopped: an attempt of a cancelled allocation may have landed with every read
+	// of it failing since, so the withdrawal it may owe is queued.
+	sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 	return false
 }
 
@@ -6917,6 +6925,43 @@ func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint
 		lateNAK = ackSubject
 	}
 	return false
+}
+
+// abandonAdmissionOwingWithdrawal is abandonInflightRegister for an authority admission that may
+// have written its register: when the abandonment reports this allocation's cancellation known and
+// the custody ledger still holds a committed or unsettled attempt of its FRESH lineage, the
+// withdrawal of that exchange is queued for the custody dispatcher, which ends it only on
+// re-verified evidence. Only a write that installs an unsent marker (a create or a pair
+// replacement) is withdrawable, and both stamp the fresh lineage; a register-only replacement
+// continues an occupant's possibly transmitted obligation and is never withdrawn. An admission
+// with no custody reservation (the experimental affine route) queues nothing.
+//
+// EVERY EXIT OF THE LADDER ONCE ITS SUBJECT IS KNOWN abandons through here, whatever it observed:
+// an attempt of the allocation may stand unsettled across any re-read and land after it, so no
+// exit can know its write is not owed a withdrawal, and an exit whose evidence finds nothing
+// queues nothing. A structural test refuses a plain abandonment there.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) abandonAdmissionOwingWithdrawal(lic mqttDestroyLicence, gen, subject string, pi uint16,
+	jsDur string, sseq uint64, nonce string) {
+	if !sess.abandonInflightRegister(lic, pi, jsDur, sseq, nonce) || gen == _EMPTY_ || subject == _EMPTY_ {
+		return
+	}
+	lin, _ := mqttLineageForWrite(mqttLineageWriteCreate, nil, nonce)
+	owed := false
+	sess.mu.Lock()
+	if sess.custody != nil {
+		for _, a := range sess.custody.admissionAttempts(gen, nonce) {
+			if a.lin == lin {
+				owed = true
+				break
+			}
+		}
+	}
+	sess.mu.Unlock()
+	if owed {
+		sess.recordWithdrawOwedUnlessPending(gen, subject, nonce, lin, lic)
+	}
 }
 
 // mqttStagedRelease is a recovery release the resume decided on, held until the resume has

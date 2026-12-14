@@ -45,6 +45,9 @@ type mqttWithdrawOwed struct {
 	// Dispatcher scheduling (WP4): the next time a unit may run, and the current backoff.
 	nextEligibleAt time.Time
 	delay          time.Duration
+	// settleTurn rotates the settle-first step over the admission's unsettled attempts, one per
+	// unit, so no handle is starved by another that keeps failing to resolve.
+	settleTurn int
 }
 
 // recordWithdrawOwed records an owed withdrawal at a failure exit whose landing is unknown. One

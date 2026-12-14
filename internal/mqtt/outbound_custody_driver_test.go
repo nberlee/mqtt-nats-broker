@@ -926,15 +926,14 @@ func TestDispatcherCostBound(t *testing.T) {
 	t.Run("ordinary-withdrawal-row-h2", func(t *testing.T) {
 		f := testWithdrawAdmitted(t, "f097-t2g-wd", 2) // QoS 2: source + canonical PUBREL holds
 		defer quiesce(t, f.e.sess)()
-		w := &mqttWithdrawOwed{gen: f.gen, epoch: f.e.asm.sessStreamEpoch, subject: f.subject, nonce: f.nonce,
-			lin: f.lin, regSeq: f.seqOf(t), lic: mqttTestLicence(f.e.sess, nil)}
+		w := testStandingWithdrawOwed(f, f.seqOf(t))
 		n := count(t, f, func() { unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitWithdraw, w: w}) })
 		if x := f.exchange(t); x == nil || x.Phase != mqttExchangeWithdrawnUnsent {
 			t.Fatalf("fixture: the unit's withdrawal must land, got %+v", x)
 		}
-		t.Logf("measured: one ordinary QoS 2 withdrawal unit issued %d requests (row bound 19)", n)
+		t.Logf("measured: one unambiguous ordinary QoS 2 withdrawal unit issued %d requests", n)
 		if n > 19 {
-			t.Fatalf("an ordinary withdrawal unit issued %d requests, row bound 15 + 2h <= 19", n)
+			t.Fatalf("an unambiguous ordinary withdrawal unit issued %d requests, row bound 15 + 2h <= 19", n)
 		}
 	})
 	t.Run("eight-units-per-iteration", func(t *testing.T) {
@@ -1201,8 +1200,7 @@ func TestDispatcherCostBound(t *testing.T) {
 			before := handoffs(f)
 			unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitTarget,
 				target: mqttCustodyTarget{kind: mqttCustodyTargetExchange, key: f.lin}})
-			w := &mqttWithdrawOwed{gen: f.gen, epoch: f.e.asm.sessStreamEpoch, subject: f.subject, nonce: f.nonce,
-				lin: f.lin, regSeq: f.seqOf(t), lic: mqttTestLicence(f.e.sess, nil)}
+			w := testStandingWithdrawOwed(f, f.seqOf(t))
 			unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitWithdraw, w: w})
 			if x := f.exchange(t); x == nil || x.Phase != mqttExchangeWithdrawnUnsent {
 				t.Fatalf("fixture: the withdrawal unit must land, got %+v", x)
@@ -2759,4 +2757,18 @@ func TestDriverDemandServedWhileAnAllocationMayWait(t *testing.T) {
 		}
 		testDriverDemandStaysServed(t, sess, dues, "A's identifier is unknown")
 	})
+}
+
+// testStandingWithdrawOwed installs an owed withdrawal for the fixture's allocation as the
+// session's current record, which is the only record a dispatcher unit acts on, and returns it.
+func testStandingWithdrawOwed(f *testWithdrawFix, regSeq uint64) *mqttWithdrawOwed {
+	w := &mqttWithdrawOwed{gen: f.gen, epoch: f.e.asm.sessStreamEpoch, subject: f.subject, nonce: f.nonce,
+		lin: f.lin, regSeq: regSeq, lic: mqttTestLicence(f.e.sess, nil)}
+	f.e.sess.mu.Lock()
+	if f.e.sess.withdrawOwed == nil {
+		f.e.sess.withdrawOwed = make(map[string]*mqttWithdrawOwed)
+	}
+	f.e.sess.withdrawOwed[f.lin] = w
+	f.e.sess.mu.Unlock()
+	return w
 }

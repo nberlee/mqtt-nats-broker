@@ -1830,6 +1830,11 @@ them in order where a later lint change depends on an earlier cleanup.
   never another allocation's marker on the subject. Done 2026-12-13, found by and fixed
   with [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
 
+- [x] A single admission that gives up on a cancelled allocation's possibly landed write,
+  and a batch whose write cannot be resolved, queue its withdrawal for the custody
+  dispatcher, which settles the admission's attempts first. Done 2026-12-14, found by
+  the review of [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
+
 - [x] The residual for a recovery drop whose register delete never lands is restated from
   the code in `docs/CONFORMANCE.md`: the identifier stays out of fresh allocation while
   the record stands, and a same-identifier DUP=0 restore follows only where no withdrawal

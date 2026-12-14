@@ -313,11 +313,17 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		case mqttTransitionUnresolved:
 			// NOTHING CAN BE CONCLUDED, so nothing may be retried or split: a re-attempt of a batch
 			// that landed would meet its own registers, and a split would re-admit its deliveries.
-			// Every participant is abandoned as the ladder abandons on exhaustion; each keeps the
-			// continuity record its unsettled attempt owes.
+			// Every participant is abandoned as the ladder abandons on exhaustion: a live one keeps the
+			// continuity record its unsettled attempt owes, and a cancelled one the withdrawal it may
+			// owe should the batch prove landed.
 			c.Errorf("MQTT: the admission of %d deliveries for client %q could not be resolved: %v",
 				len(items), sess.id, err)
-			abandon(items)
+			for _, it := range items {
+				if !it.done {
+					sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, it.subject, it.pi, it.jsDur, it.sseq, it.nonce)
+					it.done = true
+				}
+			}
 			return nil, nil
 		}
 		// POSITIVELY NEVER LANDED, or refused before it was submitted.
@@ -326,7 +332,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		// (receipt_pressure.go).
 		if errors.Is(sess.relieveReceiptBudget(err, gen), errMQTTReceiptPressure) {
 			for _, it := range items {
-				sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), it.pi, it.jsDur, it.sseq, it.nonce)
+				sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), gen, it.subject, it.pi, it.jsDur, it.sseq, it.nonce)
 			}
 			return nil, nil
 		}
