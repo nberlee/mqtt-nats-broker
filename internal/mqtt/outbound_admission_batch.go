@@ -458,10 +458,19 @@ func (sess *mqttSession) settleLandedBatch(c *client, gen string, items []*mqttB
 // been cancelled or displaced since, so nothing may be admitted for it afresh. What it may conclude
 // is only what the landing left, attributed by its nonce: the subject the batch wrote is re-read and
 // classified as the ladder classifies; a record of its own nonce is settled by the ladder's adopt arm
-// (settleOwnLandedRegister), and a definite other outcome takes the ladder's exhaustion exit, which
-// touches no record. A read that does not resolve is read again, as the ladder would, while the
-// delivery callback lasts: abandoning a live delivery the store still holds would let its re-offer
-// reach the client behind the deliveries after it.
+// (settleOwnLandedRegister), and a definite other outcome takes the ladder's exhaustion exit. A read
+// that does not resolve is read again, as the ladder would, while the delivery callback lasts:
+// abandoning a live delivery the store still holds would let its re-offer reach the client behind
+// the deliveries after it.
+//
+// The exhaustion exit leaves the durable register, marker and exchange untouched. A live item takes
+// its abandonment. An item whose cancellation is known keeps its void verdict and, because this
+// batch WROTE its register, queues a withdrawal retry for the custody dispatcher under the admitting
+// connection's licence: an exchange left at Publish would otherwise keep its source-consumer hold
+// and its custody charge until a recovery withdrawal. The retry withdraws only after re-verifying
+// the same allocation and lineage, a withdrawable Publish exchange, the allocation's unsent marker
+// and the deciding entitlement, so an absent subject, a successor or a transmitted PUBLISH is
+// refused there and the retry retires.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) settleBatchItemByReRead(c *client, gen string, it *mqttBatchAdmission, life *mqttDeliveryLifecycle) bool {
@@ -493,6 +502,8 @@ func (sess *mqttSession) settleBatchItemByReRead(c *client, gen string, it *mqtt
 	}
 	c.Warnf("MQTT: the admitted in-flight register for packet identifier %d of client %q could not be "+
 		"read back as this delivery's; it is withheld until the source re-offers it", it.pi, sess.id)
-	sess.abandonInflightRegister(mqttLicenceOf(c), it.pi, it.jsDur, it.sseq, it.nonce)
+	if sess.abandonInflightRegister(mqttLicenceOf(c), it.pi, it.jsDur, it.sseq, it.nonce) && it.rec != nil {
+		sess.recordWithdrawOwedUnlessPending(gen, it.subject, it.nonce, it.rec.Lin, mqttLicenceOf(c))
+	}
 	return false
 }

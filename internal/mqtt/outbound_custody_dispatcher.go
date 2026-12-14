@@ -714,12 +714,16 @@ func (sess *mqttSession) runCustodyUnit(gen, epoch string, ledger *mqttCustodyLe
 //     the successor's recovery reconstructs the withdrawal under its own licence;
 //   - no marker: the unsent marker is gone, so nothing proves the PUBLISH unsent any more; the
 //     withdrawal is no longer owed (the exchange is possibly-attempted and its acknowledgement or
-//     the next resume owns it), and the record retires;
+//     the next resume owns it), and the record retires - but only on a re-read that finds the
+//     marker authoritatively absent or naming another allocation. The op's own read counts an
+//     unreadable or undecodable marker as no marker too, and that concludes nothing: the record
+//     is kept and retried, so one failed read does not end the only connected retry;
 //   - no evidence, the exchange OWES NO FURTHER DELIVERY (ended, its delivery abandoned, or its
 //     generation discarded): the debt is discharged (an earlier attempt of this withdrawal may
 //     have landed behind a lost response), and the record retires - the record only;
 //   - no evidence otherwise: the register MOVED; it is re-read and the record RECLASSIFIED to the
-//     moved sequence (never erased) while the same allocation stands, or retired when it does not;
+//     moved sequence (never erased) while the same allocation stands, or retired when another
+//     allocation, or nothing, stands; a register that reads but does not decode keeps the record;
 //   - never landed / unresolved: backed off and retried.
 //
 // Session lock NOT held on entry.
@@ -730,6 +734,13 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	r := sess.withdrawUnsent(w.gen, w.subject, w.nonce, w.lin, w.lic, nil)
 	var moved uint64
 	stands, discharged := false, false
+	markerGone := true
+	if r == mqttWithdrawNoMarker && sess.jsa != nil {
+		load := sess.jsa.loadOccupantMarkerLoad(w.subject)
+		markerGone = load.kind == mqttInflightResponseAbsent ||
+			(load.kind == mqttInflightResponsePresent && load.decodeErr == nil && load.marker != nil &&
+				load.marker.Nonce != w.nonce)
+	}
 	if r == mqttWithdrawNoEvidence && sess.asm != nil && sess.jsa != nil {
 		// AN EXCHANGE THAT OWES NO FURTHER DELIVERY CARRIES NO UNSENT OBLIGATION, so the debt that
 		// names it is discharged. That is an ending, an abandoned delivery or a discarded
@@ -751,9 +762,12 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 		case xerr != nil && !mqttExchangeReadAbsent(xerr):
 			stands = true // unread: nothing concluded, keep it
 		default:
-			if cur, smsg, lerr := sess.asm.loadInflightRecord(w.subject); lerr != nil {
+			switch cur, smsg, lerr := sess.asm.loadInflightRecord(w.subject); {
+			case lerr != nil:
 				stands = true // unread: nothing concluded, keep it
-			} else if smsg != nil && cur != nil && cur.Nonce == w.nonce && cur.Lin == w.lin {
+			case smsg != nil && cur == nil:
+				stands = true // present but undecodable: nothing proves the allocation moved
+			case smsg != nil && cur.Nonce == w.nonce && cur.Lin == w.lin:
 				stands, moved = true, smsg.Sequence
 			}
 		}
@@ -764,7 +778,12 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 		return // replaced or retired meanwhile: never act on a newer record
 	}
 	switch r {
-	case mqttWithdrawLanded, mqttWithdrawUnlicensed, mqttWithdrawNoMarker:
+	case mqttWithdrawNoMarker:
+		if markerGone {
+			sess.retireWithdrawOwedLocked(w)
+			return
+		}
+	case mqttWithdrawLanded, mqttWithdrawUnlicensed:
 		sess.retireWithdrawOwedLocked(w)
 		return
 	case mqttWithdrawNoEvidence:

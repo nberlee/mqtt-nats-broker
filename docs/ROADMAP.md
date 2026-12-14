@@ -1821,8 +1821,9 @@ them in order where a later lint change depends on an earlier cleanup.
 
 - [x] A landed batch item whose read-back fails is settled from a re-read of its slot,
   never re-admitted, so a cancelled item's tombstone ends its exchange as on the
-  single route; reads that never resolve are a residual in `docs/CONFORMANCE.md`. Done
-  2026-12-13 ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+  single route; a cancelled item whose reads never resolve queues its withdrawal for the
+  custody dispatcher. Done 2026-12-13
+  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
 
 - [x] A pass settling one allocation of its own (the cancelled confirmation, the
   voided-register cleanup, recovery's drop) reaps only a marker naming that allocation,
