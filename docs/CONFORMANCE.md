@@ -794,25 +794,31 @@ limits:
   generation's history is O(H) and is not a unit: it runs at most once per cap interval
   across every trigger (`lastHeavyAt`). A unit makes at most one handoff to an existing
   owner (terminal retry, intent resolution, owed materialization), and that owner's
-  execution is not the dispatcher's. Its derived bound is **152 dispatcher requests per
-  pass** (eight units of at most 19 requests, an ordinary withdrawal being the largest;
-  an admission-settlement unit settles every unsettled attempt of its admission at up to
-  five requests each, and the ladder makes at most `mqttInflightStoreAttempts` = 3
-  attempts, so it stays within 15), with the census and inherited-owner execution
-  EXCLUDED. An admission-continuity unit (below) takes ONE step, each within its own row:
-  settle the attempt, OR classify (two reads), OR one withdrawal; a classification that
+  execution is not the dispatcher's. No unit has a fixed request ceiling: an ordinary
+  withdrawal whose write is ambiguous retries its fenced abort; an admission-settlement
+  unit (a requested pass's admission target, or a continuity record's settle step) settles
+  every unsettled attempt of its admission, each a resolve, an abort fenced beside the
+  authority and a resolve again, so its cost grows with the number of unsettled attempts
+  (an authority admission's ladder can make more than six); and a continuity record's
+  classification that finds the exchange absent may read the generation's inventory for
+  its absence proof. No per-pass request figure is guaranteed, and inherited-owner
+  execution is not counted here either. An owed-withdrawal unit whose admission still
+  holds an unsettled attempt settles ONE of them instead, rotating, with at most one abort
+  attempt, and withdraws nothing in that unit. An admission-continuity unit (below) takes
+  ONE step, each within its own row: settle the attempt, OR classify (two reads, and the
+  absence proof above when the exchange is gone), OR one withdrawal; a classification that
   finds a withdrawal due re-queues the record so the withdrawal is the next unit's step.
-  Nothing here bounds a pass's total cost, the time to
-  completion or the retries until convergence, and every
-  inherited-owner request count observed in tests is a measurement, not a bound. The
-  deltas this item adds to existing owners: one marker read per write-boundary evaluation
-  that must refute a cancellation; at most one whole `intendPubRelSlot` per resolver
-  attempt for an AckRoute's owed successful PUBREC; the admission classifier's marker probe
-  for a cancelled `publish` occupant, moved before classification (an added read where it
-  ends in a reap or an abandon); and the exclusion-reclaim pass's pending-fence step,
-  charged to that pass's own 64-request budget at no more than six requests per step.
-  Progress depends on storage answering: while JetStream cannot, the dispatcher keeps
-  backing off and releases nothing. It never reads or clears `piSpaceIncomplete`.
+  Nothing here bounds a pass's total cost, the time to completion or the retries until
+  convergence, and every inherited-owner request count observed in tests is a measurement,
+  not a bound. The deltas this item adds to existing owners: one marker read per
+  write-boundary evaluation that must refute a cancellation; at most one whole
+  `intendPubRelSlot` per resolver attempt for an AckRoute's owed successful PUBREC; the
+  admission classifier's marker probe for a cancelled `publish` occupant, moved before
+  classification (an added read where it ends in a reap or an abandon); and the
+  exclusion-reclaim pass's pending-fence step, charged to that pass's own 64-request
+  budget at no more than six requests per step. Progress depends on storage answering:
+  while JetStream cannot, the dispatcher keeps backing off and releases nothing. It never
+  reads or clears `piSpaceIncomplete`.
 - **An admission that may have landed withholds its source rather than doubling it
   ([issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99) WP5).**
   When the ladder gives up on an admission the custody ledger reports
@@ -1383,15 +1389,24 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   landing is unknown is retried by the custody dispatcher as on every other route. Nothing
   is sent for the cancelled exchange itself.
 
-  A multi-delivery admission batch whose cancelled item cannot be read back at all queues
-  that retry itself ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
-  When an allocation is cancelled while the batch write is in flight (its cancelled
-  reservation stands, or a drain's staging left only its void verdict) and the store
-  fails that item's read-back and its re-reads (up to three, fewer once the delivery
-  callback has ended), the item takes the admission's exhaustion exit: it keeps its void
-  verdict, leaves register, marker and exchange untouched, and queues a withdrawal for the
-  custody dispatcher under the admitting connection's licence while the session is
-  connected. A landed withdrawal ends the exchange and releases the source-consumer edge,
+  An admission that cannot settle a cancelled allocation's write queues that retry itself
+  ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)). The allocation is
+  cancelled while its write is in flight (its cancelled reservation stands, or a drain's
+  staging left only its void verdict), and the admission gives up without reading its
+  register back: a multi-delivery batch whose write landed but whose item's read-back and
+  re-reads fail (up to three, fewer once the delivery callback has ended), or whose write
+  cannot be resolved at all; a single admission that gives up at any point after its
+  first write, whether its attempts and reads fail until its budget is spent or its
+  delivery callback ends, its next attempt is refused at a spent receipt budget, or its
+  re-read finds a slot it may not take (an undecodable register, another occupant, a
+  terminal register it could not release, a replacement withheld over an unreadable
+  marker). The allocation keeps
+  its void verdict, register, marker and exchange are left untouched, and when an attempt
+  that installs an unsent marker under the allocation's own lineage has committed or is
+  still unsettled, a withdrawal is queued for the custody dispatcher under the admitting
+  connection's licence while the session is connected. The dispatcher settles such an
+  attempt before it withdraws anything, so a write that lands late is withdrawn rather than
+  stranded. A landed withdrawal ends the exchange and releases the source-consumer edge,
   and the custody ledger drops the charge once it observes the ending; a staged verdict's
   parked reservation still counts toward Receive Maximum until the verdict is saved, and
   the tombstone, the marker and the identifier's exclusion are left to recovery. The
@@ -1405,11 +1420,6 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   withdrawal while this allocation's unsent marker stands, but a verdict that was only
   staged can be lost with it, and recovery may then restore the register as an ordinary
   delivery and send it.
-
-  The single admission ladder queues no such retry: a single create that lands and whose
-  read-back and later reads all fail reaches its exhaustion exit without the second pass
-  above, and its cancelled exchange keeps the hold and the charge until a recovery
-  withdrawal or the generation's discard.
 - **In a generation that still serves, an unfinished retirement waits for the next accepted
   resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The retirement owner is the session's; it stops when the session

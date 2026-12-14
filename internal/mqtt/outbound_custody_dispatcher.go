@@ -726,9 +726,21 @@ func (sess *mqttSession) runCustodyUnit(gen, epoch string, ledger *mqttCustodyLe
 //     allocation, or nothing, stands; a register that reads but does not decode keeps the record;
 //   - never landed / unresolved: backed off and retried.
 //
+// THE ADMISSION'S ATTEMPTS ARE SETTLED FIRST. While the custody ledger still holds an unsettled
+// attempt of the allocation, a write may land after any read this unit takes, so an absent
+// register would retire the record before the exchange it owes the withdrawal of exists. Such a
+// unit settles ONE attempt instead (rotating, with one abort attempt at most: one resolve, one
+// fenced abort and one resolve again) and runs no withdrawal: due again at once when that settled
+// it, backed off otherwise. A unit whose record was replaced or retired since it was taken does
+// nothing: the current record has its own unit, and only a current record with no unsettled
+// attempt may withdraw.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	if w == nil || w.gen != gen {
+		return
+	}
+	if sess.settleWithdrawOwedAttempt(gen, w) {
 		return
 	}
 	r := sess.withdrawUnsent(w.gen, w.subject, w.nonce, w.lin, w.lic, nil)
@@ -798,6 +810,51 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	base, capd := sess.custodyDelaysLocked()
 	w.delay = mqttCustodyNextDelay(w.delay, base, capd)
 	w.nextEligibleAt = time.Now().Add(mqttCustodyJitter(w.delay))
+}
+
+// settleWithdrawOwedAttempt is runWithdrawOwedUnit's settle-first step. It reports whether the
+// unit is spent: on a record that is no longer the current one (or a session with no ledger),
+// or on settling one of the allocation's unsettled attempts. False only for a current record
+// whose allocation holds no unsettled attempt, the one case that may withdraw.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settleWithdrawOwedAttempt(gen string, w *mqttWithdrawOwed) bool {
+	sess.mu.Lock()
+	if sess.custody == nil || sess.withdrawOwed[w.lin] != w {
+		sess.mu.Unlock()
+		return true
+	}
+	us := sess.custody.unsettledAttempts(gen, w.nonce)
+	if len(us) == 0 {
+		sess.mu.Unlock()
+		return false
+	}
+	a := us[w.settleTurn%len(us)]
+	w.settleTurn++
+	sess.custody.touchAdmission(gen, w.nonce)
+	sess.mu.Unlock()
+	aborted := false
+	sess.settleCustodyAttemptAdmitting(gen, w.nonce, a, func() bool {
+		if aborted {
+			return false
+		}
+		aborted = true
+		return true
+	})
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.withdrawOwed[w.lin] != w {
+		return true
+	}
+	if len(sess.custody.unsettledAttempts(gen, w.nonce)) < len(us) {
+		// The attempt settled, whichever way: the next step is due at once.
+		w.nextEligibleAt, w.delay = time.Time{}, 0
+		return true
+	}
+	base, capd := sess.custodyDelaysLocked()
+	w.delay = mqttCustodyNextDelay(w.delay, base, capd)
+	w.nextEligibleAt = time.Now().Add(mqttCustodyJitter(w.delay))
+	return true
 }
 
 // exitCustodyDispatcher ends a run: it clears the single-flight flag, unless work became due

@@ -11855,12 +11855,13 @@ slot, resolve again) and the verdict applied to every participant together: LAND
 SUPERSEDED (the batch committed and a later authority revision stands) charges every
 exchange and proceeds; NEVER LANDED drops the attempt from every reservation; UNRESOLVED
 concludes nothing, so nothing is retried or split and every participant is abandoned as
-the ladder abandons on exhaustion, each keeping the continuity record its unsettled
-attempt owes. Only then: a landed batch reads each register back by nonce (the commit
-acknowledgement names the authority member) and settles it as the ladder does; a delivery
-whose read-back fails is settled from a re-read of the subject the batch wrote, never
-re-admitted ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)). The
-re-read is classified as the ladder classifies: a record of its own nonce takes the
+the ladder abandons on exhaustion: a live one keeps the continuity record its unsettled
+attempt owes, and one whose cancellation is known queues the withdrawal retry below, owed
+should the batch prove landed. Only then: a landed batch reads each register back by nonce
+(the commit acknowledgement names the authority member) and settles it as the ladder does;
+a delivery whose read-back fails is settled from a re-read of the subject the batch wrote,
+never re-admitted ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
+The re-read is classified as the ladder classifies: a record of its own nonce takes the
 ladder's adopt arm (`settleOwnLandedRegister`), so a tombstone of its own cancellation is
 settled exactly as on the single route; any other answer takes the ladder's exhaustion
 exit, and a read that does not resolve is read again, up to three re-reads while the
@@ -11869,14 +11870,26 @@ exchange untouched. A live item takes its abandonment. An item whose cancellatio
 there (its cancelled reservation stands, or a drain's staging left only its void verdict)
 keeps its void verdict and, because the batch wrote its register, queues a withdrawal
 retry for the custody dispatcher under the admitting connection's licence, never replacing
-a retry already queued for the obligation. The dispatcher withdraws only after re-verifying
-the same allocation and lineage, a withdrawable Publish exchange, the allocation's unsent
-marker and the deciding entitlement; a successful withdrawal writes the cancellation
-tombstone, ends the exchange as `WithdrawnUnsent` and releases its source-consumer edge,
-and observing the ended exchange releases the custody charge. The dispatcher retires the
-retry only when it has evidence that this connection no longer owes the withdrawal, and
-keeps it when the evidence remains inconclusive, subject to the store's false no-message
-answer ([issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)). A message-get
+a retry already queued for the obligation. The single ladder does the same
+(`abandonAdmissionOwingWithdrawal`) at every exit once its register subject is known
+(exhaustion or the end of its delivery callback, a spent receipt budget, and every
+disposition of a re-read that gives up), because an attempt left unsettled across a
+re-read can land after it; a structural test refuses a plain abandonment there. The
+custody ledger is the evidence: the retry is queued only for a committed or unsettled
+attempt of the allocation's FRESH lineage, the one a create or a pair replacement stamps
+with the unsent marker; a register-only replacement continues an occupant's possibly
+transmitted obligation and is never withdrawn, and the experimental affine route opens no
+custody admission. While the admission still holds an unsettled attempt, the dispatcher's
+unit settles one of them (rotating, one abort attempt at most) and withdraws nothing, so
+an absent register cannot retire the retry before a late write lands. The dispatcher
+withdraws only after re-verifying the same allocation and lineage, a withdrawable Publish
+exchange, the allocation's unsent marker and the deciding entitlement; a successful
+withdrawal writes the cancellation tombstone, ends the exchange as `WithdrawnUnsent` and
+releases its source-consumer edge, and observing the ended exchange releases the custody
+charge. The dispatcher retires the retry only when it has evidence that this connection no
+longer owes the withdrawal, and keeps it when the evidence remains inconclusive, subject to
+the store's false no-message answer
+([issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)). A message-get
 reply that carries neither a message nor an error is an unread result for every caller of
 `loadLastMsgFor`, never an absence. A
 never-landed batch refused positively stale reads each register subject: all empty, it is
@@ -12622,10 +12635,10 @@ single-flight flag is set and held for the whole run, so shutdown joins it; a re
 admission or lease starts nothing and the durable records carry the work. A run whose
 queues keep refilling would hold that lease indefinitely, and a retirement waits for it
 before the generation may change, so the loop also stops between units once the CURRENT
-close cycle of its tracker is closing: the unit in flight finishes (bounded by the
-per-unit request limit stated in `docs/CONFORMANCE.md`; a store that stalls it past the
-drain ceiling takes the ceiling disposition every other owner does), the units it had
-taken but not run go back to their queues, due, and its exit leaves everything queued.
+close cycle of its tracker is closing: the unit in flight finishes (its request cost is
+the one `docs/CONFORMANCE.md` states; a store that stalls it past the drain ceiling takes
+the ceiling disposition every other owner does), the units it had taken but not run go
+back to their queues, due, and its exit leaves everything queued.
 When a closing incarnation tracker is aborted and re-admits, its `onReopen` callback
 (`rearmCustodyAfterReopen`) restarts the dispatcher if anything is queued, a throttled
 census included, since the closing tracker refused every start in the meantime. Each
@@ -12664,7 +12677,9 @@ once per cap interval across every trigger (`lastHeavyAt`), and the interval is 
 ADMISSION, so a census that fails consumes it as a successful one does: the next census
 after a failure waits out the rest of the interval, whatever the store does meanwhile. An
 owed withdrawal and an admission-continuity record each get ONE bounded step per unit, and
-an item whose subject is decided retires at its next unit: an owed withdrawal that finds no
+an item whose subject is decided retires at its next unit (an owed withdrawal whose admission
+still holds an unsettled attempt settles one instead and is due again at once when it did):
+an owed withdrawal that finds no
 evidence retires once its exchange owes no further delivery (ended, delivery abandoned, or
 generation discarded: an earlier attempt may have landed behind a lost response; an
 unreadable exchange keeps it) or its register no longer names the allocation, and a
@@ -12930,8 +12945,8 @@ delivery's offers, keeping only the latest acknowledgement subject on the record
 `sess.deferred`. It is a refusal, not evidence: it authorizes no output and ends nothing
 on its own say-so.
 
-**The dispatcher owns it.** Each unit takes exactly ONE step, so each stays within its
-own dispatcher row and the per-pass bound holds:
+**The dispatcher owns it.** Each unit takes exactly ONE step, so no unit takes two of them
+in one dispatcher row:
 
 - **superseded:** a resume restored this allocation's own entry (same identifier, nonce
   and source delivery, `continuityRestoredLocked`); the entry owns the delivery, its
@@ -12946,15 +12961,19 @@ own dispatcher row and the per-pass bound holds:
   (withdrawn where its source is gone, restored as an unsent acting entry over a live
   source). Any other outcome: the mark is cleared and the next unit re-classifies (the
   register may have moved);
-- **classify** (two reads, the register and the exchange): the exchange owes no further
+- **classify** (the register and the exchange read first): the exchange owes no further
   delivery (`mqttExchangeDeliveryDutyEnded`: ended, its delivery abandoned, or its
-  generation discarded; all absorbing), the record retires; nothing of the allocation
-  landed (exchange absent, the register absent or another allocation's, the attempt
-  settled), the record retires and the withheld offer is NAKed, so the source re-offers
-  it as a fresh delivery; landed, at `Publish`, the
-  register this allocation's at `publish` with no token and not retired (W5b's
-  population), the withdrawal is marked due and the record re-queued at once, so the
-  withdrawal is the next unit's step; an indeterminate read, retained at its backoff.
+  generation discarded; all absorbing), the record retires; the exchange absent and the
+  register absent, present but undecodable, or another allocation's (a register read that
+  fails is indeterminate, below), the absence is then proven from the attempts'
+  landing proof and, for a landed attempt in a live generation, the generation's
+  inventory (`classifyExchangeAbsence`, which can read more than those two): proven never
+  landed, the record retires and the withheld offer is NAKed, so the source re-offers it
+  as a fresh delivery; a landed exchange since reclaimed, or a retired generation, the
+  record retires without a NAK; an inconclusive proof keeps the record; landed, at
+  `Publish`, the register this allocation's at `publish` with no token and not retired
+  (W5b's population), the withdrawal is marked due and the record re-queued at once, so
+  the withdrawal is the next unit's step; an indeterminate read, retained at its backoff.
 
 **Every other state keeps the refusal, conservatively.** A possibly-attempted landing
 (marker absent), one past PUBREC, one carrying an action token, or one

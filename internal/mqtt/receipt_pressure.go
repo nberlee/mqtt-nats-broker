@@ -73,10 +73,13 @@ func (sess *mqttSession) receiptPressureLocked(now time.Time) bool {
 // spent budget: the identifier is FREED rather than excluded, since no register of it can exist,
 // and the offer is withheld rather than NAKed, so the source re-offers after AckWait. It falls back
 // to the ordinary abandonment for anything it cannot prove: the entry moved, an attempt of the
-// allocation may have landed or is unsettled, or the ledger holds its exchange.
+// allocation may have landed or is unsettled, or the ledger holds its exchange. That abandonment
+// queues the withdrawal a cancelled allocation's earlier attempt may owe (subject is the
+// allocation's register subject in gen).
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) releaseUnsubmittedAllocation(lic mqttDestroyLicence, pi uint16, jsDur string, sseq uint64, nonce string) {
+func (sess *mqttSession) releaseUnsubmittedAllocation(lic mqttDestroyLicence, gen, subject string, pi uint16, jsDur string,
+	sseq uint64, nonce string) {
 	sess.mu.Lock()
 	ack := sess.pendingPublish[pi]
 	proven := ack != nil && ack.regPending && !ack.regCancelled && ack.jsDur == jsDur && ack.sseq == sseq &&
@@ -94,5 +97,5 @@ func (sess *mqttSession) releaseUnsubmittedAllocation(lic mqttDestroyLicence, pi
 		return
 	}
 	sess.mu.Unlock()
-	sess.abandonInflightRegister(lic, pi, jsDur, sseq, nonce)
+	sess.abandonAdmissionOwingWithdrawal(lic, gen, subject, pi, jsDur, sseq, nonce)
 }

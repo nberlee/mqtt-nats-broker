@@ -231,7 +231,15 @@ func (sess *mqttSession) recordAdmissionAttempt(gen, nonce, lin string, out mqtt
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) settleCustodyAttempt(gen, nonce string, a mqttCustodyAttempt) bool {
-	switch sess.settleCustodyHandle(a.handle, nil) {
+	return sess.settleCustodyAttemptAdmitting(gen, nonce, a, nil)
+}
+
+// settleCustodyAttemptAdmitting is settleCustodyAttempt with admit applied to the abort's attempts
+// (settleCustodyHandle), for a caller that bounds them.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settleCustodyAttemptAdmitting(gen, nonce string, a mqttCustodyAttempt, admit func() bool) bool {
+	switch sess.settleCustodyHandle(a.handle, admit) {
 	case mqttTransitionLanded, mqttTransitionSuperseded:
 		sess.mu.Lock()
 		sess.custody.attemptLanded(gen, nonce, a.handle, a.lin)
