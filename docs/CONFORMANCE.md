@@ -2235,10 +2235,14 @@ generic delete failure, since the store may have recorded the deletion before fa
   `Lost` source now CONSUMES a surviving marker-present register instead of restoring it,
   so an ELIGIBLE hold of this shape is released at the next resume rather than persisting
   for the session's remaining lifetime. Eligible excludes a drain-owned, unproven-affine,
-  cancelled or retired record. The MEMORY release is applied under the session lock and
-  depends on neither the freshness fence nor the pass reaching its drop loop; those two
-  govern the DURABLE cleanup only, so a refused or unreached delete leaves the pair for the
-  next resume with the identifier already free in memory.
+  cancelled or retired record. The MEMORY release, of the entry and its capacity charge, is
+  applied under the session lock and depends on neither the freshness fence nor the pass
+  reaching its drop loop; those two govern the DURABLE cleanup only. The identifier itself
+  stays excluded from fresh allocation until the register's absence is confirmed
+  ("Identifier exclusion outlives the entry" below), so a refused or unreached delete leaves
+  the pair for the next resume and keeps the identifier out of allocation while the record
+  stands; an entry whose transmission has not returned is condemned instead and keeps its
+  charge until that send settles.
   Two further paths can still end it: a later same-object resume can release the surviving
   LIVE entry through
   [issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)'s
@@ -2268,9 +2272,10 @@ generic delete failure, since the store may have recorded the deletion before fa
 - **[issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104) — an
   eligible release with conditional durable cleanup, and what each word
   excludes.** A proven-unsent register whose source can never be re-offered — *Complete* or
-  *Lost* — is consumed by recovery and its identifier freed, on the strength of its unsent
-  MARKER rather than of the source classification. That closes the reservation which
-  previously had no release edge at all.
+  *Lost* — is consumed by recovery: its entry is released and its identifier stays excluded
+  until the register's absence is confirmed, on the strength of its unsent MARKER rather
+  than of the source classification. That closes the reservation which previously had no
+  release edge at all.
 
   **Eligible** is a real restriction, not a hedge. Only a register that reaches the routing
   site is a candidate, so a drain-owned, unproven-affine, cancelled or retired record is
