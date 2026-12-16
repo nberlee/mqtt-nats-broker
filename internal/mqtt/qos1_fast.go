@@ -730,29 +730,38 @@ const (
 	// mqttFastSourceSafe: the stream imposes no consumer inactivity limit and the consumer's
 	// effective threshold is zero.
 	mqttFastSourceSafe
-	// mqttFastSourceUnsafe: a limit was read; fresh offers take the durable path, whose readiness
-	// refuses them.
+	// mqttFastSourceUnsafe: a limit was read; fresh offers are withheld, and the verdict is judged
+	// again at an offer once mqttFastSourceRecheckAfter has passed.
 	mqttFastSourceUnsafe
 )
+
+// mqttFastSourceRecheckAfter is how long an Unsafe verdict stands before an offer judges its
+// durable again. The withheld offers come back at AckWait, so a lifted limit releases them within
+// one AckWait of the next offer.
+const mqttFastSourceRecheckAfter = time.Second
 
 // mqttFastSourceVerdict is one durable's verdict, for the binding it was judged on.
 type mqttFastSourceVerdict struct {
 	binding weak.Pointer[client]
 	state   mqttFastSourceState
+	at      time.Time // when it landed
 }
 
 // fastSourceVerdictLocked is durable's fast-path eligibility on the session's current binding. A
 // fast delivery writes no dependency, so nothing holds its consumer against a timer JetStream
-// arms; the durable path's admission proves that per delivery (readyDependencyInc), this verdict
-// once per consumer per binding: the stream's limit and the consumer's EFFECTIVE threshold, as the
-// server reports them. A missing or stale verdict starts its judgment and reads as pending. A
-// snapshot, not a fence: a limit imposed after it is the supported-configuration boundary's
-// (docs/CONFORMANCE.md).
+// arms; this verdict proves it once per consumer per binding: the stream's limit and the
+// consumer's EFFECTIVE threshold, as the server reports them. A missing verdict, one of another
+// binding, or an Unsafe one older than mqttFastSourceRecheckAfter starts a judgment and reads as
+// pending. Neither Pending nor Unsafe allocates: the offer is withheld, never given a register. A
+// snapshot, not a fence: a limit imposed after a Safe verdict is the supported-configuration
+// boundary's (docs/CONFORMANCE.md).
 //
 // Session lock held on entry.
 func (sess *mqttSession) fastSourceVerdictLocked(durable string) mqttFastSourceState {
 	if v := sess.fastSources[durable]; v != nil && sess.c != nil && v.binding == weak.Make(sess.c) {
-		return v.state
+		if v.state != mqttFastSourceUnsafe || time.Since(v.at) < mqttFastSourceRecheckAfter {
+			return v.state
+		}
 	}
 	if sess.c == nil || sess.jsa == nil {
 		return mqttFastSourcePending
@@ -767,9 +776,9 @@ func (sess *mqttSession) fastSourceVerdictLocked(durable string) mqttFastSourceS
 }
 
 // judgeFastSource reads durable's stream and consumer and records the verdict v stands for, if v is
-// still the durable's verdict. Either landed verdict NAKs the durable's withheld offers, so they are
-// re-offered at once and routed by it; an unread one is dropped, to be judged again at the next
-// offer, and the withheld offers wait for AckWait.
+// still the durable's verdict. A Safe verdict NAKs the durable's withheld offers, so they are
+// re-offered at once; an Unsafe one leaves them to AckWait, whose re-offer judges again; an unread
+// one is dropped, to be judged again at the next offer, and the withheld offers wait for AckWait.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) judgeFastSource(durable string, v *mqttFastSourceVerdict) {
@@ -796,11 +805,12 @@ func (sess *mqttSession) judgeFastSource(durable string, v *mqttFastSourceVerdic
 		sess.mu.Unlock()
 		return
 	}
-	v.state = state
-	// This durable's withheld offers go forward now, unless another blocker of fresh fast admission
-	// still stands on it: its release does the wake then (releaseFastWithheld).
+	v.state, v.at = state, time.Now()
+	// This durable's withheld offers go forward now, unless the verdict is Unsafe or another
+	// blocker of fresh fast admission still stands on it: its release does the wake then
+	// (releaseFastWithheld).
 	var naks []string
-	if !sess.fastAdmissionBlockedLocked(durable) {
+	if sess.fastWithheldReleasableLocked(durable) {
 		naks = sess.takeFastWithheldLocked(durable)
 	}
 	sess.mu.Unlock()

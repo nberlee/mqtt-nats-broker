@@ -719,11 +719,18 @@ func TestMQTTReconcileStreamForcedThresholdRefusesAdmission(t *testing.T) {
 	s.SetLogger(l, false, false)
 
 	// The subscription still forms — the source create tolerates the stream limit — but the
-	// delivery is refused at ADMISSION and never reaches the client.
+	// delivery is refused at ADMISSION and never reaches the client. QoS 2: a register-backed
+	// delivery is the one admission readiness decides; an ordinary QoS 1 delivery under the same
+	// limit is withheld by its source verdict and never admitted
+	// (TestQoS1FastOfferUnderAConsumerInactivityLimitWaitsForItsLift).
 	const cid, topic = "sf-reap", "sf/reap"
-	c, r := testReconcileSubscribe(t, o, cid, topic, 1)
+	c, r := testReconcileSubscribe(t, o, cid, topic, 2)
 	defer c.Close()
-	testReconcileQoS1Publish(t, o, topic, []byte("stream-forced"))
+	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "reconcile-pub-" + topic, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pc, pr, 2, false, false, topic, 1, []byte("stream-forced"))
+	testMQTTDisconnectEx(t, pc, nil, false)
+	pc.Close()
 	testMQTTExpectNothing(t, r)
 
 	var streamRefusals, consumerRefusals int

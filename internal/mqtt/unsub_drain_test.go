@@ -24,30 +24,10 @@ import (
 // sites — none of which compares identifiers — are unaffected.
 func testDrainSetup(t *testing.T, s *Server, o *Options, clientID, topic string, qos byte, burnIn ...int) (*mqttTestConn, *mqttSession, uint16) {
 	t.Helper()
-	return testDrainSetupWith(t, s, o, clientID, topic, qos, nil, burnIn...)
-}
-
-// testDrainSetupDurableQoS1 is testDrainSetup at QoS 1 on the durable route (testRouteDurableQoS1),
-// for witnesses whose arm is a register-backed QoS 1 delivery; it verifies the delivery has one.
-func testDrainSetupDurableQoS1(t *testing.T, s *Server, o *Options, clientID, topic string) (*mqttTestConn, *mqttSession, uint16) {
-	t.Helper()
-	conn, sess, pi := testDrainSetupWith(t, s, o, clientID, topic, 1, func(sess *mqttSession) {
-		testRouteDurableQoS1(t, sess, testOnlyConsumerDurable(t, sess))
-	})
-	testRequireDurableQoS1(t, sess, pi)
-	return conn, sess, pi
-}
-
-func testDrainSetupWith(t *testing.T, s *Server, o *Options, clientID, topic string, qos byte,
-	before func(sess *mqttSession), burnIn ...int) (*mqttTestConn, *mqttSession, uint16) {
-	t.Helper()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: qos}}, []byte{qos})
 	testMQTTFlush(t, c, nil, r)
-	if before != nil {
-		before(testMQTTResidentSession(t, s, clientID))
-	}
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
@@ -75,6 +55,74 @@ func testDrainSetupWith(t *testing.T, s *Server, o *Options, clientID, topic str
 	testMQTTPublish(t, pc, pr, qos, false, false, topic, 1, []byte("payload"))
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, topic, flags, []byte("payload"))
 	return &mqttTestConn{c: c, r: r}, testMQTTResidentSession(t, s, clientID), pi
+}
+
+// testDrainSetupV5QoS2 connects an MQTT 5.0 QoS 2 subscriber whose session outlives its
+// connection, publishes one message, and returns the subscriber's connection, its session and the
+// packet identifier of the delivery, left in its PUBLISH phase. It is the fixture for an
+// identifier-freeing answer to a register-backed exchange: on 5.0 that is a refused PUBREC
+// (testDrainRefusePubRec), the QoS 2 answer that ends an exchange whose source is unacknowledged.
+func testDrainSetupV5QoS2(t *testing.T, s *Server, o *Options, clientID, topic string) (*mqttTestConn, *mqttSession, uint16) {
+	t.Helper()
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, props: mqttV5ConnPropsSessionExpiry(300)},
+		o.MQTT.Host, o.MQTT.Port)
+	if _, rc, _ := testMQTTReadConnAckV5(t, r); rc != mqttReasonSuccess {
+		t.Fatalf("CONNACK reason %x", rc)
+	}
+	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}}); len(codes) != 1 || codes[0] != 2 {
+		t.Fatalf("SUBACK %v, want QoS 2 granted", codes)
+	}
+	testMQTTFlush(t, c, nil, r)
+
+	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer pc.Close()
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pc, pr, 2, false, false, topic, 1, []byte("payload"))
+	qos, pi := testMQTTReadPublishV5(t, r, topic, []byte("payload"))
+	if qos != 2 {
+		t.Fatalf("fixture: expected a QoS 2 delivery, got %d", qos)
+	}
+	return &mqttTestConn{c: c, r: r}, testMQTTResidentSession(t, s, clientID), pi
+}
+
+// testDrainRefusePubRec answers pi with a refused PUBREC (MQTT 5.0, reason 0x80): no PUBREL is
+// owed, and like a PUBACK it ends the exchange and frees its identifier.
+func testDrainRefusePubRec(t testing.TB, c net.Conn, pi uint16) {
+	t.Helper()
+	if _, err := testMQTTWrite(c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
+		t.Fatalf("writing the refused PUBREC: %v", err)
+	}
+}
+
+// testDrainWatchSameConnectionResend is armed BEFORE the client answers the exchange standing at
+// pi, and reports whether a PUBLISH under pi was refused as a resend to the connection that may
+// hold it after that answer. Once the client has answered (a refused PUBREC), it holds no exchange
+// under pi, so a re-offer reaching that refusal was admitted again: on an MQTT 5.0 connection the
+// refusal stands where a 3.1.1 connection would have been written the retransmission. A refusal
+// counts when the entry refused is not the answered exchange (another nonce: a re-admission, at any
+// time), or when it comes after answered() (the caller's flush proved the answer was processed);
+// a refusal of the answered exchange before that is its legitimate AckWait retry. The hook runs
+// under sess.mu (beginSendLocked). Process-global: for serial tests only.
+func testDrainWatchSameConnectionResend(t *testing.T, sess *mqttSession, pi uint16) (answered func(), resent func() bool) {
+	t.Helper()
+	sess.mu.Lock()
+	ack := sess.pendingPublish[pi]
+	sess.mu.Unlock()
+	if ack == nil || ack.regNonce == _EMPTY_ {
+		t.Fatalf("fixture: no register-backed exchange stands at %d to answer: %+v", pi, ack)
+	}
+	nonce := ack.regNonce
+	var after, refused atomic.Bool
+	mqttTestSameConnectionResendRefusedHook.Set(func(packet byte, rpi uint16) {
+		if packet != mqttPacketPub || rpi != pi {
+			return
+		}
+		if cur := sess.pendingPublish[pi]; after.Load() || cur == nil || cur.regNonce != nonce {
+			refused.Store(true)
+		}
+	})
+	t.Cleanup(func() { mqttTestSameConnectionResendRefusedHook.Set(nil) })
+	return func() { after.Store(true) }, refused.Load
 }
 
 type mqttTestConn struct {
@@ -311,7 +359,8 @@ func TestMQTTDrainDiscardsWithheldDeliveries(t *testing.T) {
 		clientID: "withheld", props: mqttV5ConnPropsSessionExpiry(300),
 	}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, r0)
-	testMQTTSubV5(t, c0, r0, 1, []mqttV5SubFilter{{topic: "withheld/topic", opts: 1}})
+	// QoS 2: a drain claims a register-backed exchange, and an ordinary QoS 1 delivery has none.
+	testMQTTSubV5(t, c0, r0, 1, []mqttV5SubFilter{{topic: "withheld/topic", opts: 2}})
 	testMQTTFlush(t, c0, nil, r0)
 	testMQTTDisconnect(t, c0, nil)
 	c0.Close()
@@ -324,23 +373,21 @@ func TestMQTTDrainDiscardsWithheldDeliveries(t *testing.T) {
 	testMQTTReadConnAckV5(t, r)
 	testMQTTFlush(t, c, nil, r)
 
-	// Register-backed QoS 1: the drain claim is the durable route's (a fast delivery is the
-	// checkpoint's and never claimed). The route is decided per binding, so after the reconnect.
-	if rs := testMQTTResidentSession(t, s, "withheld"); rs != nil {
-		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
-	}
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "withheldpub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 1, false, false, "withheld/topic", 1, []byte("payload"))
-	_, pi := testMQTTReadPublishV5(t, r, "withheld/topic", []byte("payload"))
+	testMQTTPublish(t, pc, pr, 2, false, false, "withheld/topic", 1, []byte("payload"))
+	qos, pi := testMQTTReadPublishV5(t, r, "withheld/topic", []byte("payload"))
+	if qos != 2 {
+		t.Fatalf("fixture: expected a QoS 2 delivery, got %d", qos)
+	}
 
 	// From here AckWait (250 ms) re-offers the transmitted message whenever it lapses, and
 	// none of those re-offers reaches this MQTT 5.0 connection, which already holds it
 	// ([MQTT-4.4.0-1]): the reads below see only what I5 is about.
 
 	// The second cannot be transmitted while the first is unacknowledged.
-	testMQTTPublish(t, pc, pr, 1, false, false, "withheld/topic", 2, []byte("withheld"))
+	testMQTTPublish(t, pc, pr, 2, false, false, "withheld/topic", 2, []byte("withheld"))
 	testMQTTExpectNothing(t, r)
 
 	sess := testMQTTResidentSession(t, s, "withheld")
@@ -370,7 +417,9 @@ func TestMQTTDrainDiscardsWithheldDeliveries(t *testing.T) {
 
 	// Completing the transmitted one retires the drain; the withheld message is
 	// never delivered.
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error {
 		if n := testDrainCount(sess); n != 0 {
 			return fmt.Errorf("drain still present (%d)", n)
@@ -998,27 +1047,29 @@ func TestMQTTDrainStageRollbackKeepsTheSubscription(t *testing.T) {
 // Unit C rev3 section 6 requires the already acknowledged MQTT exchange to retain
 // its terminal source carrier and converge without another PUBLISH or client ACK.
 // This replaces the former fresh-identifier retransmission contract (holistic review).
+//
+// The acknowledgement is a refused PUBREC (MQTT 5.0, reason 0x80): an ACK-ended exchange with a
+// terminal source carrier is register-backed, and the refused PUBREC is the QoS 2 answer that
+// ends it while its source is unacknowledged.
 func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 250 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	// Register-backed QoS 1 (testRouteDurableQoS1): its terminal carrier is the durable order; a fast
-	// claim settles its source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
-	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "compfail", "compfail/topic")
+	conn, sess, pi := testDrainSetupV5QoS2(t, s, o, "compfail", "compfail/topic")
 	defer conn.c.Close()
 
-	testMQTTUnsub(t, 1, conn.c, conn.r, []*mqttFilter{{filter: "compfail/topic"}})
+	testMQTTUnsubV5(t, conn.c, conn.r, 2, []string{"compfail/topic"})
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	if n := testDrainCount(sess); n != 1 {
 		t.Fatalf("expected one draining consumer, got %v", n)
 	}
 
-	// PUBACK while the record cannot be written: the completion must not stick.
+	// The refused PUBREC while the record cannot be written: the completion must not stick.
 	//
 	// THE FAULT IS AIMED AT THE SAVE THIS TEST NAMES — the one that removes the claim — and
-	// not at whatever save runs next. The PUBACK's finalize can be PARKED on the section that
+	// not at whatever save runs next. The answer's finalize can be PARKED on the section that
 	// transmitted the PUBLISH, so the claim-removal save runs on the settlement's goroutine;
 	// a fixture that failed every save and restored on its own schedule could restore BEFORE
 	// that save, which then succeeded, acked the source and retired the drain — leaving
@@ -1046,8 +1097,10 @@ func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 		return errDrainTestSaveFailed
 	})
 	t.Cleanup(restore)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, conn.c, pi)
+	answered, resent := testDrainWatchSameConnectionResend(t, sess, pi)
+	testDrainRefusePubRec(t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
+	answered()
 
 	// BOTH HALVES OBSERVED before the fault is lifted: the claim-removal save was refused,
 	// and the rollback that failure owes has completed. Entering the hook proves neither.
@@ -1104,6 +1157,9 @@ func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 	if packet, _, ok := testMQTTReadPacketReady(conn.r, 2*o.MQTT.AckWait); ok {
 		t.Fatalf("terminal source was retransmitted while its save failed: packet=%x", packet)
 	}
+	if resent() {
+		t.Fatal("terminal source was admitted again while its save failed: its PUBLISH reached the send section")
+	}
 	testMQTTFlush(t, conn.c, nil, conn.r)
 
 	// No second client ACK: the installed owner retries persistence, then settles
@@ -1132,6 +1188,9 @@ func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 	})
 	if packet, _, ok := testMQTTReadPacketReady(conn.r, 2*o.MQTT.AckWait); ok {
 		t.Fatalf("terminal cleanup retransmitted an acknowledged PUBLISH: packet=%x", packet)
+	}
+	if resent() {
+		t.Fatal("terminal cleanup admitted an acknowledged PUBLISH again: it reached the send section")
 	}
 	testMQTTFlush(t, conn.c, nil, conn.r)
 }

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"weak"
 )
 
 // fastDrainNamesDurableLocked is FRESH ADMISSION's question: does a drain the record may name stand
@@ -228,6 +229,20 @@ func (sess *mqttSession) fastAdmissionBlockedLocked(durable string) bool {
 	return sess.fastDrainNamesDurableLocked(durable) || sess.fastCkFencedLocked()
 }
 
+// fastWithheldReleasableLocked is whether re-offering durable's withheld fast offers now could
+// admit them: no blocker stands (fastAdmissionBlockedLocked) and its source verdict on this binding
+// is not a standing Unsafe one, which a re-offer only meets again; that verdict ends at a judgment
+// an AckWait re-offer starts (fastSourceVerdictLocked).
+//
+// Session lock held on entry.
+func (sess *mqttSession) fastWithheldReleasableLocked(durable string) bool {
+	if sess.fastAdmissionBlockedLocked(durable) {
+		return false
+	}
+	v := sess.fastSources[durable]
+	return v == nil || sess.c == nil || v.binding != weak.Make(sess.c) || v.state != mqttFastSourceUnsafe
+}
+
 // takeFastWithheldLocked consumes durable's withheld fast offers and returns their NAK subjects in
 // source order, whether or not the session record references the durable yet (a fresh SUBSCRIBE's
 // first offers arrive before its save, which deferredNaksLocked's ownership filter would leave to
@@ -279,7 +294,7 @@ func (sess *mqttSession) releaseFastWithheld() {
 	}
 	var naks []string
 	for d := range durs {
-		if !sess.fastAdmissionBlockedLocked(d) {
+		if sess.fastWithheldReleasableLocked(d) {
 			naks = append(naks, sess.takeFastWithheldLocked(d)...)
 		}
 	}

@@ -2448,9 +2448,14 @@ func TestTakeoverFailedAdvanceReleasesOnThePeerWithoutTraffic(t *testing.T) {
 // holding wmu, with L's output token on the register. Certification of A's connection cannot
 // complete (it crosses the writer barrier, and this transport ignores the close certification
 // performs first). The client resumes on peer B under a NEW tenure: after B's pre-pass (which
-// clears only CERTIFIED holders' tokens) the token is still present, and the client's PUBACK on
-// B must leave L at Publish while the token stands. A's write is then released, A's holder
-// drains, and B's retry ends L Terminal.
+// clears only CERTIFIED holders' tokens) the token is still present, and the client's
+// identifier-freeing answer on B must leave L at Publish while the token stands. A's write is then
+// released, A's holder drains, and B's retry ends L.
+//
+// L is a QoS 2 exchange answered by a refused PUBREC (reason 0x80), so its ending is Rejected: an
+// output token is a register-backed exchange's (an ordinary QoS 1 delivery has none), and the
+// refused PUBREC is the QoS 2 answer that ends the exchange while its source is unacknowledged,
+// through the same terminal attempt and token refusal as a PUBACK.
 //
 // IN-PROCESS RIG, STATED: A's delivery runs through the real callback (mqttDeliverMsgCbQoS12) on
 // the env's connection with a recording transport whose Write blocks (onWrite) and whose Close
@@ -2463,7 +2468,7 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "f088-t10")
 	testReadyForRealPubRelDelivery(t, e)
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 1)
+	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
 	e.acceptUnderServingAuthority(t)
 	wire := testRow2Wire(e)
 	inWrite, unblock := make(chan struct{}), make(chan struct{})
@@ -2482,15 +2487,12 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 	e.sess.c = e.c
 	e.sess.rmax = 5
 	e.sess.mu.Unlock()
-	// A's delivery is register-backed QoS 1 (testRouteDurableQoS1): the output token this decides is
-	// the durable path's, and a fast-path delivery holds none.
-	testRouteDurableQoS1(t, e.sess, testRealPubRelSrcDur)
 	reply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1)
-	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":1\r\n\r\n")
+	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":2\r\n\r\n")
 	rmsg := append(append([]byte(nil), hdr...), "t10-payload"...)
 	pcA := &client{kind: JETSTREAM}
 	pcA.pa.hdr = len(hdr)
-	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 1, jsDur: testRealPubRelSrcDur}}
+	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 2, jsDur: testRealPubRelSrcDur}}
 	cbDone := make(chan struct{})
 	go func() {
 		defer close(cbDone)
@@ -2558,7 +2560,7 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 		t.Fatalf("witness: A's uncertified token must survive B's pre-pass, got %+v", r)
 	}
 	if pent == nil || !pent.acts() {
-		t.Fatalf("witness: B must restore L ACTING (otherwise the PUBACK is declined, not refused on the token), got %+v", pent)
+		t.Fatalf("witness: B must restore L ACTING (otherwise the refused PUBREC is declined, not refused on the token), got %+v", pent)
 	}
 	var bAdvances atomic.Int32
 	var bErrs []string
@@ -2580,8 +2582,8 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 		defer bmu.Unlock()
 		t.Logf("B's advance attempts: %d, refusals: %q", bAdvances.Load(), bErrs)
 	}()
-	if err := pc.mqttProcessPubAck(pi); err != nil {
-		t.Fatalf("PUBACK on B: %v", err)
+	if err := pc.mqttProcessPubRec(pi, 0x80); err != nil {
+		t.Fatalf("refused PUBREC on B: %v", err)
 	}
 	peer.mu.Lock()
 	retries := len(peer.terminalRetries)
@@ -2589,7 +2591,7 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 	// Witness: B took the acknowledgement into its owned completion path (the terminal retry is
 	// registered), so what holds L at Publish below is the token refusal, not a decline.
 	if retries == 0 {
-		t.Fatal("witness: B's PUBACK must be owned by B's terminal retry")
+		t.Fatal("witness: B's refused PUBREC must be owned by B's terminal retry")
 	}
 	// TARGET (M10): Publish while the token stands - across B's first attempt and a retry.
 	testCustodyStaysFor(t, "L stays at Publish while A's uncertified token stands", 2500*time.Millisecond, func() bool {
@@ -2607,9 +2609,9 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 		r := loadRegisterL()
 		return r == nil || r.ActionToken == _EMPTY_
 	})
-	testDriverWait(t, "B's retry ends L Terminal", 15*time.Second, func() bool {
+	testDriverWait(t, "B's retry ends L Rejected", 15*time.Second, func() bool {
 		x := exchange()
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	select {
 	case <-certDone:

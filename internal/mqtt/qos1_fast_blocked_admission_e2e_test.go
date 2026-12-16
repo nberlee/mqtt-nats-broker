@@ -237,3 +237,77 @@ func testRequireFastWithheldBeside(t *testing.T, sess *mqttSession, dur string) 
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// testSetConsumerInactivityLimit imposes or lifts the messages stream's consumer inactivity limit.
+func testSetConsumerInactivityLimit(t *testing.T, sess *mqttSession, limit time.Duration) {
+	t.Helper()
+	si, err := sess.jsa.lookupStream(mqttStreamName)
+	if err != nil || si == nil {
+		t.Fatalf("fixture: lookupStream: %v", err)
+	}
+	cfg := si.Config
+	cfg.ConsumerLimits.InactiveThreshold = limit
+	if _, err := sess.jsa.updateStream(&cfg); err != nil {
+		t.Fatalf("fixture: setting the consumer inactivity limit to %v: %v", limit, err)
+	}
+}
+
+// TestQoS1FastOfferUnderAConsumerInactivityLimitWaitsForItsLift: a source whose stream imposes a
+// consumer inactivity limit is Unsafe for the fast path (nothing would hold its consumer against
+// the timer). Its offers are withheld, never given a register, for as long as the limit stands:
+// each AckWait re-offer judges the source again and withholds again. Once the limit is lifted, the
+// next re-offer's judgment finds it Safe and the offer is delivered on the fast path.
+func TestQoS1FastOfferUnderAConsumerInactivityLimitWaitsForItsLift(t *testing.T) {
+	const ackWait = 2 * time.Second
+	rig := newTestFastRig(t, "fw-inactivity-limit", ackWait)
+	sess := rig.sess
+	_, cc := testRigDurable(t, sess)
+	testSetConsumerInactivityLimit(t, sess, time.Hour)
+	// The verdict is judged first, so the offer below meets a standing Unsafe verdict rather than
+	// starting the judgment itself (a pending verdict withholds on its own).
+	sess.mu.Lock()
+	sess.fastSourceVerdictLocked(cc.Durable)
+	sess.mu.Unlock()
+	checkFor(t, 10*time.Second, 5*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if v := sess.fastSources[cc.Durable]; v == nil || v.state != mqttFastSourceUnsafe {
+			return fmt.Errorf("the source verdict is not Unsafe under the limit: %+v", v)
+		}
+		return nil
+	})
+	rig.publish(0)
+	testRequireFastWithheld(t, sess, cc.Durable)
+	// Two AckWaits under the limit: re-offered, judged again, withheld again, nothing allocated.
+	testMQTTExpectNothing(t, rig.r)
+	time.Sleep(2 * ackWait)
+	testMQTTExpectNothing(t, rig.r)
+	testRequireFastWithheld(t, sess, cc.Durable)
+	testSetConsumerInactivityLimit(t, sess, 0)
+	testRequireFastDelivery(t, rig, "m0")
+}
+
+// TestQoS1FastOfferMeetingAnUnsafeVerdictAfterTheLiftTakesNoRegister: a limit lifted while the
+// binding's Unsafe verdict still stands does not open a register route either. The offer meets the
+// standing verdict and is withheld; its AckWait re-offer judges the source again, finds it Safe and
+// is delivered on the fast path.
+func TestQoS1FastOfferMeetingAnUnsafeVerdictAfterTheLiftTakesNoRegister(t *testing.T) {
+	rig := newTestFastRig(t, "fw-inactivity-lifted", 2*time.Second)
+	sess := rig.sess
+	_, cc := testRigDurable(t, sess)
+	testSetConsumerInactivityLimit(t, sess, time.Hour)
+	sess.mu.Lock()
+	sess.fastSourceVerdictLocked(cc.Durable)
+	sess.mu.Unlock()
+	checkFor(t, 10*time.Second, time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if v := sess.fastSources[cc.Durable]; v == nil || v.state != mqttFastSourceUnsafe {
+			return fmt.Errorf("the source verdict is not Unsafe under the limit: %+v", v)
+		}
+		return nil
+	})
+	testSetConsumerInactivityLimit(t, sess, 0)
+	rig.publish(0)
+	testRequireFastDelivery(t, rig, "m0")
+}
