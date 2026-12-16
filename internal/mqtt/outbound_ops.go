@@ -395,10 +395,13 @@ type mqttAdmitPublishesRequest struct {
 	Entries     []mqttAdmitPublishesEntry
 }
 
-// mqttAdmitPublishesEntry is one create of a batched admission.
+// mqttAdmitPublishesEntry is one create of a batched admission. A shared-group create carries its
+// exact acquisition (Shared) and no resource dependency; any other create carries its resource
+// dependencies and no Shared.
 type mqttAdmitPublishesEntry struct {
 	Register *mqttInflightRecord
 	Deps     []mqttAdmitDependency
+	Shared   *mqttAdmitShared
 }
 
 // mqttTestAdmitBatchBeforeAuthorityHook runs inside opAdmitPublishes after every check that reads
@@ -407,8 +410,9 @@ var mqttTestAdmitBatchBeforeAuthorityHook = new(mqttKnob[func(r *mqttAdmitPublis
 
 // opAdmitPublishes admits several ordinary creates in one batch: one authority read compared with
 // the captured entitlement, one read per distinct resource, one ledger read, and the batch composed
-// by the one admission composer (mqttAdmitPublishesTransition). A shared source is refused: its
-// dependency is an acquisition checked per delivery (opAdmitPublish).
+// by the one admission composer (mqttAdmitPublishesTransition). A shared-group create states its exact
+// acquisition, checked per participant against ONE set of readiness reads taken after this
+// attempt's authority read (mqttSharedReadinessReads), and takes no resource edge.
 func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcome, error) {
 	if r == nil || len(r.Entries) == 0 {
 		return mqttOpOutcome{}, fmt.Errorf("admitting publishes requires at least one register")
@@ -417,9 +421,9 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 		if err := mqttCheckAdmitRegister(r.ID, e.Register); err != nil {
 			return mqttOpOutcome{}, err
 		}
-		if mqttIsSharedDurable(e.Register.Dur) {
-			return mqttOpOutcome{}, fmt.Errorf("admitting publishes for %q: shared delivery %s/%d is "+
-				"admitted one at a time, against its acquisition", r.ID, e.Register.Dur, e.Register.Seq)
+		if mqttIsSharedDurable(e.Register.Dur) && len(e.Deps) != 0 {
+			return mqttOpOutcome{}, fmt.Errorf("admitting publishes for %q: shared delivery %s/%d carries "+
+				"a resource dependency; its dependency is its acquisition", r.ID, e.Register.Dur, e.Register.Seq)
 		}
 	}
 	if h := mqttTestAdmitBatchBeforeAuthorityHook.Get(); h != nil {
@@ -441,6 +445,7 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 		seq uint64
 	}
 	reads := make(map[string]readRes)
+	var sharedReads *mqttSharedReadinessReads
 	entries := make([]mqttPublishAdmissionEntry, 0, len(r.Entries))
 	idHash := getHash(r.ID)
 	for _, e := range r.Entries {
@@ -449,6 +454,14 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 			ID: r.ID, Epoch: r.Epoch, Gen: auth.Gen, Nonce: e.Register.Lin,
 			PI: e.Register.PI, QoS: e.Register.QoS, Phase: mqttExchangePublish,
 			AdmitTxn: r.Txn, Tenure: auth.Tenure,
+		}
+		// A SHARED create's dependency is its acquisition, checked here, after the authority read,
+		// against this attempt's one set of readiness reads; any other create refuses a Shared.
+		if mqttIsSharedDurable(e.Register.Dur) && sharedReads == nil {
+			sharedReads = newMQTTSharedReadinessReads()
+		}
+		if err := jsa.admitSharedDependencyIn(sharedReads, r.ID, r.Epoch, auth.Gen, e.Register, e.Shared, x); err != nil {
+			return mqttOpOutcome{}, err
 		}
 		deps := make([]mqttResourceDependency, 0, len(e.Deps))
 		for _, d := range e.Deps {
@@ -515,6 +528,13 @@ type mqttReplacePublishRequest struct {
 // for any other register is refused.
 func (jsa *mqttJSA) admitSharedDependency(id, epoch, gen string, reg *mqttInflightRecord, s *mqttAdmitShared,
 	x *mqttOutboundExchange) error {
+	return jsa.admitSharedDependencyIn(nil, id, epoch, gen, reg, s, x)
+}
+
+// admitSharedDependencyIn is admitSharedDependency with the readiness reads of one batched attempt
+// (rr; nil reads afresh).
+func (jsa *mqttJSA) admitSharedDependencyIn(rr *mqttSharedReadinessReads, id, epoch, gen string,
+	reg *mqttInflightRecord, s *mqttAdmitShared, x *mqttOutboundExchange) error {
 
 	if !mqttIsSharedDurable(reg.Dur) {
 		if s != nil {
@@ -531,7 +551,7 @@ func (jsa *mqttJSA) admitSharedDependency(id, epoch, gen string, reg *mqttInflig
 		return fmt.Errorf("admitting a publish for %q on %q at QoS %d: supported shared delivery is QoS 1",
 			id, reg.Dur, x.QoS)
 	}
-	if err := jsa.mqttSharedAcqReadyForDependency(id, epoch, gen, reg.Dur, s); err != nil {
+	if err := jsa.mqttSharedAcqReadyForDependency(rr, id, epoch, gen, reg.Dur, s); err != nil {
 		return err
 	}
 	ref := s.Acq

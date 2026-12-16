@@ -155,8 +155,11 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 }
 
 // mqttDeliveryHoldable reports whether this subscription's offers may be held: a non-shared QoS 1/2
-// subscription. A shared subscription never holds and never collects — its QoS 0 delivery and QoS 2
-// move reach the client outside the collector's flush points.
+// subscription, or a shared one granted QoS 1 while the experimental affine shared QoS 2 option is
+// off. Its collected offers are only the fresh QoS 1 deliveries (publish_deliver.go's batchable);
+// a shared QoS 0 delivery and a hand-back flush what was collected before acting. With the affine
+// option on, a shared subscription never holds: the affine move ignores its flush's result, so it
+// must never meet a collected run.
 func mqttDeliveryHoldable(sub *subscription) bool {
 	cc := sub.client
 	if cc == nil || cc.mqtt == nil || cc.mqtt.sess == nil {
@@ -164,9 +167,26 @@ func mqttDeliveryHoldable(sub *subscription) bool {
 	}
 	sess := cc.mqtt.sess
 	sess.mu.Lock()
-	ok := sub.mqtt != nil && !sub.mqtt.shared
+	ok := sub.mqtt != nil && (!sub.mqtt.shared || (sub.mqtt.qos == 1 && !cc.mqtt.experimentalSharedQoS2))
 	sess.mu.Unlock()
 	return ok
+}
+
+// handBackAfterFlushLocked hands a re-offered source back to its group AFTER the deliveries collected
+// before it are admitted and sent, so its paced NAK never overtakes them. The flush runs unlocked, so
+// the HandBack is re-checked for the same source under the lock it is submitted under; a HandBack
+// gone meanwhile leaves the reply unanswered (no output, no positive acknowledgement): the group
+// re-offers it at AckWait. A source disposition with no client output, it is submitted whether or
+// not the callback's lifecycle still lasts.
+//
+// Session lock held on entry; released on return.
+func (sess *mqttSession) handBackAfterFlushLocked(col *mqttDeliveryCollector, dur string, sseq uint64, reply string) {
+	col.unlockAndFlush(sess)
+	sess.mu.Lock()
+	if sess.sourceHandBackHeldLocked(dur, sseq) {
+		sess.handBackLocked(reply)
+	}
+	sess.mu.Unlock()
 }
 
 // mqttMoreQueued reports whether another offer is queued behind the one whose callback is running.

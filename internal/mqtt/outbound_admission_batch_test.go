@@ -966,9 +966,11 @@ func TestAdmissionBatchHeldOffersKeepTheirOwnHeaders(t *testing.T) {
 	}
 }
 
-// TestAdmissionBatchSharedSubscriptionNeverHolds: a shared subscription under a backlog never holds
-// an offer, and still delivers every message.
-func TestAdmissionBatchSharedSubscriptionNeverHolds(t *testing.T) {
+// TestAdmissionBatchSharedSubscriptionBatchesItsBacklog: a shared-group QoS 1 subscription under a
+// backlog holds its offers and admits them in multi-delivery batches (issue #244 stage 2), each
+// delivery still carrying its exact acquisition and no ordinary resource edge, and still delivers
+// every message once.
+func TestAdmissionBatchSharedSubscriptionBatchesItsBacklog(t *testing.T) {
 	o := testMQTTDefaultOptionsV5()
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
@@ -977,6 +979,20 @@ func TestAdmissionBatchSharedSubscriptionNeverHolds(t *testing.T) {
 	t.Cleanup(func() { sc.Close() })
 	testMQTTReadConnAckV5(t, sr)
 	testMQTTSubV5(t, sc, sr, 1, []mqttV5SubFilter{{topic: "$share/g/ab/t", opts: 1}})
+	sess := testMQTTResidentSession(t, s, "ab-shared")
+	var mu sync.Mutex
+	var batched []string // the nonces of every multi-delivery attempt that landed
+	mqttTestAdmissionBatchSettledHook.Set(func(hs *mqttSession, nonces []string, v mqttTransitionVerdict) {
+		rec.mu.Lock()
+		rec.sizes = append(rec.sizes, len(nonces))
+		rec.verdicts = append(rec.verdicts, v)
+		rec.mu.Unlock()
+		if hs == sess && len(nonces) > 1 && (v == mqttTransitionLanded || v == mqttTransitionSuperseded) {
+			mu.Lock()
+			batched = append(batched, nonces...)
+			mu.Unlock()
+		}
+	})
 	pc, pr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "ab-shared-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pc.Close() })
 	testMQTTReadConnAckV5(t, pr)
@@ -987,13 +1003,40 @@ func TestAdmissionBatchSharedSubscriptionNeverHolds(t *testing.T) {
 	seen := map[string]bool{}
 	for len(seen) < n {
 		payload, pi, _ := testBatchReadPublishV5(t, sr)
+		if seen[string(payload)] {
+			t.Fatalf("%q delivered twice", payload)
+		}
 		seen[string(payload)] = true
+		mu.Lock()
+		check := append([]string(nil), batched...)
+		mu.Unlock()
+		// Before the PUBACK, while every batched exchange still stands: each names its acquisition
+		// and holds no resource edge.
+		sess.mu.Lock()
+		gen, epoch := sess.gen, sess.asm.sessStreamEpoch
+		sess.mu.Unlock()
+		for _, nonce := range check {
+			x, _, err := sess.jsa.loadOutboundExchange(sess.id, epoch, gen, nonce)
+			if err != nil || x == nil {
+				continue // already ended and reclaimed
+			}
+			if x.SharedAcq == nil {
+				t.Fatalf("batched shared exchange %q carries no acquisition: %+v", nonce, x)
+			}
+			if len(x.Holds) != 0 {
+				t.Fatalf("batched shared exchange %q holds an ordinary resource edge: %+v", nonce, x.Holds)
+			}
+		}
 		testMQTTSendPIPacket(mqttPacketPubAck, t, sc, pi)
 	}
 	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if rec.held != 0 {
-		t.Fatalf("a shared subscription held %d offers", rec.held)
+	held := rec.held
+	rec.mu.Unlock()
+	mu.Lock()
+	nb := len(batched)
+	mu.Unlock()
+	if held == 0 || nb == 0 {
+		t.Fatalf("the shared backlog was not batched: %d offers held, %d deliveries in landed multi-delivery attempts", held, nb)
 	}
 }
 
@@ -2389,5 +2432,55 @@ func testNextPublishAnsweringPubRel(t *testing.T, c net.Conn, r *mqttReader) (by
 		default:
 			t.Fatalf("expected a PUBLISH or PUBREL, got %x", b&mqttPacketMask)
 		}
+	}
+}
+
+// TestAdmissionBatchSharedSingleLadderKeepsTheAcquisition: a shared backlog's first batched attempt
+// is refused before it lands, so the batch hands its first delivery to the single ladder and
+// re-attempts the rest (outbound_admission_batch.go). The delivery taken out of the batch is admitted
+// with the acquisition captured for it, so every message is still delivered once, at once, rather
+// than refused for want of a dependency and left to an AckWait re-offer.
+func TestAdmissionBatchSharedSingleLadderKeepsTheAcquisition(t *testing.T) {
+	o := testMQTTDefaultOptionsV5()
+	o.MQTT.AckWait = time.Minute // a refused delivery would come back only after this
+	s := testMQTTRunServer(t, o)
+	t.Cleanup(func() { testMQTTShutdownServer(s) })
+	rec := testRecordBatches(t)
+	sc, sr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "ab-shared-single", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { sc.Close() })
+	testMQTTReadConnAckV5(t, sr)
+	testMQTTSubV5(t, sc, sr, 1, []mqttV5SubFilter{{topic: "$share/g/abs/t", opts: 1}})
+	sess := testMQTTResidentSession(t, s, "ab-shared-single")
+	var refused atomic.Bool
+	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Op == "op-admit-publishes" &&
+			refused.CompareAndSwap(false, true) {
+			return 0, errors.New("test: the first batched attempt is refused before it is sent")
+		}
+		return send()
+	}
+	sess.jsa.testTransitionCommit.Store(&commit)
+	t.Cleanup(func() { sess.jsa.testTransitionCommit.Store(nil) })
+	pc, pr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "ab-shared-single-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { pc.Close() })
+	testMQTTReadConnAckV5(t, pr)
+	const n = 20
+	for i := 0; i < n; i++ {
+		testMQTTPubV5Props(t, pc, pr, 1, false, uint16(i+1), "abs/t", []byte(fmt.Sprintf("m%d", i)), nil)
+	}
+	// In publish order ([MQTT-4.6.0-6]): a delivery refused on the single ladder for want of its
+	// acquisition would come back only on a later offer, behind the ones after it.
+	for i := 0; i < n; i++ {
+		payload, pi, _ := testBatchReadPublishV5(t, sr)
+		if want := fmt.Sprintf("m%d", i); string(payload) != want {
+			t.Fatalf("delivery %d is %q, want %q: a delivery handed to the single ladder lost its acquisition", i, payload, want)
+		}
+		testMQTTSendPIPacket(mqttPacketPubAck, t, sc, pi)
+	}
+	rec.mu.Lock()
+	singles := rec.singles
+	rec.mu.Unlock()
+	if !refused.Load() || singles == 0 {
+		t.Fatalf("fixture: no batched attempt was refused (%v) or no delivery took the single ladder (%d)", refused.Load(), singles)
 	}
 }

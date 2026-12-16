@@ -648,8 +648,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		// installed after this check can still overlap the write; the gate then hands back, and the
 		// result is the duplicate docs/CONFORMANCE.md states (consult 84).
 		if q0seq, _, _, _, _ := ackReplyInfo(reply); sess.sourceHandBackHeldLocked(sub.mqtt.jsDur, q0seq) {
-			sess.handBackLocked(reply)
-			col.unlockAndFlush(sess)
+			sess.handBackAfterFlushLocked(col, sub.mqtt.jsDur, q0seq, reply)
 			return
 		}
 		// Its expiry disposal and its write are this offer's own work.
@@ -737,8 +736,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// acknowledgement handed back by the gate — forever. So the re-offer is handed back to the group
 	// before any tracking. The predicate is the gate's own.
 	if sess.sourceHandBackHeldLocked(sub.mqtt.jsDur, sseq) {
-		sess.handBackLocked(reply)
-		col.unlockAndFlush(sess)
+		sess.handBackAfterFlushLocked(col, sub.mqtt.jsDur, sseq, reply)
 		return
 	}
 	if !drainClaimed && !standingFast && sess.sourceRetiredLocked(sub.mqtt.jsDur, sseq) {
@@ -878,7 +876,10 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// A FRESH ORDINARY DELIVERY JOINS THE COLLECTOR, and that is the one exit of the decision
 	// region that does not flush it: its admission is batched with the fresh deliveries collected
 	// beside it (outbound_admission_batch.go). Every other offer ends the batch before it acts.
-	batchable := isNew && pi != 0 && !sub.mqtt.shared && !drainClaimed && !fastEntry
+	// A shared-group QoS 1 delivery joins too, carrying its exact acquisition (sharedDep); without
+	// one it takes the single shared route, which refuses it.
+	batchable := isNew && pi != 0 && !drainClaimed && !fastEntry &&
+		(!sub.mqtt.shared || (qos == 1 && sharedDep != nil))
 	sess.mu.Unlock()
 	// AFTER THE FLUSH, NO FURTHER STEP of a non-collected offer once the callback's lifecycle has
 	// ended, neither an expiry disposal nor an admission nor a send: a fresh allocation is abandoned
@@ -918,7 +919,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// A collected delivery is judged at its flush instead, once, against the original properties.
 	if batchable {
 		col.collect(&mqttCollectedDelivery{
-			adm: &mqttBatchAdmission{pi: pi, qos: qos, jsDur: sub.mqtt.jsDur, sseq: sseq, nonce: regNonce},
+			adm: &mqttBatchAdmission{pi: pi, qos: qos, jsDur: sub.mqtt.jsDur, sseq: sseq, nonce: regNonce, shared: sharedDep},
 			sub: sub, pc: pc, cc: cc, lic: mqttLicenceOf(cc), reply: reply, expirable: expirable, retainAsPub: retainAsPub,
 			subID: subID, topic: originalTopic, msg: msg, props: props,
 		})
