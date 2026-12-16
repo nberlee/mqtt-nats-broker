@@ -292,6 +292,9 @@ func mqttComposeFloorMembers(f *mqttFloorAdvance) ([]mqttTransitionMember, error
 // nil advance means the ledger is absent or sealed; an advance with no positions means the floor's
 // first position is undecided now.
 func (jsa *mqttJSA) composeFloorBatch(id, epoch, gen string, end uint64) (*mqttFloorAdvance, error) {
+	if h := mqttTestFloorComposeHook.Get(); h != nil {
+		h(id)
+	}
 	led, ledSeq, lerr := jsa.loadGenLedger(id, epoch, gen)
 	if lerr != nil {
 		return nil, lerr
@@ -320,6 +323,9 @@ func (jsa *mqttJSA) composeFloorBatch(id, epoch, gen string, end uint64) (*mqttF
 	}
 	return f, nil
 }
+
+// mqttTestFloorComposeHook sees a floor batch composition begin. Nil in production.
+var mqttTestFloorComposeHook = new(mqttKnob[func(id string)])
 
 // opAdvanceFloor commits one floor advance under the standing authority, moving nothing on it but
 // its revision.

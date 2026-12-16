@@ -274,7 +274,13 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 		return scanned, true
 	}
 
-	// EXECUTING: one bounded batch from the floor.
+	// EXECUTING: one bounded batch from the floor, composed only when it may be committed now.
+	// Composition reads every position of the batch; under foreground load the admission below
+	// refused it after those reads, and the next step composed again. Asking first reserves nothing
+	// (a point-in-time check), so it is asked again immediately before the commit.
+	if !sess.tryAdmitBackgroundAuthority() {
+		return false, true // yielded before composing: back off and look again
+	}
 	f, ferr := jsa.composeFloorBatch(id, epoch, gen, min(h.end, led.Lo+mqttFloorUnitPositions))
 	if ferr != nil || f == nil || f.Ledger.Lo != led.Lo {
 		save(nil)
