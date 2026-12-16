@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -524,7 +525,75 @@ func (sess *mqttSession) processFastAckLocked(c *client, pi uint16, ack *mqttPen
 	for _, subj := range naks {
 		sess.jsa.sendMsg(subj, AckNak)
 	}
-	sess.confirmFastSettlement(rec)
+	sess.confirmFastSettlementOffTheReadLoop(c, rec)
+}
+
+// mqttFastConfirmWindowSize bounds the source confirmations a server keeps outstanding for PUBACKs
+// its read loops handed off (the pipelined confirmation measured in issue #244).
+const mqttFastConfirmWindowSize = 64
+
+// mqttFastConfirmWindow is a server's bounded set of outstanding fast-path confirmations.
+type mqttFastConfirmWindow struct {
+	once  sync.Once
+	slots chan struct{}
+}
+
+// acquire takes a slot, waiting while the window is full, for at most limit: no read loop waits
+// longer than one inline confirmation would have, however many other connections fill the window.
+// It gives up (false) at the limit or once abort fires, the waiter's connection transport having
+// closed, so no closed connection waits out other confirmations (a shutdown closes every socket
+// and then waits for the read loops).
+func (w *mqttFastConfirmWindow) acquire(abort <-chan struct{}, limit time.Duration) bool {
+	w.once.Do(func() { w.slots = make(chan struct{}, mqttFastConfirmWindowSize) })
+	select {
+	case w.slots <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	select {
+	case w.slots <- struct{}{}:
+		return true
+	case <-abort:
+		return false
+	case <-t.C:
+		return false
+	}
+}
+
+func (w *mqttFastConfirmWindow) release() { <-w.slots }
+
+// confirmFastSettlementOffTheReadLoop confirms rec's source acknowledgement without holding up the
+// read loop that took its PUBACK: the settlement record already holds the identifier and owns the
+// source (beginFastSettlementLocked), so nothing about the client's exchange waits on the answer.
+// The read loop waits only for a slot in the server's window, which bounds the confirmations in
+// flight; each one ends exactly as an inline one would (confirmFastSettlement: confirmed, or left
+// to the settlement driver). A read loop whose connection closes while it waits, or that waits as
+// long as one inline confirmation could have taken, hands the settlement to the driver instead.
+// The window bounds these hand-offs only: the driver's own retries run outside it.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) confirmFastSettlementOffTheReadLoop(c *client, rec *mqttFastSettlement) {
+	srv := sess.serverFor(c)
+	if srv == nil {
+		sess.confirmFastSettlement(rec)
+		return
+	}
+	w := &srv.mqtt.fastConfirms
+	var abort <-chan struct{}
+	if c != nil && c.mqtt != nil {
+		abort = c.mqtt.abortLatch()
+	}
+	if !w.acquire(abort, sess.jsa.timeout) {
+		sess.kickFastSettlementRetry()
+		return
+	}
+	srv.startGoRoutine(func() {
+		defer srv.grWG.Done()
+		defer w.release()
+		sess.confirmFastSettlement(rec)
+	})
 }
 
 // purgeFastEntryLocked is a consumer teardown's purge of one fast allocation: a delivery a surviving
