@@ -266,7 +266,9 @@ func TestQoS2OwnershipIsAtPubRec(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	pubrecThenResubscribe := func(t *testing.T, c net.Conn, r *mqttReader, pi uint16, topic string, payload []byte, opts byte) {
+	// It returns whether the released message reached the subscriber before the PUBCOMP: a QoS 1
+	// delivery on the fast path can overtake it, and MQTT orders nothing between the two.
+	pubrecThenResubscribe := func(t *testing.T, c net.Conn, r *mqttReader, pi uint16, topic string, payload []byte, opts byte) (deliveredFirst bool) {
 		t.Helper()
 		vh := newMQTTWriter(0)
 		vh.WriteBytes([]byte(topic))
@@ -286,15 +288,34 @@ func TestQoS2OwnershipIsAtPubRec(t *testing.T) {
 		if _, err := testMQTTWrite(c, pubrel[:]); err != nil {
 			t.Fatalf("Error writing PUBREL: %v", err)
 		}
-		testMQTTReadPIPacket(mqttPacketPubComp, t, r, pi)
+		for {
+			b, pl := testMQTTReadPacket(t, r)
+			if b&mqttPacketMask == mqttPacketPub {
+				got, _, _ := testBatchParsePublishV5(t, r, b, pl)
+				if string(got) != string(payload) || deliveredFirst {
+					t.Fatalf("an unexpected PUBLISH %q before the PUBCOMP", got)
+				}
+				deliveredFirst = true
+				continue
+			}
+			if b&mqttPacketMask != mqttPacketPubComp {
+				t.Fatalf("Expected PUBCOMP, got %x", b&mqttPacketMask)
+			}
+			if got, err := r.readUint16("packet identifier"); err != nil || got != pi {
+				t.Fatalf("PUBCOMP for %d, want %d (%v)", got, pi, err)
+			}
+			r.pos += pl - 2
+			return deliveredFirst
+		}
 	}
 
 	t.Run("owned with No Local OFF is delivered", func(t *testing.T) {
 		const topic = "f117/q2on"
 		c, r := noLocalReplConnect(t, o, "f117-q2on")
 		testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 1}})
-		pubrecThenResubscribe(t, c, r, 10, topic, []byte("q2-owned-off"), 1|noLocalReplNoLocal)
-		testMQTTReadPubV5Props(t, c, r, topic, []byte("q2-owned-off"))
+		if !pubrecThenResubscribe(t, c, r, 10, topic, []byte("q2-owned-off"), 1|noLocalReplNoLocal) {
+			testMQTTReadPubV5Props(t, c, r, topic, []byte("q2-owned-off"))
+		}
 	})
 
 	t.Run("owned with No Local ON is suppressed", func(t *testing.T) {
@@ -302,7 +323,9 @@ func TestQoS2OwnershipIsAtPubRec(t *testing.T) {
 		c, r := noLocalReplConnect(t, o, "f117-q2off")
 		testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 1 | noLocalReplNoLocal}})
 		w := noLocalReplWatch(t, "f117-q2off", false) // observe, do not hold
-		pubrecThenResubscribe(t, c, r, 10, topic, []byte("q2-owned-on"), 1)
+		if pubrecThenResubscribe(t, c, r, 10, topic, []byte("q2-owned-on"), 1) {
+			t.Fatal("the message the client owned under No Local ON was delivered to it")
+		}
 		w.awaitExit(t, "the released message's delivery callback returning", func(e noLocalReplExit) bool { return !e.skipped })
 		testMQTTExpectNothing(t, r)
 		testMQTTPubV5SelfEcho(t, c, r, 20, topic, []byte("q2-owned-after"))
@@ -644,7 +667,9 @@ func TestAdoptedRestoredDrainKeepsNoLocal(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	testMQTTSubV5(t, c2, r2, 4, []mqttV5SubFilter{{topic: filter, opts: 1 | noLocalReplNoLocal}})
+	// The resumed session may resend its drained deliveries before the SUBACK (a restored QoS 1
+	// claim is resent as soon as its source is offered again); they are acknowledged as they come.
+	testMQTTSubV5AckingResends(t, c2, r2, 4, []mqttV5SubFilter{{topic: filter, opts: 1 | noLocalReplNoLocal}})
 	if drained(mainSid) || drained(fwcSid) {
 		t.Fatal("fixture: the No Local re-SUBSCRIBE must ADOPT both drains")
 	}
@@ -672,4 +697,45 @@ func TestAdoptedRestoredDrainKeepsNoLocal(t *testing.T) {
 		seen[e.sub] = true
 	}
 	testMQTTExpectNothing(t, r2)
+}
+
+// testMQTTSubV5AckingResends sends an MQTT 5 SUBSCRIBE and reads its SUBACK, acknowledging any QoS 1
+// PUBLISH the session sends before it.
+func testMQTTSubV5AckingResends(t *testing.T, c net.Conn, r *mqttReader, pi uint16, filters []mqttV5SubFilter) {
+	t.Helper()
+	vh := newMQTTWriter(0)
+	vh.WriteUint16(pi)
+	vh.WriteVarInt(0)
+	for _, f := range filters {
+		vh.WriteBytes([]byte(f.topic))
+		vh.WriteByte(f.opts)
+	}
+	w := newMQTTWriter(0)
+	w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
+	w.WriteVarInt(vh.Len())
+	w.Write(vh.Bytes())
+	if _, err := testMQTTWrite(c, w.Bytes()); err != nil {
+		t.Fatalf("writing SUBSCRIBE: %v", err)
+	}
+	for {
+		b, pl := testMQTTReadPacket(t, r)
+		start := r.pos
+		switch b & mqttPacketMask {
+		case mqttPacketPub:
+			if mqttGetQoS(b&mqttPacketFlagMask) == 1 {
+				_, _ = r.readBytes("topic", false)
+				ppi, _ := r.readUint16("pi")
+				testMQTTSendPIPacket(mqttPacketPubAck, t, c, ppi)
+			}
+			r.pos = start + pl
+		case mqttPacketSubAck:
+			if rpi, err := r.readUint16("suback pi"); err != nil || rpi != pi {
+				t.Fatalf("SUBACK pi %d (%v), want %d", rpi, err, pi)
+			}
+			r.pos = start + pl
+			return
+		default:
+			t.Fatalf("expected SUBACK, got packet type %x", b&mqttPacketMask)
+		}
+	}
 }

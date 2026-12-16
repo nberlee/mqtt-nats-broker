@@ -85,12 +85,17 @@ func TestVersionAtLeast(t *testing.T) {
 }
 
 // TestConnectedServerFloor: the floor is the linked module's own version, and the dialed
-// server must also carry header support.
+// server must also carry header support and a max_payload covering a QoS 1 checkpoint member.
 func TestConnectedServerFloor(t *testing.T) {
-	if err := connectedServerMeetsFloor(natsserver.VERSION, true); err != nil {
+	const ok = MinServerMaxPayload
+	if err := connectedServerMeetsFloor(natsserver.VERSION, true, ok); err != nil {
 		t.Fatalf("the pinned version itself: %v", err)
 	}
-	if err := connectedServerMeetsFloor(natsserver.VERSION, false); err == nil ||
+	if err := connectedServerMeetsFloor(natsserver.VERSION, true, ok-1); err == nil ||
+		!strings.Contains(err.Error(), "max_payload") {
+		t.Fatalf("max_payload one below the minimum: %v, want a refusal naming max_payload", err)
+	}
+	if err := connectedServerMeetsFloor(natsserver.VERSION, false, ok); err == nil ||
 		!strings.Contains(err.Error(), "no_header_support") {
 		t.Fatalf("headers disabled: %v, want a refusal naming no_header_support", err)
 	}
@@ -106,7 +111,7 @@ func TestConnectedServerFloor(t *testing.T) {
 		below = append(below, natsserver.VERSION+"-RC.1")
 	}
 	for _, v := range below {
-		err := connectedServerMeetsFloor(v, true)
+		err := connectedServerMeetsFloor(v, true, ok)
 		if err == nil || !strings.Contains(err.Error(), v) || !strings.Contains(err.Error(), natsserver.VERSION) {
 			t.Errorf("%s: %v, want a refusal naming it and the floor", v, err)
 		}

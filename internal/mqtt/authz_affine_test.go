@@ -798,7 +798,11 @@ func affineDenyFreesTheIdentifier(t *testing.T) {
 // callback -- and a shared fixture would have proved whichever route it happened to
 // take.
 func TestPlainDenyOnResumeFreesTheRestoredIdentifier(t *testing.T) {
-	_, srv := authzBroker(t, authzConfAffine)
+	// A short AckWait: the resume restores the QoS 1 allocation from its checkpoint and its source
+	// is offered again only at AckWait (the fast path), which is when the deny meets it.
+	o := testMQTTDefaultOptionsV5()
+	o.MQTT.AckWait = time.Second
+	_, srv := authzBrokerWithOpts(t, authzConfAffine, o)
 	addr := srv.Addr().(*net.TCPAddr)
 	host, port := addr.IP.String(), addr.Port
 
@@ -826,7 +830,7 @@ func TestPlainDenyOnResumeFreesTheRestoredIdentifier(t *testing.T) {
 		t.Fatalf("PUBACK: 0x%x", reason)
 	}
 
-	// Transmitted and NOT acknowledged, which is what leaves the durable register
+	// Transmitted and NOT acknowledged, which is what leaves the checkpoint entry
 	// the resume will restore. A message that never reached the wire proves nothing
 	// here: its register carries a cancellation tombstone and recovery frees the
 	// identifier outright.

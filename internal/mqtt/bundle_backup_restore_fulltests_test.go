@@ -212,7 +212,7 @@ type testBackupState struct {
 	q1Unacked uint16 // QoS 1 to S awaiting PUBACK
 	q2NoRec   uint16 // QoS 2 to S awaiting PUBREC
 	q2Rel     uint16 // QoS 2 to S whose PUBREL awaits PUBCOMP
-	expPI     uint16 // QoS 1 to S whose source expires between the snapshots
+	expPI     uint16 // QoS 2 to S, awaiting PUBREC, whose source expires between the snapshots
 	expSeq    uint64 // that source's $MQTT_msgs sequence
 	willAt    time.Time
 }
@@ -243,7 +243,7 @@ func testBackupBuildState(t *testing.T, b testBroker) testBackupState {
 		props: mqttV5ConnPropsSessionExpiry(testBackupSessExpiry)}, host, port)
 	testMQTTReadConnAckV5(t, rs)
 	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{
-		{topic: "bk/q1", opts: 1}, {topic: "bk/q2", opts: 2}, {topic: "bk/will", opts: 1}, {topic: "bk/exp", opts: 1},
+		{topic: "bk/q1", opts: 1}, {topic: "bk/q2", opts: 2}, {topic: "bk/will", opts: 1}, {topic: "bk/exp", opts: 2},
 	})
 
 	cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "bk-p", cleanStart: true,
@@ -261,8 +261,13 @@ func testBackupBuildState(t *testing.T, b testBroker) testBackupState {
 	testMQTTSendPIPacket(mqttPacketPubRec, t, cs, st.q2Rel)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, rs, st.q2Rel)
 
-	testMQTTPublishV5Props(t, cp, 1, 4, "bk/exp", testV5PropsMessageExpiry(testBackupExpiry), []byte("exp"))
-	testMQTTReadPubAck(t, rp, 4)
+	// QoS 2: the identifier rule below is the in-flight register's (a possibly transmitted
+	// PUBLISH over a source nothing can re-offer); a fast-path QoS 1 allocation is released by
+	// its consumer's floor instead ("The QoS 1 fast path"), which q1-unacked covers.
+	testMQTTPublishV5Props(t, cp, 2, 4, "bk/exp", testV5PropsMessageExpiry(testBackupExpiry), []byte("exp"))
+	testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 4)
+	testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, cp, 4)
+	testMQTTReadPIPacket(mqttPacketPubComp, t, rp, 4)
 	_, st.expPI = testMQTTReadPublishV5(t, rs, "bk/exp", []byte("exp"))
 
 	// S goes away without a DISCONNECT, its session kept for its expiry interval.
@@ -519,7 +524,9 @@ func testBackupServesTheCapturedState(t *testing.T, b testBroker, st testBackupS
 	testMQTTSendPIPacket(mqttPacketPubComp, t, cs, st.q2NoRec)
 	testMQTTSendPIPacket(mqttPacketPubAck, t, cs, got["q1-queued"][0].pi)
 	testMQTTSendPIPacket(mqttPacketPubAck, t, cs, got["w-bye"][0].pi)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, cs, st.expPI)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, cs, st.expPI)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rs, st.expPI)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, cs, st.expPI)
 	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
 		if held() {
 			return fmt.Errorf("identifier %d still reserved after S acknowledged it", st.expPI)

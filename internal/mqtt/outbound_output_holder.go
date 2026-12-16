@@ -65,6 +65,9 @@ type mqttPublishOutput struct {
 
 	action *mqttOutboundAction
 	acq    uint64
+	// fast is the section's fast-path licence (qos1_fast.go) when the delivery is on the QoS 1 fast
+	// path; then action is nil and enterWriteFast, not enterWrite, admits the frame.
+	fast *mqttFastLicence
 
 	// closed is set by the first drain of the section's durable action, before its first store
 	// call: once the lease is being given up, no execution may begin under it. The section's own

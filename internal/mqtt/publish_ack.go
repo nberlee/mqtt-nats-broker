@@ -153,6 +153,10 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 		sess.mu.Unlock()
 		return errMQTTInvalidSession
 	}
+	if ack := sess.pendingPublish[pi]; ack != nil && (ack.kind == mqttPendingFast || ack.fastHold) {
+		sess.processFastAckLocked(c, pi, ack, isPubRec)
+		return nil
+	}
 	if sess.pendingPublish[pi] == nil &&
 		!(isPubRec && !pubRecFailed && sess.pendingPubRel[pi] != nil) {
 		arrival := mqttAckArrival{Packet: mqttPacketPubAck, Reason: reason}
@@ -890,8 +894,13 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 		//
 		// A PUBCOMP that raced this confirmation may already have retained the terminal slot
 		// on a source it saw live; the confirmation is the settlement that slot waits on.
+		//
+		// The CONFIRMED acknowledgement is also exact proof for a recovery record of the same source
+		// (a restored QoS 1 entry waiting behind this exchange): no offer of it follows, so this is
+		// where that entry is resolved.
 		sess.mu.Lock()
 		sess.wakeRetainedTerminalCleanupLocked(removed.regNonce, removed.jsDur, removed.sseq)
+		sess.fastRecoveryProveSourceLocked(removed.jsDur, removed.sseq, 0, _EMPTY_)
 		sess.mu.Unlock()
 	default:
 		// QoS 1, a failed PUBREC, and any QoS 2 source that carried no register. The

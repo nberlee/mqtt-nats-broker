@@ -17,6 +17,15 @@
 package mqtt
 
 type mqttPending struct {
+	// fast is a fast-path allocation's attempt state (qos1_fast.go), shared with its send sections
+	// and with the Fast Hold it may become; nil on every other entry.
+	fast *mqttFastAlloc
+	// fastHold: this Hold is a Fast Hold, a possibly-attempted fast allocation whose source is owned
+	// elsewhere, kept only so no other allocation can take its identifier before its PUBACK.
+	fastHold bool
+	// holdSrc is a Fast Hold's source durable: the consumer whose retirement the hold withholds
+	// (qos1_fast.go, fastSourceHeldLocked). It authorizes no send and no acknowledgement.
+	holdSrc string
 	// retainedInc is a RETAINED exchange's payload owner (issue #107 7c): the incarnation whose copy
 	// the exchange depends on, carried so its terminal observations wake that copy's
 	// reclamation. Set by mqttPromoteRetainedLanded and nothing else.

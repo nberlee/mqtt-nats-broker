@@ -1166,6 +1166,10 @@ func TestMQTTDrainClaimSurvivesMessageExpiry(t *testing.T) {
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
+	// Register-backed QoS 1: the drain claim is the durable route's.
+	if rs := testMQTTResidentSession(t, s, "expiry"); rs != nil {
+		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
+	}
 
 	// A v5 publisher, so the stored copy carries a Message Expiry Interval; two
 	// seconds, short enough to elapse across the restart below.
@@ -1574,6 +1578,15 @@ func TestMQTTDrainAmbiguousCompletionThroughTheRealCallbacks(t *testing.T) {
 		t.Fatal("the source removal is neither claimed nor marked unconfirmed, so the callbacks are free to ack and forward it " +
 			"even though no record is known to carry the removal")
 	}
+	// Nor did the DELIVERY callback ack it: with AckWait at 1 s the source was re-offered inside
+	// the window above, and acking that redelivery would destroy a message the stored record may
+	// still claim (I1), with nothing left to recover it from.
+	if ci, err := sess.jsa.lookupConsumer(mqttStreamName, testDrainOnlyDurable(t, sess)); err != nil || ci == nil {
+		t.Fatalf("lookupConsumer: %v", err)
+	} else if ci.NumAckPending == 0 && ci.AckFloor.Stream >= 1 {
+		t.Fatal("the source was acked while its removal was unconfirmed: the stored record may still claim it, " +
+			"and there is nothing left to recover the message from (I1)")
+	}
 
 	// Let it resolve: the write never landed, so the claim comes back and the
 	// exchange completes through the ordinary path. Nothing was lost.
@@ -1593,79 +1606,6 @@ func TestMQTTDrainAmbiguousCompletionThroughTheRealCallbacks(t *testing.T) {
 	testMQTTReadPIPacket(mqttPacketPubRel, t, conn.r, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
-}
-
-// TestMQTTDrainUnconfirmedRemovalIsNotAckedByTheDeliveryCallback covers the QoS 1
-// delivery callback, which is the other place an unconfirmed removal can be acted
-// on irreversibly.
-//
-// The callback's own "fresh or already finalized" branch acks the message. For a
-// sequence whose removal is UNCONFIRMED that ack would destroy a message the stored
-// record may still claim (I1) — and unlike a forward, there is nothing left
-// afterwards to recover it from. The gate comes off only when the removal is PROVEN
-// durable, which is what the resolver's re-attempt establishes.
-func TestMQTTDrainUnconfirmedRemovalIsNotAckedByTheDeliveryCallback(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	// Short, so the redelivery that exercises the branch arrives inside the test.
-	o.MQTT.AckWait = 500 * time.Millisecond
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	conn, sess, pi := testDrainSetup(t, s, o, "ackgate", "ackgate/topic", 1)
-	defer conn.c.Close()
-
-	testMQTTUnsub(t, 1, conn.c, conn.r, []*mqttFilter{{filter: "ackgate/topic"}})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	if n := testDrainClaims(sess); n != 1 {
-		t.Fatalf("expected the started delivery to be claimed, got %d", n)
-	}
-
-	// The PUBACK's completion write lands nowhere and stays unresolved, so the
-	// removal is held unconfirmed while redeliveries keep arriving.
-	var suppressing atomic.Bool
-	restoreRead := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if testSessionFamily(stream, subject) && suppressing.Load() {
-			return errors.New("test: readback unavailable")
-		}
-		return nil
-	})
-	defer restoreRead()
-	defer func() {
-		suppressing.Store(false)
-		mqttTestSessStoreSuppressV.Store(false)
-	}()
-	suppressing.Store(true)
-	mqttTestSessStoreSuppressV.Store(true)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, conn.c, pi)
-
-	// Give AckWait several windows: each redelivery reaches the drain branch with
-	// claimed == false and unclaimUnconfirmed == true, and must NOT be acked.
-	time.Sleep(2 * time.Second)
-	mqttTestSessStoreSuppressV.Store(false)
-
-	ci, err := sess.jsa.lookupConsumer(mqttStreamName, testDrainOnlyDurable(t, sess))
-	if err != nil || ci == nil {
-		t.Fatalf("lookupConsumer: %v", err)
-	}
-	if ci.NumAckPending == 0 && ci.AckFloor.Stream >= 1 {
-		t.Fatal("the source was acked while its removal was unconfirmed: the stored record may still claim it, " +
-			"and there is nothing left to recover the message from (I1)")
-	}
-
-	// Settling the write is what discharges the ack: the resolver re-attempts the
-	// completion's own bytes, so the removal becomes durable and the claim is
-	// released for real — rather than the source being acked on an unproven one.
-	suppressing.Store(false)
-	restoreRead()
-	checkFor(t, 20*time.Second, 100*time.Millisecond, func() error {
-		if sess.isSeqUncertain() {
-			return errors.New("still unresolved: nothing in production is retrying the resolution")
-		}
-		return nil
-	})
-	if n := testDrainClaims(sess); n != 0 {
-		t.Fatalf("a settled removal releases the claim, got %d still claimed", n)
-	}
 }
 
 // testDrainOnlyDurable returns the single draining durable's name.

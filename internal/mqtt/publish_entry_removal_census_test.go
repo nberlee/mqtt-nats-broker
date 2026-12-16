@@ -98,6 +98,11 @@ var frozenRemovals = map[removalSite]struct {
 	{"commitRecoveryReleaseLocked", "delete"}:          {1, removalRecoveryReservation},
 	{"handOffRecoveryPublishLocked", "delete"}:         {1, removalRecoveryReservation},
 	{"untrackPublishEntry", "delete"}:                  {1, removalSink},
+	// The QoS 1 fast path (qos1_fast.go, qos1_restore.go): a purge's drop of a proven-unsent fast
+	// allocation, and a resume's replacement of the old binding's fast allocations (no PUBACK for them
+	// can reach the new binding).
+	{"purgeFastEntryLocked", "delete"}:  {2, removalProvenUnsent},
+	{"restoreFastCheckpoint", "delete"}: {1, removalRecoveryOwner},
 }
 
 // scanRemovals finds every production `delete(sess.pendingPublish, ...)` and every

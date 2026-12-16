@@ -39,7 +39,8 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	defer testMQTTShutdownServer(s)
 
 	const clientID = "f102-e2e"
-	sub, subr := testInflightSubscriber(t, o, clientID, 1)
+	// QoS 2: the register this witness strands is the durable path's (QoS 1 takes the fast path).
+	sub, subr := testInflightSubscriber(t, o, clientID, 2)
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "f102-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -48,9 +49,9 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	// Two completed exchanges first, so the identifier under test is not the one a fresh
 	// allocator would hand out and the release assertion cannot pass by accident.
 	for _, payload := range []string{"one", "two"} {
-		testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte(payload))
-		testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
+		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
+		testInflightCompleteQoS2(t, sub, subr, pi)
 		testMQTTFlush(t, sub, nil, subr)
 	}
 
@@ -70,7 +71,7 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 		once.Do(func() { confirmed <- pi })
 		return false
 	})
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("stranded"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("stranded"))
 	var pi uint16
 	select {
 	case pi = <-confirmed:
@@ -236,8 +237,8 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	// And the session still works: a fresh publication is delivered over the repaired
 	// subscription. Checked AFTER the assertions above, because "nothing arrived" would
 	// also be the symptom of a subscription repair that failed for unrelated reasons.
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("after"))
-	got := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("after"))
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, got)
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("after"))
+	got := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("after"))
+	testInflightCompleteQoS2(t, sub, subr, got)
 	testMQTTFlush(t, sub, nil, subr)
 }

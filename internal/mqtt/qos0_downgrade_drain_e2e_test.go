@@ -62,7 +62,9 @@ func TestMQTTQoS0ReSubscribeKeepsAStartedQoS1Exchange(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/one"
-	conn, sess, pi := testDrainSetup(t, s, o, "qos0dg1", topic, 1)
+	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
+	// checkpoint's and never claimed).
+	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "qos0dg1", topic)
 	defer conn.c.Close()
 
 	dur, sid := testDowngradeDurable(t, sess, topic)
@@ -168,7 +170,9 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/three"
-	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg3", topic, 1)
+	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
+	// checkpoint's and never claimed).
+	conn, sess, _ := testDrainSetupDurableQoS1(t, s, o, "qos0dg3", topic)
 	defer conn.c.Close()
 
 	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic, qos: 0}}, []byte{0})
@@ -221,7 +225,9 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/record"
-	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg4", topic, 1)
+	// Register-backed QoS 1: the drain CLAIM is the durable route's (the fast path's delivery is
+	// the QoS 1 checkpoint's and is never claimed).
+	conn, sess, _ := testDrainSetupDurableQoS1(t, s, o, "qos0dg4", topic)
 	defer conn.c.Close()
 
 	_, sid := testDowngradeDurable(t, sess, topic)
@@ -599,11 +605,18 @@ func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID,
 	var pubErr atomic.Value
 	go func() {
 		pw := newMQTTWriter(0)
-		pw.WriteByte(mqttPacketPub | 0x2)
+		// QoS 2: what this fixture's tests decide is a durable exchange's hold on the consumer, and
+		// an ordinary QoS 1 delivery takes the fast path, which writes no exchange.
+		pw.WriteByte(mqttPacketPub | 0x4)
 		pw.WriteVarInt(2 + len(topic) + 2 + 3)
 		pw.WriteBytes([]byte(topic))
 		pw.WriteUint16(11)
 		pw.Write([]byte("mid"))
+		// Its PUBREL at once: an inbound QoS 2 message reaches the messages stream, and so the
+		// durable-write seam, when its PUBREL is processed. The PUBREC is never read.
+		pw.WriteByte(mqttPacketPubRel | 0x2)
+		pw.WriteVarInt(2)
+		pw.WriteUint16(11)
 		if _, err := testMQTTWrite(pc, pw.Bytes()); err != nil {
 			pubErr.Store(err.Error())
 		}
@@ -659,13 +672,13 @@ func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID,
 	})
 	t.Cleanup(restoreSave)
 
-	// One packet: the filter at QoS 1, then the same filter at QoS 0.
+	// One packet: the filter at QoS 2, then the same filter at QoS 0.
 	w := newMQTTWriter(0)
 	w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
 	w.WriteVarInt(2 + 2*(2+len(topic)+1))
 	w.WriteUint16(2)
 	w.WriteBytes([]byte(topic))
-	w.WriteByte(1)
+	w.WriteByte(2)
 	w.WriteBytes([]byte(topic))
 	w.WriteByte(0)
 	if _, err := testMQTTWrite(cl, w.Bytes()); err != nil {
@@ -951,7 +964,7 @@ func TestMQTTQoS0DowngradeRollbackWithdrawsAnAdmittedUnsentDelivery(t *testing.T
 
 // TestMQTTQoS0DowngradeChecksDrainingAllowedOncePerPacket is T14b and M13's designated
 // test. The precondition is a property of the messages STREAM, not of a filter, and
-// drainingAllowed does a stream lookup with no lock held — so a packet downgrading two
+// drainingVerdictOf does a stream lookup with no lock held — so a packet downgrading two
 // filters must ask once, not once per filter.
 //
 // The counter is scoped to the eligibility lookup specifically: counting every stream
@@ -1006,7 +1019,9 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const good, bad = "qos0dgsib/good", "qos0dgsib/bad"
-	conn, sess, pi := testDrainSetup(t, s, o, "qos0dgsib", good, 1)
+	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
+	// checkpoint's and never claimed).
+	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "qos0dgsib", good)
 	defer conn.c.Close()
 
 	dur, sid := testDowngradeDurable(t, sess, good)

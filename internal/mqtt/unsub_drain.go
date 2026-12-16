@@ -157,6 +157,10 @@ type mqttPersistedDrainSeq struct {
 	// PUBREL owed": that would redeliver the payload of an exchange already past PUBREC,
 	// which is strictly worse than the refusal.
 	OwnerNonce string `json:"owner,omitempty"`
+	// Fast is recognized only to be REFUSED: a drain record never names a QoS 1 fast-path delivery
+	// (the checkpoint owns it, qos1_drain_view.go). A record carrying it was written by a
+	// prototype of this format and is refused at decode (mqttPersistedSession.UnmarshalJSON).
+	Fast bool `json:"fast,omitempty"`
 
 	// Rel is the POSITIVE record that this drained delivery has RELEASE WORK OUTSTANDING
 	// against one exact exchange (L4, issue #100).
@@ -338,6 +342,9 @@ type mqttDrain struct {
 	noLocal bool
 	rap     bool
 	subID   int
+
+	// fastWaking: a retirement worker the fast path scheduled (wakeFastHeldDrains) runs for it.
+	fastWaking bool
 
 	// staged is true between stageDrain and the packet's confirming save. While
 	// staged nothing is torn down and a FRESH delivery is neither tracked nor
@@ -781,6 +788,10 @@ func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscri
 			}
 			continue
 		}
+		if ack.kind == mqttPendingFast {
+			sess.drainFastEntryLocked(d, cancelled, cc.Durable, sseq, pi, ack)
+			continue
+		}
 		switch sess.drainClaimDispositionLocked(ack) {
 		case drainClaimCancel:
 			// Allocated, but its in-flight register is not yet confirmed, so it has NOT
@@ -886,17 +897,16 @@ func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscri
 		// reach sendMsg.
 		sess.recordWithheldAttemptLocked(k.jsDur, k.sseq, ackSubject, mqttOfferOrigin{})
 	}
-	if len(d.seqs) == 0 {
+	if len(d.seqs) == 0 && !unresolvedSeen && !sess.durableRestrictedLocked(cc.Durable) {
 		// Nothing provably started. Same distinction as the empty-mapping return above: if
-		// any mapping here could not be classified, or an unresolved reservation still
-		// names this durable, the emptiness is not a fact and the teardown must not run.
-		if unresolvedSeen || sess.durableRestrictedLocked(cc.Durable) {
-			return sess.stageIncompleteLocked(sid, cc, sub)
-		}
-		// Ordinary teardown. The withdrawn entries' verdicts stand — the ordinary
-		// teardown's own void pass finds them already voided.
+		// any mapping here could not be classified, or an unresolved reservation or fast
+		// state still names this durable, the emptiness is not a fact and the teardown must
+		// not run. Ordinary teardown otherwise: the withdrawn entries' verdicts stand — the
+		// ordinary teardown's own void pass finds them already voided.
 		return false
 	}
+	// Staged, claims or not: an empty drain is staged as THIS object, so the withdrawals and
+	// cancellation markers recorded on it above commit or roll back with it.
 	d.cancelled = cancelled
 
 	if sess.drains == nil {
@@ -1009,8 +1019,8 @@ func (sess *mqttSession) enrolFloorClaimsLocked(recovery ...*mqttDisposal) {
 				continue // already claimed, or already accounted for: annotation is not enrolment
 			}
 			ack, eligible, _ := sess.drainClaimEligibleLocked(pi, recovery...)
-			if !eligible {
-				continue
+			if !eligible || ack.kind == mqttPendingFast {
+				continue // a fast allocation is the checkpoint's, never a drain claim
 			}
 			if sess.drainClaimDispositionLocked(ack) != drainClaimEnrol {
 				continue
@@ -1070,6 +1080,13 @@ func (sess *mqttSession) reclassifyReactivatedDrainsLocked(durables []string, li
 			if !eligible {
 				continue
 			}
+			if ack.kind == mqttPendingFast {
+				if d.seqs == nil {
+					d.seqs = make(map[uint64]*drainSeq, 1)
+				}
+				sess.drainFastEntryLocked(d, cancelled, dur, sseq, pi, ack)
+				continue
+			}
 			switch sess.drainClaimDispositionLocked(ack) {
 			case drainClaimCancel:
 				if !sess.cancelRegPendingLocked(ack, lic) {
@@ -1106,6 +1123,21 @@ func (sess *mqttSession) reclassifyReactivatedDrainsLocked(durables []string, li
 		}
 	}
 	return withdrawn
+}
+
+// drainFastEntryLocked is how EVERY drain claim producer (UNSUBSCRIBE staging, a rolled-back
+// adoption's reclassification) takes a fast allocation (qos1_fast.go): proven unsent is withdrawn
+// with nothing durable to void; otherwise it is NOT claimed. A drain record never names a fast
+// delivery: the QoS 1 checkpoint owns it, and the drain over its durable is restricted while fast
+// state names it (fastHeldDurableLocked), so its re-offer resends through the standing entry.
+//
+// sess.mu must be held.
+func (sess *mqttSession) drainFastEntryLocked(d *mqttDrain, cancelled map[mqttDeferredKey]string, dur string,
+	sseq uint64, pi uint16, ack *mqttPending) {
+	if sess.provenUnsentReleasableLocked(ack) {
+		cancelled[mqttDeferredKey{dur, sseq}] = ack.jsAckSubject
+		sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+	}
 }
 
 // stageIncompleteLocked stages an EMPTY drain for the one case that is neither "staged" nor
@@ -2112,6 +2144,23 @@ func (sess *mqttSession) finishDrainIfEmpty(c *client, d *mqttDrain) {
 	sess.mu.Lock()
 	marked := d.removalMarked
 	sess.mu.Unlock()
+	if marked {
+		// A MARK IS AN INTENT UNTIL ITS OWNING SAVE HAS A VERDICT. The mark is set and saved inside
+		// one record transaction, so waiting for the record fence waits that save out: a definite
+		// failure has taken the mark back by then (inside the fence), and an outcome still unknown
+		// leaves the omission to the owner's landed continuation. Only a mark that survived a
+		// settled record is a landed omission this caller may retire on.
+		tok := sess.beginRecordTx()
+		sess.mu.Lock()
+		still, uncertain := d.removalMarked, sess.seqUncertain
+		sess.mu.Unlock()
+		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
+			c.Errorf("MQTT: %v", terr)
+		}
+		if !still || uncertain {
+			return
+		}
+	}
 	// An owning save has already carried this drain's omission, so the durable is
 	// unreferenced and the disposal decision may go — HEAD's ordering exactly, and no save here.
 	//
@@ -2667,6 +2716,32 @@ func (sess *mqttSession) recoverDrains(c *client, skip map[string]bool) {
 				st.claimed = false
 				st.unclaimUnconfirmed = true
 			}
+		}
+		if p.drop {
+			// The consumer is PROVEN deleted: a restored fast allocation of it that no frame on this
+			// binding carried can never be offered again, so its obligation ends here, as the floor
+			// observer ends it on the same proof (releaseRestoredBelowFloor).
+			dur := p.d.cc.Durable
+			var proven []uint64
+			sess.recEach(func(rec *mqttRecEntry) {
+				if rec.e.U == dur && rec.state != mqttRecProven {
+					proven = append(proven, rec.e.Q)
+				}
+			})
+			for _, q := range proven {
+				sess.fastRecoveryProveSourceLocked(dur, q, 0, _EMPTY_) // the deletion proves every source of it settled
+			}
+			for pi, ack := range sess.pendingPublish {
+				if mqttRestoredUntransmitted(ack) && ack.jsDur == dur && ack.sendNonce == _EMPTY_ {
+					sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				}
+			}
+		}
+		if p.drop && sess.durableRestrictedLocked(p.d.cc.Durable) {
+			// Fast state (or an unresolved reservation) still names the durable: the QoS 1
+			// checkpoint's delivery needs this drain as its route, so it is not dropped here; its
+			// retirement follows the last fast owner (wakeFastHeldDrains).
+			p.drop = false
 		}
 		if p.drop {
 			p.sid = sess.dropDrainLocked(p.d)
@@ -4021,25 +4096,38 @@ func (sess *mqttSession) releaseAdoptedRetentionLocked(sid string) {
 	}
 }
 
-// mqttTestDrainingAllowedV counts calls to drainingAllowed, so a test can pin that the
+// mqttTestDrainingAllowedV counts calls to drainingVerdictOf, so a test can pin that the
 // precondition is evaluated once per PACKET rather than once per filter. Nil in production.
 var mqttTestDrainingAllowedV atomic.Pointer[func()]
 
-// drainingAllowed reports whether a drain may be created at all.
+// mqttDrainingVerdict is drainingVerdictOf's answer: whether a drain may be created, and the
+// cause of a refusal.
+type mqttDrainingVerdict uint8
+
+const (
+	mqttDrainingAllowed mqttDrainingVerdict = iota
+	// mqttDrainingUnverified: the messages stream could not be read; a later attempt may succeed.
+	mqttDrainingUnverified
+	// mqttDrainingConfiguredOff: the stream's configuration imposes a consumer inactivity limit,
+	// the operator's choice; draining stays off while it stands.
+	mqttDrainingConfiguredOff
+)
+
+// drainingVerdictOf reports whether a drain may be created at all, and the cause of a refusal.
 //
 // A drain must outlive an offline session, so a stream-level
 // ConsumerLimits.InactiveThreshold is disqualifying: it gives every consumer a
 // delete timer the consumer cannot opt out of, and reaping a drained durable
 // takes its started deliveries with it (the messages stream is
 // interest-retained). Where one is set — or where it cannot be verified — the
-// the calling operation — an UNSUBSCRIBE, or a QoS 0 re-SUBSCRIBE — falls back to the
+// calling operation — an UNSUBSCRIBE, or a QoS 0 re-SUBSCRIBE — falls back to the
 // immediate teardown and says so, rather than creating a drain that will be silently
 // destroyed.
 //
 // Mirrors the identical precondition shared subscriptions already enforce.
 //
 // No lock held on entry.
-func (sess *mqttSession) drainingAllowed(c *client) bool {
+func (sess *mqttSession) drainingVerdictOf(c *client) mqttDrainingVerdict {
 	// Test seam, fired on ENTRY: it counts eligibility evaluations specifically, which is
 	// what "once per packet" is a claim about. Counting stream lookups in general would
 	// not discriminate, because provisioning makes its own. Nil in production.
@@ -4051,15 +4139,15 @@ func (sess *mqttSession) drainingAllowed(c *client) bool {
 		c.Warnf("MQTT: cannot verify the messages stream's consumer limits (%v); "+
 			"UNSUBSCRIBE and a QoS 0 re-SUBSCRIBE will drop started QoS 1/2 deliveries as before "+
 			"([MQTT-3.10.4-3] and [MQTT-3.8.4-4] not honored)", err)
-		return false
+		return mqttDrainingUnverified
 	}
 	if si.Config.ConsumerLimits.InactiveThreshold != 0 {
 		c.Warnf("MQTT: the messages stream imposes a consumer inactivity limit, so a drained consumer " +
 			"could be reaped with its messages; UNSUBSCRIBE and a QoS 0 re-SUBSCRIBE will drop " +
 			"started QoS 1/2 deliveries as before ([MQTT-3.10.4-3] and [MQTT-3.8.4-4] not honored)")
-		return false
+		return mqttDrainingConfiguredOff
 	}
-	return true
+	return mqttDrainingAllowed
 }
 
 // ---------------------------------------------------------------------------
@@ -4265,6 +4353,7 @@ func (sess *mqttSession) finishDowngradeDrains(c *client, conv mqttDowngradeConv
 	if len(conv.drains) == 0 {
 		return
 	}
+	defer sess.wakeFastHeldDrains() // a drain whose last fast owner left while staged
 	sess.mu.Lock()
 	// Whole-session by construction, and that is sound HERE as a precondition rather than
 	// as an assumption: the session is serialized by its locked-map entry and every other

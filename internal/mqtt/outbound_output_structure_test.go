@@ -95,7 +95,7 @@ var mqttRawOutputPrimitives = map[string]struct{}{
 // emitter" is one of the bypasses this check was required to catch.
 var mqttOutputBoundarySites = map[string]mqttOutputSite{
 	"outbound_frame_write.go|writeFramePartLocked|nc.Write":                 {1, "the AUTHORIZED boundary's only write"},
-	"outbound_frame_write.go|writeAuthorizedFrame|writeFramePartLocked":     {1, "the boundary's own part loop"},
+	"outbound_frame_write.go|writeConsumedFrameLocked|writeFramePartLocked": {1, "the boundary's own part loop, reached only after a consumed cell: the action path's (writeAuthorizedFrame) or a fast licence's (writeFastFrame)"},
 	"outbound_actionless.go|writeActionlessFrameBy|writeSocket":             {1, "the ACTIONLESS boundary's only write"},
 	"shim_engine.go|enqueueProto|queueOutbound":                             {1, "the alias chain's own definition"},
 	"shim_engine.go|queueOutbound|writeSocket":                              {1, "the alias chain reaching the transport"},

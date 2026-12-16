@@ -57,7 +57,9 @@ func TestMQTTPublishSendBarrierWaitsForAnOpenSection(t *testing.T) {
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b1"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b1/topic", qos: 1}}, []byte{1})
+	// QoS 2: the durable action a section holds is the durable path's (an ordinary QoS 1 delivery
+	// takes the fast path, which acquires none).
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b1/topic", qos: 2}}, []byte{2})
 	testMQTTFlush(t, c, nil, r)
 
 	// HELD INSIDE THE SECTION, with the durable action already acquired: that is the
@@ -89,7 +91,7 @@ func TestMQTTPublishSendBarrierWaitsForAnOpenSection(t *testing.T) {
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b1-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 1, false, false, "b1/topic", 1, []byte("payload"))
+	testMQTTPublish(t, pc, pr, 2, false, false, "b1/topic", 1, []byte("payload"))
 
 	var pi uint16
 	select {
@@ -185,7 +187,8 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b2/topic", qos: 1}}, []byte{1})
+	// QoS 2, as B1.
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b2/topic", qos: 2}}, []byte{2})
 	testMQTTFlush(t, c, nil, r)
 
 	// ONLY THE DRAIN FAILS: its write is the one carrying an empty action token.
@@ -231,8 +234,8 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 1, false, false, "b2/topic", 1, []byte("payload"))
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, "b2/topic", mqttPubQos1, []byte("payload"))
+	testMQTTPublish(t, pc, pr, 2, false, false, "b2/topic", 1, []byte("payload"))
+	pi := testMQTTCheckPubMsgNoAck(t, c, r, "b2/topic", mqttPubQoS2, []byte("payload"))
 	for deadline := time.Now().Add(10 * time.Second); drainFailures.Load() < mqttInflightStoreAttempts; {
 		if time.Now().After(deadline) {
 			t.Fatalf("the drain failed %d times, want its whole bounded budget (%d): the obligation "+
@@ -278,11 +281,13 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2"}, o2.MQTT.Host, o2.MQTT.Port)
 	defer c2.Close()
 	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-	gotPI := testMQTTCheckPubMsgNoAck(t, c2, r2, "b2/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, c2, r2, "b2/topic", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if gotPI != pi {
 		t.Fatalf("the redelivery used packet identifier %d, want the held %d", gotPI, pi)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, gotPI)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c2, gotPI)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, gotPI)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, gotPI)
 	testMQTTFlush(t, c2, nil, r2)
 }
 

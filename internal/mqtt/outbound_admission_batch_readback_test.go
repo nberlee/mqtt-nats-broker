@@ -469,7 +469,7 @@ func TestABatchItemWhoseReReadFailsTooIsAdoptedInItsPlace(t *testing.T) {
 // TestABatchItemWhoseReReadFailsTooIsDeliveredInItsPlace: on the wire, a backlog whose middle
 // participant fails its read-back and its first re-read is delivered whole and in order.
 func TestABatchItemWhoseReReadFailsTooIsDeliveredInItsPlace(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-reread-order", 1, nil)
+	rig := newTestBatchRig(t, "ab-reread-order", 2, nil)
 	sess := rig.sess()
 	var target atomic.Value // the register subject whose read-back and first re-read fail
 	var failures atomic.Int32

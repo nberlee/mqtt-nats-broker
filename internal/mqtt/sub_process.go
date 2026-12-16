@@ -449,7 +449,7 @@ type mqttDeferredDel struct {
 	// find it, to re-stage the downgrade when the reviving occurrence itself fails.
 	revoked bool
 	// convert says this consumer is ELIGIBLE to become a drain instead of being destroyed,
-	// because the stream permits draining at all (drainingAllowed, checked once per
+	// because the stream permits draining at all (drainingVerdictOf, checked once per
 	// packet). It says nothing about whether the consumer holds started deliveries —
 	// stageDrain decides that, once, at the conversion boundary, so there is exactly one
 	// "started deliveries" predicate. A candidate's staging cancels the not-yet-transmitted
@@ -823,6 +823,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	// fromSubProto). Spec5 [4.8.2].
 	var snap *mqttSubSnapshot
 	var consSnap map[string]*ConsumerConfig
+	keepTentative := false
 	if fromSubProto {
 		snap = sess.snapshotSubs()
 		sess.mu.Lock()
@@ -830,8 +831,45 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		for k, v := range sess.cons {
 			consSnap[k] = v
 		}
+		// A consumer this packet creates is TENTATIVE until the packet's membership commits: a
+		// rollback deletes it, so no fast delivery may start on it before then (its re-offer would
+		// have no route after the rollback). Fresh offers on it take the durable route
+		// (fastDrainNamesDurableLocked) until the packet ends.
+		pre := make(map[string]bool, len(sess.cons)+len(sess.drains))
+		for _, cc := range sess.cons {
+			if cc != nil {
+				pre[cc.Durable] = true
+			}
+		}
+		for _, d := range sess.drains {
+			if d != nil && d.cc != nil {
+				pre[d.cc.Durable] = true
+			}
+		}
+		sess.subPacketPreDurables = pre
 		sess.mu.Unlock()
+		defer func() {
+			if keepTentative {
+				// An ambiguous final save keeps the packet's consumers live until the resolver
+				// decides it: they stay tentative until it lands.
+				sess.retainOnLanded(func(recordTx) {
+					sess.mu.Lock()
+					sess.subPacketPreDurables = nil
+					sess.mu.Unlock()
+				})
+				return
+			}
+			sess.mu.Lock()
+			sess.subPacketPreDurables = nil
+			sess.mu.Unlock()
+		}()
 	}
+	var downgradeFenced []string
+	defer func() {
+		if len(downgradeFenced) > 0 {
+			sess.releaseFastFence(downgradeFenced)
+		}
+	}()
 
 	// reclaimDrainDelivery gives a drain whose delivery subscription the resume could
 	// not install one now, and adopts it, before provisioning runs. Without it
@@ -904,18 +942,18 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	// mayDrain answers "may this packet convert a downgraded consumer into a drain at all",
 	// and it is the ELIGIBILITY half of that question only. Evaluated ONCE per packet and
 	// lazily, on the first staging: the precondition is a property of the messages stream,
-	// not of a filter, and drainingAllowed does a stream lookup with no lock held. The
+	// not of a filter, and drainingVerdictOf does a stream lookup with no lock held. The
 	// UNSUBSCRIBE path checks it once per packet for the same reason.
 	//
 	// False means the stream imposes a consumer inactivity limit (or it cannot be read), so
 	// a drain would be reaped with its started messages: the downgrade falls back to today's
 	// destructive teardown and says so, which is a stated residual in docs/CONFORMANCE.md.
-	mayDrainKnown, mayDrainOK := false, false
+	mayDrainKnown, drainVerdict := false, mqttDrainingAllowed
 	mayDrain := func() bool {
 		if !mayDrainKnown {
-			mayDrainOK, mayDrainKnown = sess.drainingAllowed(c), true
+			drainVerdict, mayDrainKnown = sess.drainingVerdictOf(c), true
 		}
-		return mayDrainOK
+		return drainVerdict == mqttDrainingAllowed
 	}
 	// stageDeferredDel records one deferred teardown and everything it stages, or reports
 	// that this packet has already staged this sid.
@@ -924,6 +962,14 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			return
 		}
 		dd := &mqttDeferredDel{sid: sid, cc: cc, convert: mayDrain()}
+		if !dd.convert && !fromSubProto && drainVerdict == mqttDrainingUnverified {
+			// A RESUME's downgrade of a durable fast state names converts even when the stream
+			// could not be read: tearing it down loses the restored delivery, and refusing the
+			// resume could refuse every one. The drain keeps its consumer with delivery interest.
+			sess.mu.Lock()
+			dd.convert = sess.fastHeldDurableLocked(cc.Durable)
+			sess.mu.Unlock()
+		}
 		// The teardown itself is deferred to the confirmed save, but the CANCELLATION
 		// is not: it belongs in the write that downgrades this filter, or the
 		// identifier it withdraws has nothing to recover it. The delivery barrier
@@ -932,6 +978,10 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		// is then still the client's.
 		sess.mu.Lock()
 		cancels, sub, sent := sess.stageDeferredDeleteLocked(c, cc, dd.convert)
+		// Fenced with the delivery barrier, in this section: no first fast frame on the durable until
+		// the packet ends, so its coverage gate (below, before the final update) covers every one.
+		sess.fenceFastDurablesLocked([]string{cc.Durable})
+		downgradeFenced = append(downgradeFenced, cc.Durable)
 		sess.mu.Unlock()
 		dd.closed, dd.voided = sub, sent
 		stagedCancels = append(stagedCancels, cancels...)
@@ -1440,7 +1490,41 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		// here. Kept unconditional anyway: the equivalence is a scoping accident, and one
 		// that a later edit moving a failure arm outside the shadow would silently
 		// destroy.
-		_, err = sess.updateWithDetailConverting(tok, filters, true, convert)
+		// THE COVERAGE GATE (qos1_drain_view.go), before the final update: a downgraded durable fast
+		// state names is converted only once the checkpoint covers every frame of it, and never torn
+		// down for a passing reason (the stream could not be read, its sid held by an older drain):
+		// the packet then fails and rolls back, the consumer and its QoS 1 membership intact. A
+		// stream configured against draining keeps the documented teardown.
+		var fastDurs []string
+		var fastErr error
+		sess.mu.Lock()
+		for _, dd := range deferredDels {
+			if dd == nil || dd.revoked || dd.cc == nil || !sess.fastHeldDurableLocked(dd.cc.Durable) {
+				continue
+			}
+			// Fenced since the packet staged this downgrade (stageDeferredDel), in the section of its
+			// delivery barrier, so no first frame joined it since.
+			if !dd.convert {
+				if drainVerdict != mqttDrainingConfiguredOff {
+					fastErr = errMQTTFastCoverage
+				}
+				continue
+			}
+			if sess.drainSidHoldLocked(dd.sid) != mqttDrainNotHeld {
+				fastErr = errMQTTFastCoverage
+				continue
+			}
+			fastDurs = append(fastDurs, dd.cc.Durable)
+		}
+		sess.mu.Unlock()
+		if fastErr == nil && len(fastDurs) > 0 {
+			fastErr = sess.coverFastBeforeDrain(fastDurs)
+		}
+		if fastErr != nil {
+			err = fastErr
+		} else {
+			_, err = sess.updateWithDetailConverting(tok, filters, true, convert)
+		}
 		stagedCancels = append(stagedCancels, conv.cancels...)
 		if err != nil {
 			// The session record could not be persisted. Rather than leave a
@@ -1494,6 +1578,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 					sess.retainOnLanded(func(recordTx) { sess.refundReleasedDowngrades(refunds) })
 				}
 				c.Errorf("MQTT: SUBSCRIBE record write for %q is unresolved; keeping the packet's state: %v", sess.id, err)
+				keepTentative = true
 				return nil, facts, err
 			}
 			var reopen []*subscription

@@ -450,6 +450,10 @@ type mqttAuthorityTransition struct {
 	// member and its commit, so the record and the ownership it names land as one act.
 	Registry *mqttTransitionMember
 	Record   *mqttTransitionMember
+	// Checkpoint is the generation's QoS 1 checkpoint an acceptance writes (qos1_checkpoint.go):
+	// created empty by an acceptance installing a generation, rewritten under the new tenure by a
+	// resume at exactly the sequence it read. Legal on acceptance kinds only, checked there.
+	Checkpoint *mqttTransitionMember
 }
 
 // commitAuthorityTransition writes the transition as one atomic batch and returns the
@@ -803,7 +807,7 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		if closureBody != nil {
 			total++
 		}
-		for _, slot := range []*mqttTransitionMember{t.Registry, t.Record} {
+		for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
 			if slot != nil {
 				total++
 			}
@@ -832,6 +836,9 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		} else {
 			for _, e := range t.Extra {
 				add(e.subj, e.expect, e.body, false)
+			}
+			if t.Checkpoint != nil {
+				add(t.Checkpoint.subj, t.Checkpoint.expect, t.Checkpoint.body, false)
 			}
 			// With a record slot the RECORD commits, last, so the acknowledgement names it; the
 			// authority lands directly before it, at the acknowledged sequence less one (an
@@ -1286,6 +1293,18 @@ func mqttCheckEndingPreservesAuthority(t *mqttAuthorityTransition, what string) 
 // what the operation needs, so a kind added without one fails closed at the default.
 func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 	a := t.Attempt
+	// THE QOS 1 CHECKPOINT SLOT belongs to the acceptances and to nothing else: every other
+	// writer of a checkpoint is its tenure's own expected-sequence write (qos1_checkpoint.go).
+	switch a.Kind {
+	case mqttTransitionAcceptCreate, mqttTransitionAcceptHandoff, mqttTransitionAcceptReopen, mqttTransitionAcceptDisplace:
+		if err := mqttCheckAcceptCheckpoint(t); err != nil {
+			return err
+		}
+	default:
+		if t.Checkpoint != nil {
+			return fmt.Errorf("a %s transition carries a QoS 1 checkpoint, which only an acceptance writes", a.Kind)
+		}
+	}
 	// OWNERSHIP TRANSITIONS CARRY NOTHING, with ONE narrow exception. See
 	// mqttKindCarriesMembers and mqttCheckClosingEnrolment.
 	if !mqttKindCarriesMembers(a.Kind) && len(t.Extra) != 0 {

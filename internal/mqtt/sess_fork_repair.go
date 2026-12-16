@@ -71,7 +71,9 @@ package mqtt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -786,6 +788,7 @@ func (as *mqttAccountSessionManager) reassertForkedGrantInto(sess *mqttSession, 
 	// Every pass starts unfenced: a fence is this pass's statement about its own reads.
 	sess.mu.Lock()
 	sess.forkFence, sess.forkNotServing = 0, nil
+	sess.forkCk, sess.forkCkPinned, sess.forkCkSeq = nil, false, 0
 	sess.mu.Unlock()
 
 	// Look up WITHOUT removing: the T2 re-drive, a failed CONNECT's retry and the keep arm
@@ -813,6 +816,23 @@ func (as *mqttAccountSessionManager) reassertForkedGrantInto(sess *mqttSession, 
 	if perr != nil {
 		return perr
 	}
+	// THE CHECKPOINT THE ACCEPTANCE WILL CARRY, read before the merge and pinned into its batch: no
+	// merge row may remove the last route to a durable an open entry of it names.
+	sess.mu.Lock()
+	ckGen := sess.gen
+	sess.mu.Unlock()
+	var forkCk *mqttQoS1Checkpoint
+	var forkCkSeq uint64
+	switch ck, err := sess.jsa.loadQoS1Checkpoint(sess.idHash, ckGen); {
+	case err == nil:
+		forkCk, forkCkSeq = ck.Body, ck.Seq
+	case errors.Is(err, errMQTTQoS1CheckpointAbsent):
+	default:
+		return fmt.Errorf("repairing the forked record of %q: its QoS 1 checkpoint cannot be read: %w", sess.id, err)
+	}
+	sess.mu.Lock()
+	sess.forkCk, sess.forkCkPinned, sess.forkCkSeq = forkCk, true, forkCkSeq
+	sess.mu.Unlock()
 
 	sess.mu.Lock()
 	anchor := sess.anchorForkedGrantLocked(g)
@@ -1038,7 +1058,19 @@ func (sess *mqttSession) mergeForkedGrantLocked(g *mqttForkedGrant, survivor *mq
 			tally.conflicts = append(tally.conflicts, ch.filter)
 			continue
 		}
-		if !sess.applyGrantChangeLocked(ch, survivor) {
+		// CHECKED ON THE RESULT, not predicted per row: the QoS 1 checkpoint the acceptance carries
+		// (pinned before this merge) needs a route, in the record the accept writes, to every
+		// durable an open entry of it names. A change whose result loses one is undone whole, the
+		// filter and its companion, and the survivor's filter stands.
+		// Checked after EITHER return: a change refused for one sid has already written membership
+		// and its other sids.
+		snap := sess.forkRouteSnapshotLocked()
+		applied := sess.applyGrantChangeLocked(ch, survivor)
+		if lost := sess.forkLostCheckpointRouteLocked(snap); lost != _EMPTY_ {
+			snap.restoreLocked(sess)
+			applied = false
+		}
+		if !applied {
 			tally.conflicts = append(tally.conflicts, ch.filter)
 			continue
 		}
@@ -1301,4 +1333,103 @@ func (sess *mqttSession) setFilterFlagLocked(set *map[string]struct{}, filter st
 		*set = make(map[string]struct{}, 1)
 	}
 	(*set)[filter] = struct{}{}
+}
+
+// forkCkNamesDurableLocked reports whether the checkpoint fork repair pinned has an open entry for
+// durable.
+//
+// Session lock held on entry.
+func (sess *mqttSession) forkCkNamesDurableLocked(durable string) bool {
+	if sess.forkCk == nil || durable == _EMPTY_ {
+		return false
+	}
+	for _, e := range sess.forkCk.E {
+		if e.D == mqttQoS1CkOpen && e.U == durable {
+			return true
+		}
+	}
+	return false
+}
+
+// mqttForkRouteSnapshot is the membership and route state a fork merge may change, kept so a
+// merge whose result loses a checkpoint route can be undone whole.
+type mqttForkRouteSnapshot struct {
+	subs       map[string]byte
+	shared     map[string]mqttSharedMembership
+	rap        map[string]struct{}
+	noLocal    map[string]struct{}
+	subIDs     map[string]int
+	cons       map[string]*ConsumerConfig
+	drains     map[string]*mqttDrain
+	drainByDur map[string]*mqttDrain
+	adopted    map[string]*mqttDrain
+	routed     map[string]bool // checkpoint-named durables the pre-merge record routes
+}
+
+// forkRouteSnapshotLocked captures the state mergeForkedGrantLocked changes, and which durables the
+// pinned checkpoint names that the current record routes (in Cons or Drains).
+//
+// Session lock held on entry.
+func (sess *mqttSession) forkRouteSnapshotLocked() *mqttForkRouteSnapshot {
+	if sess.forkCk == nil || len(sess.forkCk.E) == 0 {
+		return &mqttForkRouteSnapshot{} // nothing to route: never restored
+	}
+	snap := &mqttForkRouteSnapshot{
+		subs: maps.Clone(sess.subs), shared: maps.Clone(sess.sharedSubs), rap: maps.Clone(sess.rapSubs),
+		noLocal: maps.Clone(sess.noLocalSubs), subIDs: maps.Clone(sess.subIDs), cons: maps.Clone(sess.cons),
+		drains: maps.Clone(sess.drains), drainByDur: maps.Clone(sess.drainByDur),
+		adopted: maps.Clone(sess.adoptedDrains), routed: map[string]bool{},
+	}
+	sel := sess.recordSelectionLocked()
+	for _, cc := range sel.cons {
+		if cc != nil && sess.forkCkNamesDurableLocked(cc.Durable) {
+			snap.routed[cc.Durable] = true
+		}
+	}
+	for _, d := range sel.drains {
+		if d != nil && d.cc != nil && sess.forkCkNamesDurableLocked(d.cc.Durable) {
+			snap.routed[d.cc.Durable] = true
+		}
+	}
+	return snap
+}
+
+// forkLostCheckpointRouteLocked reports a durable the snapshot's record routed for the pinned
+// checkpoint and the merged record no longer does, or "".
+//
+// Session lock held on entry.
+func (sess *mqttSession) forkLostCheckpointRouteLocked(snap *mqttForkRouteSnapshot) string {
+	if len(snap.routed) == 0 {
+		return _EMPTY_
+	}
+	sel := sess.recordSelectionLocked()
+	have := map[string]bool{}
+	for _, cc := range sel.cons {
+		if cc != nil {
+			have[cc.Durable] = true
+		}
+	}
+	for _, d := range sel.drains {
+		if d != nil && d.cc != nil {
+			have[d.cc.Durable] = true
+		}
+	}
+	for dur := range snap.routed {
+		if !have[dur] {
+			return dur
+		}
+	}
+	return _EMPTY_
+}
+
+// restoreLocked puts the snapshot's state back.
+//
+// Session lock held on entry.
+func (snap *mqttForkRouteSnapshot) restoreLocked(sess *mqttSession) {
+	if len(snap.routed) == 0 {
+		return // an empty snapshot captured nothing (no checkpoint route to keep)
+	}
+	sess.subs, sess.sharedSubs, sess.rapSubs = snap.subs, snap.shared, snap.rap
+	sess.noLocalSubs, sess.subIDs, sess.cons = snap.noLocal, snap.subIDs, snap.cons
+	sess.drains, sess.drainByDur, sess.adoptedDrains = snap.drains, snap.drainByDur, snap.adopted
 }

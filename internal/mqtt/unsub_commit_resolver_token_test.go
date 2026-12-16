@@ -68,7 +68,14 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	if _, reason, _ := testMQTTReadConnAckV5(t, r); reason != mqttReasonSuccess {
 		t.Fatalf("CONNACK reason = %v", reason)
 	}
-	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: 1}}); len(codes) != 1 || codes[0] != 1 {
+	// The plain arm at QoS 2: its parked send section and register are the durable path's (an
+	// ordinary QoS 1 delivery takes the fast path, which has neither). The shared arm keeps QoS 1,
+	// which a shared delivery takes durably.
+	qos := byte(1)
+	if !shared {
+		qos = 2
+	}
+	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: qos}}); len(codes) != 1 || codes[0] != qos {
 		t.Fatalf("SUBACK = %v", codes)
 	}
 	testMQTTFlush(t, c, nil, r)
@@ -113,7 +120,7 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "unsubrealpub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, 1, false, 1, topic, []byte("payload"), nil)
+	testMQTTPubV5Props(t, pub, pubr, qos, false, 1, topic, []byte("payload"), nil)
 	var pi uint16
 	select {
 	case pi = <-parked:

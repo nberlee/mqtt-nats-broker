@@ -98,7 +98,7 @@ func TestMQTTAdmissionLadderOutlastsTheBackgroundWriters(t *testing.T) {
 			t.Cleanup(func() { mqttTestAdmissionExtendedHook.Set(nil) })
 
 			start := time.Now()
-			testMQTTPubV5Props(t, rig.cp, rig.rp, 1, false, 1, rig.topic, []byte("live"), nil)
+			testMQTTPubV5Props(t, rig.cp, rig.rp, 2, false, 1, rig.topic, []byte("live"), nil)
 			if tc.inBud {
 				testMQTTReadPubV5Props(t, rig.c, rig.r, rig.topic, []byte("live"))
 				if el := time.Since(start); el >= rig.o.MQTT.AckWait {
@@ -174,7 +174,7 @@ func TestMQTTAdmissionLadderSpacesOnlyCommittedAttempts(t *testing.T) {
 			}
 
 			start := time.Now()
-			testMQTTPubV5Props(t, rig.cp, rig.rp, 1, false, 1, rig.topic, []byte("live"), nil)
+			testMQTTPubV5Props(t, rig.cp, rig.rp, 2, false, 1, rig.topic, []byte("live"), nil)
 			testMQTTReadPubV5Props(t, rig.c, rig.r, rig.topic, []byte("live"))
 			if el := time.Since(start); el >= rig.o.MQTT.AckWait {
 				t.Fatalf("the delivery took %v, which is the redelivery's (AckWait %v), not the first offer's",

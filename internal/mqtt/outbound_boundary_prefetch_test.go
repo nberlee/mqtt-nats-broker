@@ -247,7 +247,7 @@ func TestBoundaryPrefetchStillMeetsTheReadFaultSeam(t *testing.T) {
 // participant's register, each action's exchange) are all sent while every one of their replies is
 // held, so none of them waits for another, and none is read a second time by its comparisons.
 func TestBoundaryPrefetchAcquisitionReadsTogether(t *testing.T) {
-	rig := newTestBatchRig(t, "prefetch-acq", 1, nil)
+	rig := newTestBatchRig(t, "prefetch-acq", 2, nil)
 	sess := rig.sess()
 	o := testObserveJSA(t, sess.jsa)
 	var done atomic.Bool
@@ -326,7 +326,7 @@ func TestBoundaryPrefetchAcquisitionReadsTogether(t *testing.T) {
 // prefetched it, before its batch is sent, is refused by the batch's own expectation, never
 // committed over; the flush re-attempts and every delivery arrives exactly once.
 func TestBoundaryPrefetchRacingWriteIsRefusedBySubmission(t *testing.T) {
-	rig := newTestBatchRig(t, "prefetch-race", 1, nil)
+	rig := newTestBatchRig(t, "prefetch-race", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var raced atomic.Bool
@@ -359,7 +359,7 @@ func TestBoundaryPrefetchRacingWriteIsRefusedBySubmission(t *testing.T) {
 	const n = 24
 	rig.backlog(n)
 	rig.readInOrder(n)
-	if _, _, ok := testMQTTReadPacketReady(rig.sr, 300*time.Millisecond); ok {
+	if rig.publishFollows(300 * time.Millisecond) {
 		t.Fatalf("a packet followed the %d deliveries: a delivery was sent twice", n)
 	}
 	rec.check(t)

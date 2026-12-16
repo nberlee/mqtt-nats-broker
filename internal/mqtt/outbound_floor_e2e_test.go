@@ -28,15 +28,16 @@ type testSub struct {
 	c    net.Conn
 	r    *mqttReader
 	sess *mqttSession
+	qos  byte
 }
 
-// testSubscribe connects a persistent QoS 1 subscriber and returns it with its resident session.
-func testSubscribe(t *testing.T, s *Server, o *Options, cid, topic string, resume bool) *testSub {
+// testSubscribe connects a persistent subscriber at qos and returns it with its resident session.
+func testSubscribe(t *testing.T, s *Server, o *Options, cid, topic string, resume bool, qos byte) *testSub {
 	t.Helper()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, resume)
 	if !resume {
-		testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: 1}}, []byte{1})
+		testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: qos}}, []byte{qos})
 	}
 	testMQTTFlush(t, c, nil, r)
 	asm := testMQTTGetAccountSessionManager(t, s, cid)
@@ -46,10 +47,10 @@ func testSubscribe(t *testing.T, s *Server, o *Options, cid, topic string, resum
 	if sess == nil {
 		t.Fatalf("no resident session for %q", cid)
 	}
-	return &testSub{c: c, r: r, sess: sess}
+	return &testSub{c: c, r: r, sess: sess, qos: qos}
 }
 
-// testFloorDeliver publishes n QoS 1 messages and has the subscriber acknowledge each.
+// testFloorDeliver publishes n messages at the subscriber's QoS and has it complete each exchange.
 func testFloorDeliver(t *testing.T, o *Options, sub *testSub, topic string, n int) {
 	t.Helper()
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "f112-pub-" + mqttNewInflightNonce(), cleanSess: true},
@@ -57,8 +58,12 @@ func testFloorDeliver(t *testing.T, o *Options, sub *testSub, topic string, n in
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
 	for i := 0; i < n; i++ {
-		testMQTTPublish(t, pc, pr, 1, false, false, topic, uint16(i%60000+1), []byte("x"))
+		testMQTTPublish(t, pc, pr, sub.qos, false, false, topic, uint16(i%60000+1), []byte("x"))
 		_, pi := testMQTTGetPubMsg(t, sub.c, sub.r, topic, []byte("x"))
+		if sub.qos == 2 {
+			testInflightCompleteQoS2(t, sub.c, sub.r, pi)
+			continue
+		}
 		testMQTTSendPIPacket(mqttPacketPubAck, t, sub.c, pi)
 	}
 }
@@ -84,7 +89,8 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "f112-t15", "f112/t15", false)
+	// QoS 2: the floor retires the durable path's inventory, which a QoS 1 delivery never enters.
+	sub := testSubscribe(t, s, o, "f112-t15", "f112/t15", false, 2)
 	defer sub.c.Close()
 
 	testFloorDeliver(t, o, sub, "f112/t15", n)

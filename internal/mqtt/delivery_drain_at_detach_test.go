@@ -233,17 +233,24 @@ type drainRig struct {
 	pub      net.Conn
 	pubr     *mqttReader
 	pubPI    uint16
+	qos      byte
 }
 
 func drainRigStart(t *testing.T, name string) *drainRig {
+	t.Helper()
+	return drainRigStartAt(t, name, 1)
+}
+
+// drainRigStartAt is drainRigStart with the subscription and its messages at qos.
+func drainRigStartAt(t *testing.T, name string, qos byte) *drainRig {
 	t.Helper()
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = time.Minute // far above every await: an arrival is never an AckWait re-offer
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	rig := &drainRig{t: t, o: o, s: s, clientID: name + "-" + nuid.Next()[:8], topic: "dd/" + name}
+	rig := &drainRig{t: t, o: o, s: s, clientID: name + "-" + nuid.Next()[:8], topic: "dd/" + name, qos: qos}
 	rig.c, rig.r = rig.connect(false)
-	testMQTTSub(t, 1, rig.c, rig.r, []*mqttFilter{{filter: rig.topic, qos: 1}}, []byte{1})
+	testMQTTSub(t, 1, rig.c, rig.r, []*mqttFilter{{filter: rig.topic, qos: qos}}, []byte{qos})
 	testMQTTFlush(t, rig.c, nil, rig.r)
 	asm := testMQTTGetAccountSessionManager(t, s, rig.clientID)
 	asm.mu.RLock()
@@ -270,7 +277,7 @@ func (rig *drainRig) connect(present bool) (net.Conn, *mqttReader) {
 func (rig *drainRig) publish(payload string) {
 	rig.t.Helper()
 	rig.pubPI++
-	testMQTTPublish(rig.t, rig.pub, rig.pubr, 1, false, false, rig.topic, rig.pubPI, []byte(payload))
+	testMQTTPublish(rig.t, rig.pub, rig.pubr, rig.qos, false, false, rig.topic, rig.pubPI, []byte(payload))
 }
 
 func (rig *drainRig) mine(sub *subscription) bool {
@@ -452,6 +459,7 @@ func TestOfferDecidedAfterTheResumePassIsNAKedByItsWriter(t *testing.T) {
 	if sseq == 0 {
 		t.Fatal("fixture: the parked offer's reply was not observed")
 	}
+	predCli := rig.client()
 
 	rig.disconnect()
 	drainAwait(t, probe.issuedCh, "the predecessor's drain being issued")
@@ -460,7 +468,9 @@ func TestOfferDecidedAfterTheResumePassIsNAKedByItsWriter(t *testing.T) {
 	park.free()
 
 	drainExpectPayloads(t, rig.readPayloads(c2, r2, 1), "m1")
-	if got := probe.decisionsFor(dur, sseq); len(got) != 1 || got[0] != mqttWithheldNAKOwed {
+	// The writer is the predecessor's: the successor's own re-offer of the source may be withheld
+	// while its binding's QoS 1 source verdict is pending, which is that offer's decision, not this.
+	if got := probe.decisionsFrom(dur, sseq, predCli); len(got) != 1 || got[0] != mqttWithheldNAKOwed {
 		t.Fatalf("the late offer's writer decisions = %v, want exactly one NAK-owed", got)
 	}
 	if testHasWithheldMarker(rig.sess, dur, sseq) {
@@ -598,6 +608,9 @@ func TestTakeoverResendsThePredecessorsQueuedOffer(t *testing.T) {
 // blocked.
 func TestHeldOffersOfADrainedSubscriptionAreResent(t *testing.T) {
 	rig := drainRigStart(t, "t3")
+	// Holding offers for a batch is the register-backed route's arm: the predecessor's QoS 1
+	// deliveries take it (testRouteDurableQoS1).
+	testRouteDurableQoS1(t, rig.sess, rig.durable())
 	probe := newDrainProbe()
 	probe.install(t, rig.sess)
 	park := rig.parkNextDelivery()
@@ -645,8 +658,11 @@ func TestHeldOffersOfADrainedSubscriptionAreResent(t *testing.T) {
 // T6: an allocation its predecessor's callback collected, abandoned after the successor's
 // resume pass, is withheld as the ORIGIN's offer: with that origin's drain issued it is NAKed,
 // never recorded as the successor's own withholding.
+//
+// QoS 2: the collector and its batched admission are the durable path's (a QoS 1 delivery takes the
+// fast path, which collects nothing).
 func TestAbandonedAllocationCarriesItsOrigin(t *testing.T) {
-	rig := drainRigStart(t, "t6")
+	rig := drainRigStartAt(t, "t6", 2)
 	dur := rig.durable()
 	probe := newDrainProbe()
 	probe.install(t, rig.sess)
@@ -727,12 +743,17 @@ func TestCapacityWithholdingStillRecords(t *testing.T) {
 	if string(payload) != "m1" || mqttGetQoS(flags) != 1 {
 		t.Fatalf("first delivery = %q qos %d", payload, mqttGetQoS(flags))
 	}
+	// Only decisions made after m2's publication: m1's own first offer may already have been
+	// withheld, and re-offered, while its fast-path source verdict was pending.
+	probe.mu.Lock()
+	before := len(probe.decisions)
+	probe.mu.Unlock()
 	rig.publish("m2")
 	var sseq2 uint64
 	deadline := time.Now().Add(testMQTTTimeout)
 	for sseq2 == 0 && time.Now().Before(deadline) {
 		probe.mu.Lock()
-		for _, d := range probe.decisions {
+		for _, d := range probe.decisions[before:] {
 			if d.dur == dur && d.origin.cc == weak.Make(succ) {
 				if d.outcome != mqttWithheldRecorded {
 					probe.mu.Unlock()
@@ -787,7 +808,9 @@ func TestShutdownCloseUnsubscribesDeliveryInterest(t *testing.T) {
 // source, and published after the successor sent it, re-offers an exchange the successor owns:
 // the extra copy carries the same packet identifier and DUP, never a second identifier.
 func TestDuplicateFromALateNAKCarriesTheSameIdentifierAndDUP(t *testing.T) {
-	rig := drainRigStart(t, "t12")
+	// QoS 2: an ordinary QoS 1 allocation is written once per connection (the fast path), so the
+	// late NAK's extra copy is the durable path's.
+	rig := drainRigStartAt(t, "t12", 2)
 	probe := newDrainProbe()
 	probe.holdLateNAK = true
 	probe.install(t, rig.sess)
@@ -818,7 +841,7 @@ func TestDuplicateFromALateNAKCarriesTheSameIdentifierAndDUP(t *testing.T) {
 	if string(payload2) != "m1" || pi2 != pi || flags2&mqttPubFlagDup == 0 {
 		t.Fatalf("extra copy = %q pi %d dup=%v, want m1 under pi %d with DUP", payload2, pi2, flags2&mqttPubFlagDup != 0, pi)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
+	testInflightCompleteQoS2(t, c2, r2, pi)
 }
 
 // T15: each source gets at most one late NAK per cutoff. A drained offer the still-draining

@@ -2321,3 +2321,93 @@ func TestForkRepairConflictsWhenTheSurvivorDowngraded(t *testing.T) {
 	t.Run("only the survivor downgraded", func(t *testing.T) { t.Parallel(); run(t, false) })
 	t.Run("both branches downgraded", func(t *testing.T) { t.Parallel(); run(t, true) })
 }
+
+// TestForkRepairKeepsTheRouteTheCheckpointNeeds: the QoS 1 checkpoint the acceptance carries names an
+// open delivery of the durable the survivor routes; our UNSUBSCRIBE would stop routing it. The check
+// reads the merged record rather than predicting rows, so the change is undone whole and the
+// survivor's filter stands. (A survivor drain at the filter refuses the change by its presence, and a
+// consumer identity alone is no change, so neither reaches the merge.)
+func TestForkRepairKeepsTheRouteTheCheckpointNeeds(t *testing.T) {
+	e := testStageForkedGrant(t, "fork-ck-route",
+		func(s *mqttSession) {
+			s.subs = map[string]byte{"ck/a": 1}
+			s.cons = map[string]*ConsumerConfig{"ck/a": testConsumerConfig("ck-a-dur")}
+		},
+		func(s *mqttSession) {
+			s.subs = nil
+			delete(s.cons, "ck/a")
+		}, nil)
+	e.sess.mu.Lock()
+	gen := e.sess.gen
+	e.sess.mu.Unlock()
+	body, err := mqttEncodeQoS1Checkpoint(&mqttQoS1Checkpoint{T: "tenure", E: []mqttQoS1CheckpointEntry{
+		{D: mqttQoS1CkOpen, P: 5, N: testQoS1CkNonce('k'), U: "ck-a-dur", Q: 7},
+	}})
+	if err != nil {
+		t.Fatalf("fixture: encoding the checkpoint: %v", err)
+	}
+	if _, err := e.sess.jsa.storeMsg(mqttQoS1CheckpointSubject(e.idHash, gen), -1, body); err != nil {
+		t.Fatalf("fixture: storing the checkpoint: %v", err)
+	}
+	sess := e.reconnect(t)
+	sess.mu.Lock()
+	ps := sess.buildPersistedSessionLocked()
+	sess.mu.Unlock()
+	routed := false
+	for _, cc := range ps.Cons {
+		routed = routed || (cc != nil && cc.Durable == "ck-a-dur")
+	}
+	for _, d := range ps.Drains {
+		routed = routed || (d != nil && d.Cons != nil && d.Cons.Durable == "ck-a-dur")
+	}
+	if !routed {
+		t.Fatalf("the accept's record stops routing ck-a-dur, whose delivery the checkpoint owes: cons %v drains %v",
+			ps.Cons, ps.Drains)
+	}
+}
+
+// TestForkRepairChecksTheRouteAfterAPartlyRefusedChange: a multi-level filter's change can be refused
+// by its companion sid (two differing drains) after its main sid's consumer, which the carried QoS 1
+// checkpoint names, was already removed. The route check runs after that refusal too, so the whole
+// filter is restored and the record keeps routing the durable.
+func TestForkRepairChecksTheRouteAfterAPartlyRefusedChange(t *testing.T) {
+	const filter = "ml.ck.>"
+	main := filter
+	companion := "ml.ck" + mqttMultiLevelSidSuffix
+	e := testStageForkedGrant(t, "fork-ck-partial",
+		func(s *mqttSession) {
+			s.subs = map[string]byte{filter: 1}
+			s.cons = map[string]*ConsumerConfig{main: testConsumerConfig("ml-ck-main")}
+			testInstallDrain(s, companion, testPersistedDrain("ml-ck-fwc", mqttPersistedDrainSeq{Seq: 31, PI: 5}))
+		},
+		func(s *mqttSession) {
+			s.subs = nil
+			delete(s.cons, main)
+			s.drains, s.drainByDur = nil, nil
+			testInstallDrain(s, companion, testPersistedDrain("ml-ck-fwc", mqttPersistedDrainSeq{Seq: 31, PI: 6}))
+		}, nil)
+	e.sess.mu.Lock()
+	gen := e.sess.gen
+	e.sess.mu.Unlock()
+	body, err := mqttEncodeQoS1Checkpoint(&mqttQoS1Checkpoint{T: "tenure", E: []mqttQoS1CheckpointEntry{
+		{D: mqttQoS1CkOpen, P: 9, N: testQoS1CkNonce('p'), U: "ml-ck-main", Q: 7},
+	}})
+	if err != nil {
+		t.Fatalf("fixture: encoding the checkpoint: %v", err)
+	}
+	if _, err := e.sess.jsa.storeMsg(mqttQoS1CheckpointSubject(e.idHash, gen), -1, body); err != nil {
+		t.Fatalf("fixture: storing the checkpoint: %v", err)
+	}
+	sess := e.reconnect(t)
+	sess.mu.Lock()
+	ps := sess.buildPersistedSessionLocked()
+	sess.mu.Unlock()
+	routed := false
+	for _, cc := range ps.Cons {
+		routed = routed || (cc != nil && cc.Durable == "ml-ck-main")
+	}
+	if !routed {
+		t.Fatalf("a partly refused change stopped routing ml-ck-main, whose delivery the checkpoint owes: cons %v drains %v",
+			ps.Cons, ps.Drains)
+	}
+}

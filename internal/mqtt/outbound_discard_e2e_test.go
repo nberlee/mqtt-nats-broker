@@ -273,7 +273,7 @@ func TestDiscardedGenerationRetiresItsSourceConsumer(t *testing.T) {
 	var fx *testDiscardFix
 	deletes := testDiscardObserveDeletes(t, &fx)
 	release := testDiscardParkAll(t)
-	fx = testDiscardTearDown(t, "discard-src", 1, false)
+	fx = testDiscardTearDown(t, "discard-src", 2, false)
 	f := fx
 
 	if !f.consumerExists(t, mqttStreamName, f.src) {
@@ -415,7 +415,7 @@ func TestDiscardedGenerationRetiresItsPubRelConsumer(t *testing.T) {
 func TestDiscardIsDrivenPromptly(t *testing.T) {
 	restore := setMQTTSessionExpirySweepInterval(time.Hour)
 	defer restore()
-	f := testDiscardTearDown(t, "discard-prompt", 1, false)
+	f := testDiscardTearDown(t, "discard-prompt", 2, false)
 	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
 		if err := f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, f.src); err != nil {
 			return err

@@ -58,6 +58,17 @@ func (sess *mqttSession) receiveMaxOccupancyLocked() int {
 			n++
 		}
 	}
+	// And every record the recovery set still owes the client (Blocked or Held: not resident), charged
+	// once BY IDENTITY: only a resident projection of this very entry (same identifier and nonce),
+	// already counted above, stands for it; anything else at its identifier does not.
+	sess.recEach(func(rec *mqttRecEntry) {
+		if !rec.owed() {
+			return
+		}
+		if cur := sess.pendingPublish[rec.e.P]; cur == nil || cur.regNonce != rec.e.N || sess.ledgerOwnsEntryLocked(rec.e.P, cur) {
+			n++
+		}
+	})
 	return n
 }
 
@@ -281,6 +292,7 @@ func (sess *mqttSession) finishAdmissionCustody(gen, nonce string) {
 // Session lock NOT held on entry.
 func (sess *mqttSession) releaseDeferredAfterCustody() {
 	sess.mu.Lock()
+	sess.maybeCompleteFastRecoveryLocked() // the released custody may have been a barrier entry's blocker
 	subjects := sess.deferredNaksLocked()
 	sess.mu.Unlock()
 	for _, s := range subjects {
@@ -439,6 +451,7 @@ func (sess *mqttSession) observeCustodyTarget(gen string, t mqttCustodyTarget) b
 		r := sess.readCustodySubject(gen, t.key)
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
+		defer sess.maybeCompleteFastRecoveryLocked() // the last uncertain subject may resolve here
 		switch {
 		case r.x != nil:
 			sess.acceptExchangeObservationLocked(gen, []*mqttOutboundExchange{r.x}, func() bool {
@@ -883,6 +896,7 @@ func (sess *mqttSession) reconstructCustody(gen string) *mqttCustodyCensus {
 	census, err := sess.traverseGenerationInventory(gen)
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	defer sess.maybeCompleteFastRecoveryLocked() // runs first, under the lock, once the census settled
 	if err != nil {
 		sess.custody.failReconstruction(gen)
 		// The ledger the failed traversal read still says whether deletion is owed (issue #114).

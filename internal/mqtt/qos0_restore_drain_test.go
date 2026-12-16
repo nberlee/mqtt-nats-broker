@@ -47,8 +47,10 @@ import (
 //
 // A wildcard is required: the level-up companion is the only half that can fail after the
 // main half has already adopted.
+//
+// durableQoS1, when set, routes the main consumer's QoS 1 delivery durably (testRouteDurableQoS1).
 func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, filter string,
-	qos byte) (conn *mqttTestConn, dur, sid string, pi uint16) {
+	qos byte, durableQoS1 ...bool) (conn *mqttTestConn, dur, sid string, pi uint16) {
 
 	t.Helper()
 	// A wildcard filter is required (see above), so the setup cannot publish to the filter
@@ -64,6 +66,20 @@ func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, f
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: qos}}, []byte{qos})
 	testMQTTFlush(t, c, nil, r)
+	if len(durableQoS1) > 0 && durableQoS1[0] {
+		conv, cerr := mqttToNATSSubjectConversion([]byte(filter), true)
+		if cerr != nil {
+			t.Fatalf("converting filter %q: %v", filter, cerr)
+		}
+		rs := testMQTTResidentSession(t, s, clientID)
+		rs.mu.Lock()
+		cc := rs.cons[string(conv)]
+		rs.mu.Unlock()
+		if cc == nil {
+			t.Fatalf("fixture: no consumer for %q", filter)
+		}
+		testRouteDurableQoS1(t, rs, cc.Durable)
+	}
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
@@ -376,6 +392,9 @@ func TestMQTTRestoreQoS0NothingOwedPersistsTheReferenceRemovalBeforeDeleting(t *
 		}
 		return nil
 	})
+	// Completed means its QoS 1 checkpoint no longer names it either ("The QoS 1 fast path"): a
+	// restart before that snapshot lands restores the delivery as possibly owed.
+	testQoS1FastWaitCheckpoint(t, sess, func(ck *mqttQoS1Checkpoint) bool { return len(ck.E) == 0 })
 	prior := sess
 	conn.c.Close()
 
@@ -430,12 +449,14 @@ func TestMQTTRestoreDrainingNotAllowedRetainsAHeldConsumer(t *testing.T) {
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const topic = "q0r/nodrain/#"
-	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnd", topic, 1)
+	// Register-backed QoS 1: the disposal and verdicts under test are the durable route's (a fast
+	// delivery's downgrade keeps its consumer at the resume).
+	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnd", topic, 1, true)
 	prior := testMQTTResidentSession(t, s, "q0rnd")
 	conn.c.Close()
 
 	// The limit goes on the messages stream, imposed out of band as a deployment would,
-	// which is what drainingAllowed reads. Never skipped on failure: a skip would let this
+	// which is what drainingVerdictOf reads. Never skipped on failure: a skip would let this
 	// test pass while proving nothing about the guard it exists for.
 	si, lerr := prior.jsa.lookupStream(mqttStreamName)
 	if lerr != nil || si == nil {
@@ -935,6 +956,11 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 		t.Fatalf("SUBACK %v", codes)
 	}
 	testMQTTFlush(t, c, nil, r)
+	// Register-backed QoS 1: the drain claim is the durable route's (a fast delivery is the
+	// checkpoint's and never claimed).
+	if rs := testMQTTResidentSession(t, s, "q0rnl"); rs != nil {
+		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
+	}
 	// The v5 form: a 3.1.1 PUBLISH has no properties field and a v5 connection rejects it
 	// as malformed.
 	testMQTTPublishV5(t, c, 1, 10, topic, []byte("mine"))
@@ -1140,7 +1166,11 @@ func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const filter = "q0r/noev/#"
-	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnoev", filter, 1)
+	// Register-backed QoS 1, established on the original wildcard consumer before the restart
+	// (testRouteDurableQoS1): the terminal carrier is the durable order; a fast claim settles its
+	// source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
+	conn, dur, sid, pi0 := testQoS0OverLiveConsRecord(t, s, o, "q0rnoev", filter, 1, true)
+	testRequireDurableQoS1(t, testMQTTResidentSession(t, s, "q0rnoev"), pi0)
 	conn.c.Close()
 	s = testRestartPreservingStore(t, s, o)
 
@@ -1282,7 +1312,9 @@ func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T
 	defer testMQTTShutdownServer(s)
 
 	const topic = "q0r/posqos"
-	conn, sess, pi := testDrainSetup(t, s, o, "q0rpos", topic, 1)
+	// Register-backed QoS 1 (testRouteDurableQoS1): the terminal carrier is the durable order; a fast
+	// claim settles its source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
+	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "q0rpos", topic)
 	defer conn.c.Close()
 
 	// UNSUBSCRIBE stages a drain that keeps the SUBSCRIPTION's QoS 1.
@@ -1604,7 +1636,9 @@ func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T)
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const filter = "q0r/withdraw/#"
-	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rwd", filter, 1)
+	// Register-backed QoS 1: the disposal and verdicts under test are the durable route's (a fast
+	// delivery's downgrade keeps its consumer at the resume).
+	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rwd", filter, 1, true)
 	prior := testMQTTResidentSession(t, s, "q0rwd")
 	conn.c.Close()
 

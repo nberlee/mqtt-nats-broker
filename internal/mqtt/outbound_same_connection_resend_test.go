@@ -242,14 +242,16 @@ func testResendAbortFirstSection(t *testing.T, window string) {
 // TestPreIntentPreventedWriteIsSentOnTheSameConnection: a first attempt stopped before its intent
 // wrote nothing, so the re-offer on the same connection is the first transmission (DUP=0).
 func TestPreIntentPreventedWriteIsSentOnTheSameConnection(t *testing.T) {
-	rig := newTestResendRig(t, "rs-pre-intent", 1)
+	rig := newTestResendRig(t, "rs-pre-intent", 2) // the intent windows are the durable path's: QoS 2
 	testResendAbortFirstSection(t, mqttMarkerSendReserved)
 	flags, pi := rig.publish(t, "m0")
 	if flags&mqttPubFlagDup != 0 {
 		t.Fatalf("the first written attempt carries DUP: flags %x", flags)
 	}
 	rig.awaitRefusals(t, mqttPacketPub, 1)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.sr, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.sc, pi)
 	rig.awaitSettled(t)
 }
 
@@ -257,14 +259,16 @@ func TestPreIntentPreventedWriteIsSentOnTheSameConnection(t *testing.T) {
 // is possibly-attempted (DUP=1) but reached no connection, so the re-offer on the same connection
 // still writes it.
 func TestPostIntentPreventedWriteIsSentOnTheSameConnection(t *testing.T) {
-	rig := newTestResendRig(t, "rs-post-intent", 1)
+	rig := newTestResendRig(t, "rs-post-intent", 2) // the intent windows are the durable path's: QoS 2
 	testResendAbortFirstSection(t, mqttMarkerSendIntent)
 	flags, pi := rig.publish(t, "m0")
 	if flags&mqttPubFlagDup == 0 {
 		t.Fatalf("the written attempt after a confirmed intent carries no DUP: flags %x", flags)
 	}
 	rig.awaitRefusals(t, mqttPacketPub, 1)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.sr, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.sc, pi)
 	rig.awaitSettled(t)
 }
 

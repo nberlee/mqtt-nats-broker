@@ -275,6 +275,17 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// Retired sources belonged to the discarded incarnation's consumers, which are being
 	// deleted: nothing can redeliver them, so nothing needs settling.
 	sess.srcAckOwed = nil
+	// A discarded generation's fast settlements go with its consumers, and so does the identifier
+	// each holds by its nonce: the settlement is the only record that releases that hold, and the
+	// hold sweep below keeps a terminal hold, so one left behind would keep its identifier out of
+	// the new generation's allocation for this object's lifetime (qos1_fast.go).
+	sess.fastRec = nil // first: a hold released below must not install a discarded generation's entry
+	for _, rec := range sess.fastSettling {
+		sess.releaseTerminalCleanupHoldLocked(rec.pi, rec.nonce)
+	}
+	sess.fastSettling = nil
+	// So are its same-process NAK hints, source verdicts and NAKed-in-flight sources.
+	sess.fastNakHints, sess.fastSources, sess.deferredNaked, sess.deferredAt, sess.deferredFast = nil, nil, nil, nil, nil
 	sess.terminalSources = nil
 	sess.terminalRetries = nil
 	// The discarded generation's ACK-only bindings are unreachable from the fresh one (ACK
@@ -326,6 +337,7 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// ABORTED clear never reaches here, which is what preserves the obligations it was
 	// about to discharge.
 	sess.adoptedDrains = nil
+	sess.fastFence = nil
 	sess.pubRelConsumer = nil
 	sess.pubRelVerified = false
 	// The PUBREL delivery subject is RE-MINTED below with the new incarnation, so a

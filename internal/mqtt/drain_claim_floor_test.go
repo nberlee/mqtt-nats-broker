@@ -577,3 +577,27 @@ func TestRollbackCancelsRatherThanSkipsAParkedAllocation(t *testing.T) {
 			"delivery forward, got %q", deferredCancel)
 	}
 }
+
+// TestFloorNeverEnrolsAFastAllocation: a possibly-attempted fast allocation on a restored drain's
+// durable is the QoS 1 checkpoint's obligation, never a drain claim; enrolling it would give the
+// drain record a claim the checkpoint-owned drain refuses to store.
+func TestFloorNeverEnrolsAFastAllocation(t *testing.T) {
+	t.Parallel()
+	_, _, sess, _ := drainTestSession(t, "floor-fast")
+	const dur = "dur-floor-fast"
+	d := addTestDrain(sess, "foo.fast", dur, "foo.fast", 1, map[uint64]*drainSeq{})
+	x := mqttNewRestoredFastAllocation(dur, 78, testQoS1CkNonce('f'), "gen")
+	x.transmitted = true
+	testTrackSource(sess, dur, 78, 13, x)
+	sess.mu.Lock()
+	if got := sess.pendingPublish[13]; got == nil || got.kind != mqttPendingFast {
+		sess.mu.Unlock()
+		t.Fatalf("fixture: no fast allocation at 13: %+v", got)
+	}
+	sess.enrolFloorClaimsLocked()
+	st := d.seqs[78]
+	sess.mu.Unlock()
+	if st != nil {
+		t.Fatalf("the floor enrolled a fast allocation as a drain claim: %+v", st)
+	}
+}

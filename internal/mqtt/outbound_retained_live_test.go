@@ -518,7 +518,14 @@ func TestRetainedPreClassificationFailureRefusesTheResume(t *testing.T) {
 			ci := &mqttV5ConnInfo{clientID: "ret-precls", cleanStart: true, props: mqttV5ConnPropsSessionExpiry(60)}
 			c, r := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 			testMQTTReadConnAckV5(t, r)
-			testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "pc/t", opts: 1}})
+			// The control's ordinary delivery is QoS 2, the route that keeps a register for the walk to
+			// load (an ordinary QoS 1 delivery takes the fast path, which keeps none); a retained
+			// QoS 1 delivery keeps its register at either grant.
+			grant := byte(1)
+			if !retained {
+				grant = 2
+			}
+			testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "pc/t", opts: grant}})
 			var pi uint16
 			if retained {
 				_, pi = testMQTTReadPublishV5(t, r, "pc/t", []byte("owed"))
@@ -526,7 +533,7 @@ func TestRetainedPreClassificationFailureRefusesTheResume(t *testing.T) {
 				// The control's walk must reach the same exit: an ORDINARY delivery in flight.
 				cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "ret-precls-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 				testMQTTReadConnAckV5(t, rp)
-				testMQTTPubV5Props(t, cp, rp, 1, false, 1, "pc/t", []byte("live"), nil)
+				testMQTTPubV5Props(t, cp, rp, 2, false, 1, "pc/t", []byte("live"), nil)
 				cp.Close()
 				_, pi = testMQTTReadPublishV5(t, r, "pc/t", []byte("live"))
 			}

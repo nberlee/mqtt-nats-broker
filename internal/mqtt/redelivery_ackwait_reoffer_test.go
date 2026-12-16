@@ -57,7 +57,7 @@ func testOutboundMapsDump(sess *mqttSession) (lpi, lsseq int, dump string) {
 // identifier hold, no source suppression and no terminal continuation left.
 func testTerminalCleanupDone(sess *mqttSession, pi uint16) bool {
 	return sess.pendingPublish[pi] == nil && sess.sendsInFlight[pi] == nil &&
-		len(sess.terminalSources) == 0 && len(sess.terminalRetries) == 0
+		len(sess.terminalSources) == 0 && len(sess.terminalRetries) == 0 && len(sess.fastSettling) == 0
 }
 
 // testRecordAdmissions records every fresh QoS 1/2 admission (trackPublish's isNew arm, seen
@@ -127,7 +127,8 @@ func TestAckWaitReofferCrossingTheFinalPubAckLeavesNoExchange(t *testing.T) {
 	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("foo1"))
 	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("foo2"))
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, 1)
-	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("foo2"))
+	// No resend of foo2 on this connection: a QoS 1 delivery goes out once per connection
+	// ("The QoS 1 fast path"). The reconnect below resends it, with DUP, after AckWait.
 
 	c.Close()
 	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
@@ -211,8 +212,11 @@ func TestAckWaitReofferCrossingTheFinalPubAckLeavesNoExchange(t *testing.T) {
 // client packet.
 func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *testing.T) {
 	const id = "owed-drain-release"
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1))
+	// Register-backed QoS 1 (reofferDurableQoS1): a fast-path delivery is never resent on the
+	// connection that sent it.
+	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
 	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
+	testRequireDurableQoS1(t, rig.sess, pi)
 
 	parked, release := rig.holdNextSection(pi)
 	rig.nakSource()
@@ -310,9 +314,12 @@ func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *test
 // may legally finish after it; one that enters after it may not exist.
 func TestRetransmissionEnteringItsWriteAfterThePubAckWritesNothing(t *testing.T) {
 	const id = "answered-write-entry"
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1))
+	// Register-backed QoS 1 (reofferDurableQoS1): a fast-path delivery is never resent on the
+	// connection that sent it.
+	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
 	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
-	testRetransmissionHeldAcrossThePubAck(t, rig, pi)
+	testRequireDurableQoS1(t, rig.sess, pi)
+	testRetransmissionHeldAcrossTheAnswer(t, rig, pi, mqttPacketPubAck)
 	testMQTTExpectNothing(t, rig.r)
 }
 
@@ -321,10 +328,13 @@ func TestRetransmissionEnteringItsWriteAfterThePubAckWritesNothing(t *testing.T)
 // for every admitted execution, what the holder's answered flag was before the entry was
 // decided, so an entry decision that ignored the acknowledgement is named at the execution
 // that slipped through, not inferred from a frame.
+//
+// QoS 2: a retransmission on the connection that sent the PUBLISH is the durable path's (a QoS 1
+// delivery goes out once per connection), and the PUBREC answers the section as the PUBACK did.
 func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 	const id = "answered-entry-seam"
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1))
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
+	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
+	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQoS2, []byte("payload"))
 
 	var mu sync.Mutex
 	var enteredAfterAnswer []uint16
@@ -338,18 +348,21 @@ func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 	rig.sess.testPublishWriteEntered.Store(&entered)
 	defer rig.sess.testPublishWriteEntered.Store(nil)
 
-	testRetransmissionHeldAcrossThePubAck(t, rig, pi)
+	testRetransmissionHeldAcrossTheAnswer(t, rig, pi, mqttPacketPubRec)
 	mu.Lock()
 	violations := append([]uint16(nil), enteredAfterAnswer...)
 	mu.Unlock()
 	if len(violations) != 0 {
 		t.Fatalf("PUBLISH executions of identifiers %v were admitted to their write after their exchange was answered", violations)
 	}
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, pi)
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// testRetransmissionHeldAcrossThePubAck forces a retransmission of pi to reach its write entry
-// only after the client's PUBACK was consumed, and returns once that section has ended.
+// testRetransmissionHeldAcrossTheAnswer forces a retransmission of pi to reach its write entry
+// only after the client's answer (a PUBACK, or a PUBREC) was consumed, and returns once that
+// section has ended.
 //
 // The retransmission section is held at its last point before the writer (the intent window).
 // It cannot sit closer to write entry: the writer holds the connection's lock from before its
@@ -357,7 +370,7 @@ func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 // after the hold would not be processed until the write. The PUBACK's answered transition is
 // then positively observed on the section's own output, and only then is the section released
 // into its write.
-func testRetransmissionHeldAcrossThePubAck(t *testing.T, rig *reofferRig, pi uint16) {
+func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uint16, answer byte) {
 	t.Helper()
 	parked, release := rig.holdNextSection(pi)
 	rig.nakSource()
@@ -372,11 +385,11 @@ func testRetransmissionHeldAcrossThePubAck(t *testing.T, rig *reofferRig, pi uin
 		t.Fatalf("fixture: no open retransmission section for identifier %d", pi)
 	}
 
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
+	testMQTTSendPIPacket(answer, t, rig.c, pi)
 	deadline := time.Now().Add(10 * time.Second)
 	for !out.answered.Load() {
 		if time.Now().After(deadline) {
-			t.Fatal("fixture: the PUBACK never marked the open section answered")
+			t.Fatal("fixture: the answer never marked the open section answered")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}

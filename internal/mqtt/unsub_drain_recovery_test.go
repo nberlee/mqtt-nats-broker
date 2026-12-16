@@ -396,7 +396,7 @@ func TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq(t *testing.T) {
 // surviving offline-survival property is asserted end-to-end by
 // TestMQTTDrainSurvivesConsumerInactivityThreshold (safe-from-birth). The stream-forced
 // limit, which no consumer config can escape, is still refused at runtime
-// (drainingAllowed).
+// (drainingVerdictOf).
 
 // TestSessionNeedsPubRelDeliveryForAStoredPubRel pins that the PUBREL delivery
 // path is re-established on resume for a session that carries stored PUBRELs even

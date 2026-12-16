@@ -112,6 +112,28 @@ func testOnAcquireBatchCommit(t *testing.T, sess *mqttSession,
 	t.Cleanup(func() { sess.jsa.testTransitionCommit.Store(nil) })
 }
 
+// testHoldPubRelAcquisitions wraps the session's transition-commit seam (install it after the
+// test's own) so every PUBREL acquisition, a QoS 2 exchange's write that also moves the authority,
+// waits until release is closed: a fixture judging one batch's commit against the authority keeps
+// that commit the only writer while it is judged.
+func testHoldPubRelAcquisitions(t *testing.T, sess *mqttSession, release <-chan struct{}) {
+	inner := sess.jsa.testTransitionCommit.Load()
+	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Op == "op-acquire-pubrel" {
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+			}
+		}
+		if inner != nil {
+			return (*inner)(at, send)
+		}
+		return send()
+	}
+	sess.jsa.testTransitionCommit.Store(&commit)
+	t.Cleanup(func() { sess.jsa.testTransitionCommit.Store(nil) })
+}
+
 // testOnAcquireBatchPause runs fn at every flush's pause (acquisition settled, nothing written) and
 // records the flush's participants.
 func testOnAcquireBatchPause(t *testing.T, sess *mqttSession, r *testAcqRecorder, fn func(pis []uint16)) {
@@ -210,12 +232,14 @@ func (r *testAcqRecorder) multiFlush() []uint16 {
 // any section writes; every message reaches the client once, in publish order; and no register
 // keeps a token afterwards.
 func TestAcquisitionBatchAcquiresAFlushTogether(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-flush", 1, nil)
+	rig := newTestBatchRig(t, "acq-flush", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var commits atomic.Int32
 	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
-		if at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Kind == mqttTransitionAcquireAction {
+		// PUBLISH acquisitions only: at QoS 2 each exchange's PUBREL is acquired on its own, later.
+		if at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Kind == mqttTransitionAcquireAction &&
+			at.Attempt.Op != "op-acquire-pubrel" {
 			commits.Add(1)
 		}
 		return send()
@@ -249,7 +273,7 @@ func TestAcquisitionBatchAcquiresAFlushTogether(t *testing.T) {
 	const n = 40
 	rig.backlog(n)
 	rig.readInOrder(n)
-	if _, _, ok := testMQTTReadPacketReady(rig.sr, 300*time.Millisecond); ok {
+	if rig.publishFollows(300 * time.Millisecond) {
 		t.Fatalf("a packet followed the %d deliveries", n)
 	}
 	rec.check(t)
@@ -271,7 +295,7 @@ func TestAcquisitionBatchAcquiresAFlushTogether(t *testing.T) {
 // before its first write, and each section's drain runs after its own write and before the next
 // participant's write.
 func TestAcquisitionBatchEndsEachSectionBeforeTheNextWrite(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-order", 1, nil)
+	rig := newTestBatchRig(t, "acq-order", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	testOnAcquireBatchPause(t, sess, rec, func(pis []uint16) { rec.event("pause") })
@@ -343,10 +367,13 @@ func TestAcquisitionBatchEndsEachSectionBeforeTheNextWrite(t *testing.T) {
 // acquisition per acquisition: a batch with one token member missing, or one action record
 // missing, is refused whole; the intact batch then lands.
 func TestAcquisitionBatchBoundaryPairsEveryParticipant(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-pairs", 1, nil)
+	rig := newTestBatchRig(t, "acq-pairs", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var checked atomic.Bool
+	pairsJudged := make(chan struct{})
+	var judgedOnce sync.Once
+	t.Cleanup(func() { judgedOnce.Do(func() { close(pairsJudged) }) })
 	testOnAcquireBatchCommit(t, sess, func(n int32, at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		if checked.Load() {
 			return send()
@@ -383,8 +410,11 @@ func TestAcquisitionBatchBoundaryPairsEveryParticipant(t *testing.T) {
 			rec.fail("a batch missing one action record was not refused by the pairing rule: %v", err)
 		}
 		at.Extra = orig
+		judgedOnce.Do(func() { close(pairsJudged) })
 		return send()
 	})
+	// The mutated batches are refused by the pairing rule only while the authority stands still.
+	testHoldPubRelAcquisitions(t, sess, pairsJudged)
 	const n = 12
 	rig.backlog(n)
 	rig.readInOrder(n)
@@ -397,7 +427,7 @@ func TestAcquisitionBatchBoundaryPairsEveryParticipant(t *testing.T) {
 // TestAcquisitionBatchRefusesTwoActionsForOneExchange: the boundary refuses a transition that
 // acquires two actions for one exchange, judged directly on a real batch's action member.
 func TestAcquisitionBatchRefusesTwoActionsForOneExchange(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-dup", 1, nil)
+	rig := newTestBatchRig(t, "acq-dup", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var checked atomic.Bool
@@ -439,7 +469,7 @@ func TestAcquisitionBatchRefusesTwoActionsForOneExchange(t *testing.T) {
 // one token member per participant, each pair naming the same acquisition, and once the batch
 // lands every participant's register carries its section's token.
 func TestAcquisitionBatchComposesEveryParticipant(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-compose", 1, nil)
+	rig := newTestBatchRig(t, "acq-compose", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var checked atomic.Bool
@@ -499,7 +529,7 @@ func TestAcquisitionBatchComposesEveryParticipant(t *testing.T) {
 // is settled LANDED by its receipt, and every participant is adopted and written in that flush,
 // once, in order.
 func TestAcquisitionBatchLostResponseIsSettledByItsReceipt(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-lost", 1, nil)
+	rig := newTestBatchRig(t, "acq-lost", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	testOnAcquireBatchCommit(t, sess, func(n int32, at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
@@ -511,6 +541,21 @@ func TestAcquisitionBatchLostResponseIsSettledByItsReceipt(t *testing.T) {
 		}
 		return 0, errors.New("the batch's response was lost")
 	})
+	// LANDED, not superseded: a QoS 2 exchange's PUBREL acquisition, which also moves the authority,
+	// waits until the lost batch is settled.
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			rec.mu.Lock()
+			done := len(rec.attempts) > 0
+			rec.mu.Unlock()
+			if done {
+				return
+			}
+		}
+	}()
+	testHoldPubRelAcquisitions(t, sess, settled)
 	const n = 12
 	rig.backlog(n)
 	rig.readInOrder(n)
@@ -525,7 +570,7 @@ func TestAcquisitionBatchLostResponseIsSettledByItsReceipt(t *testing.T) {
 // read-backs fail sends none of them; each one's token is drained by its section's end while the
 // connection is still open; every message still arrives once.
 func TestAcquisitionBatchUnreadableLandingIsDrainedNotSent(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-readback", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "acq-readback", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var target sync.Map // pi -> subject, for the first multi-participant batch
@@ -576,7 +621,7 @@ func TestAcquisitionBatchUnreadableLandingIsDrainedNotSent(t *testing.T) {
 // when its caller times out is settled by the create-only abort, so the request, arriving late,
 // cannot land; the re-attempt lands and every participant is written in that flush.
 func TestAcquisitionBatchDelayedLandingCannotOutliveTheAbort(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-delayed", 1, nil)
+	rig := newTestBatchRig(t, "acq-delayed", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var late func() (uint64, error)
@@ -614,7 +659,7 @@ func TestAcquisitionBatchDelayedLandingCannotOutliveTheAbort(t *testing.T) {
 // settlement keeps the attempt; when it lands afterwards, the settlement decides it and drains
 // every token while the connection is still open, and every message still arrives once.
 func TestAcquisitionBatchUnresolvedAttemptIsSettledBeforeItsTokensAreReleased(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-unres", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "acq-unres", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var late func() (uint64, error)
@@ -719,7 +764,7 @@ func TestAcquisitionBatchUnresolvedAttemptIsSettledBeforeItsTokensAreReleased(t 
 // re-attempted at once with every other participant and lands in the same flush; the participant
 // held by the other holder is delivered once that holder lets go.
 func TestAcquisitionBatchContentionReattemptsTheRemainingParticipants(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-contend", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "acq-contend", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var foreign atomic.Value // subject the foreign token was installed on
@@ -809,7 +854,7 @@ func TestAcquisitionBatchContentionReattemptsTheRemainingParticipants(t *testing
 // flush's first write, no later participant is written or records its intent, every later section
 // is ended (no local hold remains), and every message arrives after the client reconnects.
 func TestAcquisitionBatchSealedOutputEndsEveryRemainingSection(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-sealed", 1, nil)
+	rig := newTestBatchRig(t, "acq-sealed", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var flush atomic.Value // []uint16 of the first multi-participant flush
@@ -985,7 +1030,7 @@ func TestAcquisitionBatchRefusedForAnEndedEntitlement(t *testing.T) {
 // TestAcquisitionBatchOversizeParticipantIsDisposedInPlace: a participant exceeding the client's
 // Maximum Packet Size is disposed of at its own position; the others are written in order.
 func TestAcquisitionBatchOversizeParticipantIsDisposedInPlace(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-oversize", 1, nil)
+	rig := newTestBatchRig(t, "acq-oversize", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	testOnAcquireBatchPause(t, sess, rec, nil)
@@ -1012,16 +1057,21 @@ func TestAcquisitionBatchOversizeParticipantIsDisposedInPlace(t *testing.T) {
 		if i == 2 {
 			payload = big
 		}
-		testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ab/t", uint16(i+1), []byte(payload))
+		testMQTTPublish(t, rig.pc, rig.pr, rig.qos, false, false, "ab/t", uint16(i+1), []byte(payload))
 	}
 	rig.connectSubscriber(true)
 	for i := 0; i < n; i++ {
 		if i == 2 {
 			continue
 		}
-		testMQTTCheckPubMsg(t, rig.sc, rig.sr, "ab/t", 1<<1, []byte(fmt.Sprintf("m%d", i)))
+		b, pl := rig.nextPublish(time.Now().Add(10 * time.Second))
+		_, pi, _, payload := testMQTTGetPubMsgExEx(t, nil, rig.sr, b, pl, "ab/t", nil)
+		if want := fmt.Sprintf("m%d", i); string(payload) != want {
+			t.Fatalf("delivery %d: %q, want %q", i, payload, want)
+		}
+		rig.answer(pi)
 	}
-	if _, _, ok := testMQTTReadPacketReady(rig.sr, 1500*time.Millisecond); ok {
+	if rig.publishFollows(1500 * time.Millisecond) {
 		t.Fatalf("a packet followed the deliveries: the oversize message was sent or re-offered")
 	}
 	if rec.multiFlush() == nil {
@@ -1033,7 +1083,7 @@ func TestAcquisitionBatchOversizeParticipantIsDisposedInPlace(t *testing.T) {
 // holder's token when the batch reads it falls out of the batch; once that holder lets go it is
 // acquired by the single route at its own turn and written in publish order in the same flush.
 func TestAcquisitionBatchFallsOutToTheSingleRoute(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-fallout", 1, nil)
+	rig := newTestBatchRig(t, "acq-fallout", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var calls atomic.Int32
@@ -1161,7 +1211,7 @@ func TestAcquisitionBatchQoS2BurstCompletes(t *testing.T) {
 // after its flush acquired and before any participant was written; on reconnect every message is
 // delivered once and no register keeps a token.
 func TestAcquisitionBatchCertifiedCloseAfterTheCommitRecoversEveryParticipant(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-close", 1, nil)
+	rig := newTestBatchRig(t, "acq-close", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var shared atomic.Pointer[net.Conn]
@@ -1329,7 +1379,7 @@ func TestAcquisitionBatchEarlierAcknowledgementsWhileLaterHoldersAreOpen(t *test
 // TestAcquisitionBatchShutdownWaitsForEveryOpenedSection: a server shutting down while a flush
 // holds its acquisitions waits for every opened section to end.
 func TestAcquisitionBatchShutdownWaitsForEveryOpenedSection(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-shutdown", 1, nil)
+	rig := newTestBatchRig(t, "acq-shutdown", 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	held, release := make(chan struct{}), make(chan struct{})

@@ -49,6 +49,12 @@ const (
 // reservation, or a cancelled placeholder; MarkerStanding for an acting entry that holds its marker
 // with no possible attempt; Unknown otherwise.
 func mqttEntrySendEvidence(ack *mqttPending) mqttSendEvidence {
+	if ack != nil && ack.kind == mqttPendingFast {
+		if ack.fast.attempted() {
+			return mqttSendEvidencePossiblyAttempted
+		}
+		return mqttSendEvidenceUnknown
+	}
 	if ack == nil || !ack.acts() || ack.regPending || ack.regForeign || ack.markerOpaque || ack.regCancelled {
 		return mqttSendEvidenceUnknown
 	}

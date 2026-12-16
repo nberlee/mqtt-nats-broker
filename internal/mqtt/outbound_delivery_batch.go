@@ -52,6 +52,9 @@ type mqttDeliveryCollector struct {
 	// life is the callback's delivery lifecycle, handed to every step the callback reaches.
 	life  *mqttDeliveryLifecycle
 	items []*mqttCollectedDelivery
+	// fastSent counts the fast-path frames this callback consumed: a callback that consumed any
+	// writes the QoS 1 checkpoint once, at its end (qos1_checkpoint_writer.go).
+	fastSent int
 	// reached counts the offers whose processing passed the delivery-done seam's point, so the
 	// callback fires the seam for each once it has flushed (mqttDeliverQoS12Offer).
 	reached int
@@ -138,6 +141,9 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 		}
 	}
 	col.flush()
+	if col.fastSent > 0 {
+		sess.checkpointAtCallbackBoundary(col.life)
+	}
 	if dh := mqttTestDeliveryDoneHookV.Load(); dh != nil {
 		for i := 0; i < col.reached; i++ {
 			(*dh)(sub)
@@ -264,10 +270,7 @@ func (col *mqttDeliveryCollector) flush() {
 			col.abandon(items[i:])
 			return
 		}
-		removed := sess.dropProvenUnsentPublishEntry(d.adm.pi, d.lic)
-		if !sess.finalizeDrainSource(d.cc, removed) {
-			_, _ = sess.submitSourceAck(d.reply, false, nil)
-		}
+		sess.discardUnsentDelivery(d.cc, d.adm.pi, &mqttEntryIdentity{jsDur: d.adm.jsDur, sseq: d.adm.sseq, nonce: d.adm.nonce}, d.lic, d.reply)
 	}
 	col.admitAndSend(live)
 }

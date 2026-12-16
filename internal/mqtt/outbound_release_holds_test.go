@@ -366,7 +366,8 @@ func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseR
 	g.sess.testCustodyDriver.floorHeld = func(string) bool { return true }
 	g.sess.testCustodyDriver.releaseHeld = func(string) bool { return g.releaser.Load() }
 	g.sess.mu.Unlock()
-	testMQTTSub(t, 1, g.sub, g.subr, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
+	// QoS 2: the holds, floor and releaser are the durable path's (QoS 1 takes the fast path).
+	testMQTTSub(t, 1, g.sub, g.subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
 	testMQTTFlush(t, g.sub, nil, g.subr)
 	g.pub, g.pubr = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { g.pub.Close() })
@@ -374,13 +375,13 @@ func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseR
 	return g
 }
 
-// deliverAcked publishes n QoS 1 messages and PUBACKs each as it arrives.
+// deliverAcked publishes n QoS 2 messages and completes each exchange as it arrives.
 func (g *testReleaseRig) deliverAcked(t *testing.T, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
-		testMQTTPublish(t, g.pub, g.pubr, 1, false, false, "foo", uint16(i+1), []byte("m"))
-		pi := testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "foo", mqttPubQos1, []byte("m"))
-		testMQTTSendPIPacket(mqttPacketPubAck, t, g.sub, pi)
+		testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "foo", uint16(i+1), []byte("m"))
+		pi := testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "foo", mqttPubQoS2, []byte("m"))
+		testInflightCompleteQoS2(t, g.sub, g.subr, pi)
 	}
 	testMQTTFlush(t, g.sub, nil, g.subr)
 }

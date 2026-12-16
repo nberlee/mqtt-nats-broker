@@ -5,6 +5,7 @@ package mqtt
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +46,8 @@ func TestStartupRefusesABundleOfAnotherStoreFormat(t *testing.T) {
 		stamp func(map[string]string)
 		want  string
 	}{
-		{"another format", func(m map[string]string) { m[mqttStoreFormatMetaKey] = "3" }, "Run a broker release"},
+		// One past this build's format: a format no build reading this one writes.
+		{"another format", func(m map[string]string) { m[mqttStoreFormatMetaKey] = testNextStoreFormat(t) }, "Run a broker release"},
 		{"no stamp", func(m map[string]string) { delete(m, mqttStoreFormatMetaKey) }, "carry no"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,4 +90,14 @@ func TestStartupRefusesABundleOfAnotherStoreFormat(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testNextStoreFormat is the format one past this build's.
+func testNextStoreFormat(t *testing.T) string {
+	t.Helper()
+	n, err := strconv.Atoi(mqttStoreFormat)
+	if err != nil {
+		t.Fatalf("this build's format %q is not a number: %v", mqttStoreFormat, err)
+	}
+	return strconv.Itoa(n + 1)
 }

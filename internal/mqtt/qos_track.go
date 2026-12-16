@@ -23,6 +23,17 @@ import (
 	"weak"
 )
 
+// piOwnedLocked reports whether identifier pi is held by anything the allocator honors: a PUBLISH or
+// PUBREL entry, a live send, the custody ledger, or a disposal. The allocator's own test, for every
+// installer that must not take an identifier another owner holds.
+//
+// Session lock held on entry.
+func (sess *mqttSession) piOwnedLocked(pi uint16) bool {
+	_, usedInPublish := sess.pendingPublish[pi]
+	_, usedInPubRel := sess.pendingPubRel[pi]
+	return usedInPublish || usedInPubRel || sess.sendReservedLocked(pi) || sess.custody.holdsPI(pi) || sess.disposalPILocked(pi)
+}
+
 func (sess *mqttSession) bumpPI() uint16 {
 	if sess.piSpaceIncomplete {
 		// The durable identifier space could not be fully reconstructed on resume, so
@@ -67,7 +78,8 @@ func (sess *mqttSession) bumpPI() uint16 {
 		// every map removal is covered at once (issue #107 row 5).
 		usedInCustody := sess.custody.holdsPI(next)
 		custodyHeld = custodyHeld || usedInCustody
-		if !usedInPublish && !usedInPubRel && !usedInSend && !usedInCustody && !sess.disposalPILocked(next) {
+		if !usedInPublish && !usedInPubRel && !usedInSend && !usedInCustody && !sess.disposalPILocked(next) &&
+			!sess.fastRecoveryHoldsPILocked(next) {
 			sess.last_pi = next
 			avail = true
 			break
@@ -135,6 +147,10 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	subjects := make([]string, 0, len(all))
 	for _, n := range all {
 		delete(sess.deferred, n.key)
+		if _, fast := sess.deferredFast[n.key]; fast {
+			delete(sess.deferredFast, n.key)
+			sess.noteDeferredNakedLocked(n.key)
+		}
 		subjects = append(subjects, n.ackSubject)
 	}
 	return subjects
@@ -200,6 +216,18 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 		sess.deferred = make(map[mqttDeferredKey]string)
 	}
 	sess.deferred[key] = reply
+	if sess.deferredAt == nil || len(sess.deferredAt) > 2*len(sess.deferred)+64 {
+		// Rebuilt from the live markers when it has outgrown them: entries of removed markers are
+		// never read, only carried.
+		at := make(map[mqttDeferredKey]time.Time, len(sess.deferred))
+		for k := range sess.deferred {
+			if t, ok := sess.deferredAt[k]; ok {
+				at[k] = t
+			}
+		}
+		sess.deferredAt = at
+	}
+	sess.deferredAt[key] = time.Now()
 	if late && origin.sub != (weak.Pointer[subscription]{}) {
 		if sess.deferredLate == nil {
 			sess.deferredLate = make(map[mqttDeferredKey]mqttLateMarker)
@@ -211,6 +239,21 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 	return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRecorded)
 }
 
+// recordFastWithheldLocked records a withheld offer the QoS 1 fast path caused, marked so it orders
+// later offers of its durable (earlierWithheldLocked).
+//
+// Lock held on entry.
+func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply string, origin mqttOfferOrigin) mqttWithheldOutcome {
+	out := sess.recordWithheldAttemptLocked(dur, sseq, reply, origin)
+	if out == mqttWithheldRecorded {
+		if sess.deferredFast == nil {
+			sess.deferredFast = make(map[mqttDeferredKey]struct{})
+		}
+		sess.deferredFast[mqttDeferredKey{dur, sseq}] = struct{}{}
+	}
+	return out
+}
+
 // mapSourceLocked maps (dur, sseq) to pi in cpending, and is the ONLY writer of that map. The
 // mapping gives the sequence an exchange, so a withheld marker recorded before it is consumed
 // here: the exchange owns the re-offer from now on (see recordWithheldAttemptLocked).
@@ -219,6 +262,8 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 func (sess *mqttSession) mapSourceLocked(dur string, sseq uint64, pi uint16) {
 	sess.cpending.put(dur, sseq, pi)
 	delete(sess.deferred, mqttDeferredKey{dur, sseq})
+	delete(sess.deferredFast, mqttDeferredKey{dur, sseq})
+	delete(sess.deferredNaked, mqttDeferredKey{dur, sseq})
 }
 
 // trackPublishRetained allocates a PI for one QoS 1/2 retained replay item and adds it to
@@ -281,6 +326,19 @@ func (sess *mqttSession) trackPublishRetained(qos byte) uint16 {
 // storeInflightRegister has confirmed it — the caller either confirms it or removes
 // it. See inflight_register.go.
 func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
+	return sess.trackPublishAs(jsDur, jsAckSubject, origin, false)
+}
+
+// trackFastPublish is trackPublish for a delivery on the QoS 1 fast path (qos1_fast.go): a fresh
+// allocation is a Fast entry, installed in the same section that minted its identifier, with no
+// register to admit.
+//
+// Session lock held on entry.
+func (sess *mqttSession) trackFastPublish(jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
+	return sess.trackPublishAs(jsDur, jsAckSubject, origin, true)
+}
+
+func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttOfferOrigin, fast bool) (packetID uint16, isNew bool) {
 	var pi uint16
 
 	if jsAckSubject == _EMPTY_ || jsDur == _EMPTY_ {
@@ -400,6 +458,8 @@ func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOff
 		// bumpPI and not at the mapping below: a successful allocation retires the
 		// custody demand only when nothing is left deferred (noteAllocationSucceededLocked).
 		delete(sess.deferred, mqttDeferredKey{jsDur, sseq})
+		delete(sess.deferredFast, mqttDeferredKey{jsDur, sseq})
+		delete(sess.deferredNaked, mqttDeferredKey{jsDur, sseq})
 
 		// UNDER RECEIPT PRESSURE no fresh delivery is allocated (receipt_pressure.go): withheld as at
 		// the in-flight cap, with no NAK, so the source re-offers after AckWait and the background
@@ -408,6 +468,40 @@ func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOff
 			return 0, false
 		}
 
+		// A FAST ALLOCATION IS ADMITTED BY ITS CHECKPOINT (qos1_checkpoint_writer.go): not while an
+		// ended callback's sends are uncovered, and only within the checkpoint's byte bound. Withheld
+		// like a capacity refusal, and re-offered when a snapshot lands; and never ahead of an earlier
+		// offer of its own durable that is still withheld, so the re-offers keep the source's order.
+		//
+		// And only over a source its binding's verdict proved reapable by nobody: a pending verdict
+		// withholds the offer (re-offered when it lands), a proven limit sends it to the durable
+		// path, whose admission readiness refuses it (fastSourceVerdictLocked).
+		if fast {
+			switch sess.fastSourceVerdictLocked(jsDur) {
+			case mqttFastSourceUnsafe:
+				fast = false
+			case mqttFastSourcePending:
+				sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+				return 0, false
+			}
+		}
+		if fast && sess.fastCkFencedLocked() {
+			// The checkpoint is not this binding's to extend yet: fresh QoS 1 takes the durable
+			// route meanwhile rather than waiting on a recovery that may take a reconnect.
+			fast = false
+		}
+		if fast && !sess.fastCkAdmitsLocked(mqttQoS1CheckpointEntryWorstCase(len(jsDur))) {
+			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+			return 0, false
+		}
+		// THE SOURCE'S ORDER, ACROSS ROUTES: no fresh allocation, fast or durable, goes ahead of an
+		// earlier offer of its durable the fast path withheld, or NAKed and not yet re-offered; a
+		// durable offer behind a withheld fast one would otherwise overtake it. Withheld behind it,
+		// this offer is ordered the same way, so a third cannot overtake it in turn.
+		if sess.earlierWithheldLocked(jsDur, sseq) {
+			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+			return 0, false
+		}
 		pi = sess.bumpPI()
 		if pi == 0 {
 			return 0, false
@@ -429,7 +523,12 @@ func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOff
 			// the source works there: the cancellation frees the one and the other is
 			// re-offered. The fence records what custody looked like as the identifier was
 			// taken (markerOpaqueEligibleLocked).
-			entry = mqttNewAllocation(jsDur, sseq, jsAckSubject, mqttNewInflightNonce(), sess.allocationFenceLocked(), origin)
+			if fast {
+				entry = mqttNewFastAllocation(jsDur, sseq, jsAckSubject, mqttNewInflightNonce(), sess.gen, origin)
+				sess.fastRecoveryNoteAllocationLocked(jsDur, sseq, entry.regNonce)
+			} else {
+				entry = mqttNewAllocation(jsDur, sseq, jsAckSubject, mqttNewInflightNonce(), sess.allocationFenceLocked(), origin)
+			}
 		}
 		if !sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectEmpty(), entry) {
 			return 0, false
@@ -483,6 +582,26 @@ func (sess *mqttSession) untrackPublishEntry(pi uint16, why mqttUntrackReason) *
 	if !ok {
 		return nil
 	}
+	// I1 (qos1_fast.go): a fast allocation a frame was consumed for on THIS binding leaves only by its
+	// own PUBACK or the generation's discard. Any other removal leaves a Fast Hold at the identifier,
+	// so no other allocation can take it before the PUBACK for that frame arrives. THIS binding is the
+	// one the session serves now: a frame a replaced binding consumed (a section that outlived its
+	// connection's resume) can draw no PUBACK the session will ever accept, so a hold for it would
+	// strand the identifier.
+	if ack.fast != nil {
+		sess.markFastCheckpointDirtyLocked()
+		sess.fastRecoveryProjectionGoneLocked(ack) // an Installed record's projection leaving (qos1_recovery_set.go)
+		defer sess.wakeRecoveryRepliesLocked()
+	}
+	var served *mqttConnBinding
+	if sess.c != nil {
+		served = sess.c.outBind
+	}
+	if ack.kind == mqttPendingFast && why == mqttUntrackUnanswered && ack.fast.consumedOn(served) {
+		sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectExactly(ack), mqttNewFastHold(ack))
+		sess.cpending.deleteIf(ack.jsDur, ack.sseq, pi)
+		return ack
+	}
 	sess.installAckRouteForRemovalLocked(ack, why)
 
 	delete(sess.pendingPublish, pi)
@@ -491,7 +610,9 @@ func (sess *mqttSession) untrackPublishEntry(pi uint16, why mqttUntrackReason) *
 	// read as a duplicate. Spec [MQTT-2.3.1-4].
 
 	if ack.jsDur != _EMPTY_ {
-		sess.cpending.deleteSeq(ack.jsDur, ack.sseq)
+		// Only this entry's own mapping: a source another exchange maps at another identifier
+		// (a register recovered beside a fast projection of the same source) keeps its link.
+		sess.cpending.deleteIf(ack.jsDur, ack.sseq, pi)
 	}
 
 	return ack
@@ -808,6 +929,10 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 	// The source is provably gone, so its suppression can be removed. The slot is a
 	// separate obligation: if its slot has durably crossed PUBREC it remains the
 	// identifier's owner until PUBCOMP, and clearRetiredSource's phase gate preserves it.
+	// The CONFIRMED acknowledgement is exact proof for a recovery record of the same source.
+	sess.mu.Lock()
+	sess.fastRecoveryProveSourceLocked(jsDur, sseq, 0, _EMPTY_)
+	sess.mu.Unlock()
 	sess.clearRetiredSourceMatching(c, jsDur, sseq, retired)
 }
 
@@ -856,6 +981,12 @@ func (sess *mqttSession) retrackPublishLocked(c *client, pi uint16, ack *mqttPen
 	// ones its constructor gave it, and the writer's gate asks the question the reinstallation
 	// depends on — does custody still hold its lineage; if not, the exchange ended meanwhile and
 	// nothing is reinstalled.
+	// Never over ANOTHER entry: an identifier something else took meanwhile (a restored fast
+	// allocation the recovery set installed, say) is that entry's, and putting this one back over
+	// it would erase an obligation.
+	if cur := sess.pendingPublish[pi]; cur != nil && cur != ack {
+		return
+	}
 	if !sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectAny(), ack) {
 		return
 	}
@@ -931,10 +1062,17 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		if !mqttPendingRedeliverable(ack) {
 			continue
 		}
-		if ack.jsAckSubject != _EMPTY_ {
-			pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, ack.jsAckSubject, ack.jsDur})
+		subj := ack.jsAckSubject
+		if subj == _EMPTY_ && mqttRestoredUntransmitted(ack) {
+			// A restored fast allocation of a same-process resume: its discarded binding's reply,
+			// once (qos1_restore.go). The entry stays reply-less; the re-offer brings its own.
+			subj = sess.fastNakHints[mqttDeferredKey{jsDur: ack.jsDur, sseq: ack.sseq}]
+		}
+		if subj != _EMPTY_ {
+			pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, subj, ack.jsDur})
 		}
 	}
+	sess.fastNakHints = nil
 	relNaks := make([]pendingNak, 0, len(sess.pendingPubRel))
 	for pi, ack := range sess.pendingPubRel {
 		if _, atResume := resumeRels[mqttPendingRef{pi, ack.sseq, ack.jsDur}]; !atResume {

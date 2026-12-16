@@ -186,7 +186,7 @@ func (sess *mqttSession) noteCustodyReadLocked(gen, lin string, indeterminate bo
 //
 // Lock held on entry.
 func (sess *mqttSession) noteAllocationSucceededLocked() {
-	if sess.custodyDemand && !sess.referencedMarkerRemainsLocked() {
+	if sess.custodyDemand && !sess.referencedMarkerRemainsLocked() && !sess.fastRecoveryAwaitsCustodyLocked() {
 		sess.custodyDemand, sess.custodyDemandDelay, sess.custodyDemandDueAt = false, 0, time.Time{}
 	}
 }

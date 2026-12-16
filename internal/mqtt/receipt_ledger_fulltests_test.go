@@ -26,7 +26,8 @@ import (
 )
 
 // RECEIPT BATCHES, END TO END (issue #192): a real broker, real deliveries, the account's receipt
-// driver doing the work.
+// driver doing the work.  The deliveries are QoS 2: receipts are the durable path's, and a QoS 1
+// delivery takes the fast path, which writes none (qos1_fast.go).
 
 // testReceiptSubjects counts client cid's generation receipts and actions on the stream.
 // Lifecycle-scoped receipts (L.<L>) are the stated residual, not counted.
@@ -190,7 +191,7 @@ func TestALongLivedSubscriberKeepsItsReceiptsBounded(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-long", "receipts/long", false)
+	sub := testSubscribe(t, s, o, "receipts-long", "receipts/long", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-long")
 
@@ -221,7 +222,7 @@ func TestAGracefulShutdownPurgesItsReceiptBatches(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-shutdown", "receipts/shutdown", false)
+	sub := testSubscribe(t, s, o, "receipts-shutdown", "receipts/shutdown", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-shutdown")
 	testFloorDeliver(t, o, sub, "receipts/shutdown", 3)
@@ -285,7 +286,7 @@ func TestTheDriverSettlesAnAmbiguousCommitByItsOwnAbort(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-abort", "receipts/abort", false)
+	sub := testSubscribe(t, s, o, "receipts-abort", "receipts/abort", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-abort")
 	jsa := &asm.jsa
@@ -329,7 +330,7 @@ func TestADecidedAttemptOnAnIdleSessionSettlesByAProgressWrite(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-progress", "receipts/progress", false)
+	sub := testSubscribe(t, s, o, "receipts-progress", "receipts/progress", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-progress")
 	jsa := &asm.jsa
@@ -371,7 +372,7 @@ func TestASpentReceiptBudgetPutsTheGenerationUnderPressure(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-budget", "receipts/budget", false)
+	sub := testSubscribe(t, s, o, "receipts-budget", "receipts/budget", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-budget")
 	jsa := &asm.jsa
@@ -393,7 +394,7 @@ func TestASpentReceiptBudgetPutsTheGenerationUnderPressure(t *testing.T) {
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "receipts-budget-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 1, false, false, "receipts/budget", 1, []byte("y"))
+	testMQTTPublish(t, pc, pr, 2, false, false, "receipts/budget", 1, []byte("y"))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		sub.sess.mu.Lock()
@@ -423,7 +424,7 @@ func TestAResolverReturnsTheVerdictDecidedWhileItRead(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-cell", "receipts/cell", false)
+	sub := testSubscribe(t, s, o, "receipts-cell", "receipts/cell", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-cell")
 	jsa := &asm.jsa
@@ -451,7 +452,7 @@ func TestTheDriverDecidesALandedCommitFromItsReceipt(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-landed", "receipts/landed", false)
+	sub := testSubscribe(t, s, o, "receipts-landed", "receipts/landed", false, 2)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-landed")
 	jsa := &asm.jsa

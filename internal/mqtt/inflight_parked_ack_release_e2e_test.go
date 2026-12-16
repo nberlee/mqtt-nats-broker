@@ -35,7 +35,9 @@ func TestMQTTInflightParkedAckReleaseLeavesReOffersSuppressed(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr := testInflightSubscriber(t, o, clientID, 1)
+	// A single-member MQTT 5 shared subscription at QoS 1: the parked PUBACK and its held source
+	// acknowledgement are the durable PUBACK's, which an ordinary QoS 1 delivery no longer takes.
+	sub, subr := testV5InflightSubscriber(t, o, clientID, "$share/g/foo", 1)
 	defer sub.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, clientID)
 	sess := testInflightSession(t, s, clientID)
@@ -89,7 +91,10 @@ func TestMQTTInflightParkedAckReleaseLeavesReOffersSuppressed(t *testing.T) {
 	defer pub.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("once"))
-	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("once"))
+	flags, pi, _ := testMQTTReadPubV5Raw(t, subr, "foo", []byte("once"))
+	if flags&mqttPubFlagDup != 0 || mqttGetQoS(flags&mqttPacketFlagMask) != 1 {
+		t.Fatalf("the first delivery's flags are %x, want QoS 1 with DUP=0", flags)
+	}
 	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
 	acked := time.Now()
 
@@ -101,7 +106,8 @@ func TestMQTTInflightParkedAckReleaseLeavesReOffersSuppressed(t *testing.T) {
 			break
 		}
 		if b&mqttPacketMask == mqttPacketPub {
-			flags, dupPI, _, payload := testMQTTGetPubMsgExEx(t, nil, subr, b, pl, "foo", nil)
+			payload, dupPI, _ := testBatchParsePublishV5(t, subr, b, pl)
+			flags := b & mqttPacketFlagMask
 			t.Fatalf("an acknowledged message was delivered again %v after its PUBACK: flags=%x pi=%d payload=%q",
 				time.Since(acked), flags, dupPI, payload)
 		}

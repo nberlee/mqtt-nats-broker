@@ -51,8 +51,12 @@ const (
 	goldenQ2Out   = "golden-q2out"  // outbound QoS 2: PUBREC sent, PUBCOMP withheld
 	goldenShared  = "golden-shared" // MQTT 5 shared member, never-expiring session
 	goldenGone    = "golden-gone"   // a session discarded by a clean start: a closed authority
+	goldenFast    = "golden-fast"   // persistent, golden/f at QoS 1: a fast delivery left unacknowledged
 	goldenGroup   = "goldengrp"
 	goldenPayload = "golden"
+	// goldenFastPI is the identifier the fast delivery goes out under: the session's first
+	// allocation.
+	goldenFastPI = 1
 )
 
 // storeFormatStartNATS starts an embedded nats-server on dir.
@@ -127,7 +131,7 @@ func storeFormatConnectShared(t *testing.T, o *Options) (net.Conn, *mqttReader, 
 }
 
 // storeFormatScenario drives a fresh broker into the state the fixture freezes.
-func storeFormatScenario(t *testing.T, o *Options) {
+func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 	t.Helper()
 	// 1. A persistent subscriber, then a QoS 1 message queued for it while it is away.
 	c, r := storeFormatConnect(t, o, goldenSub, false)
@@ -183,6 +187,22 @@ func storeFormatScenario(t *testing.T, o *Options) {
 	testMQTTCheckConnAck(t, gr, mqttConnAckRCConnectionAccepted, false)
 	testMQTTDisconnect(t, gc, nil)
 	gc.Close()
+
+	// 7. A QoS 1 delivery on the fast path, sent and never acknowledged: the generation's QoS 1
+	//    checkpoint names it open, the only record it has.
+	fc, fr := storeFormatConnect(t, o, goldenFast, false)
+	testMQTTCheckConnAck(t, fr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, fc, fr, []*mqttFilter{{filter: "golden/f", qos: 1}}, []byte{1})
+	testMQTTFlush(t, fc, nil, fr)
+	fsess := testMQTTGetClient(t, s, goldenFast).mqtt.sess
+	testMQTTPublish(t, pc, pr, 1, false, false, "golden/f", 4, []byte(goldenPayload))
+	if fpi := testMQTTCheckPubMsgNoAck(t, fc, fr, "golden/f", mqttPubQos1, []byte(goldenPayload)); fpi != goldenFastPI {
+		t.Fatalf("%s: the fast delivery went out under %d, want %d", goldenFast, fpi, goldenFastPI)
+	}
+	testQoS1FastWaitCheckpoint(t, fsess, func(ck *mqttQoS1Checkpoint) bool {
+		return len(ck.E) == 1 && ck.E[0].D == mqttQoS1CkOpen && ck.E[0].P == goldenFastPI
+	})
+	fc.Close()
 
 	testMQTTDisconnect(t, pc, nil)
 	pc.Close()
@@ -249,7 +269,7 @@ func TestWriteStoreFormatFixture(t *testing.T) {
 		storeFormatStopNATS(nc, ns)
 		t.Fatalf("starting the generating broker: %v", err)
 	}
-	storeFormatScenario(t, o)
+	storeFormatScenario(t, s, o)
 	storeFormatStopBroker(t, s)
 
 	// The broker is quiesced: nothing can recreate an observer now. Remove the two
@@ -521,4 +541,16 @@ func storeFormatReadBack(t *testing.T, s *Server, o *Options) {
 	gc, gr := storeFormatConnect(t, o, goldenGone, false)
 	defer gc.Close()
 	testMQTTCheckConnAck(t, gr, mqttConnAckRCConnectionAccepted, false)
+
+	// 7. The fast delivery the checkpoint names is sent again under its identifier, with DUP,
+	//    when its source is offered after AckWait ("The QoS 1 fast path", restore).
+	t.Logf("read-back step 7")
+	fc, fr := storeFormatConnect(t, o, goldenFast, false)
+	defer fc.Close()
+	testMQTTCheckConnAck(t, fr, mqttConnAckRCConnectionAccepted, true)
+	storeFormatAwaitBytes(t, fc, fr, mqttDefaultAckWait+15*time.Second)
+	if fpi := testMQTTCheckPubMsgNoAck(t, fc, fr, "golden/f", mqttPubQos1|mqttPubFlagDup, []byte(goldenPayload)); fpi != goldenFastPI {
+		t.Fatalf("%s: the restored delivery came under %d, want its checkpointed %d", goldenFast, fpi, goldenFastPI)
+	}
+	testMQTTSendPIPacket(mqttPacketPubAck, t, fc, goldenFastPI)
 }

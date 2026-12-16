@@ -486,12 +486,16 @@ func ackLayoutQoS1(t *testing.T, a *testClusterBroker, js jetstream.JetStream, o
 }
 
 // ackLayoutQoS1Takeover: broker B acknowledges on the v2 reply broker A RECORDED, against a
-// consumer whose leader moved, with no redelivery in between.
+// consumer whose leader moved, with no redelivery in between. Only a register-backed QoS 1
+// delivery records its reply: an ordinary one takes the fast path ("The QoS 1 fast path"), has no
+// register, and is redelivered after a takeover, so this arm routes the durable to the register.
 func ackLayoutQoS1Takeover(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver) {
 	const id, topic = "ack-q1t", "t/q1t"
 	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r, _ := ackLayoutConnect(t, a, ci)
 	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 1}})
+	routed := ackLayoutSession(t, a, id)
+	testRouteDurableQoS1(t, routed, testOnlyConsumerDurable(t, routed))
 	ackLayoutPublish(t, a, 1, topic, "q1t")
 	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
 	sess := ackLayoutSession(t, a, id)

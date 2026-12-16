@@ -2663,6 +2663,8 @@ func (sess *mqttSession) releaseTerminalCleanupHoldLocked(pi uint16, nonce strin
 	if !sess.sendHoldLiveLocked(h) {
 		delete(sess.sendsInFlight, pi)
 	}
+	// The identifier may have been what a recovery set record waited on.
+	sess.maybeCompleteFastRecoveryLocked()
 }
 
 // completeAcknowledgedPublish performs an acknowledgement's durable half — `publish ->
@@ -3857,6 +3859,29 @@ func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply st
 			}
 			return w.runNow()
 		}
+		if cur.kind == mqttPendingFast {
+			// A FAST ALLOCATION has nothing durable to exclude or delete: an open section's end
+			// removes it, otherwise it is removed now, and I1 keeps a Fast Hold if a frame was
+			// consumed on this binding (qos1_fast.go).
+			var denied *mqttFastSettlement
+			switch {
+			case sess.condemnSendLocked(pi, mqttSendSettleDenyRelease):
+			case cur.fast.prev && !cur.fast.consumedHere():
+				// A RESTORED delivery not sent here: the client may hold the predecessor's frame,
+				// so its identifier, unit and checkpoint entry stay until the source's
+				// acknowledgement is CONFIRMED; a lost acknowledgement is retried.
+				denied, _ = sess.settleUnsentRestoredLocked(pi, cur, mqttSendSettleDenyRelease, reply)
+			default:
+				sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+			}
+			sess.mu.Unlock()
+			if denied != nil {
+				sess.confirmFastSettlement(denied)
+				return mqttAbandonNone
+			}
+			sess.wakeFastHeldDrains() // the removal may have been the last fast owner of its durable
+			return mqttAbandonNone
+		}
 		if !sess.condemnSendLocked(pi, mqttSendSettleDenyRelease) {
 			sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), cur.regNonce)
 			// UNANSWERED (issue #90 WP2): a TRANSMITTED drain-owned entry gets its AckRoute here, so the
@@ -4587,8 +4612,8 @@ func (sess *mqttSession) voidRegistrationsLocked(durable string, lic mqttDestroy
 	// possibly-attempted alike, which is why the arm has to classify rather than assume.
 	for _, pi := range sess.cpending.entries(durable) {
 		ack := sess.pendingPublish[pi]
-		if ack == nil || ack.regCancelled || ack.regNonce == _EMPTY_ || ack.regPending {
-			continue
+		if ack == nil || ack.regCancelled || ack.regNonce == _EMPTY_ || ack.regPending || ack.kind == mqttPendingFast {
+			continue // a fast allocation has no register to void (qos1_fast.go)
 		}
 		// ONLY A PROVEN-UNSENT REGISTER MAY BE VOIDED. A void verdict is a durable claim
 		// that the delivery was never transmitted — recovery reads a voided nonce as
@@ -4930,6 +4955,11 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 		regs = append(regs, v)
 	}
 
+	if mode != mqttPurgeSurvivingDisconnect {
+		// Owed recovery records of it can never be offered again, mapped or not (a record not
+		// installed has no source mapping at all).
+		sess.fastRecoveryTeardownLocked(durable)
+	}
 	if seqPis := sess.cpending.entries(durable); seqPis != nil {
 		surviving := mode == mqttPurgeSurvivingDisconnect
 		// The mappings a surviving disconnect keeps: exactly those of the possibly-attempted
@@ -4949,6 +4979,10 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 			}
 		}()
 		for sseq, pi := range seqPis {
+			if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast {
+				sess.purgeFastEntryLocked(pi, sseq, ack, surviving, retained)
+				continue
+			}
 			if ack := sess.pendingPublish[pi]; ack != nil {
 				if ack.regForeign {
 					// A RECOVERY-RESERVED (regForeign) entry contributes NO register
@@ -5038,6 +5072,19 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 			delete(sess.deferred, k)
 		}
 	}
+	for k := range sess.deferredNaked {
+		if k.jsDur == durable {
+			delete(sess.deferredNaked, k)
+		}
+	}
+	for k := range sess.deferredFast {
+		if k.jsDur == durable {
+			delete(sess.deferredFast, k)
+		}
+	}
+	delete(sess.fastSources, durable)
+	// Fast settlements of this durable stay: the consumer's retirement waits for them
+	// (fastSourceHeldLocked), and one whose consumer is proven gone ends in the settlement driver.
 	for key := range sess.srcAckOwed {
 		if key.jsDur != durable {
 			continue
@@ -5622,39 +5669,47 @@ func (sc *mqttInflightSourceCache) state(r *mqttInflightRecord) mqttInflightSour
 // is gone" proves the exchange finished only while the consumer that would have
 // delivered it still exists.
 func (as *mqttAccountSessionManager) inflightSourceState(r *mqttInflightRecord) mqttInflightSourceState {
+	state, _ := as.inflightSourceClass(r)
+	return state
+}
+
+// inflightSourceClass is inflightSourceState with whether a Complete answer rests on the message's
+// absence alone (expiry or removal above the ack floor): that ends this broker's ability to re-offer
+// it, and proves nothing about what the client holds or whether any exchange of it was settled.
+func (as *mqttAccountSessionManager) inflightSourceClass(r *mqttInflightRecord) (mqttInflightSourceState, bool) {
 	// UNKNOWN, never Lost: empty coordinates — a retained register's, or a record synthesized from
 	// a sourceless slot — would read as a consumer that is gone, and Lost licenses cleanup.
 	if mqttRefuseSourcelessRecordAtOrdinarySink(r) {
-		return mqttInflightSourceUnknown
+		return mqttInflightSourceUnknown, false
 	}
 	as.mu.RLock()
 	hook := as.testInflightSourceState
 	as.mu.RUnlock()
 	if hook != nil {
-		return hook(r)
+		return hook(r), false
 	}
 	stream := mqttInflightSourceStream(r.Dur)
 	ci, err := as.jsa.lookupConsumer(stream, r.Dur)
 	if err != nil && isErrorOtherThan(err, JSConsumerNotFoundErr) {
-		return mqttInflightSourceUnknown
+		return mqttInflightSourceUnknown, false
 	}
 	if ci == nil {
 		// The lookup completed and found nothing: unrecoverable, but knowably so.
-		return mqttInflightSourceLost
+		return mqttInflightSourceLost, false
 	}
 	if ci.AckFloor.Stream >= r.Seq {
-		return mqttInflightSourceComplete
+		return mqttInflightSourceComplete, false
 	}
 	// Per-message expiry leaves holes ABOVE the ack floor, so the floor is not the
 	// only way a message can be gone. Only an exact lookup that CONFIRMS absence
 	// resolves it; an indeterminate one is Unknown, never Complete.
 	if _, lerr := as.jsa.loadMsg(stream, r.Seq); lerr != nil {
 		if isErrorOtherThan(lerr, JSNoMessageFoundErr) {
-			return mqttInflightSourceUnknown
+			return mqttInflightSourceUnknown, false
 		}
-		return mqttInflightSourceComplete
+		return mqttInflightSourceComplete, true
 	}
-	return mqttInflightSourceLive
+	return mqttInflightSourceLive, false
 }
 
 // runInflightAdmission makes a freshly allocated identifier durable, and is the
@@ -7094,9 +7149,12 @@ func (sess *mqttSession) applyProvenanceCompleteLocked() bool {
 // Two things do fall back to the whole session: an attempt that did not apply, and an
 // unresolved entry carrying no source identity to attribute it to.
 //
+// Fast state naming the source restricts it too (fastHeldSourceLocked): the QoS 1 checkpoint, not
+// any drain, owns a fast delivery, so no drain may act on its absence from the drain's claims.
+//
 // sess.mu must be held.
 func (sess *mqttSession) sourceRestrictedLocked(dur string, sseq uint64) bool {
-	if sess.disposalSourceLocked(dur, sseq) {
+	if sess.disposalSourceLocked(dur, sseq) || sess.fastHeldSourceLocked(dur, sseq) {
 		return true
 	}
 	if !sess.applyProvenanceCompleteLocked() {
@@ -7122,7 +7180,7 @@ func (sess *mqttSession) sourceRestrictedLocked(dur string, sseq uint64) bool {
 //
 // sess.mu must be held.
 func (sess *mqttSession) durableRestrictedLocked(dur string) bool {
-	if sess.disposalDurableLocked(dur) {
+	if sess.disposalDurableLocked(dur) || sess.fastHeldDurableLocked(dur) {
 		return true
 	}
 	if !sess.applyProvenanceCompleteLocked() {
@@ -7152,6 +7210,11 @@ func (sess *mqttSession) durableRestrictedLocked(dur string) bool {
 // bumpPI re-mint it under an exchange the receiver is still in. The durable state decides,
 // not any in-memory history: it is what a restart reads too.
 func (sess *mqttSession) provenUnsentReleasableLocked(ack *mqttPending) bool {
+	if ack != nil && ack.kind == mqttPendingFast {
+		// A fast allocation is proven unsent while no binding ever had a frame of it and no section
+		// is open or parked on it (qos1_fast.go): there is no marker to ask.
+		return !ack.fast.attempted() && ack.sendNonce == _EMPTY_ && ack.sendSettle.kind == mqttSendSettleNone
+	}
 	if ack == nil || ack.transmitted || ack.intentUnresolved || ack.regForeign ||
 		ack.markerOpaque || ack.regCancelled || ack.sendNonce != _EMPTY_ {
 		return false
@@ -7221,7 +7284,31 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 			return none, false
 		}
 	}
-	if !ack.transmitted && ack.markerSeq == 0 {
+	// A FAST ENTRY has no marker and no action (qos1_fast.go): it is sendable under a fast licence
+	// while fast admission is open, and at most ONE frame per allocation goes out on a binding, so
+	// a binding sees at most one PUBACK for it.
+	if ack.kind == mqttPendingFast {
+		if ack.fast.denied {
+			return none, false // denied here: its settlement owns it (qos1_fast.go)
+		}
+		if !ack.fast.attempted() && sess.fastFence[ack.jsDur] > 0 {
+			// A durable a packet is covering before it drains (coverFastBeforeDrain): no FIRST frame
+			// may be consumed on it until the packet ends, so the checkpoint the packet lands covers
+			// every frame of the durable. The fresh allocation returns to a withheld offer.
+			return none, false
+		}
+		if ack.fast.consumedHere() {
+			// Its one frame on this binding is out: the re-offer is refused as a resend, on 3.1.1
+			// as on 5.0.
+			if h := mqttTestSameConnectionResendRefusedHook.Get(); h != nil {
+				h(mqttPacketPub, pi)
+			}
+			return none, false
+		}
+		if !sess.fastLicenceAllowedLocked(cc) {
+			return none, false
+		}
+	} else if !ack.transmitted && ack.markerSeq == 0 {
 		// The entry-shape invariant for an entry with send authority: it is transmitted,
 		// or it holds the marker whose confirmed delete will record send intent before the
 		// write. Neither means
@@ -7260,6 +7347,15 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	ack.sendNonce = token
 	if sess.sendsInFlight == nil {
 		sess.sendsInFlight = make(map[uint16]*mqttSendHold, 1)
+	}
+	if ack.kind == mqttPendingFast {
+		ack.fast.licences++
+		lic := &mqttFastLicence{gen: ack.ev.gen, nonce: ack.regNonce, pi: pi, seq: ack.fast.licences,
+			binding: cc.outBind, alloc: ack.fast}
+		tok := mqttSendToken{token: token, dup: ack.fast.attempted(),
+			out: &mqttPublishOutput{exec: mqttNewExecCell(cc), gen: ack.ev.gen, pi: pi, token: token, fast: lic}}
+		sess.sendsInFlight[pi] = &mqttSendHold{token: token, pubIdent: token, pubOut: tok.out}
+		return tok, true
 	}
 	if ack.res == nil {
 		// SEEDED AT THE STANDING IDENTITY, which is what an attempt that definitely did not
@@ -8576,16 +8672,60 @@ func (sess *mqttSession) inflightSubjectLocked(pi uint16) string {
 // something to test: the allocator-level regression drives exactly what production runs.
 //
 // Session lock NOT held on entry. Returns the removed entry for the caller's own
-// continuation, exactly as untrackPublishEntry did.
-func (sess *mqttSession) dropProvenUnsentPublishEntry(pi uint16, lic mqttDestroyLicence) *mqttPending {
+// continuation, exactly as untrackPublishEntry did, and kept when the entry was NOT removed
+// because it is no longer proven unsent: its delivery stands, and so does its source.
+func (sess *mqttSession) dropProvenUnsentPublishEntry(pi uint16, lic mqttDestroyLicence) (removed *mqttPending, kept bool) {
+	return sess.dropProvenUnsentEntry(pi, nil, lic)
+}
+
+// mqttEntryIdentity is the allocation a caller decided about: its source and allocation nonce.
+type mqttEntryIdentity struct {
+	jsDur string
+	sseq  uint64
+	nonce string
+}
+
+// dropProvenUnsentEntry is dropProvenUnsentPublishEntry bound to the allocation the caller sampled
+// (want; nil only where the caller's own open send section holds the entry, so nothing can have
+// replaced it). A caller that decided under an earlier lock can find its identifier reused by
+// another delivery, a Fast Hold included, since: that entry is not its to remove, so nothing is
+// removed, and the sampled entry's source is not this caller's to settle either (whoever removed
+// the entry owns it), so it is reported kept.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence) (removed *mqttPending, kept bool) {
 	sess.mu.Lock()
+	if want != nil {
+		if ack := sess.pendingPublish[pi]; ack == nil || ack.jsDur != want.jsDur || ack.sseq != want.sseq || ack.regNonce != want.nonce {
+			sess.mu.Unlock()
+			return nil, true
+		}
+	}
+	if ack := sess.pendingPublish[pi]; ack != nil && ack.fastHold {
+		// A FAST HOLD stands for a frame a binding consumed: it is never proven unsent, and only its
+		// PUBACK or the binding's discard removes it (qos1_fast.go).
+		sess.mu.Unlock()
+		return nil, true
+	}
+	if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast {
+		// A fast allocation has nothing durable to exclude or delete (qos1_fast.go). Proven unsent is
+		// decided again HERE, in the section that removes it: the caller decided under an earlier
+		// lock, and a frame consumed since must stay with I1.
+		if !sess.provenUnsentReleasableLocked(ack) {
+			sess.mu.Unlock()
+			return nil, true
+		}
+		removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+		sess.mu.Unlock()
+		return removed, false
+	}
 	if subject := sess.inflightSubjectLocked(pi); subject != _EMPTY_ {
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ &&
 			ack.jsDur != _EMPTY_ && ack.sseq != 0 {
 			sess.excludeIdentifierLocked(pi, subject, ack.regNonce)
 		}
 	}
-	removed := sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+	removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 	sess.mu.Unlock()
 	// The identifier is released, so its register must go with it (R5), and its marker with
 	// the register. Ordered before the source ack, so a crash in between leaves a pair over
@@ -8599,7 +8739,24 @@ func (sess *mqttSession) dropProvenUnsentPublishEntry(pi uint16, lic mqttDestroy
 		slot := removed.slot // a copy: no pointer into a pending entry escapes
 		sess.settleRecoveryDropExclusion(&slot, removed.regNonce, removed.jsDur, removed.sseq)
 	}
-	return removed
+	return removed, false
+}
+
+// discardUnsentDelivery is a source delivery's discard of its proven-unsent entry (Message
+// Expiry, a Maximum Packet Size refusal): the entry goes, then its source is settled, by the drain
+// that claims it or by an acknowledgement on its own reply. An entry the removal KEPT (a frame
+// consumed since the caller decided) is still a delivery owed to the client, so its source is left
+// outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) discardUnsentDelivery(cc *client, pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, reply string) {
+	removed, kept := sess.dropProvenUnsentEntry(pi, want, lic)
+	if kept {
+		return
+	}
+	if !sess.finalizeDrainSource(cc, removed) {
+		_, _ = sess.submitSourceAck(reply, false, nil)
+	}
 }
 
 // settleRecoveryDropExclusion lifts the exclusion a RECOVERY DROP installed, and only
@@ -8758,6 +8915,8 @@ func (sess *mqttSession) liftIdentifierExclusionLocked(pi uint16, inst uint64, a
 	if !sess.sendHoldLiveLocked(h) {
 		delete(sess.sendsInFlight, pi)
 	}
+	// A checkpoint entry the recovery set holds back for this identifier can install now.
+	sess.maybeCompleteFastRecoveryLocked()
 }
 
 // adoptIdentifierExclusionLocked lets a RECOVERED exchange reclaim its own exclusion, so a
@@ -9043,17 +9202,87 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 	}
 	var settle mqttSendSettle
 	var removed *mqttPending
+	var fastRec *mqttFastSettlement
+	fastRemoved := false
+	var fastNaks []string
 	ackRegistered, ackRun := false, false
 	var ackPI uint16
 	var ackBound mqttInflightSlotRef
 	if ack := sess.pendingPublish[pi]; ack != nil && ack.sendNonce == token {
+		// Whatever this section's parked settle decides below, a recovery record naming it as its
+		// own old section stops waiting on it (qos1_recovery_set.go).
+		sess.fastRecoveryOldSectionEndedLocked(ack, token)
+		if ack.kind == mqttPendingFast && sess.fastRec != nil && len(sess.fastRec.bySrc) != 0 {
+			// After this section: an Installed record whose projection consumed a frame here is handed
+			// off, a Proven one's kept projection leaves, waiting offers may go (qos1_recovery_set.go).
+			defer func(dur string, sseq uint64) {
+				sess.mu.Lock()
+				sess.fastRecoveryAfterSectionLocked(dur, sseq)
+				sess.mu.Unlock()
+			}(ack.jsDur, ack.sseq)
+		}
 		if onEntry != nil {
 			onEntry(ack)
 		}
 		ack.sendNonce = _EMPTY_
 		settle, ack.sendSettle = ack.sendSettle, mqttSendSettle{}
-		switch settle.kind {
-		case mqttSendSettleNone:
+		isFast := ack.kind == mqttPendingFast
+		// A FAST SECTION QUARANTINE DEMOTED while it was open (mqttNewDemoted keeps the attempt
+		// state, the token and the parked answer, and makes the entry a reservation): the client's
+		// parked PUBACK still settles the fast delivery's source, while the reservation stays for the
+		// quarantine; nothing of the register continuation applies to it.
+		demotedFastAnswer := !isFast && ack.fast != nil && ack.regRecoveryDemoted &&
+			ack.demotedKind == mqttPendingFast && settle.kind == mqttSendSettleAckComplete && ack.jsDur != _EMPTY_
+		switch {
+		case demotedFastAnswer:
+			fastRec = sess.beginDemotedFastSettlementLocked(pi, ack)
+		case settle.kind == mqttSendSettleNone:
+		case isFast:
+			// A FAST SECTION'S PARKED SETTLE (qos1_fast.go): an answer becomes the allocation's
+			// settlement; any other kind removes it, and I1 leaves a Fast Hold if a frame was consumed.
+			// Nothing durable to exclude, delete or hand off.
+			switch settle.kind {
+			case mqttSendSettleAckComplete:
+				fastRemoved := sess.untrackPublishEntry(pi, mqttUntrackAnswered)
+				fastRec = sess.beginFastSettlementLocked(pi, fastRemoved)
+				fastNaks = sess.deferredNaksLocked()
+			case mqttSendSettleRecoveryDrop:
+				// Written on a binding a resume replaced: no PUBACK for it can reach the new one, and
+				// the resume's restore skipped its source while this section held it. THE SAME
+				// OBLIGATION CONTINUES on the new binding as a restored allocation, at its identifier
+				// and source mapping, with no frame consumed here, exactly as the restore installs
+				// one: the accepted checkpoint may carry it at this identifier, and the client may
+				// hold its frame, so its re-offer is a redelivery here, never a fresh allocation's
+				// first delivery. The floor observer ends it if nothing offers it again. An
+				// allocation no frame of which was ever consumed is in no checkpoint and on no
+				// client: it simply goes, and its source returns fresh.
+				if !ack.fast.attempted() {
+					sess.untrackPublishEntry(pi, mqttUntrackAnswered)
+					break
+				}
+				if sess.fastRecoverySectionEndLocked(ack, pi, token) {
+					fastRemoved = true // decided by the recovery set (qos1_restore.go)
+					break
+				}
+				restored := mqttNewRestoredFastAllocation(ack.jsDur, ack.sseq, ack.regNonce, ack.ev.gen)
+				if sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectExactly(ack), restored) {
+					sess.markFastCheckpointDirtyLocked()
+					sess.startFastRestoreReleaseLocked(ack.ev.gen)
+				}
+			case mqttSendSettlePurgeTeardown, mqttSendSettleDenyRelease:
+				// The reason that parked here decides, exactly as it would have with no section open
+				// (qos1_fast.go settleUnsentRestoredLocked): a restored delivery this binding never
+				// sent keeps its identifier as its own Fast Hold or denied settlement.
+				if rec, handled := sess.settleUnsentRestoredLocked(pi, ack, settle.kind, _EMPTY_); handled {
+					fastRec = rec
+				} else {
+					sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				}
+				fastRemoved = true // may have been its durable's last fast owner
+			default:
+				sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				fastRemoved = true // may have been its durable's last fast owner
+			}
 		default:
 			// THE EXCLUSION IS HANDED OFF BEFORE THE ENTRY GOES (issue #100). For the
 			// settlements whose durable delete may be refused, fail, or never have been
@@ -9101,6 +9330,15 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 		}
 	}
 	sess.mu.Unlock()
+	for _, subj := range fastNaks {
+		sess.jsa.sendMsg(subj, AckNak)
+	}
+	if fastRec != nil {
+		sess.confirmFastSettlement(fastRec)
+	}
+	if fastRemoved {
+		sess.wakeFastHeldDrains()
+	}
 	if removed == nil {
 		return
 	}
@@ -12066,6 +12304,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	case sess.piSpaceIncomplete:
 		sess.piSpaceIncomplete = false
 		defer c.Warnf("MQTT: outbound packet identifier allocation resumed for client %q: the durable identifier space was reconstructed", sess.id)
+		sess.maybeCompleteFastRecoveryLocked()
 	}
 	// Completing the register apply does not complete the custody census.
 	// Preserve the C5b barrier only when a needed handoff could not be prepared.

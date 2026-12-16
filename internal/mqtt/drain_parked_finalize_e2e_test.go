@@ -35,7 +35,9 @@ func TestMQTTDrainFinalizeIsParkedOnTheOpenSection(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	conn, sess, pi := testDrainSetup(t, s, o, "parked", "parked/topic", 1)
+	// Register-backed QoS 1: the redelivery section on the connection that sent it is the durable
+	// path's (testRouteDurableQoS1).
+	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "parked", "parked/topic")
 	defer conn.c.Close()
 	testMQTTUnsub(t, 1, conn.c, conn.r, []*mqttFilter{{filter: "parked/topic"}})
 	testMQTTFlush(t, conn.c, nil, conn.r)

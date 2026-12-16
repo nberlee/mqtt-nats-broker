@@ -93,7 +93,7 @@ func Connect(ctx context.Context, cfg *config.Config, inProcess nats.InProcessCo
 	// The dialed server is judged on its INFO before any JetStream request: an unsupported
 	// server is named as such rather than failing later on whatever it lacks. A refusal is
 	// a configuration error, never waited on.
-	if err := connectedServerMeetsFloor(nc.ConnectedServerVersion(), nc.HeadersSupported()); err != nil {
+	if err := connectedServerMeetsFloor(nc.ConnectedServerVersion(), nc.HeadersSupported(), nc.MaxPayload()); err != nil {
 		nc.Close()
 		return nil, fmt.Errorf("unsupported NATS server: %w", err)
 	}

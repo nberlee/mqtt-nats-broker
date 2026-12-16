@@ -101,6 +101,11 @@ it meets the floor by construction.
   `jetstream { limits { default_max_consumers: -1 } }`, or an explicit positive account
   `max_consumers` above the working set (see "A server-side default caps consumers per
   stream" below).
+- **Payload limit:** `max_payload` at or above 260 KiB on every peer
+  (`backend.MinServerMaxPayload`): a session's QoS 1 checkpoint, bounded at 256 KiB, rides
+  an acceptance batch member with its headers, and every successor must be able to rewrite
+  what any broker wrote ("The QoS 1 fast path"). Startup checks it on the dialed server;
+  every other peer and a later reconnect are deployment prerequisites, like the version.
 
 The floor is not a constant of its own: `internal/backend/server_floor.go` reads it from
 the linked module (`server.VERSION`, `server.JSApiLevel`), which is the pin, so a pin bump
@@ -148,7 +153,7 @@ covered by the conformance suites.
 
 Every broker-owned stream carries, in its stream metadata, the **persisted format** it was
 written in: `mqtt_nats_broker_format`, beside the recovery epoch. This build writes and
-reads format `2` and nothing else (`mqttStoreFormat`, `internal/mqtt/mqtt.go`). The value
+reads format `3` and nothing else (`mqttStoreFormat`, `internal/mqtt/mqtt.go`). The value
 is compared by string equality and never parsed or ordered: a broker cannot know whether a
 format it does not implement is compatible with its own, and an ordering invites a "higher
 is compatible" shortcut. The same value versions the broker-to-broker protocol (see "The
@@ -224,6 +229,16 @@ snapshot: a stamp edited after a manager initialized is seen at the next initial
   receipt-free kinds (see "Receipt batches"). A format-1 store's generation outcomes have
   no batch, so no run would ever reclaim them: alpha's case-by-case decision is a refusal
   with the recreate guidance, and format 1's fixture outcome is `refuse`.
+- **Format 3** ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244))
+  moved ordinary source-backed QoS 1 delivery to the QoS 1 fast path (see "The QoS 1 fast
+  path"; a source whose binding verdict is Unsafe, and a claimed re-offer with no standing
+  entry, still take a register): no
+  register, unsent marker, exchange or action per delivery, and a new
+  record class, the generation's QoS 1 checkpoint on
+  `$MQTT.inflight.ob.qos1ck.<idHash>.<gen>`, written by every acceptance. A format-2
+  broker would neither honor that identifier ownership nor fence the checkpoint, so
+  alpha's decision is a refusal with the recreate guidance, and format 2's fixture outcome
+  is `refuse`.
 
 **The golden fixtures.** `internal/mqtt/testdata/storeformat/<format>/` holds a
 nats-server store directory that a broker of that format's build wrote while running a
@@ -4761,7 +4776,8 @@ re-SUBSCRIBE reclaims one by adopting it explicitly.
 The invariants, in the order they matter:
 
 - **Persist before ack.** A delivery of a claimed sequence is acked only after a
-  *confirmed* save in which the drain no longer claims it. One helper owns every
+  *confirmed* save in which the drain no longer claims it (a fast-path delivery is never
+  claimed: "The QoS 1 fast path", drains). One helper owns every
   such ack; a refused fence or failed save acks nothing and the message is simply
   redelivered.
 - **The commit points.** QoS 1 has one phase. For QoS 2 the durable **PUBREL
@@ -5200,7 +5216,7 @@ it are load-bearing:
   is no point inside that function at which the conversion could be made durable first.
   `processSubs`' staging call is path-independent, so the restore inherits the
   whole descriptor machinery — the delivery barrier, the cancellations, the per-packet
-  `drainingAllowed` check and the per-filter cancellation — rather than growing a parallel
+  `drainingVerdictOf` check and the per-filter cancellation — rather than growing a parallel
   one.
 - **The save exists solely to move the durable from `Cons` to `Drains`.** The record already
   says QoS 0, so `updateWithDetailConverting` is called with no filters and the `inLock`
@@ -7356,7 +7372,281 @@ keeps the fresh reply or declines it. A re-offer of a mapped exchange that a gat
 is replayed by the resume when its entry carries an ack subject; an entry rebuilt from its
 register after a restart or a failover has none, and its re-offer waits for AckWait.
 
+## The QoS 1 fast path
+
+Tracked in [issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244).
+
+An ordinary outbound QoS 1 delivery (a non-shared subscription's offer of a stored
+message, not a drained claim, not a retained replay) keeps its packet identifier and
+in-flight state in memory. It writes no in-flight register, unsent marker, exchange or
+action, and its PUBACK advances no authority: the delivery's only durable effects are its
+source acknowledgement and its share of the generation's **QoS 1 checkpoint**. QoS 2,
+retained QoS 1, shared QoS 1 and drained deliveries that already hold a register keep
+"Outbound in-flight registers" below. The prototype that decided this measured 14-58x the
+durable path's drain rate with serial confirmation, and the publisher's ceiling with a
+subscriber online ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
+
+**The allocation** (`internal/mqtt/qos1_fast.go`). `trackFastPublish` installs a
+`mqttPendingFast` entry in the same section that mints the identifier; its nonce is the
+allocation identity every later step binds to. Two attempt facts are kept apart: `prev` (a
+predecessor binding may have transmitted it: a restored allocation) and `bound` (a frame
+was consumed for it on THIS binding, set by the frame writer at `cell.consume`, sticky).
+DUP on the wire is either; only `bound` makes a PUBACK eligible, and only on the binding
+that consumed the frame (`boundOn`), so a frame an earlier binding consumed never makes a
+later binding's PUBACK eligible. **One frame per allocation per binding**: a fast
+allocation is never transmitted twice on the same binding, for MQTT 3.1.1 as for 5.0, so a
+binding sees at most one PUBACK for it ([MQTT-4.4.0-1] requires the resend on reconnect
+only).
+
+**The send.** `sendFastPublish` opens the ordinary send section, whose token keeps the
+identifier reserved through the write, and `beginSendLocked` mints a **fast licence**
+(`mqttFastLicence`) in place of an acquired action. The frame goes through
+`writeAuthorizedFrame`'s fast branch (`writeFastFrame`): the binding, holder and
+consume-once checks under `c.wmu`, in the action path's order, with the same torn-frame
+seal. No raw output branch carries a QoS 1 frame.
+
+**Source eligibility** (`fastSourceVerdictLocked`). A fast delivery writes no dependency,
+so nothing holds its consumer against a timer JetStream arms; durable admission proves
+readiness per delivery (`readyDependencyInc`), the fast path once per source consumer per
+binding. Before the first fresh allocation on a consumer, the binding's verdict is judged
+from the stream's `ConsumerLimits.InactiveThreshold` and the consumer's effective
+threshold as the server reports them. **Pending** withholds the offer, and the landed
+verdict NAKs the durable's withheld offers in source order; **Safe** allocates fast;
+**Unsafe** (a limit was read) sends every fresh offer on that consumer to durable
+admission for the rest of the binding, whose own readiness refuses while the limit stands
+and admits a register-backed QoS 1 delivery once it is lifted; an unread verdict is judged
+again at the next offer. A snapshot, not a fence: `docs/CONFORMANCE.md`, the
+supported-configuration boundary for consumer inactivity.
+
+**The PUBACK** (`processFastAckLocked`). Eligibility is decided on arrival: a PUBACK
+counts only if a frame of the allocation was consumed on this binding. In one `sess.mu`
+section the entry leaves `pendingPublish` and becomes a live-only **settlement**
+(`fastSettling`, keyed by source) whose identifier is held by its nonce; the confirmed
+source acknowledgement is submitted with an owner check at enqueue and on return, and only
+`Confirmed` releases that nonce's hold. A failed confirmation is retried by the session's
+settlement driver, with no re-offer needed; a re-offer of a settling source is settled
+through the record, never delivered; an authoritative consumer-not-found ends it. A
+generation discard (a Clean Start reusing the session object) drops the settlements with
+the nonce holds they own, since nothing else would release them. A PUBREC on a fast
+allocation is declined.
+
+**I1: a possibly-attempted allocation leaves only by its own PUBACK on the bound
+connection or a generation discard.** A proven-unsent discard (Message Expiry, an
+oversized frame) decides again in the section that removes the entry, and an entry it
+keeps keeps its source unacknowledged too (`discardUnsentDelivery`). Every other remover
+(a deny, a consumer teardown, a drain withdrawal) goes through `untrackPublishEntry`,
+which leaves a **Fast Hold** at the identifier when a frame was consumed on this binding:
+an occupant with no send and no settlement authority, released by that PUBACK or the
+discard. A destructive consumer purge
+turns a restored allocation a predecessor may have sent into a Fast Hold too; no frame of
+it was consumed on this binding, so no PUBACK here releases it, only the discard.
+
+**Consumer lifetime.** A Fast Hold keeps its source durable (`holdSrc`), and a source
+consumer's retirement withholds the delete, before the deletion is authorized, while a
+fast allocation of the source, a Fast Hold standing for one, or a settlement still
+confirming names it (`fastSourceHeldLocked`); the release of the last one wakes the
+retirement. A consumer teardown does not end its durable's settlements: they end by
+confirmation, or by the consumer's proven deletion in the settlement driver. In memory
+only: a restart drops Fast Holds, whose checkpoint entries name no source.
+
+**The checkpoint** (`qos1_checkpoint.go`, `qos1_checkpoint_writer.go`). One record per
+generation, `$MQTT.inflight.ob.qos1ck.<idHash>.<gen>` on `$MQTT_sess`, inside the
+generation purge filter: `{v, t: tenure, c: closed, e: entries}`, each entry `{d:"o", p,
+n, u: durable, q: sequence}` for an allocation possibly on the wire, or `{d:"h", p, n}`
+for a Fast Hold. The schema is closed and every field bounded, so an entry's worst-case
+size is known when its licence is granted. The body is bounded at 256 KiB, a format-3
+constant, and every NATS peer must allow a `max_payload` covering it with an acceptance
+batch member's headers (see "The NATS dependency contract"). An acceptance that installs a
+generation creates its checkpoint empty, create-only, in its own batch; a resume rewrites
+the generation's checkpoint under its new tenure, verbatim, at the sequence it read, so a
+predecessor's next write fails its expected sequence, and an acceptance whose checkpoint
+moved recomposes over a fresh read. Nothing else writes at expected sequence 0, so nothing
+recreates a purged checkpoint.
+
+The writer writes from a base attributed to its own tenure: its first base is a read
+showing its tenure, open; every later one is its last confirmed write. A conflict or
+ambiguous result re-reads: its own tenure, open, gives only the base for the writer's next
+expected-sequence write, whatever bytes it holds (equal bytes at the old sequence are never
+credited as a landing, since an older write of the same base could still be the one that
+landed, or land later), so an unknown outcome is resolved only by the writer's own write
+landing at a new sequence; another tenure, closed or malformed stops it for the tenure and
+closes fast admission; an unread result keeps admission closed and the retrier writing
+until a snapshot lands, whatever else is owed. A snapshot samples the consumed-frame
+revision before it scans, so it never credits a frame it does not name. **Cadence**: a
+dispatch callback that consumed fast frames writes once, at its end; every other change
+only marks the checkpoint dirty, and the retrier writes at most one coalesced snapshot per
+idle interval, never one per PUBACK. **Admission**: no new fast licence is minted while an
+ended callback's consumed frames are not covered by a landed snapshot, and an allocation's
+worst-case bytes stay reserved until it has left AND a landed snapshot omits it (a resumed
+writer starts from every entry of the checkpoint its acceptance carried, and every
+snapshot taken since the last landing is reserved as if it may still land); an offer that
+would exceed the bound is withheld like an in-flight-cap refusal and re-offered when a
+snapshot lands. **Order**: no fresh allocation of its durable, fast or durable-path, goes
+ahead of an earlier offer of its own durable that the fast path withheld (`deferredFast`:
+a pending source verdict, a checkpoint admission refusal, a licence refused after
+tracking, or an offer withheld behind one of these) and that is still withheld, or was
+NAKed and whose re-offer has not reached a callback yet (`deferredNaked`), each wait
+bounded by the
+durable's own AckWait (the value it was created with), after which JetStream re-offers a
+still-pending sequence anyway. An offer withheld only at the in-flight cap orders nothing,
+as before the fast path: in a shared group its re-offer may go to another member and never
+reach this session. A fresh allocation refused its licence after it was tracked goes back
+to being a withheld offer, so it keeps its place; only the allocation its own offer made
+(same durable and nonce) is withdrawn. **Retirement** closes a discarded generation's
+checkpoint by expected-sequence writes only, in the fenced phase
+before the purge bound is sampled; a displaced writer's late write to a discarded
+generation's checkpoint is never used for recovery.
+
+**Restore** (`qos1_restore.go`). A resume installs the checkpoint it accepted after
+register recovery and before any source interest: the old binding's fast allocations are
+discarded (its PUBACKs can only arrive on the old socket; one whose section is still open
+is condemned, and its end decides), hold entries are dropped, and every open entry whose
+source no settlement or other allocation owns and whose identifier nothing the allocator
+honors holds (an entry, a stored PUBREL, a live send, custody, a disposal) becomes a
+restored allocation. Between the acceptance publishing its entitlement and this install,
+the new tenure's checkpoint writer is closed, so no snapshot of the resident object
+replaces the only stored copy of an entry. Nothing is installed while the durable
+identifier inventory is incomplete. THE RECOVERY SET (`qos1_recovery_set.go`) is the one
+owner, per generation, of every accepted open entry a resume has not handed to this
+binding yet, and of every exact source proven settled while an accepted checkpoint may
+still name it: one record per source, carrying the entry's identity, its state (Blocked:
+owed and not resident; Installed: a resident restored allocation carries it; Held: its
+consumer was torn down, serialized as hold(P, N); Proven: never installed, and serialized
+only through its own projection while a section holds it),
+the old binding's section still holding its identifier, and its withheld offer's reply. A
+record leaves only by handoff (its installed allocation consumed a frame on this binding),
+by a landed snapshot sampled after its proof whose bytes name no allocation it discharges
+(a Proven record), or at the generation's end;
+in particular a proof outlives refused and repeated resumes until its omission is durable.
+Every reader asks the set: every snapshot serializes Blocked and Held records first (a
+resident projection colliding with one at its identifier or source, or a record's own old
+section, is not serialized over it); each owes one Receive Maximum unit unless its own
+projection (same identifier and nonce) is already charged; the allocator keeps their
+identifiers; Blocked and Installed records keep their durables fast-held (below); a
+Blocked record's offer is withheld with its reply kept unless an acting exchange maps the
+same source (its retransmission is how the conflict ends, a standing resend that no
+first-delivery filter or unclaimed acknowledgement takes); a later first delivery of a
+durable waits behind an earlier record still Blocked or Installed and not yet resent here
+(not behind one whose resend this binding's Maximum Packet Size refused: that record keeps
+its identifier, unit and checkpoint entry, and the next binding reconsiders it);
+coverage carries the records like resident deliveries; a consumer teardown turns the
+durable's Blocked records Held. Installation asks ONE source-owner question shared with
+the offer (an unconfirmed settlement, a mapping, an exchange past PUBREC, a terminal owner,
+a disposal, a hand-back) and needs the identifier free, the old section ended and the
+inventory complete; it is retried wherever a blocker may have gone (register apply,
+custody census completion, the last uncertain subject resolved, staged releases at a
+resume's commit, an identifier exclusion lifting, a terminal hold or custody release, an
+old section's end, the offer of the source; a record waiting on custody keeps the custody
+demand latched against an unrelated allocation's success). The ONE proof exit is an exact
+source SETTLED: an old binding's settlement confirming (applied before its identifier hold
+is released), a register exchange's confirmed source acknowledgement (its terminal
+completion, its PUBREC, a retired source's acknowledgement), the consumer's ack floor
+reaching the sequence, or its proven deletion (the floor observer, and recovery's drain
+drop). A message merely gone (Message Expiry above the floor) ends a register's own work
+and proves nothing here. A proof DISCHARGES allocations, not the source, by ONE decision a
+landing and a restore share (`discharges`): every allocation of the source that already
+existed when it was recorded, except one whose frame was consumed on this binding (the
+client holds it, and it keeps its identifier through its own PUBACK); an allocation made in
+this process after the latest proof (a queued re-offer's) is not discharged until a proof
+naming it (its confirmed PUBACK) or a later proof of the source covers it, so a resume
+accepting bytes that name it restores it. An installed projection not consumed here leaves
+with the proof, one a section holds at that section's end; while the section is open every
+snapshot still names it, since the section may already have put its frame on the wire. A
+register scan that fails is repaired on the next resume. Removing
+a fast projection erases only its own source mapping, never another exchange's mapping of
+the same source.
+A restored allocation this binding never sent whose delivery
+a consumer teardown or a denial ends has ONE disposition, whether it decides at once or at
+the end of the section it parked on (`settleUnsentRestoredLocked`): a teardown makes it its
+own Fast Hold (the same identifier and nonce), a denial a denied settlement that is never
+sent here and keeps its identifier, unit and checkpoint entry until its source
+acknowledgement is confirmed (the settlement driver retries; a re-offer refreshes the
+reply). A parked PUBACK on a fast section a quarantine demoted to a reservation settles its
+source the same way, the reservation keeping the identifier.
+Where the reconciled entries differ from the accepted checkpoint's, the writer is dirty,
+so a replacement snapshot lands with no send to trigger it and the accepted bytes stop
+being reserved. Each restored entry is an allocation (`prev` set, DUP on its next frame,
+never released on expiry), sent again under its identifier when its source is offered
+again. A same-process resume keeps the discarded binding's last reply for each restored
+source as a one-shot **NAK hint**, sent by `resendPendingRedelivery` with the resume's own
+expiry check, source order and Receive Maximum budget, so the re-offer comes at once; the
+entry itself keeps no reply until the re-offer brings one, and a hint grants nothing else.
+A restart or a resume on another broker has no hint, and the re-offer comes after AckWait.
+A PUBACK on the resumed connection before that resend is not eligible (only `bound` makes
+it so): the resend follows, and its PUBACK settles. A restored allocation nothing will
+offer again is released by its consumer's ack floor reaching its sequence, or the
+consumer's proven deletion, but only while no frame of it was consumed on this binding; a
+message's absence proves nothing. A same-process resume flushes the old tenure's final
+snapshot before its acceptance reads the checkpoint, so it carries the old binding's
+allocations through the same rule. The settlement driver and this release observer each
+serve one generation (`fastSettleRetrying`, `fastRestoreObserving` hold its id), so a
+retiring generation's worker neither keeps a successor's from starting nor clears its flag
+on exit.
+
+**Drains** (`internal/mqtt/qos1_drain_view.go`). A drain record never names a fast
+delivery: the QoS 1 checkpoint is the only durable owner of every fast allocation a
+binding may have received, before, during and after a drain. A drain producer (UNSUBSCRIBE
+staging, a QoS 0 downgrade, a rolled-back adoption's reclassification, recovery's floor
+enrolment) withdraws a proven-unsent fast allocation and claims no other. **Fast-held**:
+fast state names a durable while a resident fast allocation of it, a Fast Hold standing
+for one of its frames, a fast settlement, or a Blocked or Installed recovery-set record
+names it. The drain side's two restriction predicates (`sourceRestrictedLocked`,
+`durableRestrictedLocked`) include it, so no drain acknowledges a fast-held source away as
+unclaimed, and no drain over a fast-held durable is removed, retired or has its consumer
+deleted; an UNSUBSCRIBE over a fast-held durable with nothing register-backed owed stages
+its drain empty and restricted. When the last fast owner of such a durable leaves (its
+settlement ends, its Fast Hold or restored allocation goes, a send section's end removes
+it), the drain is finished like one whose last claim completed. A drain's removal mark is
+an intent until its owning save has a verdict: a caller reaching a marked drain waits for
+the record fence, and retires it only if the mark survived a settled record (a definite
+failure has taken it back; an unknown outcome leaves it to the owner's landed
+continuation). **Coverage gate**: before an UNSUBSCRIBE or a QoS 0
+re-SUBSCRIBE commits the membership change that drains a fast-held durable, it fences the
+durable (no first frame of a fast allocation on it; fresh offers take the durable route;
+an UNSUBSCRIBE fences every plain durable of its filters in the section that chooses them,
+and a downgrade fences its durable with its delivery barrier, so no first frame joins one
+between the choice and the staging), waits, bounded by the write deadline, until no fast
+section on it is open, samples the consumed-frame revision and lands a snapshot by the
+writer's own write that covers it; the record then stops naming the subscription only once
+the checkpoint names every frame of the durable. The packet fails with its membership
+unchanged where coverage fails (including before the resume's restore read the
+checkpoint) or the drain
+cannot be staged for a passing reason (the messages stream could not be read, the sid is
+held by an older drain): an UNSUBSCRIBE answers MQTT 5 with 0x83 per filter and closes an
+MQTT 3.1.1 connection, a SUBSCRIBE fails whole; a stream configured against draining (a
+consumer inactivity limit) keeps the documented teardown. A consumer a SUBSCRIBE packet
+creates is tentative until its membership commits (an ambiguous final save keeps it
+tentative until the save lands): fresh offers on it take the durable route, so a rollback
+that deletes it leaves no fast delivery without a route. At CONNECT, a downgraded
+fast-held durable converts into a drain even when the stream could not be read; only an
+older drain holding its sid leaves its QoS 0 membership and positive-QoS consumer pair as
+stored for a later packet to convert (a stated residual). **A standing fast resend**: an
+offer whose source maps to an attempted fast allocation is that allocation's redelivery on
+whatever route it arrives (a drain, an adopted drain, a live subscription): the QoS 0
+gate, No Local, a retired source and a drain's unclaimed acknowledgement never take it, as
+they never take a claimed re-offer; deny and the reserved-subject check keep their
+dispositions. Fork repair reads the checkpoint the acceptance will carry before its merge
+and pins its sequence into the acceptance's batch (a checkpoint that moved re-drives fork
+repair); each filter change is checked on its result, not predicted per row: one after
+which the record the accept would write (`recordSelectionLocked`) no longer routes, in its
+consumers or drains, a durable an open entry names that it routed before is undone whole,
+the filter and its companion, and the survivor's filter stands. A recovery reconciliation
+does not drop a drain over a fast-held durable. Fresh admission on a durable a drain or a
+retained adoption names, or that a coverage fence or a tentative SUBSCRIBE holds, takes the
+durable route
+(`fastDrainNamesDurableLocked`). `TestFastPathDrainDecisionsAskTheStoredView` pins each
+joining decision to its question and keeps every other drain-state read out of the fast
+path's files.
+
+What the path gives up is stated in `docs/CONFORMANCE.md`, "Outbound in-flight identifiers
+survive a restart and a failover".
+
 ## Outbound in-flight registers
+
+Since format 3 these registers serve QoS 2, retained QoS 1, shared QoS 1 and drained
+deliveries that already hold one, plus an ordinary QoS 1 delivery on a consumer whose
+binding verdict is Unsafe and a register-backed claim's re-offer with no standing entry;
+every other ordinary QoS 1 delivery takes "The QoS 1 fast path" above.
 
 [MQTT-4.4.0-1] requires both sides to re-send unacknowledged PUBLISH *and* PUBREL
 packets under their **original** identifiers, for QoS 1 as much as QoS 2, and across a
@@ -13965,7 +14255,12 @@ elsewhere stays a Hold (it acts for nothing) until the nonce-keyed terminal rele
 gate-driven pass removes it, as before. Affine behaviour is unchanged (chapter P).
 Retained QoS 1/2 is converted by 7c ("Retained delivery through the manifest", below): its
 acting kind `Retained` is custody-gated exactly as `Ordinary`, and before its admission
-the allocation is a Hold.
+the allocation is a Hold. The kind `Fast` ("The QoS 1 fast path") acts for its own
+allocation only: its evidence is the generation and allocation nonce
+(`mqttEvidenceFromFastAllocation`), no lineage; it is built only by
+`mqttNewFastAllocation` and `mqttNewRestoredFastAllocation`; `beginSendLocked` grants it a
+fast licence, never an action; and its Fast Hold (`mqttNewFastHold`) is a Hold whose source
+durable serves consumer retention only.
 
 ### Recovery: a bounded sweep with a two-part cursor
 

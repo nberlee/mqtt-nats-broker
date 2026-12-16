@@ -124,12 +124,18 @@ func versionAtLeast(version, floor string) (bool, error) {
 	return comparePrerelease(v.pre, f.pre) >= 0, nil
 }
 
+// MinServerMaxPayload is the smallest max_payload a NATS peer may advertise: a session's QoS 1
+// checkpoint (format 3, bounded at 256 KiB) rides an acceptance batch member with its batch headers,
+// and every successor must be able to rewrite what any broker wrote. Like the version, it is a
+// prerequisite on EVERY peer; startup reaches only the dialed server.
+const MinServerMaxPayload = 260 * 1024
+
 // connectedServerMeetsFloor checks what the service connection's INFO says about the server
-// it dialed: its version against the floor, then its header support. The broker's batches,
+// it dialed: its version against the floor, then its header support, then its max_payload. The broker's batches,
 // its Nmqtt-* envelopes and every Nats-TTL ride headers, and a server configured with
 // no_header_support advertises their absence while the headerless startup probe still
 // succeeds.
-func connectedServerMeetsFloor(version string, headers bool) error {
+func connectedServerMeetsFloor(version string, headers bool, maxPayload int64) error {
 	ok, err := versionAtLeast(version, server.VERSION)
 	if err != nil {
 		return fmt.Errorf("nats-server version: %w; every JetStream peer must run nats-server %s or newer",
@@ -142,6 +148,10 @@ func connectedServerMeetsFloor(version string, headers bool) error {
 	if !headers {
 		return fmt.Errorf("nats-server %s has header support disabled (no_header_support); the broker requires it on every peer",
 			version)
+	}
+	if maxPayload < MinServerMaxPayload {
+		return fmt.Errorf("nats-server %s advertises max_payload %d, below the broker's minimum %d; every peer must allow at least %d",
+			version, maxPayload, MinServerMaxPayload, MinServerMaxPayload)
 	}
 	return nil
 }

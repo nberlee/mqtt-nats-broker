@@ -310,6 +310,14 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 			}
 			return mqttReclaimWithheld, fmt.Errorf("%d obligation(s) still hold %q", len(r.Deps), it.name)
 		}
+		// A QoS 1 fast-path delivery writes no dependency, so its hold is the session's own: an
+		// allocation of this source, a Fast Hold standing for one, or a settlement still confirming.
+		sess.mu.Lock()
+		held := r.Kind != mqttResourcePubRelConsumer && sess.fastSourceHeldLocked(r.Name)
+		sess.mu.Unlock()
+		if held {
+			return mqttReclaimWithheld, fmt.Errorf("a QoS 1 fast-path delivery still holds %q", it.name)
+		}
 		txn := mqttNewInflightNonce()
 		if _, aerr := jsa.opAuthorizeDeletion(id, epoch, txn, "op-retire-source", it.gen, it.inc); aerr != nil {
 			return mqttReclaimWithheld, aerr

@@ -24,7 +24,7 @@ import (
 // consumer is safe only when its EFFECTIVE inactivity threshold is zero — both the stream's
 // substituted limit and the consumer's own request — and that an unverifiable stream is unsafe.
 // It exercises the pure decision core so no embedded JetStream is needed; the store wrapper is
-// only the lookup drainingAllowed already models.
+// only the lookup drainingVerdictOf already models.
 func TestInactivityPrerequisite(t *testing.T) {
 	const nonzero = 30 * time.Second
 

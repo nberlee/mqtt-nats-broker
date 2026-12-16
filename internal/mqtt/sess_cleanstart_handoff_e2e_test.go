@@ -241,18 +241,22 @@ func TestCleanStartHandoffLeavesAnUnreadablePredecessorRegisterToTheSweep(t *tes
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID,
 		props: mqttV5ConnPropsSessionExpiry(3600)}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, r)
-	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "foo", opts: 1}})
+	// QoS 2: an in-flight register is the durable path's (an ordinary QoS 1 delivery takes the fast
+	// path, which writes none).
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
 	asm, sess := testResidentSession(t, s, clientID)
 	sess.mu.Lock()
 	hash, predGen := sess.idHash, sess.gen
 	sess.mu.Unlock()
 
-	// One QoS 1 delivery the predecessor never acknowledges: its register stands.
+	// One QoS 2 delivery the predecessor never acknowledges: its register stands.
 	pc, pr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID + "-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTReadConnAckV5(t, pr)
-	testMQTTPublishV5(t, pc, 1, 1, "foo", []byte("unacked"))
-	testMQTTReadPubAckV5(t, pr, 1)
+	testMQTTPublishV5(t, pc, 2, 1, "foo", []byte("unacked"))
+	testMQTTReadPIPacket(mqttPacketPubRec, t, pr, 1)
+	testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, pc, 1)
+	testMQTTReadPIPacket(mqttPacketPubComp, t, pr, 1)
 	_, pi := testMQTTReadPublishV5(t, r, "foo", []byte("unacked"))
 	regSubj := mqttInflightSubject(hash, predGen, pi)
 	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
