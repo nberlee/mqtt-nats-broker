@@ -7423,7 +7423,17 @@ counts only if a frame of the allocation was consumed on this binding. In one `s
 section the entry leaves `pendingPublish` and becomes a live-only **settlement**
 (`fastSettling`, keyed by source) whose identifier is held by its nonce; the confirmed
 source acknowledgement is submitted with an owner check at enqueue and on return, and only
-`Confirmed` releases that nonce's hold. A failed confirmation is retried by the session's
+`Confirmed` releases that nonce's hold. The confirmation runs off the read loop
+(`confirmFastSettlementOffTheReadLoop`): the settlement already holds the identifier and
+owns the source, so the next packet need not wait for the answer; a server keeps at most
+64 confirmations outstanding (`mqttFastConfirmWindow`), and a read loop that finds the
+window full waits for a slot, so the window is the backpressure. The wait is bounded by
+one confirmation's timeout (no longer than the inline confirmation it replaces) and ends
+early when its connection's transport closes (the abort latch); either way the settlement
+is left to the driver, so neither a live read loop nor a shutdown waits out other
+connections' confirmations. The window bounds these hand-offs only: the driver's retries
+run outside it. A failed confirmation is
+retried by the session's
 settlement driver, with no re-offer needed; a re-offer of a settling source is settled
 through the record, never delivered; an authoritative consumer-not-found ends it. A
 generation discard (a Clean Start reusing the session object) drops the settlements with

@@ -543,6 +543,9 @@ type srvMQTT struct {
 	// startup is Start's retry window: the startup cancellation every initialization
 	// attempt inside it observes. See init_retry.go.
 	startup mqttStartupWindow
+	// fastConfirms bounds the QoS 1 fast path's source confirmations outstanding off the read
+	// loops. See qos1_fast.go.
+	fastConfirms mqttFastConfirmWindow
 }
 
 type mqtt struct {
