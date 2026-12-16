@@ -12103,7 +12103,9 @@ offer is an unacknowledged JetStream delivery exactly like those still queued in
 if the subscription is unsubscribed (an UNSUBSCRIBE, a re-SUBSCRIBE replacing it, a server
 shutdown) neither is processed and AckWait re-offers both. A connection that detaches DRAINS
 it instead, so both are processed and recorded or NAKed ("Delivery subscriptions are drained
-at detach"). Shared subscriptions never hold.
+at detach"). A shared subscription holds too when it is granted QoS 1 and the experimental
+affine shared QoS 2 option is off (issue #244 stage 2); with that option on it never holds,
+because the affine move ignores its flush's result and must never meet a collected run.
 
 **The whole flush runs under the callback's one lease**, inside the incarnation lease that
 callback acquired (`leasedHandler`), so a retirement of the connection (a takeover) waits
@@ -12136,18 +12138,32 @@ allocation nonce, readiness and the resource CAS arbitrate it against disposal,
 acquisition and the authorized frame fence its send.
 
 **The batch.** A flush holding one live delivery admits it through the single route
-(`admitInflightPublish`), unchanged. For more, `admitInflightPublishBatch` opens every
-delivery's custody reservation in one critical section, captures the connection's
-entitlement once, gates the dependencies once per QoS present (the per-delivery readiness
-of "Admission readiness reads the name ownership once" is now per batch), runs the
-ladder's preamble for each delivery, and submits `opAdmitPublishes`: one authority read
-compared with the entitlement, one read per distinct resource, one ledger read, and
-`mqttAdmitPublishesTransition`, of which the single admission's composer is the one-entry
-case: every delivery's register, unsent marker and exchange, ONE member per resource
-carrying every edge the batch adds, ONE ledger member allocating every delivery's exchange
-duty, one authority revision. The boundary already judges every created exchange, register
-pair, duty and claimed identifier per member; the only rule that assumed one admission per
-batch was the resource step's one added edge.
+(`admitInflightPublish`, or `admitSharedInflightPublish` for a shared one), unchanged. A
+shared-group QoS 1 delivery joins a batch carrying the exact acquisition captured for it
+under the allocating lock (`mqttBatchAdmission.shared`), unchanged through the batch, the
+single route a split hands it to, and every retry; it takes no resource edge (the ordinary
+dependency gate is skipped for it, and without its acquisition it is refused as the single
+shared route refuses it), and `opAdmitPublishes` checks each shared participant's
+acquisition against ONE set of readiness reads (the shared ledger, each group record, each
+group consumer) taken after that attempt's authority read and never reused across attempts
+(`mqttSharedReadinessReads`). A hand-back of a shared source this member handed back (its
+QoS 0 re-offer or its re-offer) is submitted only after the deliveries collected before it
+are admitted and sent, re-checked under the lock it is submitted under
+(`handBackAfterFlushLocked`); a HandBack gone meanwhile leaves the reply unanswered for an
+AckWait re-offer. Measured on a serial MQTT 5 shared backlog: about 27 -> 55 deliveries
+per second and about 100 -> 81 JetStream requests per delivery. For more,
+`admitInflightPublishBatch` opens every delivery's custody reservation in one critical
+section, captures the connection's entitlement once, gates the dependencies once per QoS
+present (the per-delivery readiness of "Admission readiness reads the name ownership once"
+is now per batch), runs the ladder's preamble for each delivery, and submits
+`opAdmitPublishes`: one authority read compared with the entitlement, one read per
+distinct resource, one ledger read, and `mqttAdmitPublishesTransition`, of which the
+single admission's composer is the one-entry case: every delivery's register, unsent
+marker and exchange, ONE member per resource carrying every edge the batch adds, ONE
+ledger member allocating every delivery's exchange duty, one authority revision. The
+boundary already judges every created exchange, register pair, duty and claimed identifier
+per member; the only rule that assumed one admission per batch was the resource step's one
+added edge.
 
 **Settlement before anything else.** Every participant records the batch's one handle on
 its own reservation. The handle is resolved once (abort create-only over an unresolved

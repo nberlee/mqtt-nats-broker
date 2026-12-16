@@ -2615,20 +2615,23 @@ confirmation is serial for its settlement.
 the fast path (shared subscriptions, retained replay, and the register-backed routes "A
 fast-path QoS 1 allocation is sent at most once per connection" names), reach one
 subscriber at roughly 25-100 messages per second, against several hundred for stock
-nats-server's MQTT listener on the same storage. The cost is the design's: each delivery
-is admitted through the outbound obligation authority (docs/ARCHITECTURE.md, "The outbound
-obligation authority"), which reads and writes through atomic batches re-checked at the
-write boundary. A subscription's fresh deliveries are admitted several per batch and their
-PUBLISH actions acquired several per batch (docs/ARCHITECTURE.md, "A subscription's fresh
-deliveries are admitted in batches"), but every ordinary QoS 1 delivery still makes one
-atomic commit of its own, its completion (one per PUBACK, on the client's read loop),
-followed by serial reads, the source settlement and the register reclamation. The same
-work remains on both rigs with different measured contributions: standalone (file storage)
-the completion's store write is a substantial part (about 7 of the 19 ms a PUBACK held the
-read loop, and atomic batches of 2, 8 and 16 members measured about 6 ms there against
-0.36 ms for a plain store write); on R3 the write measured 1.3 ms, and the write
-boundary's sequential member reads, on the read loop and in the batched admission and
-acquisition, made up most of the time.
+nats-server's MQTT listener on the same storage. Shared QoS 1 deliberately stays on this
+register-backed route (owner decision, issue #244 stage 2: a fast-path design kept needing
+the same durable ownership records); its fresh deliveries are now admitted in batches like
+ordinary ones, measured at about 55 messages per second on a serial MQTT 5 backlog. The
+cost is the design's: each delivery is admitted through the outbound obligation authority
+(docs/ARCHITECTURE.md, "The outbound obligation authority"), which reads and writes
+through atomic batches re-checked at the write boundary. A subscription's fresh deliveries
+are admitted several per batch and their PUBLISH actions acquired several per batch
+(docs/ARCHITECTURE.md, "A subscription's fresh deliveries are admitted in batches"), but
+every ordinary QoS 1 delivery still makes one atomic commit of its own, its completion
+(one per PUBACK, on the client's read loop), followed by serial reads, the source
+settlement and the register reclamation. The same work remains on both rigs with different
+measured contributions: standalone (file storage) the completion's store write is a
+substantial part (about 7 of the 19 ms a PUBACK held the read loop, and atomic batches of
+2, 8 and 16 members measured about 6 ms there against 0.36 ms for a plain store write); on
+R3 the write measured 1.3 ms, and the write boundary's sequential member reads, on the
+read loop and in the batched admission and acquisition, made up most of the time.
 
 Measured with `make bench-outbound` on 2026-10-28 (one machine, embedded JetStream on local
 disk; the burst published and acknowledged before the subscribers read; every message

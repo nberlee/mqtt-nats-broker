@@ -34,6 +34,10 @@ type mqttBatchAdmission struct {
 	jsDur string
 	sseq  uint64
 	nonce string
+	// shared is a shared-group delivery's exact acquisition, captured once under the allocating lock
+	// (publish_deliver.go) and carried unchanged through the batch, the single route and every
+	// retry; nil for an ordinary delivery.
+	shared *mqttAdmitShared
 
 	// rec is the register this admission writes, built by the ladder's preamble; nil until then.
 	rec     *mqttInflightRecord
@@ -60,8 +64,9 @@ var mqttTestAdmissionBatchSingleHook = new(mqttKnob[func(sess *mqttSession, nonc
 // re-read. Nil in production.
 var mqttTestAdmissionBatchReReadHook = new(mqttKnob[func(sess *mqttSession, nonce string)])
 
-// admitInflightPublishBatch admits fresh, ordinary (non-shared, not drain-claimed) deliveries of one
-// subscription, in their order, and reports for each whether it may be sent.
+// admitInflightPublishBatch admits fresh deliveries of one subscription (ordinary, or shared-group QoS 1
+// carrying its exact acquisition; never drain-claimed), in their order, and reports for each whether
+// it may be sent.
 //
 // It is admitThroughAuthority for several creates at once, and every rule of that route holds for
 // each delivery: the custody reservation is opened for every delivery in one critical section and
@@ -90,7 +95,11 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 		// ONE DELIVERY IS THE SINGLE ROUTE, unchanged: a batch of one would only gate its
 		// dependencies twice (here and again in the ladder it would hand the delivery to).
 		it := items[0]
-		it.stored = sess.admitInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, life)
+		if mqttIsSharedDurable(it.jsDur) {
+			it.stored = sess.admitSharedInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
+		} else {
+			it.stored = sess.admitInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, life)
+		}
 		it.done = true
 		return
 	}
@@ -151,6 +160,17 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	depsByQoS := make(map[byte][]mqttAdmitDependency)
 	var ready []*mqttBatchAdmission
 	for _, it := range open {
+		if mqttIsSharedDurable(it.jsDur) {
+			// A SHARED delivery takes no resource edge: its dependency is its exact acquisition,
+			// checked inside each attempt (opAdmitPublishes). Without one it is refused, as the
+			// single shared route refuses it.
+			if it.shared == nil || it.qos != 1 {
+				abandon([]*mqttBatchAdmission{it})
+				continue
+			}
+			ready = append(ready, it)
+			continue
+		}
 		deps, ok := depsByQoS[it.qos]
 		if !ok {
 			var dok bool
@@ -288,7 +308,11 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		entries := make([]mqttAdmitPublishesEntry, len(items))
 		for i, it := range items {
 			nonces[i] = it.nonce
-			entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Deps: depsByQoS[it.qos]}
+			if mqttIsSharedDurable(it.jsDur) {
+				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Shared: it.shared}
+			} else {
+				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Deps: depsByQoS[it.qos]}
+			}
 		}
 		out, err := sess.admitWrite(false, func() (mqttOpOutcome, error) {
 			return sess.jsa.opAdmitPublishes(&mqttAdmitPublishesRequest{
@@ -380,7 +404,7 @@ func (sess *mqttSession) admitBatchDeliverySingly(c *client, gen string, it *mqt
 	if h := mqttTestAdmissionBatchSingleHook.Get(); h != nil {
 		h(sess, it.nonce)
 	}
-	it.stored = sess.admitUnderReservation(c, gen, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, nil, life)
+	it.stored = sess.admitUnderReservation(c, gen, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, it.shared, life)
 	it.done = true
 }
 

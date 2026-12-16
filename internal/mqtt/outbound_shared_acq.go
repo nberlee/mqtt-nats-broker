@@ -169,6 +169,21 @@ type mqttAdmitShared struct {
 // against a freshly read authority, and after its bounded retries AckWait re-offers to the group.
 var errMQTTSharedAcqNotReady = errors.New("the shared acquisition is not ready for a new dependency")
 
+// mqttSharedReadinessReads is ONE admission attempt's readiness reads, shared by its participants:
+// the generation's shared ledger, each group record and each group consumer's existence, read once
+// and AFTER the attempt's authority read (so the attempt's CAS of that authority revision fences
+// them, exactly as it fences a single admission's). It never outlives the attempt: a retry starts
+// a new one. Every participant is still validated against them in full (mqttSharedAcqReadyForDependency).
+type mqttSharedReadinessReads struct {
+	ledger    *mqttSharedLedgerLoad
+	groups    map[string]mqttSharedGroupLoad
+	consumers map[string]error
+}
+
+func newMQTTSharedReadinessReads() *mqttSharedReadinessReads {
+	return &mqttSharedReadinessReads{groups: map[string]mqttSharedGroupLoad{}, consumers: map[string]error{}}
+}
+
 // mqttSharedAcqReadyForDependency is the shared readiness, taken INSIDE an admission attempt and
 // AFTER its authority read, so the batch's CAS of that authority revision fences the observation:
 // a release that marks the acquisition closed and then advances the authority (7e) makes every
@@ -177,7 +192,10 @@ var errMQTTSharedAcqNotReady = errors.New("the shared acquisition is not ready f
 // In order: the generation's ledger is valid and open, carries the captured shared tenure, and lists
 // exactly this acquisition; the group record serves this incarnation and is not retiring it; the
 // physical consumer exists. Any gap refuses.
-func (jsa *mqttJSA) mqttSharedAcqReadyForDependency(id, epoch, gen, jsDur string, s *mqttAdmitShared) error {
+//
+// The reads come from one batched attempt's reads when rr is non-nil (read on first use), freshly
+// otherwise; every check runs per participant.
+func (jsa *mqttJSA) mqttSharedAcqReadyForDependency(rr *mqttSharedReadinessReads, id, epoch, gen, jsDur string, s *mqttAdmitShared) error {
 	if s == nil {
 		return fmt.Errorf("%w: no shared dependency was supplied", errMQTTSharedAcqNotReady)
 	}
@@ -191,7 +209,15 @@ func (jsa *mqttJSA) mqttSharedAcqReadyForDependency(id, epoch, gen, jsDur string
 	if hook := mqttTestSharedReadinessHook.Load(); hook != nil {
 		(*hook)(id)
 	}
-	l := jsa.loadSharedLedger(id, epoch, gen)
+	var l mqttSharedLedgerLoad
+	if rr != nil && rr.ledger != nil {
+		l = *rr.ledger
+	} else {
+		l = jsa.loadSharedLedger(id, epoch, gen)
+		if rr != nil {
+			rr.ledger = &l
+		}
+	}
 	if l.status != mqttOutboundValid {
 		return fmt.Errorf("%w: the ledger of generation %q reads %v", errMQTTSharedAcqNotReady, gen, l.status)
 	}
@@ -213,7 +239,16 @@ func (jsa *mqttJSA) mqttSharedAcqReadyForDependency(id, epoch, gen, jsDur string
 	if !ok || listed != s.Acq {
 		return fmt.Errorf("%w: the ledger of generation %q does not list acquisition %+v", errMQTTSharedAcqNotReady, gen, s.Acq)
 	}
-	g := jsa.loadSharedGroup(epoch, s.Acq.Group)
+	g, seen := mqttSharedGroupLoad{}, false
+	if rr != nil {
+		g, seen = rr.groups[s.Acq.Group]
+	}
+	if !seen {
+		g = jsa.loadSharedGroup(epoch, s.Acq.Group)
+		if rr != nil {
+			rr.groups[s.Acq.Group] = g
+		}
+	}
 	if g.status != mqttOutboundValid {
 		return fmt.Errorf("%w: the group record of %q reads %v", errMQTTSharedAcqNotReady, s.Acq.Group, g.status)
 	}
@@ -225,8 +260,20 @@ func (jsa *mqttJSA) mqttSharedAcqReadyForDependency(id, epoch, gen, jsDur string
 			return fmt.Errorf("%w: group %q is retiring incarnation %d", errMQTTSharedAcqNotReady, s.Acq.Group, s.Acq.Inc)
 		}
 	}
-	if ci, lerr := jsa.lookupConsumer(mqttStreamName, jsDur); lerr != nil || ci == nil {
-		return fmt.Errorf("%w: the group consumer %q is not usable: %v", errMQTTSharedAcqNotReady, jsDur, lerr)
+	cerr, known := error(nil), false
+	if rr != nil {
+		cerr, known = rr.consumers[jsDur]
+	}
+	if !known {
+		if ci, lerr := jsa.lookupConsumer(mqttStreamName, jsDur); lerr != nil || ci == nil {
+			cerr = fmt.Errorf("%w: the group consumer %q is not usable: %v", errMQTTSharedAcqNotReady, jsDur, lerr)
+		}
+		if rr != nil {
+			rr.consumers[jsDur] = cerr
+		}
+	}
+	if cerr != nil {
+		return cerr
 	}
 	// A schedule seam AFTER every readiness read and before the caller composes and sends the
 	// admission batch: the window the release fence has to close.

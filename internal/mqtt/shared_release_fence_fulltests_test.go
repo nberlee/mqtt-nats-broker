@@ -184,12 +184,12 @@ func TestSharedReadinessRefusesAClosedAcquisition(t *testing.T) {
 	otherRef := mqttSharedAcqRef{Group: r.acq.Group, Inc: other.Inc, Acq: other.Acq}
 	r.closeAcq(t, r.acq)
 	dep := r.dep()
-	rerr := e.sess.jsa.mqttSharedAcqReadyForDependency(e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, dep)
+	rerr := e.sess.jsa.mqttSharedAcqReadyForDependency(nil, e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, dep)
 	if rerr == nil || !strings.Contains(rerr.Error(), "closed to new dependencies") {
 		t.Fatalf("readiness of a closed acquisition: %v", rerr)
 	}
 	otherDep := &mqttAdmitShared{Acq: otherRef, Tenure: dep.Tenure}
-	if oerr := e.sess.jsa.mqttSharedAcqReadyForDependency(e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, otherDep); oerr != nil {
+	if oerr := e.sess.jsa.mqttSharedAcqReadyForDependency(nil, e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, otherDep); oerr != nil {
 		t.Fatalf("another acquisition of the same incarnation must stay ready: %v", oerr)
 	}
 	if pi, ok := r.admit(t, dep); ok {
@@ -303,7 +303,7 @@ func TestSharedReleaseFenceExcludesAnAdmissionThatSawReadiness(t *testing.T) {
 	} else if _, listed := l.lists(r.acq.Acq); !listed {
 		t.Fatalf("fixture error: the acquisition is no longer listed before L1: %+v", l)
 	}
-	rerr := e.sess.jsa.mqttSharedAcqReadyForDependency(e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, dep)
+	rerr := e.sess.jsa.mqttSharedAcqReadyForDependency(nil, e.sess.id, e.sess.sharedEpoch(), e.sess.gen, r.dur, dep)
 	if rerr == nil || !strings.Contains(rerr.Error(), "closed to new dependencies") {
 		t.Fatalf("what refuses the retry must be the close: %v", rerr)
 	}

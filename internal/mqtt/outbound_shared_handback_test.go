@@ -17,6 +17,7 @@ package mqtt
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -765,5 +766,87 @@ func TestSharedSurvivingDisconnectPurgeKeepsRetainedMappings(t *testing.T) {
 				t.Fatal("a delivery-target teardown kept the durable's mappings")
 			}
 		})
+	}
+}
+
+// TestSharedHandBackNeverOvertakesCollectedDeliveries: one delivery callback carries two fresh shared
+// QoS 1 offers (collected for one batched admission) and then a re-offer of a source this member
+// handed back, at QoS 1 and at effective QoS 0. The hand-back's paced NAK is submitted only after the
+// collected deliveries' admission settled: a later refused offer never overtakes earlier work.
+//
+// Mutation: hand back before flushing (the pre-slice-2 order) -> the NAK precedes the settlement.
+func TestSharedHandBackNeverOvertakesCollectedDeliveries(t *testing.T) {
+	for _, q := range []byte{1, 0} {
+		t.Run(fmt.Sprintf("handedBackQoS=%d", q), func(t *testing.T) {
+			testSharedHandBackAfterCollected(t, q)
+		})
+	}
+}
+
+func testSharedHandBackAfterCollected(t *testing.T, handedBackQoS byte) {
+	f := testSharedTransmitted(t, fmt.Sprintf("shared-handback-order-%d", handedBackQoS))
+	sess := f.e.sess
+	if r := sess.releaseTransmittedIdentifier(f.e.c, f.dur, f.reply); r != mqttAbandonDone {
+		t.Fatalf("deny: %v", r)
+	}
+	var mu sync.Mutex
+	var events []string
+	obs := func(reply string, positive bool) {
+		if !strings.Contains(reply, "."+f.dur+".") || positive {
+			return
+		}
+		mu.Lock()
+		events = append(events, "nak")
+		mu.Unlock()
+	}
+	if !mqttTestSourceAckObserver.CompareAndSwap(nil, &obs) {
+		t.Fatal("fixture error: another source-ACK observer is installed")
+	}
+	t.Cleanup(func() { mqttTestSourceAckObserver.Store(nil) })
+	mqttTestAdmissionBatchSettledHook.Set(func(hs *mqttSession, nonces []string, _ mqttTransitionVerdict) {
+		if hs != sess {
+			return
+		}
+		mu.Lock()
+		events = append(events, fmt.Sprintf("settled:%d", len(nonces)))
+		mu.Unlock()
+	})
+	t.Cleanup(func() { mqttTestAdmissionBatchSettledHook.Set(nil) })
+
+	// Room for the two fresh deliveries beside the handed-back one's kept identifier.
+	sess.mu.Lock()
+	sess.rmax = 10
+	sess.mu.Unlock()
+	group := "g" + getHashSize(fmt.Sprintf("shared-handback-order-%d", handedBackQoS), 8)
+	freshHdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":1\r\n\r\n")
+	sub := &subscription{client: f.e.c, queue: []byte("q"), mqtt: &mqttSub{qos: 1, jsDur: f.dur, shared: true}}
+	for i := 0; i < 2; i++ {
+		sseq := f.e.publishSourceGroup(t, f.dur, group, "foo.bar", "foo.bar")
+		sub.held = append(sub.held, mqttHeldOffer{subject: mqttStreamSubjectPrefix + "foo.bar",
+			reply: testInflightAckSubject(f.dur, sseq, 1), rmsg: append(append([]byte(nil), freshHdr...), "fresh"...),
+			hdr: len(freshHdr)})
+	}
+	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":" + fmt.Sprint(handedBackQoS) + "\r\n\r\n")
+	pc := &client{kind: JETSTREAM}
+	pc.pa.hdr = len(hdr)
+	mqttDeliverMsgCbQoS12(sub, pc, nil, mqttStreamSubjectPrefix+"foo.bar", f.reply, append(append([]byte(nil), hdr...), "handed back"...))
+
+	mu.Lock()
+	got := append([]string(nil), events...)
+	mu.Unlock()
+	settled, nak := -1, -1
+	for i, ev := range got {
+		if strings.HasPrefix(ev, "settled:") && settled < 0 {
+			settled = i
+		}
+		if ev == "nak" && nak < 0 {
+			nak = i
+		}
+	}
+	if settled < 0 || nak < 0 {
+		t.Fatalf("fixture: want a batched settlement and a hand-back, got %v", got)
+	}
+	if nak < settled {
+		t.Fatalf("the hand-back NAK overtook the collected deliveries' admission: %v", got)
 	}
 }
