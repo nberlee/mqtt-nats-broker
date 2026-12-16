@@ -127,6 +127,9 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	own := sess.markerOwnershipLocked()
 	all := make([]deferredNak, 0, len(sess.deferred))
 	for k, subj := range sess.deferred {
+		if _, fast := sess.deferredFast[k]; fast && sess.fastAdmissionBlockedLocked(k.jsDur) {
+			continue // re-offered now it would only be withheld again: its blocker's release NAKs it
+		}
 		if sess.markerOwnedLocked(&own, k) {
 			all = append(all, deferredNak{k, subj})
 		}
@@ -252,6 +255,77 @@ func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply
 		sess.deferredFast[mqttDeferredKey{dur, sseq}] = struct{}{}
 	}
 	return out
+}
+
+// mqttWithheldMarks is one durable's withheld markers with everything that orders and tags them:
+// the NAK subject, when it was withheld, whether the fast path withheld it, and its late tag.
+type mqttWithheldMarks struct {
+	reply map[mqttDeferredKey]string
+	at    map[mqttDeferredKey]time.Time
+	fast  map[mqttDeferredKey]struct{}
+	late  map[mqttDeferredKey]mqttLateMarker
+}
+
+// withheldMarksLocked copies dur's withheld markers, for a staging that drops them
+// (stageDrain) to put back: a definite rollback leaves their offers owed, in their order.
+//
+// Lock held on entry.
+func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
+	m := mqttWithheldMarks{
+		reply: map[mqttDeferredKey]string{},
+		at:    map[mqttDeferredKey]time.Time{},
+		fast:  map[mqttDeferredKey]struct{}{},
+		late:  map[mqttDeferredKey]mqttLateMarker{},
+	}
+	for k, v := range sess.deferred {
+		if k.jsDur != dur {
+			continue
+		}
+		m.reply[k] = v
+		if t, ok := sess.deferredAt[k]; ok {
+			m.at[k] = t
+		}
+		if _, ok := sess.deferredFast[k]; ok {
+			m.fast[k] = struct{}{}
+		}
+		if t, ok := sess.deferredLate[k]; ok {
+			m.late[k] = t
+		}
+	}
+	return m
+}
+
+// reinstallWithheldMarksLocked puts back markers withheldMarksLocked copied, through the one
+// writer (recordWithheldAttemptLocked, which refuses a sequence an exchange has mapped since), and
+// then restores what that writer would have reset: when each was withheld, and its fast-caused and
+// late tags.
+//
+// Lock held on entry.
+func (sess *mqttSession) reinstallWithheldMarksLocked(m mqttWithheldMarks) {
+	for k, v := range m.reply {
+		if sess.recordWithheldAttemptLocked(k.jsDur, k.sseq, v, mqttOfferOrigin{}) != mqttWithheldRecorded {
+			continue
+		}
+		delete(sess.deferredLate, k)
+		if t, ok := m.at[k]; ok {
+			if sess.deferredAt == nil {
+				sess.deferredAt = make(map[mqttDeferredKey]time.Time)
+			}
+			sess.deferredAt[k] = t
+		}
+		if _, ok := m.fast[k]; ok {
+			if sess.deferredFast == nil {
+				sess.deferredFast = make(map[mqttDeferredKey]struct{})
+			}
+			sess.deferredFast[k] = struct{}{}
+		}
+		if t, ok := m.late[k]; ok {
+			if sess.deferredLate == nil {
+				sess.deferredLate = make(map[mqttDeferredKey]mqttLateMarker)
+			}
+			sess.deferredLate[k] = t
+		}
+	}
 }
 
 // mapSourceLocked maps (dur, sseq) to pi in cpending, and is the ONLY writer of that map. The
@@ -473,6 +547,15 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		// like a capacity refusal, and re-offered when a snapshot lands; and never ahead of an earlier
 		// offer of its own durable that is still withheld, so the re-offers keep the source's order.
 		//
+		// NOT WHILE A DRAIN OR THE RESUME'S RESTORE BLOCKS IT (fastAdmissionBlockedLocked): a drain
+		// names the durable (a packet's coverage fence, a consumer its SUBSCRIBE may still roll back,
+		// an active or tentatively adopted drain), or the checkpoint is not this binding's to extend
+		// yet. The offer is withheld, ordering later ones behind it, and the release of the last
+		// blocker re-offers it; an ordinary QoS 1 delivery never takes a register instead.
+		if fast && sess.fastAdmissionBlockedLocked(jsDur) {
+			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+			return 0, false
+		}
 		// And only over a source its binding's verdict proved reapable by nobody: a pending verdict
 		// withholds the offer (re-offered when it lands), a proven limit sends it to the durable
 		// path, whose admission readiness refuses it (fastSourceVerdictLocked).
@@ -484,11 +567,6 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 				sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
 				return 0, false
 			}
-		}
-		if fast && sess.fastCkFencedLocked() {
-			// The checkpoint is not this binding's to extend yet: fresh QoS 1 takes the durable
-			// route meanwhile rather than waiting on a recovery that may take a reconnect.
-			fast = false
 		}
 		if fast && !sess.fastCkAdmitsLocked(mqttQoS1CheckpointEntryWorstCase(len(jsDur))) {
 			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)

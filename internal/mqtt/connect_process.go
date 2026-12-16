@@ -1857,6 +1857,7 @@ restoreSession:
 		// the writer closed, so nothing replaces the stored checkpoint the next resume reads.
 		es.mu.Lock()
 		es.fastRestorePending = false
+		es.kickFastWithheldReleaseLocked()
 		es.mu.Unlock()
 	}
 	if sessp {

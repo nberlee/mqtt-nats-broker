@@ -1955,46 +1955,6 @@ func TestQoS1FastEqualBytesAtAnUnconsumedBaseAreNotALanding(t *testing.T) {
 	})
 }
 
-// TestQoS1FastOfferDuringATentativeAdoptionTakesTheDurableRoute (I-b, round 2 R2-1, round 1 F1): a
-// re-SUBSCRIBE adopting a drain is tentative until its membership save lands, and the stored record
-// still names the drain (sess.adoptedDrains). An offer on that durable meanwhile is never a fast
-// allocation, whose loss in a crash before either write the old drain would answer as unclaimed: it
-// takes the durable route, whose register the drain machinery owns. A fresh publication cannot reach
-// that window (the subscription barrier holds it until the SUBSCRIBE completes), so the retained
-// adoption is installed directly over the live subscription and the next offer is observed.
-func TestQoS1FastOfferDuringATentativeAdoptionTakesTheDurableRoute(t *testing.T) {
-	rig := newTestFastRig(t, "fw-tentative-adopt", time.Minute)
-	sess := rig.sess
-	sess.mu.Lock()
-	var sid string
-	var cc *ConsumerConfig
-	for k, v := range sess.cons {
-		sid, cc = k, v
-	}
-	if cc == nil {
-		sess.mu.Unlock()
-		t.Fatal("fixture: no consumer")
-	}
-	if sess.adoptedDrains == nil {
-		sess.adoptedDrains = make(map[string]*mqttDrain)
-	}
-	sess.adoptedDrains[sid] = &mqttDrain{cc: cc}
-	sess.mu.Unlock()
-	t.Cleanup(func() {
-		sess.mu.Lock()
-		delete(sess.adoptedDrains, sid)
-		sess.mu.Unlock()
-	})
-	rig.publish(0)
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, "fw/t", mqttPubQos1, []byte("m0"))
-	sess.mu.Lock()
-	ack := sess.pendingPublish[pi]
-	sess.mu.Unlock()
-	if ack == nil || ack.kind == mqttPendingFast {
-		t.Fatalf("an offer on a durable a tentative adoption names was not on the durable route: %+v", ack)
-	}
-}
-
 // TestQoS1FastCapacityMarkerOrdersNothing (consult 10, the narrowed order rule): an offer withheld
 // at the session's own in-flight cap is a plain capacity marker. It orders no later offer of its
 // durable, so a shared member whose capacity re-offer goes elsewhere never waits out AckWait behind

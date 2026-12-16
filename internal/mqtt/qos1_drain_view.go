@@ -22,16 +22,19 @@
 package mqtt
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
 // fastDrainNamesDurableLocked is FRESH ADMISSION's question: does a drain the record may name stand
-// on durable (an active drain, or a retained adoption of a re-SUBSCRIBE whose membership save has
-// not landed)? A fresh delivery on such a durable takes the durable route, whose register the
-// drain machinery owns, so no fast allocation is made on a durable while a drain over it is
-// tentatively adopted or draining.
+// on durable (a packet's coverage fence, a consumer a SUBSCRIBE packet is creating, an active drain,
+// or a retained adoption of a re-SUBSCRIBE whose membership save has not landed)? A fresh fast
+// allocation on such a durable waits: the offer is withheld (fastAdmissionBlockedLocked), and the
+// release of the last blocker re-offers it (releaseFastWithheld). An ordinary QoS 1 delivery never
+// takes a register instead.
 //
 // Session lock held on entry.
 func (sess *mqttSession) fastDrainNamesDurableLocked(durable string) bool {
@@ -130,7 +133,7 @@ var errMQTTFastCoverage = errors.New("the QoS 1 checkpoint could not be brought 
 //
 //  1. the caller fences the durables (fenceFastDurablesLocked) in the same section that chose
 //     them: no first frame of a fast allocation on them (beginSendLocked), fresh offers on them
-//     take the durable route;
+//     are withheld;
 //  2. wait, bounded by the write deadline, until no fast send section on them is open;
 //  3. sample the consumed-frame revision R and land a snapshot by the writer's own write, then
 //     require the writer's covered revision to reach R.
@@ -215,6 +218,77 @@ func (sess *mqttSession) fenceFastDurablesLocked(durs []string) {
 	}
 }
 
+// fastAdmissionBlockedLocked is whether a fresh fast allocation on durable must wait: a drain names
+// it (fastDrainNamesDurableLocked), or the checkpoint is not this binding's to extend yet
+// (fastCkFencedLocked). Every condition here has a release that calls kickFastWithheldReleaseLocked
+// or releaseFastFence, so a withheld offer does not wait for AckWait once the last one ends.
+//
+// Session lock held on entry.
+func (sess *mqttSession) fastAdmissionBlockedLocked(durable string) bool {
+	return sess.fastDrainNamesDurableLocked(durable) || sess.fastCkFencedLocked()
+}
+
+// takeFastWithheldLocked consumes durable's withheld fast offers and returns their NAK subjects in
+// source order, whether or not the session record references the durable yet (a fresh SUBSCRIBE's
+// first offers arrive before its save, which deferredNaksLocked's ownership filter would leave to
+// AckWait). Each marker is recorded as NAKed in flight, as deferredNaksLocked does, so no later pass
+// NAKs it again and no later offer overtakes it.
+//
+// Session lock held on entry.
+func (sess *mqttSession) takeFastWithheldLocked(durable string) []string {
+	var keys []mqttDeferredKey
+	for k := range sess.deferredFast {
+		if _, withheld := sess.deferred[k]; k.jsDur == durable && withheld {
+			keys = append(keys, k)
+		}
+	}
+	slices.SortFunc(keys, func(a, b mqttDeferredKey) int { return cmp.Compare(a.sseq, b.sseq) })
+	naks := make([]string, 0, len(keys))
+	for _, k := range keys {
+		naks = append(naks, sess.deferred[k])
+		delete(sess.deferred, k)
+		delete(sess.deferredLate, k)
+		delete(sess.deferredFast, k)
+		sess.noteDeferredNakedLocked(k)
+	}
+	return naks
+}
+
+// kickFastWithheldReleaseLocked is called where a blocker of fresh fast admission ends (a SUBSCRIBE
+// packet's tentative consumers settle, an adopted drain's retention is released, a resume's
+// restore runs): the withheld fast offers of every durable no longer blocked are re-offered, off
+// the caller's lock.
+//
+// Session lock held on entry.
+func (sess *mqttSession) kickFastWithheldReleaseLocked() {
+	if len(sess.deferredFast) > 0 {
+		go sess.releaseFastWithheld()
+	}
+}
+
+// releaseFastWithheld NAKs the withheld fast offers of every durable fresh fast admission is no
+// longer blocked on, each durable's in source order. A durable still blocked keeps its offers: the
+// release of its last blocker does the wake.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) releaseFastWithheld() {
+	sess.mu.Lock()
+	durs := make(map[string]struct{})
+	for k := range sess.deferredFast {
+		durs[k.jsDur] = struct{}{}
+	}
+	var naks []string
+	for d := range durs {
+		if !sess.fastAdmissionBlockedLocked(d) {
+			naks = append(naks, sess.takeFastWithheldLocked(d)...)
+		}
+	}
+	sess.mu.Unlock()
+	for _, subj := range naks {
+		sess.jsa.sendMsg(subj, AckNak)
+	}
+}
+
 // mqttTestFastCoverageHook sees a coverage gate about to land its snapshot. Nil in production.
 var mqttTestFastCoverageHook = new(mqttKnob[func(sess *mqttSession)])
 
@@ -233,6 +307,7 @@ func (sess *mqttSession) releaseFastFence(durs []string) {
 		}
 	}
 	naks := sess.deferredNaksLocked()
+	sess.kickFastWithheldReleaseLocked() // what deferredNaksLocked's capacity or ownership left
 	sess.mu.Unlock()
 	for _, subj := range naks {
 		sess.jsa.sendMsg(subj, AckNak)

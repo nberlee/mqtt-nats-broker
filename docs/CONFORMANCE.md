@@ -3944,8 +3944,9 @@ Residuals:
   fast path") keeps the MQTT 3.1.1 AckWait resend below.
 - **Publish order across withheld fast-path offers holds for an AckWait** ([issue
   #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
-  "The QoS 1 fast path", admission). An offer withheld while a source verdict is pending
-  or a checkpoint snapshot is in flight is NAKed forward later, and until its re-offer
+  "The QoS 1 fast path", admission and drains). An offer withheld while a source verdict is
+  pending, a checkpoint snapshot is in flight, or a drain or the resume's restore blocks its
+  durable is NAKed forward later, and until its re-offer
   reaches a callback no later offer of its durable is allocated ahead of it. An offer
   withheld only at the client's Receive Maximum orders nothing, as before the fast path:
   in a shared group its re-offer may go to another member. That wait is

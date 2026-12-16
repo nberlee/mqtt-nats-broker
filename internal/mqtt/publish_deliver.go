@@ -811,10 +811,11 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		}
 	}
 	// THE QOS 1 FAST PATH (qos1_fast.go) takes every fresh ordinary, source-backed delivery whose wire
-	// QoS is 1; an entry that already stands keeps the route it was allocated on.
+	// QoS is 1, withheld while a drain blocks its durable (fastAdmissionBlockedLocked); an entry that
+	// already stands keeps the route it was allocated on.
 	var pi uint16
 	var isNew bool
-	if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) && !sess.fastDrainNamesDurableLocked(sub.mqtt.jsDur) {
+	if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
 		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
 	} else {
 		pi, isNew = sess.trackPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
