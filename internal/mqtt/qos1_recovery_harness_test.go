@@ -41,6 +41,9 @@ type testRecHarness struct {
 	o     *Options
 	id    string
 	topic string
+	// resuming, when set, runs after the restart and before the resuming CONNECT: X's resend
+	// section can open as soon as the resume binds, before the CONNACK reaches the test.
+	resuming func()
 }
 
 // restoredUnsent leaves the session with X, a consumed fast delivery of topic, restored at its
@@ -55,6 +58,9 @@ func (h *testRecHarness) restoredUnsent(maxPacket uint32) (net.Conn, *mqttReader
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	conn.c.Close()
 	h.s = testRestartPreservingStore(t, h.s, h.o)
+	if h.resuming != nil {
+		h.resuming()
+	}
 	pw := newMQTTWriter(0)
 	pw.WriteByte(mqttPropSessionExpiry)
 	pw.WriteUint32(3600)
@@ -143,9 +149,9 @@ func testRecoveryParkedPurgeOnce(t *testing.T, attempt int) bool {
 		hs.mu.Unlock()
 	})
 	defer mqttTestFastSectionWrittenHook.Set(nil)
+	h.resuming = func() { ready.Store(true) }
 	c, r, pi, nonce := h.restoredUnsent(0)
 	defer c.Close()
-	ready.Store(true)
 	select {
 	case got := <-opened:
 		if got != pi {
@@ -408,9 +414,9 @@ func testRecoveryParkedDenyOnce(t *testing.T, attempt int) bool {
 	// Every source acknowledgement is lost, so the denial stays unconfirmed for the observation.
 	mqttTestSourceAckDropHook.Set(func(string) bool { return true })
 	defer mqttTestSourceAckDropHook.Set(nil)
+	h.resuming = func() { ready.Store(true) }
 	c, _, pi, nonce := h.restoredUnsent(0)
 	defer c.Close()
-	ready.Store(true)
 	select {
 	case got := <-opened:
 		if got != pi {

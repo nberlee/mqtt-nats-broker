@@ -6535,19 +6535,32 @@ func TestMQTTSubDuplicateFilterRevocationInstallsTheTermsWithTheReopen(t *testin
 				return
 			}
 			sess.jsa.sendMsg(reply, AckNak)
-			// The transmission must happen while this pause is HELD, or a mutation that
-			// moves the term application after it would be masked by the refresh arm.
-			// trackPublish allocating a packet identifier is that transmission.
+			// The re-offer must be ADMITTED while this pause is HELD, or a mutation that
+			// moves the term application after it would be masked by the refresh arm. Under
+			// this occurrence's QoS 1 it is a fresh fast offer, and the packet's downgrade
+			// fence withholds it until the packet ends (fastAdmissionBlockedLocked): that
+			// withheld fast marker is the admission. Under the pre-packet QoS 2 it would be
+			// allocated a register here instead, a QoS 2 PUBLISH under a QoS 1 grant.
 			deadline := time.Now().Add(5 * time.Second)
 			for {
 				sess.mu.Lock()
 				n := len(sess.pendingPublish)
+				withheld := false
+				for k := range sess.deferredFast {
+					if _, ok := sess.deferred[k]; ok && k.jsDur == preCfg.Durable {
+						withheld = true
+					}
+				}
 				sess.mu.Unlock()
 				if n > 0 {
+					fail(fmt.Errorf("the re-offer was allocated inside the pause under the pre-packet terms"), true)
+					return
+				}
+				if withheld {
 					return
 				}
 				if time.Now().After(deadline) {
-					fail(fmt.Errorf("the re-offered delivery was never transmitted inside the pause"), true)
+					fail(fmt.Errorf("the re-offered delivery was never admitted inside the pause"), true)
 					return
 				}
 				time.Sleep(2 * time.Millisecond)
@@ -6558,9 +6571,9 @@ func TestMQTTSubDuplicateFilterRevocationInstallsTheTermsWithTheReopen(t *testin
 
 	testMQTTSendSubOnly(t, 2, c, []*mqttFilter{{filter: "foo", qos: 0}, {filter: "foo", qos: 1}})
 
-	// The re-offer is transmitted inside the packet, so it reaches the wire first.
-	// Receipt is REQUIRED: a timeout here is a failure of the test, and the comparison
-	// below is between two deliveries that both happened, never between one and silence.
+	// The withheld re-offer is released when the packet's fence lifts. Receipt is
+	// REQUIRED: a timeout here is a failure of the test, and the QoS comparison below is
+	// about a delivery that happened, never about silence.
 	pflags, pi, codes := testMQTTReadPubAndSubAck(t, c, r, 2, "foo", []byte("q2"))
 	mu.Lock()
 	serr, sched := storeErr, scheduleErr
