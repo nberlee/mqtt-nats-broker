@@ -73,7 +73,7 @@ func TestAckedSourceSetBounds(t *testing.T) {
 	}
 }
 
-// testAckedReofferRig is a broker with a short AckWait, a persistent QoS 1 subscriber on "ar/t"
+// testAckedReofferRig is a broker with a short AckWait, a persistent subscriber on "ar/t" at qos
 // and a publisher.
 type testAckedReofferRig struct {
 	s       *Server
@@ -171,19 +171,19 @@ func (rig *testAckedReofferRig) readInOrder(t *testing.T, n int, quiet time.Dura
 }
 
 // TestQueuedReofferOfAcknowledgedSourceIsDeclined: a re-offer JetStream dispatched while its source
-// was still unacknowledged, and processed only after the client's PUBACK settled it, is declined
+// was still unacknowledged, and processed only after the client's answer settled it, is declined
 // and acknowledged on its own reply; the client receives the message once.
 //
 // STAGED, not raced: the re-offer is parked at its arrival, before every guard, until the session
-// has recorded the source as acknowledged and no terminal owner holds it, so the decline is the one
-// guard left to meet it. A backlog queued past AckWait reaches the same state by timing alone,
-// which made this test depend on the PUBACKs winning a race against the queued re-offers.
+// has recorded the source as acknowledged and nothing retires it, so the decline is the one guard
+// left to meet it. A backlog queued past AckWait reaches the same state by timing alone, which
+// made this test depend on the answers winning a race against the queued re-offers.
+//
+// QoS 2, its handshake completed before the re-offer is released: the recorded acknowledgement is
+// a register-backed exchange's (a fast-path PUBACK settles its source directly), and with the
+// exchange over no PUBREL entry or retirement names the source for another guard to meet.
 func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
-	rig := newTestAckedReofferRig(t, "ar-backlog", 500*time.Millisecond, 1)
-	// The acknowledged-source record and its decline are the durable route's (a fast-path PUBACK
-	// settles its source directly), and on the fast route a first offer withheld for a pending
-	// source verdict is re-offered at once, which the park below would take for the AckWait re-offer.
-	testRouteDurableQoS1(t, rig.sess, testOnlyConsumerDurable(t, rig.sess))
+	rig := newTestAckedReofferRig(t, "ar-backlog", 500*time.Millisecond, 2)
 	parked, release := make(chan struct{}), make(chan struct{})
 	var once, released sync.Once
 	var dur string
@@ -206,10 +206,10 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 		mqttTestDeliveryOfferedHookV.Store(nil)
 	})
 
-	testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ar/t", 1, []byte("m0"))
-	_, pi, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
-	if string(payload) != "m0" {
-		t.Fatalf("delivery carried %q, want m0", payload)
+	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ar/t", 1, []byte("m0"))
+	flags, pi, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
+	if string(payload) != "m0" || mqttGetQoS(flags) != 2 {
+		t.Fatalf("delivery carried %q at flags %x, want m0 at QoS 2", payload, flags)
 	}
 	// Unacknowledged past AckWait: JetStream re-offers it, and the re-offer parks.
 	select {
@@ -217,12 +217,13 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("fixture: JetStream never re-offered the unacknowledged message")
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
+	testInflightCompleteQoS2(t, rig.sc, rig.sr, pi)
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 		rig.sess.mu.Lock()
 		defer rig.sess.mu.Unlock()
-		if !rig.sess.ackedSources.has(dur, seq) || rig.sess.terminalSourceHeldLocked(dur, seq) {
-			return fmt.Errorf("the PUBACK of sequence %d has not settled its source", seq)
+		if !rig.sess.ackedSources.has(dur, seq) || rig.sess.sourceRetiredLocked(dur, seq) ||
+			len(rig.sess.pendingPubRel) != 0 {
+			return fmt.Errorf("the PUBREC of sequence %d has not settled its source and ended its exchange", seq)
 		}
 		return nil
 	})

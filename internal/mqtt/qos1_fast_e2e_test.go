@@ -20,7 +20,6 @@ import (
 	"sort"
 	"testing"
 	"time"
-	"weak"
 )
 
 // testQoS1FastOutboundSubjects lists the session's outbound subjects: its registers and markers, and
@@ -248,46 +247,6 @@ func TestQoS1FastEarlyPubAckOnAResumedConnectionWaitsForTheResend(t *testing.T) 
 	})
 }
 
-// testRouteDurableQoS1 makes the durable path the route of every FRESH ordinary QoS 1 delivery on
-// durable for the session's current binding, through the production branch that does it: a source
-// verdict judged while the messages stream imposes a consumer inactivity limit lands Unsafe and
-// stands for the binding (fastSourceVerdictLocked), and the limit is then lifted so durable
-// admission's own readiness admits. Setup only, for witnesses whose arm is register-backed QoS 1;
-// the configuration it passes through is outside the supported one.
-func testRouteDurableQoS1(t testing.TB, sess *mqttSession, durable string) {
-	t.Helper()
-	si, err := sess.jsa.lookupStream(mqttStreamName)
-	if err != nil || si == nil {
-		t.Fatalf("fixture: lookupStream: %v", err)
-	}
-	cfg := si.Config
-	cfg.ConsumerLimits.InactiveThreshold = time.Hour
-	if _, err := sess.jsa.updateStream(&cfg); err != nil {
-		t.Fatalf("fixture: imposing the consumer inactivity limit: %v", err)
-	}
-	sess.mu.Lock()
-	sess.fastSourceVerdictLocked(durable)
-	sess.mu.Unlock()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		sess.mu.Lock()
-		v := sess.fastSources[durable]
-		unsafe := v != nil && v.binding == weak.Make(sess.c) && v.state == mqttFastSourceUnsafe
-		sess.mu.Unlock()
-		if unsafe {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("fixture: the verdict for %q never landed Unsafe", durable)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	cfg.ConsumerLimits.InactiveThreshold = 0
-	if _, err := sess.jsa.updateStream(&cfg); err != nil {
-		t.Fatalf("fixture: lifting the consumer inactivity limit: %v", err)
-	}
-}
-
 // testOnlyConsumerDurable is the session's single subscription consumer.
 func testOnlyConsumerDurable(t testing.TB, sess *mqttSession) string {
 	t.Helper()
@@ -300,21 +259,4 @@ func testOnlyConsumerDurable(t testing.TB, sess *mqttSession) string {
 		return cc.Durable
 	}
 	return _EMPTY_
-}
-
-// testRequireDurableQoS1 fails unless pi is a register-backed delivery: an Ordinary entry with its
-// in-flight register stored. Without it a durable-route witness would be exercising the fast path.
-func testRequireDurableQoS1(t testing.TB, sess *mqttSession, pi uint16) {
-	t.Helper()
-	sess.mu.Lock()
-	ack := sess.pendingPublish[pi]
-	ordinary := ack != nil && ack.kind == mqttPendingOrdinary
-	subject := mqttInflightSubject(sess.idHash, sess.gen, pi)
-	sess.mu.Unlock()
-	if !ordinary {
-		t.Fatalf("fixture: identifier %d is not a register-backed delivery: %+v", pi, ack)
-	}
-	if rec, _, err := sess.asm.loadInflightRecord(subject); err != nil || rec == nil {
-		t.Fatalf("fixture: identifier %d has no stored register: %v", pi, err)
-	}
 }

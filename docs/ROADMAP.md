@@ -1855,10 +1855,13 @@ them in order where a later lint change depends on an earlier cleanup.
   source settlement, no per-delivery register or authority advance, format 3 refusing
   format 2, and the crash and cross-broker takeover windows stated as an [MQTT-4.4.0-1]
   residual in `docs/CONFORMANCE.md` with no clean-takeover identifier promise; done
-  2026-12-14. Stage 2 moves shared QoS 1. Stage 3 closes the two routes that still reach a
-  register-backed ordinary QoS 1 delivery (a source verdict that read a consumer
-  inactivity limit, and a drain's claimed re-offer with no standing entry) and then
-  deletes the durable QoS 1 arms. Retained QoS 1 stays on the registers. The design is
+  2026-12-14. Stage 2 keeps shared QoS 1 on its registers and cuts their requests (batched
+  admission, about 27 to 55 deliveries per second), done 2026-12-16. Stage 3 closes every
+  route that still reached a register-backed ordinary QoS 1 delivery (a coverage fence, a
+  tentative SUBSCRIBE consumer, an active or tentatively adopted drain, a pending restore,
+  a source verdict that read a consumer inactivity limit) by withholding the offer, and
+  then deletes the durable QoS 1 arms; all of it is format 3 as this change ships it.
+  Retained and shared QoS 1 stay on the registers. The design is
   measured again as built, the takeover of an active owner with confirmations outstanding
   on its own, and the owner's external benchmark is run against it. QoS 2 is unchanged.
 

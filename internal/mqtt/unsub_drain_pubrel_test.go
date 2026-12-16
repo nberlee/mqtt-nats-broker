@@ -1164,12 +1164,9 @@ func TestMQTTDrainClaimSurvivesMessageExpiry(t *testing.T) {
 	const topic = "expiry/topic"
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "expiry"}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: 1}}, []byte{1})
+	// QoS 2: a drain claims a register-backed exchange, and an ordinary QoS 1 delivery has none.
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: 2}}, []byte{2})
 	testMQTTFlush(t, c, nil, r)
-	// Register-backed QoS 1: the drain claim is the durable route's.
-	if rs := testMQTTResidentSession(t, s, "expiry"); rs != nil {
-		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
-	}
 
 	// A v5 publisher, so the stored copy carries a Message Expiry Interval; two
 	// seconds, short enough to elapse across the restart below.
@@ -1179,11 +1176,16 @@ func TestMQTTDrainClaimSurvivesMessageExpiry(t *testing.T) {
 		t.Fatalf("CONNACK for the publisher: reason=%v", reason)
 	}
 	props := testDrainMessageExpiryProps(2)
-	testMQTTPublishV5Props(t, pc, 1, 1, topic, props, []byte("payload"))
-	testMQTTReadPubAck(t, pr, 1)
+	testMQTTPublishV5Props(t, pc, 2, 1, topic, props, []byte("payload"))
+	if reason, _ := testMQTTReadPubRecV5(t, pr, 1); reason != mqttReasonSuccess {
+		t.Fatalf("PUBREC for the publisher: reason=%x", reason)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, pc, 1)
+	if reason, _ := testMQTTReadPubCompV5(t, pr, 1); reason != mqttReasonSuccess {
+		t.Fatalf("PUBCOMP for the publisher: reason=%x", reason)
+	}
 
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQos1, []byte("payload"))
-	_ = pi
+	testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQoS2, []byte("payload"))
 
 	testMQTTUnsub(t, 2, c, r, []*mqttFilter{{filter: topic}})
 	testMQTTFlush(t, c, nil, r)
@@ -1208,10 +1210,10 @@ func TestMQTTDrainClaimSurvivesMessageExpiry(t *testing.T) {
 	if gotTopic != topic || string(payload) != "payload" {
 		t.Fatalf("expected the started delivery to be redelivered, got %q %q", gotTopic, payload)
 	}
-	if flags&mqttPubFlagDup == 0 {
-		t.Errorf("a delivery transmitted before the restart must carry DUP, flags=%x", flags)
+	if flags&mqttPubFlagDup == 0 || mqttGetQoS(flags) != 2 {
+		t.Errorf("a delivery transmitted before the restart must be resent at its QoS 2 with DUP, flags=%x", flags)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi2)
+	testInflightCompleteQoS2(t, c2, r2, pi2)
 
 	sess2 := testMQTTResidentSession(t, s, "expiry")
 	checkFor(t, 5*time.Second, 25*time.Millisecond, func() error {

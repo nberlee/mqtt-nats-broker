@@ -127,7 +127,7 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	own := sess.markerOwnershipLocked()
 	all := make([]deferredNak, 0, len(sess.deferred))
 	for k, subj := range sess.deferred {
-		if _, fast := sess.deferredFast[k]; fast && sess.fastAdmissionBlockedLocked(k.jsDur) {
+		if _, fast := sess.deferredFast[k]; fast && !sess.fastWithheldReleasableLocked(k.jsDur) {
 			continue // re-offered now it would only be withheld again: its blocker's release NAKs it
 		}
 		if sess.markerOwnedLocked(&own, k) {
@@ -557,16 +557,11 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			return 0, false
 		}
 		// And only over a source its binding's verdict proved reapable by nobody: a pending verdict
-		// withholds the offer (re-offered when it lands), a proven limit sends it to the durable
-		// path, whose admission readiness refuses it (fastSourceVerdictLocked).
-		if fast {
-			switch sess.fastSourceVerdictLocked(jsDur) {
-			case mqttFastSourceUnsafe:
-				fast = false
-			case mqttFastSourcePending:
-				sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
-				return 0, false
-			}
+		// withholds the offer (re-offered when a Safe one lands), and so does a proven limit, until
+		// a later judgment finds it lifted (fastSourceVerdictLocked).
+		if fast && sess.fastSourceVerdictLocked(jsDur) != mqttFastSourceSafe {
+			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+			return 0, false
 		}
 		if fast && !sess.fastCkAdmitsLocked(mqttQoS1CheckpointEntryWorstCase(len(jsDur))) {
 			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)

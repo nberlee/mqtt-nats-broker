@@ -44,68 +44,6 @@ func testDrainClaimsLocked(sess *mqttSession) int {
 	return n
 }
 
-// TestMQTTQoS0ReSubscribeKeepsAStartedQoS1Exchange is T1: the acceptance test for
-// docs/CONFORMANCE.md's "A QoS 0 re-SUBSCRIBE drains rather than destroys".
-//
-// [MQTT-3.8.4-3] requires a re-SUBSCRIBE on an identical filter to REPLACE the
-// subscription without interrupting the flow of publications, so a PUBLISH already
-// transmitted must still complete. The downgrade therefore converts the QoS 1 consumer
-// into a drain instead of deleting it.
-//
-// The durable is checked BEFORE the last claim is released: deletion afterwards is
-// correct, so a check made after the PUBACK would pass against a broker that destroyed
-// the exchange outright.
-func TestMQTTQoS0ReSubscribeKeepsAStartedQoS1Exchange(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	const topic = "qos0dg/one"
-	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
-	// checkpoint's and never claimed).
-	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "qos0dg1", topic)
-	defer conn.c.Close()
-
-	dur, sid := testDowngradeDurable(t, sess, topic)
-
-	// The downgrade. Granted 0, and the filter must SUCCEED: refusing it would be its
-	// own conformance break.
-	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic, qos: 0}}, []byte{0})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-
-	// The consumer is gone from cons and the drain owns the sid (I7), with the started
-	// sequence still claimed.
-	sess.mu.Lock()
-	_, stillCons := sess.cons[sid]
-	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
-	sess.mu.Unlock()
-	if stillCons {
-		t.Fatal("the downgraded consumer must leave sess.cons: the drain owns the sid (I7)")
-	}
-	if drains != 1 {
-		t.Fatalf("the downgrade must convert its consumer into a drain, got %d drains", drains)
-	}
-	if claims != 1 {
-		t.Fatalf("the drain must still claim the started sequence, got %d claims", claims)
-	}
-	// Positively: the durable still exists. An assertion that the exchange "was not
-	// lost" would also pass if nothing had ever been delivered.
-	if !testDurableExists(t, s, dur) {
-		t.Fatalf("the durable %q must survive the downgrade: deleting it deletes the message with it", dur)
-	}
-
-	// And the exchange completes: the client acknowledges the identifier it is holding.
-	testMQTTSendPIPacket(mqttPacketPubAck, t, conn.c, pi)
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the PUBACK must release the drain's claim, still %d", n)
-		}
-		return nil
-	})
-}
-
 // TestMQTTQoS0ReSubscribeCompletesAQoS2ExchangePastPubRec is T2's discriminating half:
 // the QoS 2 handshake must still reach PUBCOMP after the downgrade.
 //
@@ -170,9 +108,9 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/three"
-	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
-	// checkpoint's and never claimed).
-	conn, sess, _ := testDrainSetupDurableQoS1(t, s, o, "qos0dg3", topic)
+	// A register-backed exchange (QoS 2, never answered here): only a register is ever a drain
+	// CLAIM; an ordinary QoS 1 delivery is the QoS 1 checkpoint's and never claimed.
+	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg3", topic, 2)
 	defer conn.c.Close()
 
 	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic, qos: 0}}, []byte{0})
@@ -225,9 +163,9 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/record"
-	// Register-backed QoS 1: the drain CLAIM is the durable route's (the fast path's delivery is
-	// the QoS 1 checkpoint's and is never claimed).
-	conn, sess, _ := testDrainSetupDurableQoS1(t, s, o, "qos0dg4", topic)
+	// A register-backed exchange (QoS 2, in its PUBLISH phase): only a register is ever a drain
+	// CLAIM; an ordinary QoS 1 delivery is the QoS 1 checkpoint's and never claimed.
+	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg4", topic, 2)
 	defer conn.c.Close()
 
 	_, sid := testDowngradeDurable(t, sess, topic)
@@ -277,7 +215,7 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	if len(pd.Started) != 1 {
 		t.Fatalf("the persisted drain must claim the started sequence, got %+v", pd.Started)
 	}
-	if pd.QoS != 1 {
+	if pd.QoS != 2 {
 		t.Fatalf("the drain must keep the PRE-downgrade delivery terms, got QoS %d: the "+
 			"exchange it owes was transmitted under those, and the QoS 0 filter is served "+
 			"by the raw subscription instead", pd.QoS)
@@ -1019,9 +957,9 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const good, bad = "qos0dgsib/good", "qos0dgsib/bad"
-	// Register-backed QoS 1: the drain CLAIM is the durable route's (a fast delivery is the QoS 1
-	// checkpoint's and never claimed).
-	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "qos0dgsib", good)
+	// A register-backed exchange (QoS 2): only a register is ever a drain CLAIM; the fast-path
+	// twin is TestMQTTQoS0DowngradeOverAFastDeliverySucceedsBesideAFailedSiblingFilter.
+	conn, sess, pi := testDrainSetup(t, s, o, "qos0dgsib", good, 2)
 	defer conn.c.Close()
 
 	dur, sid := testDowngradeDurable(t, sess, good)
@@ -1059,11 +997,13 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 		t.Fatalf("the drained durable %q must survive", dur)
 	}
 	// And the exchange still completes, which is what the client actually cares about.
-	testMQTTSendPIPacket(mqttPacketPubAck, t, conn.c, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, conn.c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, conn.r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
 		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the PUBACK must complete the drained exchange, %d claims left", n)
+			return fmt.Errorf("PUBCOMP must complete the drained exchange, %d claims left", n)
 		}
 		return nil
 	})

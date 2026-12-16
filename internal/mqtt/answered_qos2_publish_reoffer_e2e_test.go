@@ -46,10 +46,7 @@ func reofferOptions() *Options {
 
 // reofferStart runs a broker, attaches the subscriber the caller connected with connect, installs the
 // offer recorder, publishes one message at qos and returns the rig.
-//
-// before, when given, runs once the subscriber is attached and before the publish.
-func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Options) (net.Conn, *mqttReader),
-	before ...func(rig *reofferRig)) (*reofferRig, *Options) {
+func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Options) (net.Conn, *mqttReader)) (*reofferRig, *Options) {
 	t.Helper()
 	o := reofferOptions()
 	s := testMQTTRunServer(t, o)
@@ -77,21 +74,11 @@ func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Optio
 		t.Fatal("no resident session for the subscriber")
 	}
 
-	for _, b := range before {
-		b(rig)
-	}
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	testMQTTPublish(t, pub, pubr, qos, false, false, reofferTopic, 1, []byte("payload"))
 	return rig, o
-}
-
-// reofferDurableQoS1 is reofferStart's before for a witness of register-backed QoS 1: the
-// subscription's fresh deliveries take the durable path (testRouteDurableQoS1).
-func reofferDurableQoS1(rig *reofferRig) {
-	rig.t.Helper()
-	testRouteDurableQoS1(rig.t, rig.sess, testOnlyConsumerDurable(rig.t, rig.sess))
 }
 
 func (rig *reofferRig) mine(sub *subscription) bool {
@@ -247,6 +234,61 @@ func (rig *reofferRig) holdNextSection(pi uint16) (parked, release chan struct{}
 	return parked, release
 }
 
+// subscriber5 connects an MQTT 5.0 subscriber whose session outlives its connection and
+// subscribes it at QoS 2.
+func subscriber5(t *testing.T, clientID string) func(o *Options) (net.Conn, *mqttReader) {
+	return func(o *Options) (net.Conn, *mqttReader) {
+		c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, cleanStart: true, props: mqttV5ConnPropsSessionExpiry(300)},
+			o.MQTT.Host, o.MQTT.Port)
+		testMQTTReadConnAckV5(t, r)
+		testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: reofferTopic, opts: 2}})
+		testMQTTFlush(t, c, nil, r)
+		return c, r
+	}
+}
+
+// readQoS2V5 reads the rig's one delivery on its MQTT 5.0 subscriber and requires it at QoS 2.
+func (rig *reofferRig) readQoS2V5() uint16 {
+	rig.t.Helper()
+	qos, pi := testMQTTReadPublishV5(rig.t, rig.r, reofferTopic, []byte("payload"))
+	if qos != 2 {
+		rig.t.Fatalf("fixture: expected a QoS 2 delivery, got %d", qos)
+	}
+	return pi
+}
+
+// resumeHoldingSection reconnects the MQTT 5.0 subscriber with its session and returns once the
+// resumed send section for pi is held at its last point before the write. That section is the
+// only one that can be open under an identifier a 5.0 client already received: a connection that
+// holds the PUBLISH is never resent it ([MQTT-4.4.0-1]).
+func (rig *reofferRig) resumeHoldingSection(o *Options, pi uint16) (release chan struct{}) {
+	rig.t.Helper()
+	parked, release := rig.holdNextSection(pi)
+	rig.c.Close()
+	c, r := testMQTTConnectV5(rig.t, &mqttV5ConnInfo{clientID: rig.clientID, props: mqttV5ConnPropsSessionExpiry(300)},
+		o.MQTT.Host, o.MQTT.Port)
+	rig.t.Cleanup(func() { c.Close() })
+	if present, rc, _ := testMQTTReadConnAckV5(rig.t, r); rc != mqttReasonSuccess || !present {
+		rig.t.Fatalf("fixture: the reconnect must resume the session: reason %x present %v", rc, present)
+	}
+	rig.c, rig.r = c, r
+	reofferAwait(rig.t, parked, "the resumed section reaching its write")
+	return release
+}
+
+// refusePubRec answers pi with a refused PUBREC (reason 0x80) and returns once the refusal has
+// parked its identifier-freeing settlement on the open section.
+func (rig *reofferRig) refusePubRec(pi uint16) {
+	rig.t.Helper()
+	if _, err := testMQTTWrite(rig.c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
+		rig.t.Fatalf("writing the refused PUBREC: %v", err)
+	}
+	rig.waitFor("the refused PUBREC parking its settlement", func(sess *mqttSession) bool {
+		ack := sess.pendingPublish[pi]
+		return ack != nil && ack.sendSettle.kind == mqttSendSettlePubRecFailed
+	})
+}
+
 func subscriber311(t *testing.T, clientID string, qos byte) func(o *Options) (net.Conn, *mqttReader) {
 	return func(o *Options) (net.Conn, *mqttReader) {
 		c, r := testMQTTConnect(t, &mqttConnInfo{clientID: clientID, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -354,30 +396,6 @@ func TestSectionIsAnsweredInTheHandoffsCriticalSection(t *testing.T) {
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// T4, shape A on QoS 1: a PUBACK parks its settlement on the open section; the section must not
-// then write the acknowledged PUBLISH. A register-backed QoS 1 delivery (reofferDurableQoS1): a
-// fast-path one is never resent on the connection that sent it.
-func TestSectionOpenAtPubAckDoesNotWrite(t *testing.T) {
-	const id = "f115-t4"
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
-	testRequireDurableQoS1(t, rig.sess, pi)
-
-	parked, release := rig.holdNextSection(pi)
-	rig.nakSource()
-	reofferAwait(t, parked, "the retransmission section reaching its write")
-
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
-	rig.waitFor("the PUBACK parking its settlement", func(sess *mqttSession) bool {
-		ack := sess.pendingPublish[pi]
-		return ack != nil && ack.sendSettle.kind == mqttSendSettleAckComplete
-	})
-	close(release)
-	rig.waitFor("the section ending", func(sess *mqttSession) bool { return sess.pendingPublish[pi] == nil })
-
-	testMQTTExpectNothing(t, rig.r)
-}
-
 // T4b, shape A on a REFUSED PUBREC (MQTT 5, reason 0x80): the exchange ends without a PUBREL,
 // and the open section must not write the refused PUBLISH either.
 //
@@ -388,37 +406,11 @@ func TestSectionOpenAtPubAckDoesNotWrite(t *testing.T) {
 // the resumed section is still before its write.
 func TestSectionOpenAtFailedPubRecDoesNotWrite(t *testing.T) {
 	const id = "f115-t4b"
-	connect := func(o *Options) (net.Conn, *mqttReader) {
-		c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, cleanStart: true, props: mqttV5ConnPropsSessionExpiry(300)},
-			o.MQTT.Host, o.MQTT.Port)
-		testMQTTReadConnAckV5(t, r)
-		testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: reofferTopic, opts: 2}})
-		testMQTTFlush(t, c, nil, r)
-		return c, r
-	}
-	rig, o := reofferStart(t, id, 2, connect)
-	qos, pi := testMQTTReadPublishV5(t, rig.r, reofferTopic, []byte("payload"))
-	if qos != 2 {
-		t.Fatalf("fixture: expected a QoS 2 delivery, got %d", qos)
-	}
+	rig, o := reofferStart(t, id, 2, subscriber5(t, id))
+	pi := rig.readQoS2V5()
 
-	parked, release := rig.holdNextSection(pi)
-	rig.c.Close()
-	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
-	t.Cleanup(func() { c.Close() })
-	if present, rc, _ := testMQTTReadConnAckV5(t, r); rc != mqttReasonSuccess || !present {
-		t.Fatalf("fixture: the reconnect must resume the session: reason %x present %v", rc, present)
-	}
-	rig.c, rig.r = c, r
-	reofferAwait(t, parked, "the resumed section reaching its write")
-
-	if _, err := testMQTTWrite(rig.c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
-		t.Fatalf("writing the refused PUBREC: %v", err)
-	}
-	rig.waitFor("the refused PUBREC parking its settlement", func(sess *mqttSession) bool {
-		ack := sess.pendingPublish[pi]
-		return ack != nil && ack.sendSettle.kind == mqttSendSettlePubRecFailed
-	})
+	release := rig.resumeHoldingSection(o, pi)
+	rig.refusePubRec(pi)
 	close(release)
 	rig.waitFor("the section ending", func(sess *mqttSession) bool { return sess.pendingPublish[pi] == nil })
 

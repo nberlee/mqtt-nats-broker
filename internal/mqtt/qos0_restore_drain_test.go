@@ -47,10 +47,23 @@ import (
 //
 // A wildcard is required: the level-up companion is the only half that can fail after the
 // main half has already adopted.
-//
-// durableQoS1, when set, routes the main consumer's QoS 1 delivery durably (testRouteDurableQoS1).
 func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, filter string,
-	qos byte, durableQoS1 ...bool) (conn *mqttTestConn, dur, sid string, pi uint16) {
+	qos byte) (conn *mqttTestConn, dur, sid string, pi uint16) {
+	t.Helper()
+	return testQoS0OverLiveConsRecordOn(t, s, o, clientID, filter, qos, false)
+}
+
+// testQoS0OverLiveConsRecordV5 is testQoS0OverLiveConsRecord on an MQTT 5.0 subscriber whose
+// session outlives its connection, for a witness whose client answers with a 5.0-only reason code
+// (a refused PUBREC). Its reconnect after a cold restart is the caller's.
+func testQoS0OverLiveConsRecordV5(t *testing.T, s *Server, o *Options, clientID, filter string,
+	qos byte) (conn *mqttTestConn, dur, sid string, pi uint16) {
+	t.Helper()
+	return testQoS0OverLiveConsRecordOn(t, s, o, clientID, filter, qos, true)
+}
+
+func testQoS0OverLiveConsRecordOn(t *testing.T, s *Server, o *Options, clientID, filter string,
+	qos byte, v5 bool) (conn *mqttTestConn, dur, sid string, pi uint16) {
 
 	t.Helper()
 	// A wildcard filter is required (see above), so the setup cannot publish to the filter
@@ -62,35 +75,55 @@ func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, f
 	// nothing to convert.
 	pubTopic := strings.TrimSuffix(filter, "#") + "x"
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: qos}}, []byte{qos})
-	testMQTTFlush(t, c, nil, r)
-	if len(durableQoS1) > 0 && durableQoS1[0] {
-		conv, cerr := mqttToNATSSubjectConversion([]byte(filter), true)
-		if cerr != nil {
-			t.Fatalf("converting filter %q: %v", filter, cerr)
+	var c net.Conn
+	var r *mqttReader
+	// subscribe sends one SUBSCRIBE and returns its codes. pastResends reads a 3.1.1 SUBACK past
+	// the retransmissions of the held exchange that may precede it; a 5.0 connection that holds
+	// the PUBLISH is never resent it ([MQTT-4.4.0-1]).
+	subscribe := func(spi uint16, f string, q byte, pastResends bool) []byte {
+		if v5 {
+			return testMQTTSubV5(t, c, r, spi, []mqttV5SubFilter{{topic: f, opts: q}})
 		}
-		rs := testMQTTResidentSession(t, s, clientID)
-		rs.mu.Lock()
-		cc := rs.cons[string(conv)]
-		rs.mu.Unlock()
-		if cc == nil {
-			t.Fatalf("fixture: no consumer for %q", filter)
+		if !pastResends {
+			testMQTTSub(t, spi, c, r, []*mqttFilter{{filter: f, qos: q}}, []byte{q})
+			return []byte{q}
 		}
-		testRouteDurableQoS1(t, rs, cc.Durable)
+		testMQTTSendSubOnly(t, spi, c, []*mqttFilter{{filter: f, qos: q}})
+		return testMQTTReadSubAckTolerantOfPubs(t, c, r, spi)
 	}
+	if v5 {
+		c, r = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, props: mqttV5ConnPropsSessionExpiry(300)},
+			o.MQTT.Host, o.MQTT.Port)
+		if _, rc, _ := testMQTTReadConnAckV5(t, r); rc != mqttReasonSuccess {
+			t.Fatalf("CONNACK reason %x", rc)
+		}
+	} else {
+		c, r = testMQTTConnect(t, &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
+		testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	}
+	if codes := subscribe(1, filter, qos, false); len(codes) != 1 || codes[0] != qos {
+		t.Fatalf("SUBACK %v, want QoS %d granted", codes, qos)
+	}
+	testMQTTFlush(t, c, nil, r)
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
 
-	flags := mqttPubQos1
-	if qos == 2 {
-		flags = mqttPubQoS2
-	}
 	testMQTTPublish(t, pc, pr, qos, false, false, pubTopic, 1, []byte("payload"))
-	pi = testMQTTCheckPubMsgNoAck(t, c, r, pubTopic, flags, []byte("payload"))
+	if v5 {
+		var got byte
+		got, pi = testMQTTReadPublishV5(t, r, pubTopic, []byte("payload"))
+		if got != qos {
+			t.Fatalf("fixture: expected a QoS %d delivery, got %d", qos, got)
+		}
+	} else {
+		flags := mqttPubQos1
+		if qos == 2 {
+			flags = mqttPubQoS2
+		}
+		pi = testMQTTCheckPubMsgNoAck(t, c, r, pubTopic, flags, []byte("payload"))
+	}
 
 	conn = &mqttTestConn{c: c, r: r}
 	sess := testMQTTResidentSession(t, s, clientID)
@@ -111,7 +144,9 @@ func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, f
 	dur = cc0.Durable
 
 	// Step 2: the downgrade converts rather than destroys (6515a7b).
-	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: filter, qos: 0}}, []byte{0})
+	if codes := subscribe(2, filter, 0, false); len(codes) != 1 || codes[0] != 0 {
+		t.Fatalf("step 2: SUBACK %v, want QoS 0 granted", codes)
+	}
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	sess.mu.Lock()
 	converted := sess.drains[sid] != nil
@@ -137,8 +172,7 @@ func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, f
 		asm.mu.Unlock()
 	}()
 
-	testMQTTSendSubOnly(t, 3, conn.c, []*mqttFilter{{filter: filter, qos: 1}})
-	codes := testMQTTReadSubAckTolerantOfPubs(t, conn.c, conn.r, 3)
+	codes := subscribe(3, filter, 1, true)
 	if len(codes) != 1 || codes[0] != mqttSubAckFailure {
 		t.Fatalf("the level-up failure must fail the whole filter, got SUBACK %v", codes)
 	}
@@ -171,7 +205,9 @@ func testQoS0OverLiveConsRecord(t *testing.T, s *Server, o *Options, clientID, f
 	// An ordinary SUBSCRIBE on an unrelated filter is what carries the adopted state into
 	// the record: the builder serialises the WHOLE session, so it writes Subs at 0 for this
 	// sid alongside the Cons entry the adoption put back.
-	testMQTTSub(t, 4, conn.c, conn.r, []*mqttFilter{{filter: clientID + "/keepalive", qos: 1}}, []byte{1})
+	if codes := subscribe(4, clientID+"/keepalive", 1, false); len(codes) != 1 || codes[0] != 1 {
+		t.Fatalf("step 4: SUBACK %v, want QoS 1 granted", codes)
+	}
 	testMQTTFlush(t, conn.c, nil, conn.r)
 
 	// The RECORD, which is the only thing the cold restore will see.
@@ -449,9 +485,9 @@ func TestMQTTRestoreDrainingNotAllowedRetainsAHeldConsumer(t *testing.T) {
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const topic = "q0r/nodrain/#"
-	// Register-backed QoS 1: the disposal and verdicts under test are the durable route's (a fast
-	// delivery's downgrade keeps its consumer at the resume).
-	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnd", topic, 1, true)
+	// A register-backed exchange (QoS 2, in its PUBLISH phase): the disposal and verdicts under test
+	// are the register's; an ordinary QoS 1 delivery has none.
+	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnd", topic, 2)
 	prior := testMQTTResidentSession(t, s, "q0rnd")
 	conn.c.Close()
 
@@ -951,21 +987,15 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 		t.Fatalf("CONNACK reason %x", rc)
 	}
 
-	// Granted WITHOUT No Local, so the self-published message is delivered.
-	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 0x01}}); len(codes) != 1 || codes[0] != 1 {
+	// Granted WITHOUT No Local, so the self-published message is delivered. QoS 2: a drain claims
+	// a register-backed exchange, and an ordinary QoS 1 delivery has no register.
+	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 0x02}}); len(codes) != 1 || codes[0] != 2 {
 		t.Fatalf("SUBACK %v", codes)
 	}
 	testMQTTFlush(t, c, nil, r)
-	// Register-backed QoS 1: the drain claim is the durable route's (a fast delivery is the
-	// checkpoint's and never claimed).
-	if rs := testMQTTResidentSession(t, s, "q0rnl"); rs != nil {
-		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
-	}
 	// The v5 form: a 3.1.1 PUBLISH has no properties field and a v5 connection rejects it
 	// as malformed.
-	testMQTTPublishV5(t, c, 1, 10, topic, []byte("mine"))
-	testMQTTReadPIPacket(mqttPacketPubAck, t, r, 10)
-	_, pi := testMQTTReadPublishV5(t, r, topic, []byte("mine"))
+	pi := testNoLocalPublishQoS2SelfEcho(t, c, r, 10, topic, []byte("mine"))
 
 	sess := testMQTTResidentSession(t, s, "q0rnl")
 	conv, _ := mqttToNATSSubjectConversion([]byte(topic), false)
@@ -980,7 +1010,7 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 
 	// The replacement turns No Local ON (option bit 0x04), while the exchange above is
 	// still outstanding.
-	if codes := testMQTTSubV5(t, c, r, 2, []mqttV5SubFilter{{topic: topic, opts: 0x01 | 0x04}}); len(codes) != 1 || codes[0] != 1 {
+	if codes := testMQTTSubV5(t, c, r, 2, []mqttV5SubFilter{{topic: topic, opts: 0x02 | 0x04}}); len(codes) != 1 || codes[0] != 2 {
 		t.Fatalf("SUBACK %v", codes)
 	}
 	testMQTTFlush(t, c, nil, r)
@@ -1041,14 +1071,75 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 		t.Fatal("the claimed exchange's source was acknowledged before the client answered it")
 	}
 	mqttTestSourceAckObserver.Store(nil)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 	testMQTTFlush(t, c, nil, r)
 	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
 		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the PUBACK must release the drain's claim, still %d", n)
+			return fmt.Errorf("the completed handshake must release the drain's claim, still %d", n)
 		}
 		return nil
 	})
+}
+
+// testNoLocalPublishQoS2SelfEcho publishes payload at QoS 2 on a topic the same MQTT 5.0
+// connection is subscribed to without No Local, completes the publisher's half of the handshake,
+// and returns the identifier of the echoed delivery, left unacknowledged at QoS 2. The echo is
+// routed only once the PUBREL releases the message, so it and the PUBCOMP arrive in either order.
+func testNoLocalPublishQoS2SelfEcho(t *testing.T, c net.Conn, r *mqttReader, pubPI uint16, topic string, payload []byte) uint16 {
+	t.Helper()
+	testMQTTPublishV5(t, c, 2, pubPI, topic, payload)
+	var echo uint16
+	gotRec, gotComp := false, false
+	for !(gotComp && echo != 0) {
+		b, pl := testMQTTReadPacket(t, r)
+		start := r.pos
+		switch b & mqttPacketMask {
+		case mqttPacketPubRec, mqttPacketPubComp:
+			rpi, err := r.readUint16("packet identifier")
+			if err != nil || rpi != pubPI {
+				t.Fatalf("expected the publisher's identifier %d, got %d (err=%v)", pubPI, rpi, err)
+			}
+			if b&mqttPacketMask == mqttPacketPubRec {
+				if gotRec {
+					t.Fatal("received two PUBRECs")
+				}
+				gotRec = true
+				r.pos = start + pl
+				testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, c, pubPI)
+				continue
+			}
+			if !gotRec || gotComp {
+				t.Fatalf("PUBCOMP out of order: PUBREC seen %v, PUBCOMP seen %v", gotRec, gotComp)
+			}
+			gotComp = true
+		case mqttPacketPub:
+			if echo != 0 {
+				t.Fatal("received two PUBLISHes")
+			}
+			etopic, err := r.readBytes("topic", false)
+			if err != nil || string(etopic) != topic {
+				t.Fatalf("echo topic %q, want %q (err=%v)", etopic, topic, err)
+			}
+			if mqttGetQoS(b&mqttPacketFlagMask) != 2 {
+				t.Fatalf("echo flags %x, want a QoS 2 delivery", b)
+			}
+			if echo, err = r.readUint16("pi"); err != nil || echo == 0 {
+				t.Fatalf("echo identifier %d (err=%v)", echo, err)
+			}
+			if _, err := r.readProperties(mqttPropsContextPubOut); err != nil {
+				t.Fatalf("echo properties: %v", err)
+			}
+			if got := r.buf[r.pos : start+pl]; string(got) != string(payload) {
+				t.Fatalf("echo payload %q, want %q", got, payload)
+			}
+		default:
+			t.Fatalf("expected PUBREC, PUBCOMP or PUBLISH, got %x", b&mqttPacketMask)
+		}
+		r.pos = start + pl
+	}
+	return echo
 }
 
 // TestMQTTRestoreLevelUpCompanionConvertsWithItsParent is T10.
@@ -1156,9 +1247,12 @@ func TestMQTTRestoreLevelUpCompanionConvertsWithItsParent(t *testing.T) {
 	}
 }
 
-// Scheduling evidence disappears at PUBACK, but §6 now retains the terminal
+// Scheduling evidence disappears at the acknowledgement, but §6 now retains the terminal
 // register until source completion. A refused claim-removal save must still
 // withhold the source, claim and durable; the terminal carrier prevents replay.
+//
+// The acknowledgement is a refused PUBREC (MQTT 5.0, reason 0x80): the QoS 2 answer that ends a
+// register-backed exchange while its source is unacknowledged.
 func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
@@ -1166,20 +1260,22 @@ func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const filter = "q0r/noev/#"
-	// Register-backed QoS 1, established on the original wildcard consumer before the restart
-	// (testRouteDurableQoS1): the terminal carrier is the durable order; a fast claim settles its
-	// source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
-	conn, dur, sid, pi0 := testQoS0OverLiveConsRecord(t, s, o, "q0rnoev", filter, 1, true)
-	testRequireDurableQoS1(t, testMQTTResidentSession(t, s, "q0rnoev"), pi0)
+	conn, dur, sid, _ := testQoS0OverLiveConsRecordV5(t, s, o, "q0rnoev", filter, 2)
 	conn.c.Close()
 	s = testRestartPreservingStore(t, s, o)
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "q0rnoev"}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "q0rnoev", props: mqttV5ConnPropsSessionExpiry(300)},
+		o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
-	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+	if present, rc, _ := testMQTTReadConnAckV5(t, r); rc != mqttReasonSuccess || !present {
+		t.Fatalf("the reconnect must resume the session: reason %x present %v", rc, present)
+	}
 	sess := testMQTTResidentSession(t, s, "q0rnoev")
 
-	rpi := testMQTTCheckPubMsgNoAck(t, c, r, "q0r/noev/x", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	flags, rpi, _ := testMQTTReadPubV5Raw(t, r, "q0r/noev/x", []byte("payload"))
+	if mqttGetQoS(flags) != 2 || flags&mqttPubFlagDup == 0 {
+		t.Fatalf("want the restored exchange's QoS 2 DUP retransmission, got flags %x", flags)
+	}
 
 	// The save fails definitely after protocol advancement. The scheduling entry
 	// is gone, but the terminal source carrier must remain.
@@ -1188,8 +1284,10 @@ func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T
 	})
 	defer restore()
 
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c, rpi)
+	answered, resent := testDrainWatchSameConnectionResend(t, sess, rpi)
+	testDrainRefusePubRec(t, c, rpi)
 	testMQTTFlush(t, c, nil, r)
+	answered()
 
 	// The claim survives the failed save. Without this the rest of the test would be
 	// asserting things about a state it never reached.
@@ -1231,6 +1329,9 @@ func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T
 	if n, rerr := c.Read(buf[:]); rerr == nil && n > 0 && buf[0]&mqttPacketMask == mqttPacketPub {
 		t.Fatalf("a claimed sequence with no exchange QoS must be WITHHELD, not retransmitted; "+
 			"got a PUBLISH (%d bytes)", n)
+	}
+	if resent() {
+		t.Fatal("a claimed sequence with no exchange QoS must be WITHHELD, not admitted to the send section")
 	}
 	// The decisive oracle, and the one that separates WITHHOLDING from SETTLING: the source
 	// message must still be unacknowledged on the durable. Acknowledging it would consume it
@@ -1305,6 +1406,9 @@ func testDrainOnlySeqLocked(sess *mqttSession, dur string) uint64 {
 // §6 replaces the old deleted-register/retransmission contract for an
 // acknowledged ordinary exchange. Positive subscription QoS cannot resurrect
 // that exchange while its drain's claim-removal save is refused.
+//
+// The acknowledgement is a refused PUBREC (MQTT 5.0, reason 0x80): the QoS 2 answer that ends a
+// register-backed exchange while its source is unacknowledged.
 func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
@@ -1312,13 +1416,11 @@ func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T
 	defer testMQTTShutdownServer(s)
 
 	const topic = "q0r/posqos"
-	// Register-backed QoS 1 (testRouteDurableQoS1): the terminal carrier is the durable order; a fast
-	// claim settles its source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
-	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "q0rpos", topic)
+	conn, sess, pi := testDrainSetupV5QoS2(t, s, o, "q0rpos", topic)
 	defer conn.c.Close()
 
-	// UNSUBSCRIBE stages a drain that keeps the SUBSCRIPTION's QoS 1.
-	testMQTTUnsub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic}})
+	// UNSUBSCRIBE stages a drain that keeps the SUBSCRIPTION's QoS 2.
+	testMQTTUnsubV5(t, conn.c, conn.r, 2, []string{topic})
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	sess.mu.Lock()
 	var dur string
@@ -1335,8 +1437,10 @@ func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T
 	})
 	defer restore()
 
-	testMQTTSendPIPacket(mqttPacketPubAck, t, conn.c, pi)
+	answered, resent := testDrainWatchSameConnectionResend(t, sess, pi)
+	testDrainRefusePubRec(t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
+	answered()
 	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
 		if n := testDrainClaims(sess); n != 1 {
 			return fmt.Errorf("the failed save must leave the claim standing, got %d", n)
@@ -1352,6 +1456,9 @@ func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T
 
 	testDrainRetainedTerminalSource(t, sess, dur, pi)
 	testMQTTExpectNothingFor(t, conn.r, 1500*time.Millisecond)
+	if resent() {
+		t.Fatal("the acknowledged exchange was admitted again while its claim removal is refused")
+	}
 	if ap := testConsumerAckPending(t, s, dur); ap == 0 {
 		t.Fatal("a refused claim removal must leave the source unacknowledged")
 	}
@@ -1636,9 +1743,9 @@ func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T)
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const filter = "q0r/withdraw/#"
-	// Register-backed QoS 1: the disposal and verdicts under test are the durable route's (a fast
-	// delivery's downgrade keeps its consumer at the resume).
-	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rwd", filter, 1, true)
+	// A register-backed exchange (QoS 2, in its PUBLISH phase): the verdicts under test are the
+	// register's; an ordinary QoS 1 delivery has none.
+	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rwd", filter, 2)
 	prior := testMQTTResidentSession(t, s, "q0rwd")
 	conn.c.Close()
 

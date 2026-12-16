@@ -303,15 +303,43 @@ func (rig *drainRig) client() *client {
 	return rig.sess.c
 }
 
-// readPayloads reads n PUBLISH packets, acknowledging each, and returns them by payload.
+// readPayloads reads exactly n PUBLISH packets, acknowledging each, and returns them by payload;
+// a payload delivered twice fails. A QoS 2 delivery's handshake is completed before it returns:
+// its PUBREL may arrive behind a later PUBLISH, and an unfinished one would be resent to the next
+// connection of the session.
 func (rig *drainRig) readPayloads(c net.Conn, r *mqttReader, n int) map[string]detachedPublish {
 	rig.t.Helper()
 	got := make(map[string]detachedPublish, n)
-	for i := 0; i < n; i++ {
-		flags, pi, _, payload := testMQTTReadPubPacket(rig.t, r)
+	awaitingPubRel := map[uint16]bool{}
+	publishes := 0
+	for publishes < n || len(awaitingPubRel) > 0 {
+		b, pl := testMQTTReadPacket(rig.t, r)
+		if b&mqttPacketMask == mqttPacketPubRel {
+			start := r.pos
+			pi, err := r.readUint16("pubrel pi")
+			if err != nil || !awaitingPubRel[pi] {
+				rig.t.Fatalf("unexpected PUBREL for identifier %d (err=%v)", pi, err)
+			}
+			r.pos = start + pl
+			delete(awaitingPubRel, pi)
+			testMQTTSendPIPacket(mqttPacketPubComp, rig.t, c, pi)
+			continue
+		}
+		if b&mqttPacketMask != mqttPacketPub || publishes == n {
+			rig.t.Fatalf("unexpected packet %x after %d of %d deliveries", b, publishes, n)
+		}
+		publishes++
+		flags, pi, _, payload := testMQTTGetPubMsgExEx(rig.t, nil, r, b, pl, _EMPTY_, nil)
+		if prev, dup := got[string(payload)]; dup {
+			rig.t.Fatalf("%q delivered twice (identifiers %d and %d)", payload, prev.pi, pi)
+		}
 		got[string(payload)] = detachedPublish{pi: pi, dup: flags&mqttPubFlagDup != 0}
-		if mqttGetQoS(flags) == 1 {
+		switch mqttGetQoS(flags) {
+		case 1:
 			testMQTTSendPIPacket(mqttPacketPubAck, rig.t, c, pi)
+		case 2:
+			awaitingPubRel[pi] = true
+			testMQTTSendPIPacket(mqttPacketPubRec, rig.t, c, pi)
 		}
 	}
 	return got
@@ -606,11 +634,11 @@ func TestTakeoverResendsThePredecessorsQueuedOffer(t *testing.T) {
 // T3: offers a non-shared subscription's callback HELD for its batch, and those still queued
 // behind them, are all resent when the subscriber detaches while the holding callback is
 // blocked.
+//
+// QoS 2: the held offers are register-backed deliveries, as this witness has always pinned them,
+// and an ordinary QoS 1 delivery has no register.
 func TestHeldOffersOfADrainedSubscriptionAreResent(t *testing.T) {
-	rig := drainRigStart(t, "t3")
-	// Holding offers for a batch is the register-backed route's arm: the predecessor's QoS 1
-	// deliveries take it (testRouteDurableQoS1).
-	testRouteDurableQoS1(t, rig.sess, rig.durable())
+	rig := drainRigStartAt(t, "t3", 2)
 	probe := newDrainProbe()
 	probe.install(t, rig.sess)
 	park := rig.parkNextDelivery()

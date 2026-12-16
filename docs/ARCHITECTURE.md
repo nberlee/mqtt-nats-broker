@@ -231,9 +231,8 @@ snapshot: a stamp edited after a manager initialized is seen at the next initial
   with the recreate guidance, and format 1's fixture outcome is `refuse`.
 - **Format 3** ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244))
   moved ordinary source-backed QoS 1 delivery to the QoS 1 fast path (see "The QoS 1 fast
-  path"; a source whose binding verdict is Unsafe, and a claimed re-offer with no standing
-  entry, still take a register): no
-  register, unsent marker, exchange or action per delivery, and a new
+  path"): no ordinary QoS 1 delivery has a register, unsent marker, exchange, action or
+  drain claim, and a new
   record class, the generation's QoS 1 checkpoint on
   `$MQTT.inflight.ob.qos1ck.<idHash>.<gen>`, written by every acceptance. A format-2
   broker would neither honor that identifier ownership nor fence the checkpoint, so
@@ -7410,13 +7409,15 @@ so nothing holds its consumer against a timer JetStream arms; durable admission 
 readiness per delivery (`readyDependencyInc`), the fast path once per source consumer per
 binding. Before the first fresh allocation on a consumer, the binding's verdict is judged
 from the stream's `ConsumerLimits.InactiveThreshold` and the consumer's effective
-threshold as the server reports them. **Pending** withholds the offer, and the landed
-verdict NAKs the durable's withheld offers in source order; **Safe** allocates fast;
-**Unsafe** (a limit was read) sends every fresh offer on that consumer to durable
-admission for the rest of the binding, whose own readiness refuses while the limit stands
-and admits a register-backed QoS 1 delivery once it is lifted; an unread verdict is judged
-again at the next offer. A snapshot, not a fence: `docs/CONFORMANCE.md`, the
-supported-configuration boundary for consumer inactivity.
+threshold as the server reports them. **Pending** withholds the offer; **Safe** allocates
+fast, and a landed Safe verdict NAKs the durable's withheld offers in source order;
+**Unsafe** (a limit was read) withholds every fresh offer on that consumer too, never
+giving it a register, and leaves the withheld offers to AckWait: an offer arriving once
+the verdict is a second old judges the consumer again, so a lifted limit returns the
+consumer to the fast path at its next re-offer; an unread verdict is judged again at the
+next offer. A deferred-NAK pass leaves an Unsafe durable's withheld offers in place. A
+snapshot, not a fence: `docs/CONFORMANCE.md`, the supported-configuration boundary for
+consumer inactivity.
 
 **The PUBACK** (`processFastAckLocked`). Eligibility is decided on arrival: a PUBACK
 counts only if a frame of the allocation was consumed on this binding. In one `sess.mu`
@@ -7664,10 +7665,9 @@ survive a restart and a failover".
 
 ## Outbound in-flight registers
 
-Since format 3 these registers serve QoS 2, retained QoS 1, shared QoS 1 and drained
-deliveries that already hold one, plus an ordinary QoS 1 delivery on a consumer whose
-binding verdict is Unsafe and a register-backed claim's re-offer with no standing entry;
-every other ordinary QoS 1 delivery takes "The QoS 1 fast path" above.
+Since format 3 these registers serve QoS 2, retained QoS 1 and shared QoS 1; every
+ordinary QoS 1 delivery takes "The QoS 1 fast path" above, so every drain claim is a
+QoS 2 exchange.
 
 [MQTT-4.4.0-1] requires both sides to re-send unacknowledged PUBLISH *and* PUBREL
 packets under their **original** identifiers, for QoS 1 as much as QoS 2, and across a

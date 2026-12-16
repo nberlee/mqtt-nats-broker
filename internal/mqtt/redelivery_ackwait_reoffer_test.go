@@ -22,7 +22,7 @@ import (
 //     source this session already completed: it is not admitted as a new exchange.
 //   - A PUBLISH-action drain that exhausts its attempts leaves no tracked exchange once its
 //     section closes, and is released by the reconcile with no further client packet.
-//   - A retransmission that reaches its write entry after the PUBACK was consumed writes nothing;
+//   - A retransmission that reaches its write entry after the PUBREC was consumed writes nothing;
 //     one that entered before it may legally finish after it.
 //
 // NOT parallel: the delivery and writer seams are process-global.
@@ -206,27 +206,22 @@ func TestAckWaitReofferCrossingTheFinalPubAckLeavesNoExchange(t *testing.T) {
 	}
 }
 
-// An owed drain ALONE leaves no tracked exchange: the PUBACK parked on the retransmission's
-// section is discharged by the section's end even though the drain exhausts its attempts, and
-// once storage is back the owed drain lands and the identifier is released with no further
+// An owed drain ALONE leaves no tracked exchange: the identifier-freeing answer parked on an
+// open section is discharged by the section's end even though the drain exhausts its attempts,
+// and once storage is back the owed drain lands and the identifier is released with no further
 // client packet.
+//
+// The answer is a refused PUBREC on an MQTT 5.0 resume (reason 0x80): the only QoS 2 answer that
+// frees the identifier while the source is unacknowledged, which is what parks on the section as
+// a PUBACK did; the section is the resume's, the only one open under an identifier a 5.0 client
+// already holds (resumeHoldingSection).
 func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *testing.T) {
 	const id = "owed-drain-release"
-	// Register-backed QoS 1 (reofferDurableQoS1): a fast-path delivery is never resent on the
-	// connection that sent it.
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
-	testRequireDurableQoS1(t, rig.sess, pi)
+	rig, o := reofferStart(t, id, 2, subscriber5(t, id))
+	pi := rig.readQoS2V5()
 
-	parked, release := rig.holdNextSection(pi)
-	rig.nakSource()
-	reofferAwait(t, parked, "the retransmission section reaching its write")
-
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
-	rig.waitFor("the PUBACK parking its settlement", func(sess *mqttSession) bool {
-		ack := sess.pendingPublish[pi]
-		return ack != nil && ack.sendSettle.kind == mqttSendSettleAckComplete
-	})
+	release := rig.resumeHoldingSection(o, pi)
+	rig.refusePubRec(pi)
 
 	// Storage fails every register read from here until restored: the section's drain exhausts
 	// its bounded attempts and enrols the reconcile.
@@ -308,29 +303,16 @@ func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *test
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// A QoS 1 retransmission that reaches its write entry only AFTER the client's PUBACK was
-// consumed writes nothing: the PUBACK marks the open section's output answered, and the holder's
-// write-entry decision refuses an answered exchange. An execution that entered before the PUBACK
-// may legally finish after it; one that enters after it may not exist.
-func TestRetransmissionEnteringItsWriteAfterThePubAckWritesNothing(t *testing.T) {
-	const id = "answered-write-entry"
-	// Register-backed QoS 1 (reofferDurableQoS1): a fast-path delivery is never resent on the
-	// connection that sent it.
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
-	testRequireDurableQoS1(t, rig.sess, pi)
-	testRetransmissionHeldAcrossTheAnswer(t, rig, pi, mqttPacketPubAck)
-	testMQTTExpectNothing(t, rig.r)
-}
-
-// The same schedule observed at the write-entry seam rather than on the wire: no PUBLISH
-// execution is admitted to its write after its exchange read as answered. The seam reports,
+// A retransmission that reaches its write entry only after the client's answer was consumed
+// writes nothing, observed at the write-entry seam rather than on the wire: no PUBLISH
+// execution is admitted to its write after its exchange read as answered. An execution that
+// entered before the answer may legally finish after it; one that enters after it may not exist. The seam reports,
 // for every admitted execution, what the holder's answered flag was before the entry was
 // decided, so an entry decision that ignored the acknowledgement is named at the execution
 // that slipped through, not inferred from a frame.
 //
 // QoS 2: a retransmission on the connection that sent the PUBLISH is the durable path's (a QoS 1
-// delivery goes out once per connection), and the PUBREC answers the section as the PUBACK did.
+// delivery goes out once per connection), and the PUBREC answers the open section.
 func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 	const id = "answered-entry-seam"
 	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
@@ -348,7 +330,7 @@ func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 	rig.sess.testPublishWriteEntered.Store(&entered)
 	defer rig.sess.testPublishWriteEntered.Store(nil)
 
-	testRetransmissionHeldAcrossTheAnswer(t, rig, pi, mqttPacketPubRec)
+	testRetransmissionHeldAcrossTheAnswer(t, rig, pi)
 	mu.Lock()
 	violations := append([]uint16(nil), enteredAfterAnswer...)
 	mu.Unlock()
@@ -361,16 +343,15 @@ func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 }
 
 // testRetransmissionHeldAcrossTheAnswer forces a retransmission of pi to reach its write entry
-// only after the client's answer (a PUBACK, or a PUBREC) was consumed, and returns once that
-// section has ended.
+// only after the client's PUBREC was consumed, and returns once that section has ended.
 //
 // The retransmission section is held at its last point before the writer (the intent window).
 // It cannot sit closer to write entry: the writer holds the connection's lock from before its
-// pre-lock seam, and every read-loop parse takes that lock before parsing, so a PUBACK read
-// after the hold would not be processed until the write. The PUBACK's answered transition is
+// pre-lock seam, and every read-loop parse takes that lock before parsing, so a PUBREC read
+// after the hold would not be processed until the write. The PUBREC's answered transition is
 // then positively observed on the section's own output, and only then is the section released
 // into its write.
-func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uint16, answer byte) {
+func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uint16) {
 	t.Helper()
 	parked, release := rig.holdNextSection(pi)
 	rig.nakSource()
@@ -385,7 +366,7 @@ func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uin
 		t.Fatalf("fixture: no open retransmission section for identifier %d", pi)
 	}
 
-	testMQTTSendPIPacket(answer, t, rig.c, pi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
 	deadline := time.Now().Add(10 * time.Second)
 	for !out.answered.Load() {
 		if time.Now().After(deadline) {

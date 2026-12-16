@@ -1366,9 +1366,9 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   is held by the session's in-memory record of it (a fast allocation, a Fast Hold or a
   settlement still confirming), and a retirement waits for those, but after a restart a
   Fast Hold, whose checkpoint entry names no source, no longer retains the consumer. A
-  consumer whose limit was read keeps its fresh deliveries off the fast path for the rest
-  of that connection; once the limit is lifted they are admitted as register-backed
-  deliveries.
+  consumer whose limit was read delivers nothing fresh while the limit stands (its offers
+  are withheld, as durable admission refused them before format 3); once the limit is
+  lifted, its next AckWait re-offer finds it Safe and delivers on the fast path.
 - **Offline retention cost.** Plain QoS 1/2 consumers no longer expire through JetStream
   inactivity while their session is offline: a consumer lives until a route disposes of it
   and nothing holds it, or until its session ends. A session that subscribes and goes away
@@ -3938,10 +3938,9 @@ Residuals:
   #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). It goes out at most once
   per connection, MQTT 3.1.1 included, so a connection sees at most one PUBACK for it; it
   is sent again, with DUP set, after a reconnect, which is the only resend MQTT 3.1.1
-  [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery (a source whose
-  connection's verdict found a consumer inactivity limit, admitted once the limit is lifted,
-  or a drain's claimed re-offer with no standing entry: `docs/ARCHITECTURE.md`, "The QoS 1
-  fast path") keeps the MQTT 3.1.1 AckWait resend below.
+  [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery (a shared
+  subscription's, a retained replay) follows "MQTT 3.1.1 resends an unacknowledged
+  register-backed delivery every AckWait".
 - **Publish order across withheld fast-path offers holds for an AckWait** ([issue
   #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
   "The QoS 1 fast path", admission and drains). An offer withheld while a source verdict is
@@ -4777,10 +4776,11 @@ sealed or superseded shared tenure. What the classification does not establish:
 
 ### MQTT 3.1.1 resends an unacknowledged register-backed delivery every AckWait
 
-When JetStream re-offers a register-backed QoS 1 or 2 delivery (every QoS 2 one, and a QoS
-1 one only off the fast path: "A fast-path QoS 1 allocation is sent at most once per
-connection") that was transmitted and is still unacknowledged (the consumer's AckWait, 30
-s by default, passed), or a stored PUBREL whose PUBCOMP has not arrived, an MQTT 3.1.1
+When JetStream re-offers a register-backed delivery (every QoS 2 one; an ordinary QoS 1
+delivery is the fast path's, "A fast-path QoS 1 allocation is sent at most once per
+connection", and a shared one is MQTT 5.0 only) that was transmitted and is still
+unacknowledged (the consumer's AckWait, 30 s by default, passed), or a stored PUBREL
+whose PUBCOMP has not arrived, an MQTT 3.1.1
 connection receives it again on the SAME connection: the PUBLISH under the same Packet
 Identifier with DUP set, the PUBREL as it was. This is a decision, not a gap: 3.1.1 §4.4
 requires the resend on a reconnect with a session and does not forbid one at other times,
