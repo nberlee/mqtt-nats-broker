@@ -30,12 +30,13 @@ var mqttFastDrainDecisions = map[string]struct {
 	query string
 	calls int // one per decision site in the function: an arm dropping its question changes it
 }{
-	"mqttDeliverQoS12Offer":    {"publish_deliver.go", "fastDrainNamesDurableLocked", 1},
-	"sourceRestrictedLocked":   {"inflight_register.go", "fastHeldSourceLocked", 1},
-	"durableRestrictedLocked":  {"inflight_register.go", "fastHeldDurableLocked", 1},
-	"fastHeldDurableLocked":    {"qos1_drain_view.go", "fastRecoveryNamesLocked", 1},
-	"fastHeldSourceLocked":     {"qos1_drain_view.go", "fastRecoveryNamesLocked", 1},
-	"settleRestoredDowngrades": {"sub_rollback.go", "fastHeldDurableLocked", 1},
+	"trackPublishAs":             {"qos_track.go", "fastAdmissionBlockedLocked", 1},
+	"fastAdmissionBlockedLocked": {"qos1_drain_view.go", "fastDrainNamesDurableLocked", 1},
+	"sourceRestrictedLocked":     {"inflight_register.go", "fastHeldSourceLocked", 1},
+	"durableRestrictedLocked":    {"inflight_register.go", "fastHeldDurableLocked", 1},
+	"fastHeldDurableLocked":      {"qos1_drain_view.go", "fastRecoveryNamesLocked", 1},
+	"fastHeldSourceLocked":       {"qos1_drain_view.go", "fastRecoveryNamesLocked", 1},
+	"settleRestoredDowngrades":   {"sub_rollback.go", "fastHeldDurableLocked", 1},
 }
 
 // mqttFastDrainInstallers are the only fast-path functions that may read drain state directly.

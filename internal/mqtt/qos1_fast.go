@@ -18,9 +18,7 @@
 package mqtt
 
 import (
-	"cmp"
 	"fmt"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -799,25 +797,11 @@ func (sess *mqttSession) judgeFastSource(durable string, v *mqttFastSourceVerdic
 		return
 	}
 	v.state = state
-	// This durable's withheld offers go forward now, in source order, whether or not the session
-	// record references the durable yet (a fresh SUBSCRIBE's first offers arrive before its save,
-	// which deferredNaksLocked's ownership filter would leave to AckWait). Each marker is consumed
-	// and recorded as NAKed in flight, as deferredNaksLocked does, so no later pass NAKs it again
-	// and no later offer overtakes it.
-	var keys []mqttDeferredKey
-	for k := range sess.deferredFast {
-		if _, withheld := sess.deferred[k]; k.jsDur == durable && withheld {
-			keys = append(keys, k)
-		}
-	}
-	slices.SortFunc(keys, func(a, b mqttDeferredKey) int { return cmp.Compare(a.sseq, b.sseq) })
-	naks := make([]string, 0, len(keys))
-	for _, k := range keys {
-		naks = append(naks, sess.deferred[k])
-		delete(sess.deferred, k)
-		delete(sess.deferredLate, k)
-		delete(sess.deferredFast, k)
-		sess.noteDeferredNakedLocked(k)
+	// This durable's withheld offers go forward now, unless another blocker of fresh fast admission
+	// still stands on it: its release does the wake then (releaseFastWithheld).
+	var naks []string
+	if !sess.fastAdmissionBlockedLocked(durable) {
+		naks = sess.takeFastWithheldLocked(durable)
 	}
 	sess.mu.Unlock()
 	for _, subj := range naks {

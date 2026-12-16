@@ -4090,10 +4090,16 @@ func (sess *mqttSession) releaseAdoptedRetentionLocked(sid string) {
 	if sess.adoptedDrains == nil {
 		return
 	}
+	if _, ok := sess.adoptedDrains[sid]; !ok {
+		return
+	}
 	delete(sess.adoptedDrains, sid)
 	if len(sess.adoptedDrains) == 0 {
 		sess.adoptedDrains = nil
 	}
+	// Fresh fast offers withheld while the adoption stood go forward now (or behind the durable's
+	// next blocker): the drain it adopted is settled one way or the other.
+	sess.kickFastWithheldReleaseLocked()
 }
 
 // mqttTestDrainingAllowedV counts calls to drainingVerdictOf, so a test can pin that the

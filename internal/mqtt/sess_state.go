@@ -301,7 +301,7 @@ type mqttSession struct {
 	// The object is out of drains and drainByDur, so the callback finds no drain for that
 	// durable and the consumer behaves as the ordinary consumer the client subscribed to,
 	// with one exception: the QoS 1 fast path's admission reads it (qos1_drain_view.go), so a
-	// fresh delivery on that durable takes the durable route until settlement. Otherwise this
+	// fresh delivery on that durable is withheld until settlement. Otherwise this
 	// map is read by the record builder and by settlement.
 	//
 	// Released only by SETTLEMENT — a confirmed disposition that gives the sid ordinary
@@ -311,10 +311,11 @@ type mqttSession struct {
 	// produced. See unsub_drain.go.
 	adoptedDrains map[string]*mqttDrain
 	// fastFence counts the packets covering a durable before draining it (coverFastBeforeDrain): no
-	// first fast frame on a fenced durable, and fresh offers on it take the durable route.
+	// first fast frame on a fenced durable, and fresh offers on it are withheld.
 	fastFence map[string]int
 	// fastRestorePending closes the checkpoint writer from a resume's entitlement publication until
-	// its restoreFastCheckpoint ran (qos1_restore.go).
+	// its restoreFastCheckpoint ran (qos1_restore.go); fresh fast offers are withheld meanwhile
+	// (fastAdmissionBlockedLocked).
 	fastRestorePending bool
 	// fastRec is the generation's recovery set (qos1_recovery_set.go): the one owner of accepted
 	// checkpoint entries not handed to this binding yet, and of exact source proofs.

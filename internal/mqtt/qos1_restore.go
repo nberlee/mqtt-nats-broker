@@ -60,7 +60,8 @@ func (sess *mqttSession) restoreFastCheckpoint(c *client) error {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	sess.fastRestorePending = false // the writer may snapshot once this section installed the entries
-	accepted := ck.Body.E           // the stored bytes, reserved below whatever this restore installs
+	sess.kickFastWithheldReleaseLocked()
+	accepted := ck.Body.E // the stored bytes, reserved below whatever this restore installs
 	// THE OLD BINDING'S REPLIES, kept as hints only: a same-process resume knows the reply each of its
 	// fast allocations was last offered under, and a NAK on it brings the re-offer now instead of at
 	// AckWait. Nothing else of the discarded entry is adopted.

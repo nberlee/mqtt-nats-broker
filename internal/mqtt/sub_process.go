@@ -833,8 +833,9 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		}
 		// A consumer this packet creates is TENTATIVE until the packet's membership commits: a
 		// rollback deletes it, so no fast delivery may start on it before then (its re-offer would
-		// have no route after the rollback). Fresh offers on it take the durable route
-		// (fastDrainNamesDurableLocked) until the packet ends.
+		// have no route after the rollback). Fresh offers on it are withheld
+		// (fastAdmissionBlockedLocked) until the packet ends, and re-offered when it does: on a
+		// rollback the NAK finds the consumer deleted, and nothing is delivered.
 		pre := make(map[string]bool, len(sess.cons)+len(sess.drains))
 		for _, cc := range sess.cons {
 			if cc != nil {
@@ -855,12 +856,14 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				sess.retainOnLanded(func(recordTx) {
 					sess.mu.Lock()
 					sess.subPacketPreDurables = nil
+					sess.kickFastWithheldReleaseLocked()
 					sess.mu.Unlock()
 				})
 				return
 			}
 			sess.mu.Lock()
 			sess.subPacketPreDurables = nil
+			sess.kickFastWithheldReleaseLocked()
 			sess.mu.Unlock()
 		}()
 	}

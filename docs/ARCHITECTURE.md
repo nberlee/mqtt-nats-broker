@@ -7515,7 +7515,8 @@ source no settlement or other allocation owns and whose identifier nothing the a
 honors holds (an entry, a stored PUBREL, a live send, custody, a disposal) becomes a
 restored allocation. Between the acceptance publishing its entitlement and this install,
 the new tenure's checkpoint writer is closed, so no snapshot of the resident object
-replaces the only stored copy of an entry. Nothing is installed while the durable
+replaces the only stored copy of an entry, and a fresh offer is withheld rather than
+allocated (see "Drains", blocked fresh admission). Nothing is installed while the durable
 identifier inventory is incomplete. THE RECOVERY SET (`qos1_recovery_set.go`) is the one
 owner, per generation, of every accepted open entry a resume has not handed to this
 binding yet, and of every exact source proven settled while an accepted checkpoint may
@@ -7612,7 +7613,7 @@ the record fence, and retires it only if the mark survived a settled record (a d
 failure has taken it back; an unknown outcome leaves it to the owner's landed
 continuation). **Coverage gate**: before an UNSUBSCRIBE or a QoS 0
 re-SUBSCRIBE commits the membership change that drains a fast-held durable, it fences the
-durable (no first frame of a fast allocation on it; fresh offers take the durable route;
+durable (no first frame of a fast allocation on it; fresh offers on it are withheld;
 an UNSUBSCRIBE fences every plain durable of its filters in the section that chooses them,
 and a downgrade fences its durable with its delivery barrier, so no first frame joins one
 between the choice and the staging), waits, bounded by the write deadline, until no fast
@@ -7626,8 +7627,12 @@ held by an older drain): an UNSUBSCRIBE answers MQTT 5 with 0x83 per filter and 
 MQTT 3.1.1 connection, a SUBSCRIBE fails whole; a stream configured against draining (a
 consumer inactivity limit) keeps the documented teardown. A consumer a SUBSCRIBE packet
 creates is tentative until its membership commits (an ambiguous final save keeps it
-tentative until the save lands): fresh offers on it take the durable route, so a rollback
-that deletes it leaves no fast delivery without a route. At CONNECT, a downgraded
+tentative until the save lands): fresh offers on it are withheld, so a rollback
+that deletes it leaves no fast delivery without a route. Staging an UNSUBSCRIBE's drain
+drops its durable's withheld markers; the packet puts them back whole (sequence, NAK
+subject, when withheld, fast-caused and late tags), so a definite save failure leaves the
+offers they stand for owed in their order, and a committed teardown drops them again.
+At CONNECT, a downgraded
 fast-held durable converts into a drain even when the stream could not be read; only an
 older drain holding its sid leaves its QoS 0 membership and positive-QoS consumer pair as
 stored for a later packet to convert (a stated residual). **A standing fast resend**: an
@@ -7641,10 +7646,16 @@ repair); each filter change is checked on its result, not predicted per row: one
 which the record the accept would write (`recordSelectionLocked`) no longer routes, in its
 consumers or drains, a durable an open entry names that it routed before is undone whole,
 the filter and its companion, and the survivor's filter stands. A recovery reconciliation
-does not drop a drain over a fast-held durable. Fresh admission on a durable a drain or a
-retained adoption names, or that a coverage fence or a tentative SUBSCRIBE holds, takes the
-durable route
-(`fastDrainNamesDurableLocked`). `TestFastPathDrainDecisionsAskTheStoredView` pins each
+does not drop a drain over a fast-held durable. **Blocked fresh admission**: a fresh
+ordinary QoS 1 offer on a durable a drain or a retained adoption names, or that a coverage
+fence or a tentative SUBSCRIBE holds, or while the resume's restore has not run, is
+withheld, never given a register (`fastAdmissionBlockedLocked`). A withheld offer orders
+later ones of its durable as any fast-caused withhold does; a deferred-NAK pass leaves a
+blocked durable's fast markers in place; and every blocker's end re-offers them, in source
+order, once nothing else blocks the durable: the coverage fence's release, the SUBSCRIBE
+packet's end (on a rollback the NAK finds the consumer deleted), an adopted drain's
+retention release, the restore. AckWait is the fallback.
+`TestFastPathDrainDecisionsAskTheStoredView` pins each
 joining decision to its question and keeps every other drain-state read out of the fast
 path's files.
 
