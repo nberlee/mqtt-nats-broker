@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -555,5 +556,71 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 	if !returnedOK || returned < probeAdmitted {
 		t.Errorf("the background attempt returned %v at %d, want true after its admission at %d",
 			returnedOK, returned, probeAdmitted)
+	}
+}
+
+// TestFloorComposesNoBatchItCannotCommit: a floor unit ready to execute composes its batch (every
+// position's duty, exchange and register read) only when background authority may commit it now:
+// under an announced foreground operation it yields before reading anything for the batch, and once
+// the foreground is gone it composes and advances.
+func TestFloorComposesNoBatchItCannotCommit(t *testing.T) {
+	f := testWithdrawAdmitted(t, "floor-compose-yield", 1)
+	e := f.e
+	sess := e.sess
+	jsa := &e.asm.jsa
+	epoch := e.asm.sessStreamEpoch
+	gen := f.gen
+	for i := 0; i < 40; i++ {
+		al := jsa.loadOutboundAuthority(sess.id, epoch)
+		txn := mqttNewInflightNonce()
+		x := &mqttOutboundExchange{ID: sess.id, Epoch: epoch, Gen: gen, Nonce: mqttNewInflightNonce(),
+			PI: 1700 + uint16(i), QoS: 1, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure}
+		tr, err := testAdmitPublishTr(t, jsa, al.rec, al.seq, txn, "op-"+txn, x)
+		if err != nil {
+			t.Fatalf("composing: %v", err)
+		}
+		if _, err := jsa.commitAuthorityTransition(tr); err != nil {
+			t.Fatalf("admitting: %v", err)
+		}
+		if _, err := testAdvanceLive(t, jsa, sess.id, epoch, gen, x.Nonce, mqttExchangeTerminal); err != nil {
+			t.Fatalf("ending: %v", err)
+		}
+		testDropEndedSlot(t, jsa, sess.id, epoch, gen, x.Nonce)
+	}
+	executing := func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return sess.floorHorizon != nil && sess.floorHorizon.executing
+	}
+	for step := 0; step < 64 && !executing(); step++ {
+		led, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
+		sess.floorHorizonStep(gen, epoch, led)
+	}
+	if !executing() {
+		t.Fatal("fixture: the floor never qualified a batch to execute")
+	}
+	var composed atomic.Int32
+	mqttTestFloorComposeHook.Set(func(id string) {
+		if id == sess.id {
+			composed.Add(1)
+		}
+	})
+	t.Cleanup(func() { mqttTestFloorComposeHook.Set(nil) })
+	fg := sess.announceForegroundAuthority()
+	before, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
+	progressed, more := sess.floorHorizonStep(gen, epoch, before)
+	fg.release()
+	if progressed || !more {
+		t.Fatalf("a refused floor step reported progress %v, more %v; want no progress and a retry", progressed, more)
+	}
+	if n := composed.Load(); n != 0 {
+		t.Fatalf("the floor composed %d batch(es) it could not commit under a foreground operation", n)
+	}
+	if after, _, _ := jsa.loadGenLedger(sess.id, epoch, gen); after.Lo != before.Lo {
+		t.Fatalf("the floor advanced from %d to %d under a foreground operation", before.Lo, after.Lo)
+	}
+	led, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
+	if progressed, _ := sess.floorHorizonStep(gen, epoch, led); !progressed || composed.Load() == 0 {
+		t.Fatal("with the foreground gone the floor did not compose and advance")
 	}
 }

@@ -13964,7 +13964,11 @@ burst; at rest it retires history down to `mqttFloorSlack` (32). It yields WITHO
 WAITING (`tryAdmitBackgroundAuthority`): the floor unit runs on the session's shared
 custody dispatcher, where a waiting admission would hold every other custody unit —
 hints, owed withdrawals, the hold releaser — behind the foreground for the burst's whole
-length, so a refused step backs off and is retried by the dispatcher instead. Every
+length, so a refused step backs off and is retried by the dispatcher instead. An executing
+step asks for that admission BEFORE composing its batch (which reads every position's duty,
+exchange and register) and again before committing it: under foreground load a refused step
+reads nothing, instead of composing a batch it then discards (issue #244 stage 2: about 15
+requests per shared delivery on a serial backlog). Every
 admission reads every duty in the span
 (overlapped through the multi-read) and, since the duty carries the identifier, only the
 exchanges that could collide. What stays permanent is stated in "Storage this mechanism
