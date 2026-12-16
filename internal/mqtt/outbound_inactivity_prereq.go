@@ -31,16 +31,16 @@ import (
 // none: the EFFECTIVE threshold is the consumer's own where it set one, and the stream's limit
 // where it did not. Safe therefore means BOTH are zero.
 //
-// This is the same disqualification drainingAllowed already applies to drains — but the
-// response differs, and the difference is the point. drainingAllowed FALLS BACK to an immediate
+// This is the same disqualification drainingVerdictOf already applies to drains — but the
+// response differs, and the difference is the point. drainingVerdictOf FALLS BACK to an immediate
 // teardown when a limit is present; issue #107 has NO fallback. A source/PUBREL dependency that
 // cannot establish preservation is REFUSED. "Cannot verify" is treated as unsafe on the same
-// ground drainingAllowed treats it so: an unread limit is not a proven-absent one, and admitting
+// ground drainingVerdictOf treats it so: an unread limit is not a proven-absent one, and admitting
 // a dependency against an unknown limit would rest preservation on an absence.
 //
 // The decision is split into a PURE core (mqttEffectiveInactivitySafe) and a thin store wrapper
 // (consumerInactivitySafe), so the rule is tested without an embedded JetStream and the wrapper
-// is only the lookup drainingAllowed already models.
+// is only the lookup drainingVerdictOf already models.
 
 // mqttInactivityUnsafe explains why preservation of a depended-on consumer cannot be
 // established, so the issue #107 admission path may name the reason it refuses.
@@ -94,7 +94,7 @@ func (jsa *mqttJSA) consumerInactivitySafe(streamName string, cfg *ConsumerConfi
 // was issued: alone, or in an admission's readiness round beside the consumer's own lookup.
 func mqttJudgeConsumerInactivity(streamName string, si *StreamInfo, err error, cfg *ConsumerConfig) error {
 	if err != nil || si == nil {
-		// Mirror drainingAllowed's unverifiable case, but refuse rather than fall back.
+		// Mirror drainingVerdictOf's unverifiable case, but refuse rather than fall back.
 		if uerr := mqttEffectiveInactivitySafe(0, 0, false); uerr != nil {
 			return mqttInactivityUnsafe{Why: fmt.Sprintf("stream %q: %v (%v)", streamName, uerr, err)}
 		}

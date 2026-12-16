@@ -51,25 +51,46 @@ type testW2ResumeRig struct {
 	pubr *mqttReader
 	sub  net.Conn
 	subr *mqttReader
+	// v5 marks an MQTT 5 single-member shared subscriber: the route a QoS 1 delivery keeps its
+	// register and exchange on (an ordinary non-shared one takes the fast path, which writes
+	// neither).
+	v5 bool
 }
 
 func testW2NewResumeRig(t *testing.T, cid string, qos byte, ackWait time.Duration) *testW2ResumeRig {
 	t.Helper()
+	return testW2NewResumeRigOn(t, cid, qos, ackWait, qos == 1)
+}
+
+func testW2NewResumeRigOn(t *testing.T, cid string, qos byte, ackWait time.Duration, v5 bool) *testW2ResumeRig {
+	t.Helper()
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = ackWait
-	r := &testW2ResumeRig{o: o, cid: cid}
+	r := &testW2ResumeRig{o: o, cid: cid, v5: v5}
 	r.s = testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(r.s) })
-	r.sub, r.subr = testInflightSubscriber(t, o, cid, qos)
+	if v5 {
+		r.sub, r.subr = testV5InflightSubscriber(t, o, cid, "$share/g/foo", qos)
+	} else {
+		r.sub, r.subr = testInflightSubscriber(t, o, cid, qos)
+	}
 	r.pub, r.pubr = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { r.pub.Close() })
 	testMQTTCheckConnAck(t, r.pubr, mqttConnAckRCConnectionAccepted, false)
 	testMQTTPublish(t, r.pub, r.pubr, qos, false, false, "foo", 1, []byte("payload"))
-	flags := byte(mqttPubQos1)
-	if qos == 2 {
-		flags = mqttPubQoS2
+	if v5 {
+		got, pi := testMQTTReadPublishV5(t, r.subr, "foo", []byte("payload"))
+		if got != qos {
+			t.Fatalf("fixture: the delivery arrived at QoS %d, want %d", got, qos)
+		}
+		r.pi = pi
+	} else {
+		flags := byte(mqttPubQos1)
+		if qos == 2 {
+			flags = mqttPubQoS2
+		}
+		r.pi = testMQTTCheckPubMsgNoAck(t, r.sub, r.subr, "foo", flags, []byte("payload"))
 	}
-	r.pi = testMQTTCheckPubMsgNoAck(t, r.sub, r.subr, "foo", flags, []byte("payload"))
 	asm := testMQTTGetAccountSessionManager(t, r.s, cid)
 	asm.mu.RLock()
 	sess := asm.sessions[cid]
@@ -97,7 +118,11 @@ func (r *testW2ResumeRig) reconnect(t *testing.T, restart bool) {
 	if restart {
 		r.s = testInflightRestart(t, r.s, r.o)
 	}
-	r.sub, r.subr = testInflightReconnect(t, r.o, r.cid)
+	if r.v5 {
+		r.sub, r.subr = testV5InflightReconnect(t, r.o, r.cid)
+	} else {
+		r.sub, r.subr = testInflightReconnect(t, r.o, r.cid)
+	}
 	t.Cleanup(func() { r.sub.Close() })
 }
 

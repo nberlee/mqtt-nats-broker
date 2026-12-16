@@ -604,8 +604,10 @@ func pendingStructureProductionConfig() pendingStructureConfig {
 			"mqttPromoteLanded", "mqttRecoveredPending", "mqttReactivate", "mqttNewRetainedAllocation",
 			"mqttPromoteRetainedLanded", "mqttRecoveredRetainedPending", "mqttWithRetainedReplay",
 			"mqttPromoteRetainedPubRelAction", "mqttNewAbandonedRetainedPubRel",
-			"mqttNewPubRelSuccessor", "mqttPromotePubRelAction", "mqttAckSnapshot", "mqttNewReleasedDelivery"),
-		producers:   set("mqttEvidenceFromRecord", "mqttEvidenceFromLanding", "mqttEvidenceFromAction"),
+			"mqttNewPubRelSuccessor", "mqttPromotePubRelAction", "mqttAckSnapshot", "mqttNewReleasedDelivery",
+			"mqttNewFastAllocation", "mqttNewFastHold", "mqttNewRestoredFastAllocation"),
+		producers: set("mqttEvidenceFromRecord", "mqttEvidenceFromLanding", "mqttEvidenceFromAction",
+			"mqttEvidenceFromFastAllocation"),
 		expectCtors: set("mqttExpectEmpty", "mqttExpectExactly", "mqttExpectCaptured", "mqttExpectAny"),
 		expectAny:   "mqttExpectAny",
 		identity:    set("kind", "ev", "regNonce", "slot", "slot.name", "slot.nonce", "allocFence", "demotedKind"),
@@ -626,11 +628,10 @@ var pendingStructureAnySites = map[string]int{
 
 // pendingStructureActs: the enforcement set (§3.7) and how many kind references each makes.
 var pendingStructureActs = map[string]int{
-	"beginSendLocked":            1,
-	"trackPublish":               1,
+	"beginSendLocked":            3, // the action path, and the fast path's licence mint (one frame per allocation per binding)
 	"mqttPendingRedeliverable":   1,
 	"resendPendingRedelivery":    1,
-	"mqttProcessPublishReceived": 6, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, and the retained exchange's ACK (issue #107 7c)
+	"mqttProcessPublishReceived": 7, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
 	"drainClaimEligibleLocked":   1,
 	"pubRelWriteKindLocked":      3, // the PUBREL callback's exact-kind check at write entry
 }
@@ -817,6 +818,7 @@ func TestPendingEntryStructureEngineReportsEveryBypass(t *testing.T) {
 // whole-value copy (DEREFCOPY).
 var pendingStructureFieldWrites = map[string]int{
 	"abandonInflightRegister|regPending|RESIDENT":                   1,
+	"beginDeniedFastSettlementLocked|fast.denied|RESIDENT":          1, // a denied restored allocation stays resident, never sent again here, until its source ACK is confirmed
 	"adoptAcquiredPublishAction|slot.acq|RESIDENT":                  1,
 	"adoptAcquiredPublishAction|slot.seq|RESIDENT":                  1,
 	"advancePublishTerminal|slot.seq|RESIDENT":                      1,
@@ -953,9 +955,11 @@ var pendingStructureFieldWrites = map[string]int{
 	"retrackPublishLocked|transmitted|RESIDENT":                     1,
 	"retrackPublishLocked|transmittedOn|RESIDENT":                   1,
 	"retrackPublishLocked|sendNonce|RESIDENT":                       1, // a reinstalled entry drops a token its section's ended hold no longer names, under sess.mu
-	"trackPublish|jsAckSubject|RESIDENT":                            1,
-	"trackPublish|jsDur|RESIDENT":                                   1,
-	"trackPublish|sseq|RESIDENT":                                    1,
+	"trackPublishAs|jsAckSubject|RESIDENT":                          1,
+	"trackPublishAs|jsDur|RESIDENT":                                 1,
+	"trackPublishAs|sseq|RESIDENT":                                  1,
+	"beginSendLocked|fast.licences|RESIDENT":                        1, // numbers the fast sections of the shared allocation, under sess.mu
+	"mqttNewRestoredFastAllocation|fast.prev|CONSTRUCTOR":           1,
 }
 var pendingStructureEscapes = map[string]int{
 	"abandonInflightRegister|ARG delete":                            1,
@@ -999,8 +1003,8 @@ var pendingStructureEscapes = map[string]int{
 	"continueAbandonedRetainedPubRel|INLIT":                              1,
 	"drainClaimDispositionLocked|ARG provenUnsentReleasableLocked":       1,
 	"drainClaimEligibleLocked|RETURN":                                    1,
-	"dropProvenUnsentPublishEntry|ARG deleteInflightRegisterFor":         1,
-	"dropProvenUnsentPublishEntry|RETURN":                                1,
+	"dropProvenUnsentEntry|ARG deleteInflightRegisterFor":                1,
+	"dropProvenUnsentEntry|RETURN":                                       2,
 	"durableRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"endSendCore|ARG handOffAcknowledgedPublish":                         2,
 	"endSendCore|ARG deleteInflightRegisterFor":                          1,
@@ -1036,10 +1040,8 @@ var pendingStructureEscapes = map[string]int{
 	"intendPubRelSlot|ARG intendPubRelSlotOnly":                         1,
 	"intendPubRelSlot|ARG resolvePubRelIntent":                          4,
 	"mqttAckSnapshot|RETURN":                                            1,
-	"mqttDeliverQoS12Offer|ARG finalizeDrainSource":                     1, // a retransmission's expiry drop (a collected delivery's is the flush's)
 	"mqttDeliverQoS12Offer|ARG provenUnsentReleasableLocked":            1,
-	"flush|ARG finalizeDrainSource":                                     1, // a collected delivery's expiry drop, judged at its flush
-	"transmitAcquired|ARG finalizeDrainSource":                          1, // the oversize disposal of a proven-unsent delivery
+	"discardUnsentDelivery|ARG finalizeDrainSource":                     1, // a proven-unsent delivery's discard (expiry, at delivery or flush; oversize)
 	"mqttDeliverQ2AffineCb|ARG provenUnsentReleasableLocked":            1,
 	"mqttExpectCaptured|ARG mqttExpectExactly":                          1,
 	"mqttExpectExactly|INLIT":                                           1,
@@ -1103,7 +1105,7 @@ var pendingStructureEscapes = map[string]int{
 	"reactivateDemotedLocked|ARG mqttExpectExactly":                     1,
 	"reactivateDemotedLocked|ARG mqttReactivate":                        1,
 	"reactivateDemotedLocked|ARG setPendingLocked":                      1,
-	"receiveMaxOccupancyLocked|ARG ledgerOwnsEntryLocked":               2,
+	"receiveMaxOccupancyLocked|ARG ledgerOwnsEntryLocked":               3, // the third charges a recovery barrier entry by identity: only its own uncharged projection stands for it
 	"reclassifyReactivatedDrainsLocked|ARG cancelRegPendingLocked":      1,
 	"reclassifyReactivatedDrainsLocked|ARG drainClaimDispositionLocked": 1,
 	"recoverExchangeRouteLocked|ARG delete":                             1,
@@ -1128,6 +1130,8 @@ var pendingStructureEscapes = map[string]int{
 	"releaseCancelledReservation|ARG delete":                            1,
 	"releaseSettledVoidReservationsLocked|ARG delete":                   1,
 	"releaseTerminalReservation|ARG delete":                             1,
+	"releaseTransmittedIdentifier|ARG settleUnsentRestoredLocked":       1, // deny of a restored fast allocation not sent here: one disposition with the parked case
+	"settleUnsentRestoredLocked|ARG beginDeniedFastSettlementLocked":    1, // deny of a restored fast allocation not sent here: its settlement keeps the entry until the ACK is confirmed
 	"releaseTransmittedIdentifier|ARG deleteInflightRegisterFor":        1,
 	"removeLineageProjectionsLocked|ARG mqttExpectExactly":              1,
 	"removeLineageProjectionsLocked|ARG mqttNewReleasedDelivery":        1,
@@ -1169,17 +1173,55 @@ var pendingStructureEscapes = map[string]int{
 	"trackAsPubRel|ARG setPendingLocked":                                1,
 	"trackPublishRetained|ARG make":                                     1,
 	"trackPublishRetained|ARG setPendingLocked":                         1,
-	"trackPublish|ARG make":                                             1,
-	"trackPublish|ARG setPendingLocked":                                 1,
 	"untrackPubRel|ARG delete":                                          1,
 	"untrackPublishEntry|ARG delete":                                    1,
 	"untrackPublishEntry|ARG installAckRouteForRemovalLocked":           1,
-	"untrackPublishEntry|RETURN":                                        1,
+	"untrackPublishEntry|RETURN":                                        2,
 	"voidRegistrationsLocked|ARG provenUnsentReleasableLocked":          1,
 	"withdrawRetainedOnce|ARG reapWithdrawnRetainedMarker":              1,
 	"withdrawRetainedUnsent|ARG withdrawRetainedOnce":                   1,
 	"withdrawRetainedUnsent|DEREFCOPY":                                  1,
 	"withdrawRetainedUnsent|INLIT":                                      1,
+	"drainFastEntryLocked|ARG provenUnsentReleasableLocked":             1,
+	"dropProvenUnsentEntry|ARG provenUnsentReleasableLocked":            1,
+	"endSendCore|ARG beginFastSettlementLocked":                         1,
+	"endSendCore|ARG fastRecoverySectionEndLocked":                      1,
+	"recoverDrains|ARG mqttRestoredUntransmitted":                       1,
+	"endSendCore|ARG mqttExpectExactly":                                 1,
+	"endSendCore|ARG setPendingLocked":                                  1,
+	"fastCkSnapshotLocked|ARG mqttQoS1CkEntryOf":                        1,
+	"mqttNewFastAllocation|RETURN":                                      1,
+	"mqttNewFastHold|RETURN":                                            1,
+	"mqttNewRestoredFastAllocation|RETURN":                              1,
+	"mqttProcessPublishReceived|ARG processFastAckLocked":               1,
+	"processFastAckLocked|ARG beginFastSettlementLocked":                1,
+	"purgeFastEntryLocked|ARG settleUnsentRestoredLocked":               1, // a teardown of a restored allocation not sent here
+	"maybeCompleteFastRecoveryLocked|ARG setPendingLocked":              1, // a Blocked recovery record installed at its identifier, ExpectEmpty
+	"fastRecoveryAfterSectionLocked|ARG mqttRestoredUntransmitted":      1, // a Proven record's projection kept while a section held it
+	"fastRecoveryProveSourceLocked|ARG mqttRestoredUntransmitted":       1, // an Installed record's unsent projection leaves with its proof
+	"withholdForFastRecoveryLocked|ARG mqttRestoredUntransmitted":       1, // a later restored delivery not yet resent here waits behind a record
+	"untrackPublishEntry|ARG fastRecoveryProjectionGoneLocked":          1, // an Installed record's projection leaving: handed off or owed again
+	"endSendCore|ARG fastRecoveryOldSectionEndedLocked":                 1, // a recovery record stops waiting on its own old section at its end
+	"endSendCore|ARG beginDemotedFastSettlementLocked":                  1, // a parked PUBACK on a fast section quarantine demoted settles its source; the reservation stays
+	"endSendCore|ARG settleUnsentRestoredLocked":                        1, // the same disposition when the purge or denial parked on an open section
+	"purgeConsumerPendingModeLocked|ARG purgeFastEntryLocked":           1,
+	"purgeFastEntryLocked|ARG delete":                                   2,
+	"purgeFastEntryLocked|ARG provenUnsentReleasableLocked":             2,
+	"reclassifyReactivatedDrainsLocked|ARG drainFastEntryLocked":        1,
+	"releaseRestoredBelowFloor|ARG mqttRestoredUntransmitted":           1,
+	"restoreFastCheckpoint|ARG delete":                                  1,
+	"runFastRestoreRelease|ARG mqttRestoredUntransmitted":               1,
+	"stageDrain|ARG drainFastEntryLocked":                               1,
+	"trackPublishAs|ARG make":                                           1,
+	"trackPublishAs|ARG setPendingLocked":                               1,
+	"untrackPublishEntry|ARG mqttExpectExactly":                         1,
+	"untrackPublishEntry|ARG mqttNewFastHold":                           1,
+	"untrackPublishEntry|ARG setPendingLocked":                          1,
+	"settleUnsentRestoredLocked|ARG mqttExpectExactly":                  1, // a destructive purge turns a possibly-sent restored allocation into a Fast Hold, exact-replacing it under sess.mu
+	"settleUnsentRestoredLocked|ARG mqttNewFastHold":                    1, // the same replacement: the hold copies the allocation identity and its source durable
+	"settleUnsentRestoredLocked|ARG setPendingLocked":                   1, // the same replacement, through the writer
+	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             1, // a predicate read: only a restored, never-sent-here allocation takes a same-process NAK hint
+	"restoreFastCheckpoint|ARG mqttRestoredUntransmitted":               1, // a predicate read: a hint is kept only for an allocation the restore installed
 }
 var pendingStructureOtherMapWrites = map[string]int{
 	"resendPendingRedelivery|replay": 1,

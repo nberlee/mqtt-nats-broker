@@ -46,7 +46,10 @@ func reofferOptions() *Options {
 
 // reofferStart runs a broker, attaches the subscriber the caller connected with connect, installs the
 // offer recorder, publishes one message at qos and returns the rig.
-func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Options) (net.Conn, *mqttReader)) (*reofferRig, *Options) {
+//
+// before, when given, runs once the subscriber is attached and before the publish.
+func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Options) (net.Conn, *mqttReader),
+	before ...func(rig *reofferRig)) (*reofferRig, *Options) {
 	t.Helper()
 	o := reofferOptions()
 	s := testMQTTRunServer(t, o)
@@ -74,11 +77,21 @@ func reofferStart(t *testing.T, clientID string, qos byte, connect func(o *Optio
 		t.Fatal("no resident session for the subscriber")
 	}
 
+	for _, b := range before {
+		b(rig)
+	}
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	testMQTTPublish(t, pub, pubr, qos, false, false, reofferTopic, 1, []byte("payload"))
 	return rig, o
+}
+
+// reofferDurableQoS1 is reofferStart's before for a witness of register-backed QoS 1: the
+// subscription's fresh deliveries take the durable path (testRouteDurableQoS1).
+func reofferDurableQoS1(rig *reofferRig) {
+	rig.t.Helper()
+	testRouteDurableQoS1(rig.t, rig.sess, testOnlyConsumerDurable(rig.t, rig.sess))
 }
 
 func (rig *reofferRig) mine(sub *subscription) bool {
@@ -342,11 +355,13 @@ func TestSectionIsAnsweredInTheHandoffsCriticalSection(t *testing.T) {
 }
 
 // T4, shape A on QoS 1: a PUBACK parks its settlement on the open section; the section must not
-// then write the acknowledged PUBLISH.
+// then write the acknowledged PUBLISH. A register-backed QoS 1 delivery (reofferDurableQoS1): a
+// fast-path one is never resent on the connection that sent it.
 func TestSectionOpenAtPubAckDoesNotWrite(t *testing.T) {
 	const id = "f115-t4"
-	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1))
+	rig, _ := reofferStart(t, id, 1, subscriber311(t, id, 1), reofferDurableQoS1)
 	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQos1, []byte("payload"))
+	testRequireDurableQoS1(t, rig.sess, pi)
 
 	parked, release := rig.holdNextSection(pi)
 	rig.nakSource()

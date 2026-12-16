@@ -47,6 +47,10 @@ const mqttOwnershipStepReattempts = 4
 // record it would replace moved: the CONNECT re-reads the record and decides again.
 var errMQTTAcceptRecordMoved = errors.New("the session record this acceptance would replace moved")
 
+// mqttTestAcceptResolverReadHook sees the acceptance resolver's authority read return, before it
+// decides on what it read. Nil in production.
+var mqttTestAcceptResolverReadHook = new(mqttKnob[func(id string)])
+
 // mqttTestAcceptAuthorityReadHookV runs before an acceptance reads the authority it will
 // displace: the window between fork repair's reads and the acceptance's own. nil in production.
 var mqttTestAcceptAuthorityReadHookV atomic.Pointer[func(id string)]
@@ -156,6 +160,7 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 			Nonce: mqttNewInflightNonce(), At: time.Now().UnixNano(), CleanStart: cleanStart,
 			PriorExpiry: sess.expiryInterval, PriorClean: sess.clean, Retire: retire, RecordExists: sess.seq != 0,
 			DisplacedMarker: sess.displacedMarker, WillDelayCapable: willDelayCapable,
+			ForkCkPinned: sess.forkCkPinned, ForkCkSeq: sess.forkCkSeq,
 		}
 		sess.mu.Unlock()
 		ca, cerr := jsa.composeAcceptance(r, al, reg)
@@ -271,6 +276,9 @@ func (sess *mqttSession) resolveAcceptance(jsa *mqttJSA, detail mqttSessSaveDeta
 			continue
 		}
 		al := jsa.loadOutboundAuthority(a.ID, a.Epoch)
+		if h := mqttTestAcceptResolverReadHook.Get(); h != nil {
+			h(a.ID)
+		}
 		switch {
 		case al.status == mqttOutboundValid && al.rec != nil && al.rec.Life != nil && al.rec.Life.Accept.Nonce == nonce:
 			// LANDED. The record is the batch's last member, right after the authority.
@@ -292,6 +300,23 @@ func (sess *mqttSession) resolveAcceptance(jsa *mqttJSA, detail mqttSessSaveDeta
 		// a CAS rejection means the record moved only when nothing shared did.
 		if handled, ok, rt, serr := sharedMoved(); handled {
 			return ok, rt, serr
+		}
+		// THE QOS 1 CHECKPOINT MOVED: another writer's move, or this very attempt landing between the
+		// authority read above and this one. The authority is read again: its nonce is this
+		// attempt's, it landed and is adopted; otherwise the acceptance recomposes over a fresh read
+		// rather than taking the session record for moved (qos1_checkpoint.go).
+		if moved, cerr := jsa.acceptCheckpointMoved(t); cerr != nil {
+			return false, mqttAcceptNoRetry, fmt.Errorf("the acceptance of %q is unresolved: %w", a.ID, cerr)
+		} else if moved {
+			al2 := jsa.loadOutboundAuthority(a.ID, a.Epoch)
+			switch {
+			case al2.status == mqttOutboundValid && al2.rec != nil && al2.rec.Life != nil && al2.rec.Life.Accept.Nonce == nonce:
+				sess.adoptCommittedMetadata(detail, al2.seq+1)
+				return true, mqttAcceptNoRetry, nil
+			case al2.status != mqttOutboundValid && al2.status != mqttOutboundAbsent:
+				return false, mqttAcceptNoRetry, fmt.Errorf("the acceptance of %q is unresolved: its authority reads %v", a.ID, al2.status)
+			}
+			return false, mqttAcceptRecompose, nil
 		}
 		if ce := jsAPIError(detail.rawErr); ce != nil && mqttIsRecordCASRejection(ce) {
 			// The authority and the shared members stand as frozen and the batch was refused: the

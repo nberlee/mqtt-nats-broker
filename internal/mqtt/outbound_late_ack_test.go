@@ -2482,6 +2482,9 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 	e.sess.c = e.c
 	e.sess.rmax = 5
 	e.sess.mu.Unlock()
+	// A's delivery is register-backed QoS 1 (testRouteDurableQoS1): the output token this decides is
+	// the durable path's, and a fast-path delivery holds none.
+	testRouteDurableQoS1(t, e.sess, testRealPubRelSrcDur)
 	reply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1)
 	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":1\r\n\r\n")
 	rmsg := append(append([]byte(nil), hdr...), "t10-payload"...)
@@ -3663,19 +3666,22 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 		return c, r
 	}
 	cs, rs := connect()
-	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: q1, opts: 1}, {topic: q0, opts: 0}})
+	// a and b at QoS 2: the registers this resume rereads are the durable path's (an ordinary QoS 1
+	// delivery takes the fast path, which writes none). The NEW delivery c stays QoS 1, so the
+	// withheld allocation below is the fast path's.
+	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: q1, opts: 2}, {topic: q0, opts: 0}})
 	testMQTTFlush(t, cs, nil, rs)
 
 	cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f097-t31-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer cp.Close()
 	testMQTTReadConnAckV5(t, rp)
-	testMQTTPubV5Props(t, cp, rp, 1, false, 1, q1, []byte("a"), nil)
-	testMQTTPubV5Props(t, cp, rp, 1, false, 2, q1, []byte("b"), nil)
+	testMQTTPubV5Props(t, cp, rp, 2, false, 1, q1, []byte("a"), nil)
+	testMQTTPubV5Props(t, cp, rp, 2, false, 2, q1, []byte("b"), nil)
 	pis := map[string]uint16{}
 	for len(pis) < 2 {
 		pkt, ok := testReadPkt(t, rs, 5*time.Second)
 		if !ok || pkt.ptype != mqttPacketPub {
-			t.Fatalf("the subscriber must receive both QoS 1 messages, got %+v (ok %v)", pkt, ok)
+			t.Fatalf("the subscriber must receive both QoS 2 messages, got %+v (ok %v)", pkt, ok)
 		}
 		pis[pkt.payload] = pkt.pi
 	}
@@ -3736,7 +3742,7 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 
 	testMQTTPubV5Props(t, cp, rp, 0, false, 0, q0, []byte("zero"), nil)
 	testMQTTPubV5Props(t, cp, rp, 1, false, 3, q1, []byte("c"), nil)
-	gotRetx := map[string]bool{}
+	gotRetx, gotRel := map[string]bool{}, map[uint16]bool{}
 	var gotZero bool
 	wantRetx := []string{"b"}
 	if entA.acts() {
@@ -3744,7 +3750,7 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 	}
 	done := func() bool {
 		for _, m := range wantRetx {
-			if !gotRetx[m] {
+			if !gotRetx[m] || !gotRel[pis[m]] {
 				return false
 			}
 		}
@@ -3767,7 +3773,10 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 				t.Fatalf("%s's retransmission must keep identifier %d with DUP=1, got %+v", pkt.payload, pis[pkt.payload], pkt)
 			}
 			gotRetx[pkt.payload] = true
-			testMQTTSendPIPacket(mqttPacketPubAck, t, cs, pkt.pi)
+			testMQTTSendPIPacket(mqttPacketPubRec, t, cs, pkt.pi)
+		case pkt.ptype == mqttPacketPubRel:
+			gotRel[pkt.pi] = true
+			testMQTTSendPIPacket(mqttPacketPubComp, t, cs, pkt.pi)
 		case pkt.ptype == mqttPacketPub && pkt.payload == "zero":
 			gotZero = true
 		case pkt.ptype == mqttPacketPub && pkt.payload == "c":
@@ -3782,7 +3791,7 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 	}
 	for _, m := range wantRetx {
 		pi := pis[m]
-		testCustodyEventually(t, m+"'s PUBACK ends its exchange", func() bool {
+		testCustodyEventually(t, m+"'s PUBREC takes it past its PUBLISH", func() bool {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			return sess.pendingPublish[pi] == nil

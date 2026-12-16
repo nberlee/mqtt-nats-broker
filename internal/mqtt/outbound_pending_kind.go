@@ -59,6 +59,10 @@ const (
 	// mqttPendingAffine is a slot-only-class exchange (chapter P). Classified here so its
 	// entries are not mistaken for either of the others; its behaviour is unchanged.
 	mqttPendingAffine
+	// mqttPendingFast is an ordinary source-backed QoS 1 delivery on the fast path (qos1_fast.go): no
+	// register, exchange or action; its identifier is held by this entry alone, and a frame goes
+	// out only under a fast licence. Never custody-gated: no lineage, so no ledger names it.
+	mqttPendingFast
 )
 
 // acts reports whether the entry may be acted on at all. Every selector that grants an action
@@ -101,6 +105,12 @@ func mqttEvidenceFromLanding(l mqttLandedRegister) mqttPendingEvidence {
 		return mqttPendingEvidence{}
 	}
 	return mqttPendingEvidence{gen: l.gen, lin: l.lin, nonce: l.nonce}
+}
+
+// mqttEvidenceFromFastAllocation is a fast allocation's evidence: the generation it was allocated
+// in and its allocation nonce. It names no lineage, because no exchange exists for it.
+func mqttEvidenceFromFastAllocation(gen, nonce string) mqttPendingEvidence {
+	return mqttPendingEvidence{gen: gen, nonce: nonce}
 }
 
 // mqttEvidenceFromAction is evidence from an ACQUIRED ordinary action: the lineage its fresh
@@ -199,6 +209,12 @@ func (sess *mqttSession) setPendingLocked(which mqttPendingMapID, pi uint16, exp
 		return false
 	}
 	if (next.kind == mqttPendingOrdinary || next.kind == mqttPendingRetained) && !sess.ordinaryHeldLocked(next.ev) {
+		return false
+	}
+	// A FAST ENTRY IS STRUCTURALLY A FAST ENTRY: QoS 1, a source durable that is not a group's, no
+	// lineage, its attempt state present. Anything else under the kind is refused.
+	if next.kind == mqttPendingFast && (which != mqttPendingPublishMap || next.qos != 1 || next.fast == nil ||
+		next.ev.lin != _EMPTY_ || next.jsDur == _EMPTY_ || next.sseq == 0 || mqttDurIsSlotOnlyClass(next.jsDur)) {
 		return false
 	}
 	m[pi] = next
@@ -663,4 +679,20 @@ func mqttRunTestSeam(v *atomic.Pointer[func()]) {
 	if h := v.Load(); h != nil {
 		(*h)()
 	}
+}
+
+// mqttNewFastAllocation is a fast-path QoS 1 allocation for the source delivery (jsDur, sseq),
+// under the generation it was allocated in. Its nonce is the allocation identity a PUBACK's
+// settlement and every identifier hold are bound to.
+func mqttNewFastAllocation(jsDur string, sseq uint64, ackSubj, nonce, gen string, origin mqttOfferOrigin) *mqttPending {
+	return &mqttPending{kind: mqttPendingFast, ev: mqttEvidenceFromFastAllocation(gen, nonce), qos: 1,
+		jsDur: jsDur, sseq: sseq, jsAckSubject: ackSubj, regNonce: nonce, origin: origin, fast: &mqttFastAlloc{}}
+}
+
+// mqttNewFastHold is what a possibly-attempted fast allocation becomes when anything but its own
+// PUBACK removes it (I1, qos1_fast.go): an identifier occupant with no source and no settlement
+// authority, released only by a PUBACK on the binding that attempted it or the generation's discard.
+func mqttNewFastHold(prev *mqttPending) *mqttPending {
+	return &mqttPending{kind: mqttPendingHold, fastHold: true, holdSrc: prev.jsDur, ev: prev.ev, qos: 1,
+		regNonce: prev.regNonce, fast: prev.fast}
 }

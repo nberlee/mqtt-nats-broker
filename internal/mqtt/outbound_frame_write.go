@@ -223,6 +223,9 @@ type mqttFrameRequest struct {
 	Parts [][]byte
 	// Cap is an optional absolute write deadline, for the shutdown drain.
 	Cap time.Time
+	// Fast is the licence of a QoS 1 fast-path frame (qos1_fast.go) in place of an acquired action:
+	// exactly one of Action and Fast is set.
+	Fast *mqttFastLicence
 }
 
 // writeAuthorizedFrame executes one acquired action's frame.
@@ -232,6 +235,9 @@ type mqttFrameRequest struct {
 // so a duplicate attempt and the closure barrier are both serialized against this execution.
 // Testing either outside that lock would establish neither.
 func (c *client) writeAuthorizedFrame(r mqttFrameRequest) (mqttOutputResult, error) {
+	if r.Fast != nil {
+		return c.writeFastFrame(r)
+	}
 	if r.Action == nil {
 		return mqttOutputPrevented, fmt.Errorf("a QoS 1/2 frame was offered with no acquired action")
 	}
@@ -320,7 +326,13 @@ func (c *client) writeAuthorizedFrame(r mqttFrameRequest) (mqttOutputResult, err
 	if writeEntered != nil {
 		(*writeEntered)(r.Action.PI, answeredBeforeEntry)
 	}
+	return c.writeConsumedFrameLocked(r, cell)
+}
 
+// writeConsumedFrameLocked writes a frame whose execution cell was consumed, c.wmu held on entry and
+// released on return, sealing the binding when the frame tears: the one write half of every
+// authorized frame, under an acquired action or a fast licence.
+func (c *client) writeConsumedFrameLocked(r mqttFrameRequest, cell *mqttExecCell) (mqttOutputResult, error) {
 	var werr error
 	for _, part := range r.Parts {
 		if werr = c.writeFramePartLocked(part, r.Cap); werr != nil {

@@ -361,6 +361,16 @@ func testInstallRigAuthority(t *testing.T, asm *mqttAccountSessionManager, sess 
 		if _, err := asm.jsa.storeMsg(mqttOutboundAuthoritySubject(getHash(sess.id)), hdr, msg); err != nil {
 			t.Fatalf("installing serving authority: %v", err)
 		}
+		// A creation installs its generation's QoS 1 checkpoint, empty and create-only, in the same
+		// batch as the authority (qos1_checkpoint.go); a later resume composes over it.
+		cb, cerr := mqttEncodeQoS1Checkpoint(mqttNewQoS1Checkpoint(a.Tenure))
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		cmsg, chdr := mqttFrameBatchWrite(0, cb, _EMPTY_, 0, false)
+		if _, err := asm.jsa.storeMsg(mqttQoS1CheckpointSubject(getHash(sess.id), gen), chdr, cmsg); err != nil {
+			t.Fatalf("installing the generation's QoS 1 checkpoint: %v", err)
+		}
 	}
 	return a
 }

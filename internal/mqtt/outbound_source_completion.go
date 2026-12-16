@@ -27,6 +27,10 @@ type mqttSourceCompletion struct {
 	subject string
 	seq     uint64
 	record  mqttInflightRecord
+	// settled: the completion rests on the source's settlement (a confirmed acknowledgement, the
+	// consumer's ack floor, the consumer's deletion), not on the message's absence alone. Only a
+	// settled completion is proof for another exchange of the same source (a recovery record).
+	settled bool
 }
 
 func (p mqttSourceCompletion) permits(subject string, seq uint64, r *mqttInflightRecord) bool {
@@ -64,17 +68,18 @@ func (sess *mqttSession) completeSourceFor(subject string, seq uint64, r *mqttIn
 		mqttInflightSourceStream(r.Dur), r.Dur, r.Seq) {
 		reply = offeredReply[0]
 	}
-	complete := false
-	switch sess.asm.inflightSourceState(r) {
+	complete, absentOnly := false, false
+	state, absent := sess.asm.inflightSourceClass(r)
+	switch state {
 	case mqttInflightSourceComplete, mqttInflightSourceLost:
-		complete = true
+		complete, absentOnly = true, absent
 	case mqttInflightSourceLive:
 		complete = confirm && sess.confirmInflightSourceAckFor(reply, owner) == nil
 	}
 	if !complete {
 		return mqttSourceCompletion{}
 	}
-	return mqttSourceCompletion{subject: subject, seq: seq, record: *r}
+	return mqttSourceCompletion{subject: subject, seq: seq, record: *r, settled: !absentOnly}
 }
 
 // mqttTerminalSourceKey names ONE source-suppression owner: the slot, its allocation and the
@@ -259,6 +264,12 @@ func (sess *mqttSession) settleTerminalSource(subject string, seq uint64, r *mqt
 		return false
 	}
 	w.proof = proof
+	if proof.permits(subject, seq, r) && proof.settled {
+		// The exact source's SETTLEMENT is proof about it for a QoS 1 checkpoint entry a resume's
+		// recovery set holds for the same source at another identifier (qos1_recovery_set.go). A
+		// message gone by expiry ends this register's work, never the other entry's identifier.
+		sess.fastRecoveryProveSourceLocked(r.Dur, r.Seq, 0, _EMPTY_)
+	}
 	if proof.permits(subject, seq, r) && retired != nil && retired.nonce == r.Nonce &&
 		retired.pi == r.PI && sess.srcAckOwed[retiredKey] == retired {
 		delete(sess.srcAckOwed, retiredKey)
@@ -344,6 +355,11 @@ func (sess *mqttSession) finishAbsentTerminal(ref mqttInflightSlotRef, acknowled
 			return false
 		}
 		w.absentConfirmed = settled
+		if state == mqttInflightSourceLive && settled {
+			// A CONFIRMED acknowledgement of the exact source: proof for a recovery record of it. A
+			// "complete" classification is not (it also covers a message gone for another reason).
+			sess.fastRecoveryProveSourceLocked(ref.dur, ref.sseq, 0, _EMPTY_)
+		}
 		sess.mu.Unlock()
 	}
 	// The subject was read ABSENT: this allocation's register is positively gone.
@@ -387,6 +403,7 @@ func (sess *mqttSession) finishTerminalSource(ref mqttInflightSlotRef, handedOff
 		state := as.inflightSourceState(&mqttInflightRecord{Dur: ref.dur, Seq: ref.sseq})
 		settled = state == mqttInflightSourceComplete || state == mqttInflightSourceLost
 		sess.mu.Lock()
+
 	}
 	defer sess.mu.Unlock()
 	if sess.terminalSources[key] != w {

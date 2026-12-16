@@ -265,6 +265,11 @@ func testRead(t *testing.T, r *mqttReader, wait time.Duration) (p testPacket, ok
 	p.typ, p.flags = b&mqttPacketMask, b&mqttPacketFlagMask
 	switch p.typ {
 	case mqttPacketPub:
+		if _, v5 := testV5Readers.Load(r); v5 {
+			payload, pi, _ := testBatchParsePublishV5(t, r, b, pl)
+			p.flags, p.pi, p.topic, p.payload = b&mqttPacketFlagMask, pi, "foo", string(payload)
+			break
+		}
 		flags, pi, topic, payload := testMQTTGetPubMsgExEx(t, nil, r, b, pl, _EMPTY_, nil)
 		p.flags, p.pi, p.topic, p.payload = flags, pi, topic, string(payload)
 	case mqttPacketPubAck, mqttPacketPubRec, mqttPacketPubRel, mqttPacketPubComp, mqttPacketUnsubAck:
@@ -284,10 +289,17 @@ func testRead(t *testing.T, r *mqttReader, wait time.Duration) (p testPacket, ok
 // arrives first.
 func testUnsub(t *testing.T, c net.Conn, r *mqttReader, upi uint16, trace *[]testPacket) {
 	t.Helper()
+	_, v5 := testV5Readers.Load(r)
 	w := newMQTTWriter(0)
 	w.WriteByte(mqttPacketUnsub | mqttUnsubscribeFlags)
-	w.WriteVarInt(2 + 2 + len("foo"))
-	w.WriteUint16(upi)
+	if v5 {
+		w.WriteVarInt(2 + 1 + 2 + len("foo"))
+		w.WriteUint16(upi)
+		w.WriteVarInt(0) // no properties
+	} else {
+		w.WriteVarInt(2 + 2 + len("foo"))
+		w.WriteUint16(upi)
+	}
 	w.WriteBytes([]byte("foo"))
 	if _, err := testMQTTWrite(c, w.Bytes()); err != nil {
 		t.Fatalf("writing UNSUBSCRIBE: %v", err)
@@ -312,6 +324,14 @@ func testUnsub(t *testing.T, c net.Conn, r *mqttReader, upi uint16, trace *[]tes
 // testXWorld is one client whose message 1 is parked in broker A's open send section while
 // the client resumes on broker B under a new tenure.
 type testXWorld struct {
+	// sharedQoS1 runs the world over a single-member MQTT 5 shared subscription at QoS 1, for the
+	// witnesses whose assertion is what a durable PUBACK does: an ordinary QoS 1 delivery takes the
+	// fast path, and a PUBREC takes the PUBREL-intent arm instead.
+	sharedQoS1 bool
+	// v5 runs the (non-shared, QoS 2) world over MQTT 5, for a witness answering with a reason code.
+	v5 bool
+	// rejected: the client answers message 1 with a failed PUBREC, so its exchange ends Rejected.
+	rejected   bool
 	oA, oB     *Options
 	sA, sB     *Server
 	asmA, asmB *mqttAccountSessionManager
@@ -459,7 +479,26 @@ func testXHarness(t *testing.T, cid string, order testOrder) *testXWorld {
 // (a verdict made durable on A's session record) for B's recovery to meet.
 func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume func(w *testXWorld)) *testXWorld {
 	t.Helper()
-	w := &testXWorld{cid: cid, idHash: getHash(cid), order: order}
+	return testXHarnessOver(t, &testXWorld{cid: cid, order: order}, beforeResume)
+}
+
+// testXHarnessShared is testXHarness over a single-member shared subscription at QoS 1.
+func testXHarnessShared(t *testing.T, cid string, order testOrder) *testXWorld {
+	t.Helper()
+	return testXHarnessOver(t, &testXWorld{cid: cid, order: order, sharedQoS1: true, v5: true}, nil)
+}
+
+// testXHarnessV5 is testXHarness over MQTT 5, at QoS 2 on the ordinary filter.
+func testXHarnessV5(t *testing.T, cid string, order testOrder) *testXWorld {
+	t.Helper()
+	return testXHarnessOver(t, &testXWorld{cid: cid, order: order, v5: true}, nil)
+}
+
+func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWorld)) *testXWorld {
+	t.Helper()
+	cid := w.cid
+	order := w.order
+	w.idHash = getHash(cid)
 	w.oA = testMQTTDefaultOptions()
 	w.oA.MQTT.AckWait = testXAckWait
 	w.sA = testMQTTRunServer(t, w.oA)
@@ -475,7 +514,7 @@ func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume fu
 	probe.Close()
 
 	// (1) The subscriber on A, persistent, QoS 1 on foo.
-	w.cA, w.rA = testInflightSubscriber(t, w.oA, cid, 1)
+	w.cA, w.rA = w.subscribe(t, w.oA)
 	t.Cleanup(func() { w.cA.Close() })
 	w.asmA, w.sessA = testResidentSession(t, w.sA, cid)
 	w.sessA.mu.Lock()
@@ -543,7 +582,7 @@ func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume fu
 	w.pubConn, w.pubR = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, w.oA.MQTT.Host, w.oA.MQTT.Port)
 	t.Cleanup(func() { w.pubConn.Close() })
 	testMQTTCheckConnAck(t, w.pubR, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, w.pubConn, w.pubR, 1, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, w.pubConn, w.pubR, w.qos(), false, false, "foo", 1, []byte("one"))
 	select {
 	case w.pi = <-w.sec.parked:
 	case <-time.After(10 * time.Second):
@@ -571,7 +610,7 @@ func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume fu
 	}
 
 	// (5) The client resumes on B. A's original connection stays open on the client side.
-	w.cB, w.rB = testInflightReconnect(t, w.oB, cid)
+	w.cB, w.rB = w.reconnect(t, w.oB)
 	t.Cleanup(func() { w.cB.Close() })
 	var asmB *mqttAccountSessionManager
 	asmB, w.sessB = testResidentSession(t, w.sB, cid)
@@ -645,8 +684,12 @@ func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume fu
 		t.Logf("A-first ordering checked: certificate %+v persisted, token cleared; entry %d %s", *cert, w.pi, desc)
 	}
 
-	// (6b) Message 2, delivered by B through B's own section and NOT acknowledged.
-	w.startMessage2(t)
+	// (6b) Message 2, delivered by B through B's own section and NOT acknowledged. Not in the shared
+	// world: message 2 exists so B's UNSUBSCRIBE stages a real drain, which a shared filter never
+	// stages, and the group may hand it to A's displaced member while A's eviction is held.
+	if !w.sharedQoS1 {
+		w.startMessage2(t)
+	}
 	return w
 }
 
@@ -668,7 +711,7 @@ func (w *testXWorld) requireANotResident(t *testing.T) {
 // section, and left unacknowledged, so B's UNSUBSCRIBE stages a real drain.
 func (w *testXWorld) startMessage2(t *testing.T) {
 	t.Helper()
-	testMQTTPublish(t, w.pubConn, w.pubR, 1, false, false, "foo", 2, []byte("two"))
+	testMQTTPublish(t, w.pubConn, w.pubR, w.qos(), false, false, "foo", 2, []byte("two"))
 	deadline := time.Now().Add(10 * time.Second)
 	for w.pi2 == 0 && time.Now().Before(deadline) {
 		p, ok, eof := testRead(t, w.rB, time.Until(deadline))
@@ -801,8 +844,12 @@ func (w *testXWorld) state(sess *mqttSession, asm *mqttAccountSessionManager) st
 // released on sess.
 func (w *testXWorld) released(sess *mqttSession, asm *mqttAccountSessionManager) error {
 	x, _, err := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.lin)
-	if err != nil || x == nil || x.Phase != mqttExchangeTerminal {
-		return fmt.Errorf("the exchange is not Terminal")
+	end, name := mqttExchangeTerminal, "Terminal"
+	if w.rejected {
+		end, name = mqttExchangeRejected, "Rejected"
+	}
+	if err != nil || x == nil || x.Phase != end {
+		return fmt.Errorf("the exchange is not %s", name)
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -816,17 +863,26 @@ func (w *testXWorld) released(sess *mqttSession, asm *mqttAccountSessionManager)
 }
 
 // awaitReleased polls released; a miss is a CONTRACT failure reported with the dump.
+//
+// A PUBACK releases at once. A QoS 2 world's PUBCOMP ends the exchange, but a terminal whose source
+// may still re-offer keeps its register and the identifier's exclusion until that source settles
+// (mqttTerminalRetainedReoffer, issue #100): its release is the source's AckWait re-offer, so the
+// wait covers one AckWait, and still no resume.
 func (w *testXWorld) awaitReleased(t *testing.T, sess *mqttSession, asm *mqttAccountSessionManager, what string) bool {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	wait, without := 15*time.Second, "another offer or resume"
+	if !w.sharedQoS1 {
+		wait, without = testXColdRead, "a resume"
+	}
+	deadline := time.Now().Add(wait)
 	for {
 		err := w.released(sess, asm)
 		if err == nil {
 			return true
 		}
 		if time.Now().After(deadline) {
-			t.Errorf("%s: %v after 15s without another offer or resume; state: %s; packets %v",
-				what, err, w.state(sess, asm), w.pkts)
+			t.Errorf("%s: %v after %v without %s; state: %s; packets %v",
+				what, err, wait, without, w.state(sess, asm), w.pkts)
 			return false
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -927,7 +983,7 @@ func (w *testXWorld) coldOnA(t *testing.T) (*mqttSession, []testCancel, func() *
 	})
 	t.Cleanup(restoreOffers)
 	w.coldOffers = func() int { return int(offers.Load()) }
-	c3, r3 := testInflightReconnect(t, w.oA, w.cid)
+	c3, r3 := w.reconnect(t, w.oA)
 	t.Cleanup(func() { c3.Close() })
 	_, sess3 := testResidentSession(t, w.sA, w.cid)
 	sess3.mu.Lock()
@@ -1017,7 +1073,7 @@ func (w *testXWorld) coldContract(t *testing.T, sess3 *mqttSession, met []testCa
 	if got.payload != "one" || got.flags&mqttPubFlagDup == 0 {
 		t.Errorf("CONTRACT (cold): message 1's retransmission must carry DUP=1 and its payload, got %v", *got)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c3, w.pi)
+	testCompleteQoS2Exchange(t, c3, r3, w.pi, &w.pkts)
 	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, cold PUBACK on A after the observed retransmission)")
 	if a := advanced(); a == nil || a.Cancelled || a.CancelOrigin != _EMPTY_ {
 		t.Errorf("CONTRACT (cold): the PUBACK's advance must clear Cancelled and CancelOrigin, got %+v", a)
@@ -1310,13 +1366,13 @@ func TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold(t *testing.T) {
 	asmB := testMQTTGetAccountSessionManager(t, sB, cid+"-probe")
 	probe.Close()
 
-	cA, rA := testInflightSubscriber(t, oA, cid, 1)
+	cA, rA := testInflightSubscriber(t, oA, cid, 2)
 	t.Cleanup(func() { cA.Close() })
 	asmA, sessA := testResidentSession(t, sA, cid)
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, oA.MQTT.Host, oA.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
 	first, ok, _ := testRead(t, rA, 10*time.Second)
 	if !ok || first.typ != mqttPacketPub || first.payload != "one" {
 		t.Fatalf("fixture: the client must receive message 1 on A, read %v (ok %v)", first, ok)
@@ -1374,7 +1430,7 @@ func TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold(t *testing.T) {
 	if got.payload != "one" || got.flags&mqttPubFlagDup == 0 {
 		t.Errorf("CONTRACT: the retransmission must carry DUP=1 and message 1's payload, got %v", *got)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, cB, pi)
+	testCompleteQoS2Exchange(t, cB, rB, pi, &w.pkts)
 	w.awaitReleased(t, sessB, asmB, "CONTRACT (C1 closure, PUBACK answering the observed retransmission)")
 	t.Logf("W-PS2C: retransmission %v (offers %d), completed", *got, offers.Load())
 }
@@ -1459,7 +1515,7 @@ func testDrainWithoutIntentThenRetransmit(t *testing.T, w *testXWorld, label str
 		t.Errorf("%s: B's retransmission must carry DUP=1 and message 1's payload, got %v", label, *got)
 	}
 	w.pkts = append(w.pkts, pkts...)
-	testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
+	testCompleteQoS2Exchange(t, w.cB, w.rB, w.pi, &w.pkts)
 	w.awaitReleased(t, w.sessB, w.asmB, "CONTRACT (C1 closure, PUBACK answering B's retransmission)")
 }
 
@@ -1501,7 +1557,7 @@ func TestRecoveredTokenNoIntentDrainKeepsMarkerDebt(t *testing.T) {
 		t.Errorf("CONTRACT: B's transmission must carry DUP=1 and message 1's payload, got %v", *got)
 	}
 	// The second recovery, before any acknowledgement: a cold resume on A (a fresh object).
-	sess3, _, _, c3, _ := w.coldOnA(t)
+	sess3, _, _, c3, r3 := w.coldOnA(t)
 	sess3.mu.Lock()
 	e3 := sess3.pendingPublish[w.pi]
 	ok := e3 != nil && e3.regNonce == w.nonce && e3.transmitted && e3.markerSeq == 0
@@ -1512,8 +1568,8 @@ func TestRecoveredTokenNoIntentDrainKeepsMarkerDebt(t *testing.T) {
 	if m, _ := w.asmA.jsa.loadLastMsgFor(mqttSessStreamName, w.markSubj); m != nil {
 		t.Errorf("CONTRACT: a real transmission must not leave the unsent marker standing")
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c3, w.pi)
-	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, PUBACK after the second recovery)")
+	testCompleteQoS2Exchange(t, c3, r3, w.pi, &w.pkts)
+	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, the QoS 2 handshake after the second recovery)")
 }
 
 // issue #123, PINNED DEFECTIVE BEHAVIOUR, in BOTH race orderings. This test characterizes a defect; it
@@ -1693,12 +1749,13 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 	w.requireEnrolledNoTombstone(t, "W-LEGIT", attempts)
 	w.checkWindow(t, "B's UNSUBSCRIBE")
 
-	// (4) The client's PUBACK on B, answering the PUBLISH it received.
-	testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
+	// (4) The client's QoS 2 handshake on B, answering the PUBLISH it received.
+	testCompleteQoS2Exchange(t, w.cB, w.rB, w.pi, &w.pkts)
 
 	// (5) CONTRACT, classified only after the fixture is re-checked through completion.
+	// The source's AckWait re-offer is what releases a QoS 2 terminal's identifier (awaitReleased).
 	var rerr error
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(testXColdRead)
 	for {
 		if rerr = w.released(w.sessB, w.asmB); rerr == nil || time.Now().After(deadline) {
 			break
@@ -1709,11 +1766,11 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 		t.Fatalf("fixture: B opened a section for message 1's identifier %d before the outcome: %v", w.pi, opened)
 	}
 	if rerr != nil {
-		t.Errorf("CONTRACT (C1 closure, legitimate PUBACK on B for the PUBLISH the client received): %v after 15s "+
-			"without another offer or resume; attempts %v; state %s; packets on B %v",
+		t.Errorf("CONTRACT (C1 closure, legitimate QoS 2 handshake on B for the PUBLISH the client received): %v after one AckWait "+
+			"without a resume; attempts %v; state %s; packets on B %v",
 			rerr, attempts(), w.state(w.sessB, w.asmB), w.pkts)
 	} else {
-		t.Logf("CONTRACT held: the legitimate PUBACK on B ended the exchange and released the identifier, charge and reservation")
+		t.Logf("CONTRACT held: the legitimate QoS 2 handshake on B ended the exchange and released the identifier, charge and reservation")
 	}
 	for _, at := range attempts() {
 		if at.kind == mqttTransitionTombstoneRegister {
@@ -1739,7 +1796,7 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 // the identifier, charge and send reservation released, without another offer or resume.
 func TestCrossTenureAckBeforeTheHoldersDrainCompletes(t *testing.T) {
 	// Not parallel: the send-window, writer and eviction hooks are process- or account-wide.
-	w := testXHarness(t, "f088-ackearly", testBFirstEvictHeld)
+	w := testXHarnessShared(t, "f088-ackearly", testBFirstEvictHeld)
 	b := w.ccA.outBind
 	if c := b.closeCert(); c != nil || !b.mayWrite() || !w.evictReached.Load() {
 		t.Fatalf("fixture: before A's release the eviction hold must be reached (%v) and A's gate open (%v) with no "+
@@ -1825,7 +1882,11 @@ func TestRecoveredDrainClaimRetiresDespiteAFailedSave(t *testing.T) {
 }
 
 func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
-	w := testXHarness(t, cid, testBFirstEvictHeld)
+	// MQTT 5 at QoS 2, answered with a FAILED PUBREC: that is the acknowledgement that ends the
+	// exchange at its PUBLISH terminal (Rejected) and finalizes the drain claim, as a PUBACK did
+	// before QoS 1 took the fast path; a successful PUBREC would move finalization to the PUBREL.
+	w := testXHarnessV5(t, cid, testBFirstEvictHeld)
+	w.rejected = true
 	obs := w.observeA(t)
 	if !obs.wireReceipt(w.pi) {
 		t.Fatalf("REACH: the client's old reader must READ message 1's PUBLISH: %v", obs)
@@ -1869,7 +1930,7 @@ func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
 			}
 			return st.claimed, st.unclaimUnconfirmed, true
 		}
-		testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi2)
+		testSendPubRec(t, w.cB, w.pi2, mqttReasonUnspecifiedError)
 		deadline := time.Now().Add(15 * time.Second)
 		for {
 			c2, u2, _ := claimState(seq2)
@@ -1903,11 +1964,11 @@ func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
 			return nil
 		})
 		t.Cleanup(restore)
-		testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
+		testSendPubRec(t, w.cB, w.pi, mqttReasonUnspecifiedError)
 	} else {
 		failed.Store(1) // nothing to consume on the baseline arm
-		testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
-		testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi2)
+		testSendPubRec(t, w.cB, w.pi, mqttReasonUnspecifiedError)
+		testSendPubRec(t, w.cB, w.pi2, mqttReasonUnspecifiedError)
 	}
 	// (1) The claim retires, the exchange completes and the resources are released — message 2's
 	// as well as message 1's, both released asynchronously by their terminal cleanup — the injected
@@ -2031,7 +2092,7 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 	o.MQTT.AckWait = testXAckWait
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	cOld, _ := testInflightSubscriber(t, o, cid, 1)
+	cOld, _ := testInflightSubscriber(t, o, cid, 2)
 	t.Cleanup(func() { cOld.Close() })
 	asm, sess := testResidentSession(t, s, cid)
 	sess.mu.Lock()
@@ -2057,7 +2118,7 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
 	var pi uint16
 	select {
 	case pi = <-sec.parked:
@@ -2156,7 +2217,8 @@ func TestD4W6aRecoveryDropOverALiveSection(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
 
-	cOld, rOld := testInflightSubscriber(t, o, cid, 1)
+	// Shared QoS 1: the credited arm is a real PUBACK parked on the open section (AckComplete).
+	cOld, rOld := testV5InflightSubscriber(t, o, cid, "$share/g/foo", 1)
 	t.Cleanup(func() { cOld.Close() })
 	asm, sess := testResidentSession(t, s, cid)
 	sess.mu.Lock()
@@ -2241,7 +2303,7 @@ func TestD4W6aRecoveryDropOverALiveSection(t *testing.T) {
 		asm.testRecoverDropCondemn = nil
 		asm.mu.Unlock()
 	})
-	cNew, rNew := testInflightReconnect(t, o, cid)
+	cNew, rNew := testV5InflightReconnect(t, o, cid)
 	t.Cleanup(func() { cNew.Close() })
 	cmu.Lock()
 	seen := append([]condemn(nil), condemned...)
@@ -2365,4 +2427,111 @@ func TestD4W6aRecoveryDropOverALiveSection(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	_ = rNew
+}
+
+// The witnesses whose contract is the register, marker and action protocol run at QoS 2: that
+// protocol is the durable path's, which an ordinary QoS 1 delivery no longer takes (qos1_fast.go).
+
+// testV5Readers marks the readers of MQTT 5 connections, whose PUBLISH carries properties.
+var testV5Readers sync.Map
+
+// qos is the wire QoS the world's messages are published and subscribed at.
+func (w *testXWorld) qos() byte {
+	if w.sharedQoS1 {
+		return 1
+	}
+	return 2
+}
+
+// subscribe connects the world's client to o and subscribes it.
+func (w *testXWorld) subscribe(t *testing.T, o *Options) (net.Conn, *mqttReader) {
+	t.Helper()
+	switch {
+	case w.sharedQoS1:
+		return testV5InflightSubscriber(t, o, w.cid, "$share/g/foo", 1)
+	case w.v5:
+		return testV5InflightSubscriber(t, o, w.cid, "foo", 2)
+	}
+	return testInflightSubscriber(t, o, w.cid, 2)
+}
+
+// reconnect reattaches the world's client to its persistent session on o.
+func (w *testXWorld) reconnect(t *testing.T, o *Options) (net.Conn, *mqttReader) {
+	t.Helper()
+	if w.v5 {
+		return testV5InflightReconnect(t, o, w.cid)
+	}
+	return testInflightReconnect(t, o, w.cid)
+}
+
+// testV5InflightSubscriber is testInflightSubscriber over MQTT 5. With the single-member shared
+// filter $share/g/foo at QoS 1 the delivery keeps the durable register path (shared QoS 1 is not on
+// the fast path).
+func testV5InflightSubscriber(t *testing.T, o *Options, clientID, filter string, qos byte) (net.Conn, *mqttReader) {
+	t.Helper()
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, cleanStart: false,
+		props: mqttV5PropsSessionExpiryReceiveMax(300, 0)}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTReadConnAckV5(t, r)
+	testV5Readers.Store(r, true)
+	if rc := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: qos}}); len(rc) != 1 || rc[0] != qos {
+		t.Fatalf("SUBSCRIBE %s: %v", filter, rc)
+	}
+	return c, r
+}
+
+// testV5InflightReconnect reattaches an MQTT 5 client to its persistent session, expecting
+// Session Present.
+func testV5InflightReconnect(t *testing.T, o *Options, clientID string) (net.Conn, *mqttReader) {
+	t.Helper()
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, cleanStart: false,
+		props: mqttV5PropsSessionExpiryReceiveMax(300, 0)}, o.MQTT.Host, o.MQTT.Port)
+	if sp, rc, _ := testMQTTReadConnAckV5(t, r); !sp || rc != mqttConnAckRCConnectionAccepted {
+		t.Fatalf("reconnect: session present %v, reason %#x", sp, rc)
+	}
+	testV5Readers.Store(r, true)
+	return c, r
+}
+
+// testSendPubRec answers a QoS 2 PUBLISH with PUBREC carrying reason (0 is success).
+func testSendPubRec(t *testing.T, c net.Conn, pi uint16, reason byte) {
+	t.Helper()
+	if reason == 0 {
+		testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+		return
+	}
+	if _, err := testMQTTWrite(c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), reason}); err != nil {
+		t.Fatalf("Error writing PUBREC: %v", err)
+	}
+}
+
+// testFinishQoS2Exchange reads up to the PUBREL for pi and answers it with PUBCOMP. A resumed
+// binding may retransmit pi's PUBLISH (DUP) before it reads the PUBREC; that is answered with PUBREC
+// again ([MQTT-4.3.3]). Any other packet is appended to other, unanswered, for the caller's checks.
+func testFinishQoS2Exchange(t *testing.T, c net.Conn, r *mqttReader, pi uint16, other *[]testPacket) {
+	t.Helper()
+	for {
+		p, ok, _ := testRead(t, r, 15*time.Second)
+		if !ok {
+			t.Fatalf("no PUBREL for %d; other packets %v", pi, *other)
+		}
+		switch {
+		case p.typ == mqttPacketPub && p.pi == pi && p.flags&mqttPubFlagDup != 0:
+			testSendPubRec(t, c, pi, 0)
+		case p.typ == mqttPacketPubRel && p.pi == pi:
+			testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
+			return
+		case p.pi == pi:
+			t.Fatalf("expected PUBREL for %d, read %v", pi, p)
+		default:
+			*other = append(*other, p)
+		}
+	}
+}
+
+// testCompleteQoS2Exchange is PUBREC then testFinishQoS2Exchange, for a witness with nothing to
+// observe between the two.
+func testCompleteQoS2Exchange(t *testing.T, c net.Conn, r *mqttReader, pi uint16, other *[]testPacket) {
+	t.Helper()
+	testSendPubRec(t, c, pi, 0)
+	testFinishQoS2Exchange(t, c, r, pi, other)
 }

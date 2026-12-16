@@ -133,7 +133,7 @@ func TestWithdrawalReleasesAndAbandonmentKeepsTheHolds(t *testing.T) {
 	for _, qos := range []byte{1, 2} {
 		f := testWithdrawAdmitted(t, "holds-withdraw-q"+string('0'+qos), qos)
 		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), true)
-		if removed := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
+		if removed, _ := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
 			t.Fatalf("QoS %d: the disposal found no entry to remove", qos)
 		}
 		f.requireWithdrawnAndGone(t)

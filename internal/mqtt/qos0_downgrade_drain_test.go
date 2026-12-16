@@ -952,8 +952,8 @@ func TestDrainingAllowedFiresItsEligibilitySeam(t *testing.T) {
 	restore := setMQTTTestDrainingAllowedHook(func() { calls.Add(1) })
 	defer restore()
 
-	sess.drainingAllowed(c)
-	sess.drainingAllowed(c)
+	sess.drainingVerdictOf(c)
+	sess.drainingVerdictOf(c)
 	if n := calls.Load(); n != 2 {
 		t.Fatalf("the eligibility seam must fire once per evaluation, got %d for two calls", n)
 	}

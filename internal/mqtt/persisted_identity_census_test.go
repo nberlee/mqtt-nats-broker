@@ -416,6 +416,7 @@ func censusManifest() map[string]map[string]censusDisposition {
 				"mqttSlotReleaseAuthority must still authorize the disposition"},
 		"PI":      {kind: identityLocal, encoding: encJSON, reason: "the packet identifier, and since issue #38 also what DERIVES the register subject the release addresses — see the drain release in inflight_register.go"},
 		"Attempt": {kind: notAnIdentity, encoding: encJSON, reason: "the deduplication attempt counter; a dedupe entry outlives its message, so a verified-absent recreate bumps this rather than trusting the window"},
+		"Fast":    {kind: notAnIdentity, encoding: encJSON, reason: "marks a QoS 1 fast-path delivery: no register stands for it, so recovery restores it from this entry at PI under OwnerNonce (the allocation nonce) rather than reading a register"},
 		"OwnerNonce": {kind: identityLocal, encoding: encJSON,
 			reason: "the EXCHANGE identity this drained delivery owns, persisted with the intent and before the PUBREL store. Not redundant with the record's own header: recovery may find the record missing and have to recreate it, and minting a replacement nonce there would create a DIFFERENT exchange that the durable owner slot does not name and could therefore never act"},
 	}

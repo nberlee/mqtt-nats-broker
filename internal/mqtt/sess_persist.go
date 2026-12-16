@@ -64,6 +64,19 @@ func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
 		*ps = mqttPersistedSession{}
 		return mqttSharedConsRecordErr(id, sid)
 	}
+	for sid, d := range ps.Drains {
+		if d == nil {
+			continue
+		}
+		for _, st := range d.Started {
+			if st.Fast {
+				id := ps.ID
+				*ps = mqttPersistedSession{}
+				return fmt.Errorf("the session record of %q names a QoS 1 fast-path delivery in the drain for %q, "+
+					"a shape this format does not define (a prototype of it wrote one); the session must be recreated", id, sid)
+			}
+		}
+	}
 	return nil
 }
 

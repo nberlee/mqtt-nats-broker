@@ -158,7 +158,7 @@ func TestTheClosingSealOutlastsACompetitorsInProcessWrite(t *testing.T) {
 			var fx *testDiscardFix
 			cs, waits := testContend(t, mqttSharedShapeSeal, tc.refusal, k)
 			cs.compete = testCompetingSeal(t, &fx)
-			fx = testDiscardTearDownAfter(t, "seal-contended-"+tc.name, 1, false, func(f *testDiscardFix) {
+			fx = testDiscardTearDownAfter(t, "seal-contended-"+tc.name, 2, false, func(f *testDiscardFix) {
 				fx = f
 				if !f.consumerExists(t, mqttStreamName, f.src) {
 					t.Fatalf("fixture: the source consumer %q does not exist before the close", f.src)
@@ -210,7 +210,7 @@ func TestAStalePriorSealRefusalWaitsBeforeItsReRead(t *testing.T) {
 	}
 	mqttTestSharedPauseHookV.Store(&pause)
 	t.Cleanup(func() { mqttTestSharedPauseHookV.Store(prev) })
-	fx = testDiscardTearDownAfter(t, "seal-stale-prior", 1, false, func(f *testDiscardFix) {
+	fx = testDiscardTearDownAfter(t, "seal-stale-prior", 2, false, func(f *testDiscardFix) {
 		fx = f
 		testGenerationAcquires(t, f)
 	})

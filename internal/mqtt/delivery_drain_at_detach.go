@@ -564,6 +564,10 @@ func (sess *mqttSession) handOffLateMarkersLocked(sub *subscription) []string {
 		sess.lateNAKed[k] = struct{}{}
 		delete(sess.deferred, k)
 		delete(sess.deferredLate, k)
+		if _, fast := sess.deferredFast[k]; fast {
+			delete(sess.deferredFast, k)
+			sess.noteDeferredNakedLocked(k)
+		}
 		naks = append(naks, t.reply)
 	}
 	return naks

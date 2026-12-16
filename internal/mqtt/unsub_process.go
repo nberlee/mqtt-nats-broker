@@ -102,8 +102,63 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 	drainedSids := make(map[string]bool)
 	// Checked ONCE per packet, and before any staging: the precondition is a
 	// property of the stream, not of a filter, and it must be settled before the
-	// record can claim a drain. See drainingAllowed.
-	mayDrain := sess.drainingAllowed(c)
+	// record can claim a drain. See drainingVerdictOf.
+	drainVerdict := sess.drainingVerdictOf(c)
+	mayDrain := drainVerdict == mqttDrainingAllowed
+	// THE COVERAGE GATE (qos1_drain_view.go): a drain record never names a QoS 1 fast delivery, so a
+	// durable fast state names is drained only once the checkpoint covers every frame of it, and it
+	// is not torn down where its drain cannot be staged for a passing reason (the stream could not
+	// be read, its sid is held by an older drain) or covered: the packet fails with its membership
+	// unchanged, and a later attempt drains it. A stream CONFIGURED against draining (a consumer
+	// inactivity limit) keeps the documented teardown, as for every other started delivery.
+	// Every plain durable the packet may drain is FENCED in the section that chooses it, fast state
+	// or not yet: a first frame sent between this choice and the staging below would otherwise be
+	// in no checkpoint the packet proved. Which of them fast state names is decided after the
+	// fenced sections ended.
+	sess.mu.Lock()
+	var plainDurs []string
+	plainSid := map[string]string{}
+	for _, f := range filters {
+		if f.shared {
+			continue
+		}
+		for _, sid := range mqttUnsubSids(f.sessionKey()) {
+			if cc, ok := sess.cons[sid]; ok && cc != nil && cc.DeliverGroup == _EMPTY_ {
+				plainDurs = append(plainDurs, cc.Durable)
+				plainSid[cc.Durable] = sid
+			}
+		}
+	}
+	if drainVerdict != mqttDrainingConfiguredOff {
+		sess.fenceFastDurablesLocked(plainDurs)
+	}
+	sess.mu.Unlock()
+	if len(plainDurs) > 0 && drainVerdict != mqttDrainingConfiguredOff {
+		defer sess.releaseFastFence(plainDurs)
+		gateErr := sess.coverFastBeforeDrain(plainDurs)
+		if gateErr == nil {
+			sess.mu.Lock()
+			for _, dur := range plainDurs {
+				if !sess.fastHeldDurableLocked(dur) {
+					continue
+				}
+				if !mayDrain || sess.drainSidHoldLocked(plainSid[dur]) != mqttDrainNotHeld {
+					gateErr = errMQTTFastCoverage
+				}
+			}
+			sess.mu.Unlock()
+		}
+		if gateErr != nil {
+			if c.mqtt.proto == mqttProtoLevel5 {
+				for _, f := range filters {
+					f.reason = mqttReasonImplementationSpecificError
+					f.reasonStr = "unable to persist unsubscribe"
+				}
+				return nil, nil
+			}
+			return nil, gateErr
+		}
+	}
 	sess.mu.Lock()
 	for _, f := range filters {
 		if !mayDrain {
@@ -163,6 +218,9 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 		sess.mu.Lock()
 		withdrawn := sess.commitDrains()
 		sess.mu.Unlock()
+		// A drain staged over a durable whose last fast owner left while it was staged is finished
+		// now that it is committed (qos1_drain_view.go).
+		defer sess.wakeFastHeldDrains()
 		// The confirmed-but-never-transmitted entries the staging withdrew (N-7.7): their
 		// register and unsent marker go as never transmitted, the verdicts naming them
 		// being durable in this packet's record.

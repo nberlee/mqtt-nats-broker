@@ -24,6 +24,27 @@ import (
 )
 
 type mqttSession struct {
+	// fastSettling: fast allocations whose PUBACK arrived and whose source confirmation has not
+	// returned, keyed by source (qos1_fast.go). Guarded by mu.
+	fastSettling map[mqttDeferredKey]*mqttFastSettlement
+	// fastSettleRetrying: the generation the running settlement driver serves, empty when none runs
+	// (qos1_fast.go). Each driver clears only its own. Guarded by mu.
+	fastSettleRetrying string
+	// fastCk is the QoS 1 checkpoint writer (qos1_checkpoint_writer.go). Guarded by mu.
+	fastCk *mqttQoS1CkWriter
+	// fastRev counts fast-path frames consumed on this session (qos1_checkpoint_writer.go); the frame
+	// writer bumps it under c.wmu, without the session lock.
+	fastRev atomic.Uint64
+	// fastRestoreObserving: the restored-allocation release observer runs (qos1_restore.go). Guarded
+	// by mu.
+	fastRestoreObserving string
+	// fastNakHints: a same-process resume's one-shot redelivery hints, the discarded binding's reply
+	// subject per restored source (qos1_restore.go), consumed by resendPendingRedelivery. A hint
+	// grants nothing: it only asks JetStream for the re-offer AckWait would bring. Guarded by mu.
+	fastNakHints map[mqttDeferredKey]string
+	// fastSources: each source durable's fast-path eligibility verdict on the current binding
+	// (qos1_fast.go, fastSourceVerdictLocked). Guarded by mu.
+	fastSources map[string]*mqttFastSourceVerdict
 	// subsMu is a "quick" version of the session lock, sufficient for the QoS0
 	// callback. It only guarantees that a new subscription is initialized, and
 	// its retained messages if any have been queued up for delivery. The QoS12
@@ -197,7 +218,14 @@ type mqttSession struct {
 	// read moves the authority and refuses the accept rather than letting a decided consumer into
 	// the record. forkNotServing names the consumers that read refused, for the merge alone. Both
 	// are written under the accept transaction and reset by every pass.
-	forkFence      uint64
+	forkFence uint64
+	// forkCk is the QoS 1 checkpoint fork repair read before its merge, pinned (forkCkPinned at
+	// forkCkSeq, 0 = absent) into the acceptance's batch: a merge row that would remove the last
+	// route to a durable one of its open entries names is refused, and a checkpoint that moved
+	// re-drives fork repair (qos1_drain_view.go).
+	forkCk         *mqttQoS1Checkpoint
+	forkCkPinned   bool
+	forkCkSeq      uint64
 	forkNotServing map[string]struct{}
 	// displacedMarker is the nonce of the teardown marker this session's base record holds when
 	// the CONNECT that restored it is about to write over that marker (plan 5.1 shape 4): its
@@ -270,10 +298,11 @@ type mqttSession struct {
 	// sibling would otherwise delete a live session's durable with its started deliveries
 	// inside it, on an interest-retained stream. No crash and no failure is needed.
 	//
-	// The object is out of drains and drainByDur, so nothing on the delivery path changes:
-	// the callback finds no drain for that durable and the consumer behaves as the ordinary
-	// consumer the client subscribed to. This map is read by the record builder and by
-	// settlement, never by delivery.
+	// The object is out of drains and drainByDur, so the callback finds no drain for that
+	// durable and the consumer behaves as the ordinary consumer the client subscribed to,
+	// with one exception: the QoS 1 fast path's admission reads it (qos1_drain_view.go), so a
+	// fresh delivery on that durable takes the durable route until settlement. Otherwise this
+	// map is read by the record builder and by settlement.
 	//
 	// Released only by SETTLEMENT — a confirmed disposition that gives the sid ordinary
 	// membership, hands responsibility to an active drain, or commits its deletion. A
@@ -281,6 +310,18 @@ type mqttSession struct {
 	// what it supports is NAMING, and naming is carried across a crash by the record it
 	// produced. See unsub_drain.go.
 	adoptedDrains map[string]*mqttDrain
+	// fastFence counts the packets covering a durable before draining it (coverFastBeforeDrain): no
+	// first fast frame on a fenced durable, and fresh offers on it take the durable route.
+	fastFence map[string]int
+	// fastRestorePending closes the checkpoint writer from a resume's entitlement publication until
+	// its restoreFastCheckpoint ran (qos1_restore.go).
+	fastRestorePending bool
+	// fastRec is the generation's recovery set (qos1_recovery_set.go): the one owner of accepted
+	// checkpoint entries not handed to this binding yet, and of exact source proofs.
+	fastRec *mqttRecoverySet
+	// subPacketPreDurables, while a live SUBSCRIBE packet runs, names the durables that existed
+	// before it: any other durable is the packet's tentative consumer (fastDrainNamesDurableLocked).
+	subPacketPreDurables map[string]bool
 	// pendingDrainDisposals names retired drain durables whose consumer delete is owed
 	// but could not be issued where retirement ran, because that goroutine was holding an
 	// open record transaction. The disposal WAITS for an answer, and no save on the
@@ -718,7 +759,20 @@ type mqttSession struct {
 	// transmitted before can have a re-offer withheld too, and DUP is the entry's
 	// transmitted bit (issue #76). In-memory only, naturally bounded by the
 	// consumers' MaxAckPending.
-	deferred map[mqttDeferredKey]string
+	// deferredNaked: withheld sources a NAK has asked JetStream to re-offer, and whose re-offer has
+	// not reached a callback yet, by when the NAK was sent (qos1_fast.go, earlierWithheldLocked):
+	// a later source's offer must not overtake them while their markers are gone. Guarded by mu.
+	// deferredAt: when each withheld marker was recorded (recordWithheldAttemptLocked): a marker
+	// orders later offers of its durable for one AckWait, no longer (earlierWithheldLocked). Guarded
+	// by mu.
+	// deferredFast: the withheld markers the QoS 1 fast path caused (a pending source verdict, a
+	// checkpoint admission refusal, a licence refused after tracking, an offer withheld behind one of
+	// these): only they order later offers of their durable (earlierWithheldLocked). A plain
+	// in-flight-cap refusal orders nothing. Guarded by mu.
+	deferredFast  map[mqttDeferredKey]struct{}
+	deferredAt    map[mqttDeferredKey]time.Time
+	deferredNaked map[mqttDeferredKey]time.Time
+	deferred      map[mqttDeferredKey]string
 
 	// THE RESUME CUTOFF (issue #170). resumeReadBy is the binding connection whose
 	// resendPendingRedelivery has read sess.deferred, set in the same sess.mu section as that

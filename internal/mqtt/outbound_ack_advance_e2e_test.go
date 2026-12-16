@@ -40,7 +40,10 @@ func TestOrdinaryPubAckAdvancesExchangeToTerminal(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr := testInflightSubscriber(t, o, "f105-ordinary-puback", 1)
+	// A single-member MQTT 5 shared subscription: its QoS 1 delivery is the durable path's, with a
+	// register and an exchange the PUBACK advances. An ordinary non-shared QoS 1 delivery takes the
+	// fast path ("The QoS 1 fast path"), which writes neither.
+	sub, subr := testV5InflightSubscriber(t, o, "f105-ordinary-puback", "$share/g/foo", 1)
 	defer sub.Close()
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "f105-ordinary-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -48,7 +51,10 @@ func TestOrdinaryPubAckAdvancesExchangeToTerminal(t *testing.T) {
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 
 	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
-	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	qos, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("payload"))
+	if qos != 1 {
+		t.Fatalf("fixture: the shared delivery arrived at QoS %d, want 1", qos)
+	}
 
 	asm := testMQTTGetAccountSessionManager(t, s, "f105-ordinary-puback")
 	asm.mu.RLock()

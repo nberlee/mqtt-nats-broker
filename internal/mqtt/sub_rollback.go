@@ -43,6 +43,33 @@ import (
 func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 	deferredDels []*mqttDeferredDel, stagedCancels []mqttRegCancellation, facts *mqttSubPacketFacts) error {
 
+	// A downgraded durable FAST STATE NAMES (a restored QoS 1 delivery the accepted checkpoint
+	// carries) converts here even when the stream could not be read (stageDeferredDel). Only an
+	// older drain holding its sid stops the conversion: the downgrade is then withdrawn for now and
+	// the pair stays as stored (QoS 0 membership, the positive-QoS consumer) for a later packet to
+	// convert, a stated residual (docs/CONFORMANCE.md): until then nothing installs delivery interest
+	// for the restored delivery. Refusing the CONNECT instead could refuse every resume.
+	var keep []*subscription
+	var unvoidKept []string
+	sess.mu.Lock()
+	for _, dd := range deferredDels {
+		if dd == nil || dd.revoked || dd.cc == nil || !sess.fastHeldDurableLocked(dd.cc.Durable) {
+			continue
+		}
+		if !dd.convert || sess.drainSidHoldLocked(dd.sid) == mqttDrainNotHeld {
+			continue // converts below (covered by the checkpoint this resume accepted), or the
+			// stream is configured against draining and the documented teardown applies
+		}
+		dd.revoked = true
+		if dd.closed != nil {
+			keep = append(keep, dd.closed)
+		}
+		unvoidKept = append(unvoidKept, dd.voided...)
+	}
+	sess.mu.Unlock()
+	sess.reopenTeardownDelivery(keep)
+	sess.unvoidRegNonces(unvoidKept)
+
 	wasUncertain := sess.isSeqUncertain()
 	var conv mqttDowngradeConversion
 	convert := func() bool {

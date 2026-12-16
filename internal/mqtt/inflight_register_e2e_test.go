@@ -1407,16 +1407,16 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr := testInflightSubscriber(t, o, "inflight-t2", 1)
+	sub, subr := testInflightSubscriber(t, o, "inflight-t2", 2)
 
 	// The delivery under test is not identifier 1: two completed exchanges first.
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-t2", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
-		testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte(payload))
-		testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
+		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
+		testInflightCompleteQoS2(t, sub, subr, pi)
 		testMQTTFlush(t, sub, nil, subr)
 	}
 
@@ -1437,7 +1437,7 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 		return false
 	})
 
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	var firstPI uint16
 	select {
 	case firstPI = <-confirmed:
@@ -1477,11 +1477,11 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	defer sub.Close()
 
 	// The redelivery is a FIRST transmission: the same identifier, DUP=0.
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the register's %d", gotPI, firstPI)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1506,27 +1506,27 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr := testInflightSubscriber(t, o, "inflight-t4", 1)
+	sub, subr := testInflightSubscriber(t, o, "inflight-t4", 2) // the marker is the durable path's: QoS 2
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-t4", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
-		testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte(payload))
-		testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
+		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
+		testInflightCompleteQoS2(t, sub, subr, pi)
 		testMQTTFlush(t, sub, nil, subr)
 	}
 
-	// Transmit and never PUBACK: the first delivery is DUP=0.
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
-	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	// Transmit and never PUBREC: the first delivery is DUP=0.
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if firstPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce; the test would prove nothing", firstPI)
 	}
 
 	// The in-process AckWait redelivery: DUP=1, same identifier, no restart involved.
-	inProc := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	inProc := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if inProc != firstPI {
 		t.Fatalf("the in-process redelivery used %d, want %d", inProc, firstPI)
 	}
@@ -1538,11 +1538,11 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 	sub, subr = testInflightReconnect(t, o, "inflight-t4")
 	defer sub.Close()
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the redelivery after a restart used %d, want %d", gotPI, firstPI)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1560,16 +1560,26 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 // the delivery under test is not identifier 1, and returns everything the fixture needs.
 func testInflightWarmAndTarget(t *testing.T, o *Options, subID, pubID string) (sub net.Conn, subr *mqttReader, pub net.Conn, pubr *mqttReader) {
 	t.Helper()
-	sub, subr = testInflightSubscriber(t, o, subID, 1)
+	sub, subr = testInflightSubscriber(t, o, subID, 2)
 	pub, pubr = testMQTTConnect(t, &mqttConnInfo{clientID: pubID, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
-		testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte(payload))
-		testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
+		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
+		testInflightCompleteQoS2(t, sub, subr, pi)
 		testMQTTFlush(t, sub, nil, subr)
 	}
 	return sub, subr, pub, pubr
+}
+
+// testInflightCompleteQoS2 answers a QoS 2 delivery to its end: PUBREC, the PUBREL, PUBCOMP. The
+// register, marker and intent witnesses run at QoS 2: that protocol is the durable path's, which an
+// ordinary QoS 1 delivery no longer takes (qos1_fast.go).
+func testInflightCompleteQoS2(t *testing.T, c net.Conn, r *mqttReader, pi uint16) {
+	t.Helper()
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 }
 
 // testInflightSession returns the resident session for clientID.
@@ -1675,7 +1685,7 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 		return false
 	})
 
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	var firstPI uint16
 	select {
 	case firstPI = <-intentSeen:
@@ -1714,11 +1724,11 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 	defer sub.Close()
 
 	// Recovery cannot tell this from a write that happened: DUP=1, the SAME identifier.
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the held %d", gotPI, firstPI)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1746,7 +1756,7 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 		}
 		return errors.New("test: the intent delete's response was lost")
 	})
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	select {
 	case <-attempted:
 	case <-time.After(5 * time.Second):
@@ -1760,11 +1770,11 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 	defer testMQTTShutdownServer(s)
 	sub, subr = testInflightReconnect(t, o, "inflight-x2b")
 	defer sub.Close()
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", gotPI)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1802,8 +1812,8 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	})
 	defer r2()
 
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
-	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if firstPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", firstPI)
 	}
@@ -1815,11 +1825,11 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 	sub, subr = testInflightReconnect(t, o, "inflight-x3")
 	defer sub.Close()
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the redelivery after a restart used %d, want %d", gotPI, firstPI)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1868,7 +1878,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	})
 	defer r2()
 
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	select {
 	case <-firstSection:
 	case <-time.After(5 * time.Second):
@@ -1877,7 +1887,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	// The first section: no PUBLISH, and the entry is held UNRESOLVED with its marker.
 	testMQTTExpectNothing(t, subr)
 	// The AckWait re-offer re-attempts the delete, which now lands: DUP=0, same identifier.
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", gotPI)
 	}
@@ -1901,7 +1911,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	if cur, tracked := testInflightEntry(t, s, "inflight-x4", gotPI); !tracked || cur.intentUnresolved || cur.markerSeq != 0 || !cur.transmitted {
 		t.Fatalf("after the landed re-attempt the entry is possibly-attempted, got tracked=%v %+v", tracked, cur)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -1937,7 +1947,7 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	})
 	defer restore()
 
-	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	var markerSeq uint64
 	select {
 	case markerSeq = <-refused:
@@ -1967,11 +1977,11 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	}
 	// The refusal clears; the next offer is a FIRST transmission, DUP=0, same identifier.
 	refusing.Store(false)
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI != pi {
 		t.Fatalf("the re-offer used packet identifier %d, want the held %d", gotPI, pi)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, gotPI)
+	testInflightCompleteQoS2(t, sub, subr, gotPI)
 	testMQTTFlush(t, sub, nil, subr)
 }
 
@@ -2027,7 +2037,7 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 		props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
 	defer cs.Close()
 	testMQTTReadConnAckV5(t, rs)
-	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: "x6/topic", opts: 1}})
+	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: "x6/topic", opts: 2}}) // the intent protocol is QoS 2's
 	testMQTTFlush(t, cs, nil, rs)
 
 	// THE IDENTIFIER IS CAPTURED FROM THE HOOK, not scanned for by the property under
@@ -2066,7 +2076,7 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	testMQTTReadConnAckV5(t, rp)
 	// A 30 s interval: the stored message's JetStream TTL (real time) never fires in this
 	// test, while the delivery gate's clock is jumped past the interval below.
-	testMQTTPubV5Props(t, cp, rp, 1, false, 30, "x6/topic", []byte("held"), mqttV5PropsWithExpiry(30))
+	testMQTTPubV5Props(t, cp, rp, 2, false, 30, "x6/topic", []byte("held"), mqttV5PropsWithExpiry(30))
 
 	// The first offer records an AMBIGUOUS intent and writes nothing.
 	testMQTTExpectNothing(t, rs)
@@ -2124,11 +2134,11 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	// The intent settles: the PUBLISH goes out under the HELD identifier as a first
 	// transmission. Its arrival is also the proof that the expiry gate acked nothing away.
 	ambiguous.Store(false)
-	flags, gotPI := testMQTTReadPublishV5(t, rs, "x6/topic", []byte("held"))
+	flags, gotPI, _ := testMQTTReadPubV5Raw(t, rs, "x6/topic", []byte("held")) // the fixed header: its DUP bit
 	if gotPI != pi || flags&mqttPubFlagDup != 0 {
 		t.Fatalf("want the held identifier %d with DUP=0, got pi=%d flags=%x", pi, gotPI, flags)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, cs, gotPI)
+	testInflightCompleteQoS2(t, cs, rs, gotPI)
 	testMQTTFlush(t, cs, nil, rs)
 }
 
@@ -2219,7 +2229,7 @@ func TestQ2AffExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	}
 
 	ambiguous.Store(false)
-	flags, gotPI := testMQTTReadPublishV5(t, r, b.topic, []byte("held"))
+	flags, gotPI, _ := testMQTTReadPubV5Raw(t, r, b.topic, []byte("held")) // the fixed header: its DUP bit
 	if gotPI != pi || flags&mqttPubFlagDup != 0 {
 		t.Fatalf("want the held identifier %d with DUP=0, got pi=%d flags=%x", pi, gotPI, flags)
 	}

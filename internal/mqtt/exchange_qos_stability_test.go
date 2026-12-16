@@ -185,8 +185,8 @@ func TestExchangeQoSStableAcrossUpgrade(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer c.Close()
+	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	defer func() { c.Close() }()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
@@ -206,6 +206,11 @@ func TestExchangeQoSStableAcrossUpgrade(t *testing.T) {
 
 	testMQTTSub(t, 2, c, r, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
 	testMQTTFlush(t, c, nil, r)
+	// The retransmission is the reconnect's ([MQTT-4.4.0-1]): a QoS 1 delivery goes out once per
+	// connection ("The QoS 1 fast path"). The NAK makes its re-offer immediate.
+	c.Close()
+	c, r = testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
 	sess.jsa.sendMsg(reply, AckNak)
 
 	rpi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg"))
@@ -556,10 +561,10 @@ func TestExchangeQoSWireMatchesPreservedRecord(t *testing.T) {
 	asm := testMQTTGetAccountSessionManager(t, s, "sub")
 
 	// The occupant: an ADMITTED allocation for the delivery that is about to be allocated,
-	// carrying QoS 2 — its register, unsent marker and exchange, as the production admission
+	// carrying QoS 1 — its register, unsent marker and exchange, as the production admission
 	// writes them. Since issue #107 a register is written only inside an authority batch, so the
 	// occupant is admitted the same way, from inside the caller's own admission: the caller's
-	// register is cloned out of its batch, given a fresh nonce and lineage and QoS 2, and
+	// register is cloned out of its batch, given a fresh nonce and lineage and QoS 1, and
 	// admitted first. The caller's batch then collides with it, and the ladder meets a
 	// proven-unsent same-delivery occupant: the pair-replacement arm.
 	var injected bool
@@ -582,13 +587,13 @@ func TestExchangeQoSWireMatchesPreservedRecord(t *testing.T) {
 			return send()
 		}
 		occupant := *caller
-		occupant.QoS = 2
+		occupant.QoS = 1
 		occupant.Nonce = mqttNewInflightNonce()
 		occupant.Lin = occupant.Nonce
 		mc := testMQTTGetClient(t, s, "sub")
-		deps, ok := sess.assembleAdmitDeps(mc, occupant.Dur, 2, asm.sessStreamEpoch, at.Attempt.Gen)
+		deps, ok := sess.assembleAdmitDeps(mc, occupant.Dur, 1, asm.sessStreamEpoch, at.Attempt.Gen)
 		if !ok {
-			injectErr = fmt.Errorf("the QoS 2 occupant's dependencies are not ready")
+			injectErr = fmt.Errorf("the QoS 1 occupant's dependencies are not ready")
 			return send()
 		}
 		if _, err := asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
@@ -602,15 +607,17 @@ func TestExchangeQoSWireMatchesPreservedRecord(t *testing.T) {
 	asm.jsa.testTransitionCommit.Store(&commit)
 	defer asm.jsa.testTransitionCommit.Store(nil)
 
-	// Publish at QoS 1: the caller's computed QoS is 1, the occupant's is 2, so the
+	// Publish at QoS 2: the caller's computed QoS is 2, the occupant's is 1, so the
 	// preserved value and the caller's value DIFFER. Without that they would be
-	// indistinguishable and the fixture would prove nothing.
+	// indistinguishable and the fixture would prove nothing. This way round because a caller
+	// computing QoS 1 takes the fast path ("The QoS 1 fast path"), which admits nothing and so
+	// never meets the occupant.
 	pubc, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pubc.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pubc, pubr, 1, false, false, "foo", 1, []byte("msg"))
+	testMQTTPublish(t, pubc, pubr, 2, false, false, "foo", 1, []byte("msg"))
 
-	// The wire byte. QoS 2, from the preserved record -- not the QoS 1 the caller computed.
+	// The wire byte. QoS 1, from the preserved record -- not the QoS 2 the caller computed.
 	flags, pi := testMQTTGetPubMsg(t, c, r, "foo", []byte("msg"))
 	wireQoS := (flags & mqttPubFlagQoS) >> 1
 	if !injected || injectErr != nil {
@@ -628,14 +635,12 @@ func TestExchangeQoSWireMatchesPreservedRecord(t *testing.T) {
 	if byte(wireQoS) != rec.QoS {
 		t.Fatalf("the wire QoS %d and the register QoS %d disagree for identifier %d", wireQoS, rec.QoS, pi)
 	}
-	if rec.QoS != 2 {
-		t.Fatalf("the replacement must preserve the occupant's QoS 2, got %d", rec.QoS)
+	if rec.QoS != 1 {
+		t.Fatalf("the replacement must preserve the occupant's QoS 1, got %d", rec.QoS)
 	}
 
-	// Completed as a QoS 2 exchange, which is what the preserved byte commits the broker to.
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
+	// Completed as a QoS 1 exchange, which is what the preserved byte commits the broker to.
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
 }
 
 // TestExchangeQoSPreRecDrainWithheldWhenPubRelSetupFails covers the drain predicate's

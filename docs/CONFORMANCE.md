@@ -119,7 +119,10 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   re-offer of a message the client has already been sent is never recorded as withheld,
   so it never takes a freed slot's NAK from a delivery waiting at the cap: that exchange
   is resent by the resume's replay, or after a restart or failover, whose rebuilt entry has
-  no ack subject to NAK, at AckWait. A withheld source that is already past its exchange
+  no ack subject to NAK, at AckWait. A fast-path QoS 1 delivery restored from its checkpoint
+  is replayed the same way by a same-process resume, which NAKs the discarded connection's
+  last reply for it as a one-shot hint; after a restart or a resume on another broker it
+  waits for AckWait. A withheld source that is already past its exchange
   (acknowledged, being disposed of, or past PUBREC) can still take one NAK, whose re-offer
   goes to that exchange's owner and transmits nothing
   ([issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162)). Spec5
@@ -1355,7 +1358,17 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   consumers by hand: the PUBREL consumer is recreated only by an enrolled re-materialisation
   continuation or the next resume
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7f),
-  never by detecting the deletion.
+  never by detecting the deletion. The QoS 1 fast path
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)) samples the
+  same condition once per consumer per connection, before that consumer's first fresh
+  fast allocation, rather than per delivery, so a limit imposed after the sample can
+  reach even the next delivery. A fast-path delivery writes no dependency: its consumer
+  is held by the session's in-memory record of it (a fast allocation, a Fast Hold or a
+  settlement still confirming), and a retirement waits for those, but after a restart a
+  Fast Hold, whose checkpoint entry names no source, no longer retains the consumer. A
+  consumer whose limit was read keeps its fresh deliveries off the fast path for the rest
+  of that connection; once the limit is lifted they are admitted as register-backed
+  deliveries.
 - **Offline retention cost.** Plain QoS 1/2 consumers no longer expire through JetStream
   inactivity while their session is offline: a consumer lives until a route disposes of it
   and nothing holds it, or until its session ends. A session that subscribes and goes away
@@ -2183,7 +2196,9 @@ restores acting is no longer fenced from every retransmission (the restoration r
 the verdict). Both were witnessed failing before the fix, and the same tests are now
 their regressions (`TestCrossTenureLegitimateTransmissionThenCancellation`;
 `TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold`, re-expressed over a
-persisted verdict, since the fix removes the producer that made one).
+persisted verdict, since the fix removes the producer that made one). Since format 3 both
+run over QoS 2: a register and its output token are the durable route's, and an ordinary
+QoS 1 delivery takes the fast path, which keeps neither.
 
 **Two qualifications on that hold, neither conditioned on a rollout.** A consumer
 teardown's purge no longer ends it: since
@@ -2579,7 +2594,26 @@ its own parked ordering defect (below) is unrelated. See
 
 ### Outbound QoS 1/2 delivery rate per subscriber: a measured ceiling
 
-**Residual, stated with its measurement.** Stored QoS 1 and QoS 2 messages reach one
+**Since format 3 an ordinary QoS 1 delivery is not under this ceiling**
+([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
+"The QoS 1 fast path"). Measured as built on 2026-12-14 with the same harness (two
+interleaved runs of each tree against `main` at 7797874, every message delivered once and
+in publish order): QoS 1, one subscriber, 500: 2,452-6,153 msg/s standalone and
+12,386-12,451 on R3 (`main` 65-66 / 81-114); QoS 1, four subscribers, 200 each:
+39,449-39,799 msg/s in aggregate on both rigs (`main` 103-105 / 249-280); 1.1-1.4
+JetStream requests per delivery against 61-80. The rate depends on how many offers a
+dispatch callback carries: a callback that sent frames writes one checkpoint snapshot at
+its end and admits no new fast delivery until that snapshot lands, and the offers withheld
+meanwhile are NAKed forward when it does. While a backlog arrives many offers ride one
+callback; once offers arrive one per callback (the tail of these bursts) each message
+waits for a snapshot write and a NAK round trip, measured at 718-1,964 msg/s standalone
+and 2,362-2,596 on R3. The first fresh offers on a consumer of each connection also wait
+for its source verdict (a stream and a consumer read), and each PUBACK's source
+confirmation is serial for its settlement.
+
+**Residual, stated with its measurement.** Stored QoS 2 messages, and QoS 1 messages off
+the fast path (shared subscriptions, retained replay, and the register-backed routes "A
+fast-path QoS 1 allocation is sent at most once per connection" names), reach one
 subscriber at roughly 25-100 messages per second, against several hundred for stock
 nats-server's MQTT listener on the same storage. The cost is the design's: each delivery
 is admitted through the outbound obligation authority (docs/ARCHITECTURE.md, "The outbound
@@ -3313,6 +3347,13 @@ session's in-flight cap was never sent, so it is discarded rather than kept aliv
 A re-SUBSCRIBE to a draining filter reclaims the drain instead of building a
 second consumer beside it.
 
+A fast-path QoS 1 delivery
+([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)) is never a drain claim:
+the QoS 1 checkpoint owns it, and the UNSUBSCRIBE lands a checkpoint naming it before the
+subscription stops being stored. The drain stays, restricted, until the client's PUBACK
+settles its source, and its packet identifier is held until then; after a crash the
+checkpoint restores it at that identifier and the drain resends it with DUP set.
+
 Residuals:
 
 - **Offline backlog.** A drain's durable still holds interest in its filter while
@@ -3580,7 +3621,11 @@ Residuals:
   the generation is disposed of; no fixed time or storage bound is claimed while the
   session continues. Characterized by the injected arm of
   `TestRecoveredDrainClaimRetiresDespiteAFailedSave`, which gets no credit for
-  in-session disposal after the failure. The mechanism is in code the
+  in-session disposal after the failure; since format 3 its exchange is an MQTT 5.0 QoS 2
+  one ended by a failed PUBREC, the register-backed end of a drained delivery, because an
+  ordinary QoS 1 drained delivery takes the fast path, which the QoS 1 checkpoint owns
+  rather than a drain claim ("UNSUBSCRIBE completes what it started"). The mechanism is
+  in code the
   [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)/ [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)
   close-out leaves unchanged against `d784cdb`; it was observed with that change applied
   and not separately reproduced on `d784cdb`. It needs a failed last-claim removal save.
@@ -3820,6 +3865,90 @@ with one. See "Outbound in-flight registers" in `docs/ARCHITECTURE.md`.
 
 Residuals:
 
+- **An ordinary QoS 1 delivery keeps its identifier across a crash or a resume elsewhere
+  only when its checkpoint carried it** ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
+  "The QoS 1 fast path"). Since format 3 an ordinary QoS 1 delivery has no in-flight
+  register. Its packet identifier survives a crash or a resume on another broker when the
+  delivery is in the QoS 1 checkpoint the resuming broker accepted and no other
+  exchange's durable custody holds the identifier; while the durable identifier inventory
+  is incomplete, or another owner holds an entry's identifier or source, that entry is not
+  restored: the accepted checkpoint stays its owner (each later snapshot carries it), its
+  re-offers and later first deliveries of its durable wait, it holds a Receive Maximum unit,
+  and it is installed at its identifier once its owner is resolved (a failed register scan,
+  on the next resume) or ends on exact proof that its source is settled. A frame the old
+  connection was still sending at the resume that no accepted checkpoint names keeps its
+  identifier only where nothing about that identifier is unresolved; otherwise it is in the
+  fresh-allocation case below. A
+  still-redeliverable, unanswered delivery outside that set is offered again under a fresh
+  allocation with DUP=0, a departure from [MQTT-4.4.0-1] (the numeric identifier may
+  coincide); the client sees a QoS 1 duplicate. That happens after a crash, after a crash
+  between a PUBACK and the broker's confirmation of it, and on a cross-broker resume while
+  the predecessor was still sending, with both brokers healthy; a same-process resume
+  normally carries everything through its final snapshot. A delivery whose message TTL
+  removed before the PUBACK is not offered again. A restored identifier is held until the
+  client's PUBACK to its resend on this connection, its consumer's ack floor passing the
+  sequence or the consumer's deletion (only if this connection never sent a frame under
+  it), or the session's end; a pinned floor can keep a Receive Maximum unit for as long as
+  it stays pinned. A PUBACK the client sends on the resumed connection BEFORE the resend
+  is ignored, since that identifier may have named another delivery on the connection
+  that is gone: the resend follows, with DUP set, and the client answers it again. The window
+  is one dispatch callback's sends plus what was in flight, and it does not grow while a
+  checkpoint write fails: new fast admission stops until a snapshot lands. A restored
+  delivery is sent again when its source is offered: at once after a same-process resume,
+  which NAKs the old connection's last reply for it, and after the consumer's AckWait after
+  a restart or a resume on another broker.
+- **An UNSUBSCRIBE or QoS 0 re-SUBSCRIBE over an unacknowledged fast-path QoS 1 delivery
+  fails while its drain cannot be staged for a passing reason** ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
+  "The QoS 1 fast path", drains). A drain record never names a fast-path delivery; the QoS
+  1 checkpoint does, and the packet that drains its subscription first lands a checkpoint
+  covering every frame of it. Where that write fails, the messages stream cannot be read,
+  or the subscription's identifier is held by an older drain, the packet fails instead of
+  tearing the subscription down, and the subscription stays as it was until a later
+  attempt drains it: an UNSUBSCRIBE answers MQTT 5 with 0x83 for its filters and closes an
+  MQTT 3.1.1 connection; a SUBSCRIBE fails whole through its existing failure path, which
+  closes the connection on both protocol versions. A stream configured with a consumer
+  inactivity limit keeps the teardown stated below for every started delivery. At a
+  resume, a QoS 0 downgrade over a fast-path delivery converts into a drain even when the
+  stream cannot be read; only when an older drain holds its identifier does it keep its
+  consumer unconverted, with no delivery interest for the restored delivery until a later
+  packet converts it.
+- **A lowered Receive Maximum can see more restored fast-path resends than it allows**
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). A restored
+  fast-path delivery holds its identifier and its Receive Maximum unit, and its re-offer
+  resends it under that identifier without a fresh capacity check, as a register-backed
+  redelivery does (`qos_track.go`). A client that resumes with a lower Receive Maximum
+  than the connection that left the deliveries in flight can receive up to the earlier
+  connection's number of resends before it acknowledges one.
+- **A restored fast-path delivery a lowered Maximum Packet Size refuses keeps one slot**
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244);
+  `docs/ARCHITECTURE.md`, "The QoS 1 fast path", restore). As for a recovered
+  possibly-attempted register-backed exchange (above), the client may hold an earlier
+  frame of it, so it keeps its identifier, its Receive Maximum unit and its checkpoint
+  entry and is refused again at each re-offer until the client acknowledges it, a later
+  connection's limit admits it, or the session ends. Later deliveries of the same
+  subscription that fit are not held behind it. The same one-slot cost applies to a
+  restored delivery whose source is proven settled while its resend's section is open: the
+  checkpoint keeps naming it, since the frame may already have reached the client.
+- **A fast-path QoS 1 allocation is sent at most once per connection** ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). It goes out at most once
+  per connection, MQTT 3.1.1 included, so a connection sees at most one PUBACK for it; it
+  is sent again, with DUP set, after a reconnect, which is the only resend MQTT 3.1.1
+  [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery (a source whose
+  connection's verdict found a consumer inactivity limit, admitted once the limit is lifted,
+  or a drain's claimed re-offer with no standing entry: `docs/ARCHITECTURE.md`, "The QoS 1
+  fast path") keeps the MQTT 3.1.1 AckWait resend below.
+- **Publish order across withheld fast-path offers holds for an AckWait** ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
+  "The QoS 1 fast path", admission). An offer withheld while a source verdict is pending
+  or a checkpoint snapshot is in flight is NAKed forward later, and until its re-offer
+  reaches a callback no later offer of its durable is allocated ahead of it. An offer
+  withheld only at the client's Receive Maximum orders nothing, as before the fast path:
+  in a shared group its re-offer may go to another member. That wait is
+  bounded by AckWait: a re-offer delayed past it (a loaded server, a short AckWait) no
+  longer holds later offers back, and one can then overtake it, as it can for any delivery
+  JetStream re-offers after AckWait.
 - **Retained-message deliveries are covered across a restart, and so is the identifier**
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c). An admitted
   retained QoS 1/2 delivery has a register, an exchange and a copy, so a restart restores
@@ -4134,9 +4263,12 @@ Residuals:
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c). A `$MQTT_out`
   PUBREL that no slot-backed exchange owns is refused.
 - **Promptness, not continuity, still depends on the reconnect being same-process.**
-  The identifier is restored either way, but the immediate NAK-driven redelivery needs
-  a live per-attempt JetStream ack subject, which a recovered entry does not have — so
-  after a restart the redelivery waits out `AckWait`.
+  A register-backed identifier is restored either way, and a fast-path QoS 1 one when its
+  checkpoint carried it ("An ordinary QoS 1 delivery keeps its
+  identifier ..." above), but the immediate NAK-driven redelivery needs a JetStream ack
+  subject from before the reconnect, which a recovered entry does not have (a same-process
+  resume keeps a fast-path delivery's as a one-shot hint) — so after a restart the
+  redelivery waits out `AckWait`.
 - **An unaccountable identifier space withholds new QoS 1/2 deliveries rather than
   refusing the session.** If the durable identifier space cannot be fully accounted for
   on resume — the walk failed, a register's body is corrupt, two registers name one
@@ -4639,18 +4771,20 @@ sealed or superseded shared tenure. What the classification does not establish:
 - **A purely plain packet is not gated.** Its successful filters may deliver between their
   installation and the close, as they would before a SUBACK lost in transit.
 
-### An MQTT 3.1.1 connection is resent an unacknowledged delivery every AckWait
+### MQTT 3.1.1 resends an unacknowledged register-backed delivery every AckWait
 
-When JetStream re-offers a QoS 1 or 2 delivery that was transmitted and is still
-unacknowledged (the consumer's AckWait, 30 s by default, passed), or a stored PUBREL whose
-PUBCOMP has not arrived, an MQTT 3.1.1 connection receives it again on the SAME
-connection: the PUBLISH under the same Packet Identifier with DUP set, the PUBREL as it
-was. This is a decision, not a gap: 3.1.1 §4.4 requires the resend on a reconnect with a
-session and does not forbid one at other times, and it is the inherited nats-server
-behavior (`TestReofferOfUnacknowledgedDeliveryIsRetransmitted`,
-`TestMQTTQoS2RetriesPublish`, `TestMQTTQoS2RetriesPubRel` pin it). An MQTT 5.0 connection
-is not resent either packet while it may already hold it ([MQTT-4.4.0-1]); see
-docs/ARCHITECTURE.md, "A transmission is not repeated on the connection that may hold it".
+When JetStream re-offers a register-backed QoS 1 or 2 delivery (every QoS 2 one, and a QoS
+1 one only off the fast path: "A fast-path QoS 1 allocation is sent at most once per
+connection") that was transmitted and is still unacknowledged (the consumer's AckWait, 30
+s by default, passed), or a stored PUBREL whose PUBCOMP has not arrived, an MQTT 3.1.1
+connection receives it again on the SAME connection: the PUBLISH under the same Packet
+Identifier with DUP set, the PUBREL as it was. This is a decision, not a gap: 3.1.1 §4.4
+requires the resend on a reconnect with a session and does not forbid one at other times,
+and it is the inherited nats-server behavior
+(`TestReofferOfUnacknowledgedDeliveryIsRetransmitted`, `TestMQTTQoS2RetriesPublish`,
+`TestMQTTQoS2RetriesPubRel` pin it). An MQTT 5.0 connection is not resent either packet
+while it may already hold it ([MQTT-4.4.0-1]); see docs/ARCHITECTURE.md, "A transmission
+is not repeated on the connection that may hold it".
 
 ### On MQTT 5.0, an asynchronous PUBREL-intent rollback waits for a reconnect
 
@@ -4685,8 +4819,9 @@ the failing rounds traced, no offer reached any broker callback. These remain:
   subject for it. The remaining failing rounds are consistent with this; they are not
   individually attributed.
 - **A late NAK can duplicate.** A NAK decided before the successor mapped the same,
-  already routed offer is published after it: one extra copy with the same packet
-  identifier and DUP set.
+  already routed offer is published after it: on the durable path, one extra copy with the
+  same packet identifier and DUP set. A fast-path QoS 1 allocation is written once per
+  connection ("The QoS 1 fast path"), so its extra offer is absorbed.
 - **An allocation already in flight at the detach** (registration pending, or an open send
   section) is not replayed by the resume and settles on its own path or at AckWait.
 - **A marker for a durable the session no longer references** is skipped by every reader

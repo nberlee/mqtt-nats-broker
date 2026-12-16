@@ -85,7 +85,7 @@ type testAckedReofferRig struct {
 	acks    []string
 }
 
-func newTestAckedReofferRig(t *testing.T, id string, ackWait time.Duration) *testAckedReofferRig {
+func newTestAckedReofferRig(t *testing.T, id string, ackWait time.Duration, qos byte) *testAckedReofferRig {
 	t.Helper()
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = ackWait
@@ -95,7 +95,7 @@ func newTestAckedReofferRig(t *testing.T, id string, ackWait time.Duration) *tes
 	rig.sc, rig.sr = testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.sc.Close() })
 	testMQTTCheckConnAck(t, rig.sr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ar/t", qos: 1}}, []byte{1})
+	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ar/t", qos: qos}}, []byte{qos})
 	testMQTTFlush(t, rig.sc, nil, rig.sr)
 	rig.pc, rig.pr = testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.pc.Close() })
@@ -179,7 +179,11 @@ func (rig *testAckedReofferRig) readInOrder(t *testing.T, n int, quiet time.Dura
 // guard left to meet it. A backlog queued past AckWait reaches the same state by timing alone,
 // which made this test depend on the PUBACKs winning a race against the queued re-offers.
 func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
-	rig := newTestAckedReofferRig(t, "ar-backlog", 500*time.Millisecond)
+	rig := newTestAckedReofferRig(t, "ar-backlog", 500*time.Millisecond, 1)
+	// The acknowledged-source record and its decline are the durable route's (a fast-path PUBACK
+	// settles its source directly), and on the fast route a first offer withheld for a pending
+	// source verdict is re-offered at once, which the park below would take for the AckWait re-offer.
+	testRouteDurableQoS1(t, rig.sess, testOnlyConsumerDurable(t, rig.sess))
 	parked, release := make(chan struct{}), make(chan struct{})
 	var once, released sync.Once
 	var dur string
@@ -250,7 +254,7 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 // the server's receipt. (On the ordinary completion route the terminal-source suppression already
 // covers a lost confirmation, so this is pinned at the gate.)
 func TestFailedSourceAckConfirmationStaysRecorded(t *testing.T) {
-	rig := newTestAckedReofferRig(t, "ar-lost-ack", 500*time.Millisecond)
+	rig := newTestAckedReofferRig(t, "ar-lost-ack", 500*time.Millisecond, 1)
 	testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ar/t", 1, []byte("m0"))
 	rig.readInOrder(t, 1, time.Second)
 	var dur string
@@ -279,15 +283,17 @@ func TestFailedSourceAckConfirmationStaysRecorded(t *testing.T) {
 }
 
 // TestReofferOfUnacknowledgedDeliveryIsRetransmitted: a re-offer of a delivery the client never
-// acknowledged is not this session's acknowledged source, and is retransmitted.
+// acknowledged is not this session's acknowledged source, and is retransmitted. At QoS 2: an
+// ordinary QoS 1 delivery is written once per connection (the fast path), so only the durable path
+// retransmits on the same 3.1.1 connection.
 func TestReofferOfUnacknowledgedDeliveryIsRetransmitted(t *testing.T) {
-	rig := newTestAckedReofferRig(t, "ar-unacked", 500*time.Millisecond)
-	testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ar/t", 1, []byte("m0"))
+	rig := newTestAckedReofferRig(t, "ar-unacked", 500*time.Millisecond, 2)
+	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ar/t", 1, []byte("m0"))
 	flags, pi, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
 	if string(payload) != "m0" || flags&mqttPubFlagDup != 0 {
 		t.Fatalf("first transmission: %q flags %x", payload, flags)
 	}
-	// No PUBACK: JetStream re-offers at AckWait, and the session owes the client a retransmission.
+	// No PUBREC: JetStream re-offers at AckWait, and the session owes the client a retransmission.
 	flags, pi2, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
 	if string(payload) != "m0" || pi2 != pi || flags&mqttPubFlagDup == 0 {
 		t.Fatalf("retransmission: %q identifier %d (first %d) flags %x", payload, pi2, pi, flags)
@@ -295,7 +301,7 @@ func TestReofferOfUnacknowledgedDeliveryIsRetransmitted(t *testing.T) {
 	if d := rig.declined(); len(d) != 0 {
 		t.Fatalf("a re-offer of an unacknowledged delivery was declined: %v", d)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
+	testInflightCompleteQoS2(t, rig.sc, rig.sr, pi)
 }
 
 // TestHandedBackSourceIsNotRecorded: a hand-back is not a decision about the source's fate, so the

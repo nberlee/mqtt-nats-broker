@@ -1848,17 +1848,19 @@ them in order where a later lint change depends on an earlier cleanup.
   87-178x pipelined). Done 2026-12-14
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
-- [ ] Adopt the QoS 1 fast path as the only QoS 1 behavior: packet identifiers and in-flight
-  state in memory, checkpointed with the session under an expected-sequence fence and
-  reconciled on restore against each consumer's acknowledgement state, source settlement
-  confirmed, and no per-delivery register or authority advance. Its own plan settles the clean
-  takeover (quiesce, final transfer and the old owner's fence before identifier reuse,
-  outstanding confirmations included), the format break as a refusal or a migration, and the
-  crash window as an explicit [MQTT-4.4.0-1] residual in `docs/CONFORMANCE.md`; the design
-  is measured again as built, the clean takeover of an active owner with confirmations
-  outstanding is measured on its own, and the owner's external benchmark is run against
-  it. QoS 2 is unchanged
-  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
+- [ ] Adopt the QoS 1 fast path in three stages ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). Stage 1, ordinary
+  non-shared QoS 1: packet identifiers and in-flight state in memory, a per-generation QoS
+  1 checkpoint written under an expected-sequence fence and restored on resume, confirmed
+  source settlement, no per-delivery register or authority advance, format 3 refusing
+  format 2, and the crash and cross-broker takeover windows stated as an [MQTT-4.4.0-1]
+  residual in `docs/CONFORMANCE.md` with no clean-takeover identifier promise; done
+  2026-12-14. Stage 2 moves shared QoS 1. Stage 3 closes the two routes that still reach a
+  register-backed ordinary QoS 1 delivery (a source verdict that read a consumer
+  inactivity limit, and a drain's claimed re-offer with no standing entry) and then
+  deletes the durable QoS 1 arms. Retained QoS 1 stays on the registers. The design is
+  measured again as built, the takeover of an active owner with confirmations outstanding
+  on its own, and the owner's external benchmark is run against it. QoS 2 is unchanged.
 
 - [ ] Decide what ends a PUBLISH action whose broker was killed between a flush's batched
   acquisition and its writes: up to 16 QoS 1/2 deliveries per subscription are then never

@@ -384,10 +384,16 @@ func TestRecoveryKickIsBoundedAndFair(t *testing.T) {
 // duty open — and the next visit repeats it and completes (continuation 4).
 func TestDiscardAmbiguousDeleteIsRepeated(t *testing.T) {
 	release := testDiscardParkAll(t)
-	f := testDiscardTearDown(t, "discard-ambiguous", 1, false)
+	f := testDiscardTearDown(t, "discard-ambiguous", 2, false)
 	var mu sync.Mutex
 	failed := false
 	restore := setMQTTTestRecoveryConsumerDeleteHook(func(stream, name string) error {
+		if name != f.src {
+			// The ambiguity is the SOURCE consumer's: a QoS 2 generation also retires its PUBREL
+			// consumer, whose delete must not take the one injected failure.
+			_, err := f.asm.jsa.deleteConsumer(stream, name, false, mqttDeleteForeground)
+			return err
+		}
 		mu.Lock()
 		first := !failed
 		failed = true
@@ -414,7 +420,7 @@ func TestDiscardAmbiguousDeleteIsRepeated(t *testing.T) {
 // T8: a late CREATE resurrecting a name the discard retired is the RETIRED-name orphan the plain
 // sweep reaps.
 func TestDiscardRetiredNameOrphanIsSwept(t *testing.T) {
-	f := testDiscardTearDown(t, "discard-orphan", 1, false)
+	f := testDiscardTearDown(t, "discard-orphan", 2, false)
 	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
 		return f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, f.src)
 	})

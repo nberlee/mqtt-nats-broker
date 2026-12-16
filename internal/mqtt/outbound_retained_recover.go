@@ -251,7 +251,9 @@ func (sess *mqttSession) installRecoveredRetainedLocked(census *mqttCustodyCensu
 			which = mqttPendingPubRelMap
 		}
 		resident := sess.pendingMapLocked(which)[rr.rec.PI]
-		if resident != nil && resident.acts() {
+		// A FAST HOLD acts for nothing but still holds its identifier for a frame a binding consumed
+		// (qos1_fast.go): it is another exchange's, never a reservation a restoration may replace.
+		if resident != nil && (resident.acts() || resident.fastHold) {
 			if resident.regNonce != rr.rec.Nonce {
 				unowned = append(unowned, rr.subject) // another exchange's entry holds the identifier
 				continue

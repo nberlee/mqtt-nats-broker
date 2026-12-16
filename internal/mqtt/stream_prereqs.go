@@ -228,7 +228,7 @@ func ensureBrokerStream(api brokerStreamAPI, cfg *StreamConfig,
 // that cannot tolerate it refuse it at runtime — admission against a source consumer
 // (readiness checks the stream limit and the consumer's effective threshold, issue #107 7c-lc),
 // a drain (whether an UNSUBSCRIBE or a QoS 0 downgrade created it) and the shared/affine
-// consumers (drainingAllowed in unsub_drain.go; the shared-subscription guard), with the
+// consumers (drainingVerdictOf in unsub_drain.go; the shared-subscription guard), with the
 // supported-configuration boundary recorded in docs/CONFORMANCE.md. The same field IS fatal on
 // $MQTT_out: that asymmetry is the derive-per-owner rule, not an inconsistency.
 //

@@ -355,10 +355,44 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		sess.testDisposalDispatch()
 	}
 	var drainClaimed bool
+	// A STANDING FAST RESEND (qos1_fast.go): this source maps to a fast allocation a binding may
+	// already have received. Its re-offer is that allocation's redelivery on whatever route it
+	// arrives (a drain, an adopted drain, a live subscription): first-delivery filters (the QoS 0
+	// gate, No Local, a retired source) and a drain's unclaimed acknowledgement never take it, as
+	// they never take a claimed re-offer. The QoS 1 checkpoint, not a drain, owns it.
+	rsseq, _, _, _, _ := ackReplyInfo(reply)
+	// A SOURCE WHOSE FAST SETTLEMENT IS PENDING (qos1_fast.go) was answered by the client: its re-offer
+	// is never delivered and never allocated, on any route; the record takes the fresh reply and the
+	// driver confirms. Ahead of the recovery withhold, whose blocked entry this settlement may be
+	// what confirms.
+	if rec := sess.fastSettling[mqttDeferredKey{jsDur: sub.mqtt.jsDur, sseq: rsseq}]; rec != nil {
+		rec.reply = reply
+		if !col.unlockAndFlush(sess) {
+			return
+		}
+		sess.kickFastSettlementRetry()
+		return
+	}
+	// A source a recovery set record owes and has not installed yet is withheld from what
+	// would act on its absence (a fresh allocation on either route, a drain's unclaimed
+	// acknowledgement, a first-delivery discard), its reply kept for the re-offer at completion
+	// (qos1_restore.go). An exchange that owns the source at another identifier (an acting mapped
+	// PUBLISH) keeps its offer: its retransmission is how it earns the release the entry waits on.
+	if sess.withholdForFastRecoveryLocked(sub.mqtt.jsDur, rsseq, reply) {
+		col.unlockAndFlush(sess)
+		return
+	}
+	// AND an acting exchange that owns a source a recovery set record owes (withholdForFastRecoveryLocked
+	// let its offer through): its retransmission at its own identifier is a standing resend too, and no
+	// first-delivery filter or unclaimed acknowledgement may take the offer it needs.
+	standingFast := sess.standingFastResendLocked(sub.mqtt.jsDur, rsseq) ||
+		sess.fastRecoveryOwnerDispatchLocked(sub.mqtt.jsDur, rsseq)
 	if d := sess.drainByDur[sub.mqtt.jsDur]; d != nil {
 		sseq, _, _, _, _ := ackReplyInfo(reply)
 		st := d.seqs[sseq]
 		switch {
+		case (st == nil || !st.claimed) && standingFast:
+			// Resent through its standing fast entry below.
 		case st == nil || !st.claimed:
 			// A FRESH message on a drained filter: the client unsubscribed, or downgraded
 			// the filter to QoS 0 and is served by the raw subscription instead, so it is
@@ -468,7 +502,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// positive QoS at staging, so for those this changes nothing. Shared consumers are
 	// never drained (stageDrain refuses a DeliverGroup), so sharedQoS0 and the affine move
 	// below are unreachable for a claimed sequence.
-	if qos == 0 && !sharedQoS0 && !drainClaimed {
+	if qos == 0 && !sharedQoS0 && !drainClaimed && !standingFast {
 		col.unlockAndFlush(sess)
 		return
 	}
@@ -583,7 +617,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// the message while leaving the drain's claim standing, which is loss plus a stuck claim
 	// rather than a header defect. A FRESH sequence on a drained durable never reaches this
 	// point — the drain block acks it away. Spec5 [3.8.3.1].
-	if !drainClaimed {
+	if !drainClaimed && !standingFast {
 		var stamp []byte
 		if h != nil {
 			stamp = h.noLocal
@@ -707,7 +741,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		col.unlockAndFlush(sess)
 		return
 	}
-	if !drainClaimed && sess.sourceRetiredLocked(sub.mqtt.jsDur, sseq) {
+	if !drainClaimed && !standingFast && sess.sourceRetiredLocked(sub.mqtt.jsDur, sseq) {
 		if !col.unlockAndFlush(sess) {
 			return // suppression and the outstanding source obligation stand
 		}
@@ -778,7 +812,19 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 			return
 		}
 	}
-	pi, isNew := sess.trackPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+	// THE QOS 1 FAST PATH (qos1_fast.go) takes every fresh ordinary, source-backed delivery whose wire
+	// QoS is 1; an entry that already stands keeps the route it was allocated on.
+	var pi uint16
+	var isNew bool
+	if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) && !sess.fastDrainNamesDurableLocked(sub.mqtt.jsDur) {
+		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+	} else {
+		pi, isNew = sess.trackPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+	}
+	var fastEntry bool
+	if ack := sess.pendingPublish[pi]; pi != 0 && ack != nil {
+		fastEntry = ack.kind == mqttPendingFast
+	}
 	// The allocation's nonce, read under the same lock that allocated it: it is the
 	// identity every later reservation touch is guarded by, and reading it later would
 	// race the teardown that replaces the entry with a reservation.
@@ -791,8 +837,12 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// client and is not (provenUnsentReleasableLocked).
 	var regNonce string
 	var expirable bool
+	// The entry an expiry discard below decides about, sampled now whatever its age: the discard
+	// removes only this allocation (dropProvenUnsentEntry).
+	var sampled *mqttEntryIdentity
 	if ack := sess.pendingPublish[pi]; pi != 0 && ack != nil {
 		expirable = sess.provenUnsentReleasableLocked(ack)
+		sampled = &mqttEntryIdentity{jsDur: ack.jsDur, sseq: ack.sseq, nonce: ack.regNonce}
 		if isNew {
 			regNonce = ack.regNonce
 		}
@@ -828,14 +878,16 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// A FRESH ORDINARY DELIVERY JOINS THE COLLECTOR, and that is the one exit of the decision
 	// region that does not flush it: its admission is batched with the fresh deliveries collected
 	// beside it (outbound_admission_batch.go). Every other offer ends the batch before it acts.
-	batchable := isNew && pi != 0 && !sub.mqtt.shared && !drainClaimed
+	batchable := isNew && pi != 0 && !sub.mqtt.shared && !drainClaimed && !fastEntry
 	sess.mu.Unlock()
 	// AFTER THE FLUSH, NO FURTHER STEP of a non-collected offer once the callback's lifecycle has
 	// ended, neither an expiry disposal nor an admission nor a send: a fresh allocation is abandoned
 	// before its first attempt, as the shared entrance's own pre-attempt refusal abandons; an entry
 	// that already stood stays as it stands, for the re-offer.
 	if !batchable && !col.flushLasts() {
-		if isNew && pi != 0 {
+		if isNew && pi != 0 && fastEntry {
+			sess.abandonFastAllocation(pi, regNonce)
+		} else if isNew && pi != 0 {
 			sess.abandonInflightRegister(mqttLicenceOf(cc), pi, sub.mqtt.jsDur, sseq, regNonce)
 		}
 		return
@@ -876,10 +928,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		_, _, _, ts, _ := ackReplyInfo(reply)
 		var expired bool
 		if props, expired = mqttForwardExpiry(props, ts); expired {
-			removed := sess.dropProvenUnsentPublishEntry(pi, mqttLicenceOf(cc))
-			if !sess.finalizeDrainSource(cc, removed) {
-				_, _ = sess.submitSourceAck(reply, false, nil)
-			}
+			sess.discardUnsentDelivery(cc, pi, sampled, mqttLicenceOf(cc), reply)
 			return
 		}
 	}
@@ -893,6 +942,12 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// discarded rather than sent has no identifier to make durable, so it should not
 	// pay a round trip for one. Still strictly BEFORE the enqueue below, which is the
 	// send.
+	if fastEntry {
+		if sess.sendFastPublish(pc, cc, sub, pi, qos, sseq, reply, retainAsPub, subID, originalTopic, msg, props, col.life, regNonce) {
+			col.fastSent++
+		}
+		return
+	}
 	if isNew {
 		// EVERY SUPPORTED DELIVERY IS ADMITTED THROUGH THE OUTBOUND OBLIGATION AUTHORITY (issue #107).
 		// An ordinary QoS 1/2 delivery carries the exchange and the source/PUBREL resource edges
@@ -1107,10 +1162,7 @@ func (sess *mqttSession) transmitAcquired(sec *mqttPublishSection) {
 		// Through the same removal as the expiry drop above: the identifier's exclusion is
 		// handed off before the untrack, because this delete can be refused or fail just as
 		// that one can (issue #100, holistic review round 3, swept round 4).
-		removed := sess.dropProvenUnsentPublishEntry(pi, sec.lic)
-		if !sess.finalizeDrainSource(cc, removed) {
-			_, _ = sess.submitSourceAck(sec.reply, false, nil)
-		}
+		sess.discardUnsentDelivery(cc, pi, nil, sec.lic, sec.reply) // the open section holds the entry
 		return
 	}
 	sec.intent = sess.recordSendIntent(cc, pi, sec.tok)
@@ -1749,7 +1801,7 @@ func (c *client) mqttPreparePublishMsgTo(cc *client, pi uint16, qos byte, dup, r
 func (c *client) mqttEnqueuePreparedPublishMsgTo(cc *client, sub *subscription, p mqttPreparedPublish) bool {
 	// AN ORDINARY QoS 1/2 FRAME WITHOUT ITS ACQUISITION IS NOT WRITTEN AT ALL — not raw and not
 	// partially. Refused first, so nothing of this call reaches the transport.
-	if p.requireAction && (p.out == nil || p.out.action == nil) {
+	if p.requireAction && (p.out == nil || (p.out.action == nil && p.out.fast == nil)) {
 		return false
 	}
 	flags, headerBytes := p.flags, p.header
@@ -1783,7 +1835,7 @@ func (c *client) mqttEnqueuePreparedPublishMsgTo(cc *client, sub *subscription, 
 		// acquisition, on the connection it was acquired on, consumed once, and only while the
 		// section still holds it (outbound_frame_write.go). PREVENTED emitted nothing.
 		res, _ := cc.writeAuthorizedFrame(mqttFrameRequest{
-			Action: p.out.action, Binding: cc.outBind, Holder: p.out,
+			Action: p.out.action, Fast: p.out.fast, Binding: cc.outBind, Holder: p.out,
 			Parts: [][]byte{headerBytes, p.msg},
 		})
 		if res == mqttOutputPrevented {

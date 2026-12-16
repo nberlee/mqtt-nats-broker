@@ -1299,7 +1299,7 @@ func mqttJudgeReadyOwnership(gen, inc, name string, o *mqttNameOwnership, oerr e
 }
 
 // mqttJudgeReadyStream is the stream half: no effective inactivity timer could reap a depended-on
-// consumer (the drainingAllowed prerequisite — a refusal, never a fallback). It is judged on a FRESH
+// consumer (the drainingVerdictOf prerequisite — a refusal, never a fallback). It is judged on a FRESH
 // stream read: a limit imposed after the consumer was created is not in the consumer's own
 // configuration, but the server substitutes it whenever it re-adds the consumer (docs/ARCHITECTURE.md,
 // "JetStream behaviors this design depends on"), so only the stream shows it.

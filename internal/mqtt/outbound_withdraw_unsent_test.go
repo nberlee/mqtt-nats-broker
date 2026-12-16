@@ -172,7 +172,7 @@ func TestWithdrawProvenUnsentDisposalEndsTheObligation(t *testing.T) {
 	t.Parallel()
 	for _, qos := range []byte{1, 2} {
 		f := testWithdrawAdmitted(t, "withdraw-drop-q"+string('0'+qos), qos)
-		if removed := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
+		if removed, _ := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
 			t.Fatalf("QoS %d: the disposal found no entry to remove", qos)
 		}
 		f.requireWithdrawnAndGone(t)
@@ -193,7 +193,7 @@ func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 	}
 	s.e.sess.drainPublishAction(s.e.c, s.tok)
 	s.tok.actionHeld = false
-	if removed := s.e.sess.dropProvenUnsentPublishEntry(s.pi, mqttTestLicence(s.e.sess, nil)); removed == nil {
+	if removed, _ := s.e.sess.dropProvenUnsentPublishEntry(s.pi, mqttTestLicence(s.e.sess, nil)); removed == nil {
 		t.Fatal("the oversize disposal found no entry")
 	}
 	f.requireWithdrawnAndGone(t)

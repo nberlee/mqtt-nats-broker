@@ -49,7 +49,8 @@ func newTestAdmissionContentionRig(t *testing.T, id string) *testAdmissionConten
 	rig.sc, rig.sr = testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.sc.Close() })
 	testMQTTCheckConnAck(t, rig.sr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ac/t", qos: 1}}, []byte{1})
+	// QoS 2: the admission ladder and its contention are the durable path's (QoS 1 takes the fast path).
+	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ac/t", qos: 2}}, []byte{2})
 	testMQTTFlush(t, rig.sc, nil, rig.sr)
 	rig.pc, rig.pr = testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.pc.Close() })
@@ -113,7 +114,39 @@ func (rig *testAdmissionContentionRig) contendAdmissions(t *testing.T, n, tenure
 
 func (rig *testAdmissionContentionRig) publish(t *testing.T, i int) {
 	t.Helper()
-	testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ac/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
+	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ac/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
+}
+
+// checkPub reads the next delivery, answering PUBRELs on the way, requires payload as a first QoS 2
+// transmission, and answers it with PUBREC.
+func (rig *testAdmissionContentionRig) checkPub(t *testing.T, payload string) {
+	t.Helper()
+	_, pi, _, got := testNextPublishAnsweringPubRel(t, rig.sc, rig.sr)
+	if string(got) != payload {
+		t.Fatalf("received %q, want %q", got, payload)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
+}
+
+// checkPubSettled reads payload's delivery, completes its QoS 2 exchange and waits until the session
+// holds no PUBLISH or PUBREL entry, so no write of that exchange contends with the next admission.
+func (rig *testAdmissionContentionRig) checkPubSettled(t *testing.T, payload string) {
+	t.Helper()
+	_, pi, _, got := testNextPublishAnsweringPubRel(t, rig.sc, rig.sr)
+	if string(got) != payload {
+		t.Fatalf("received %q, want %q", got, payload)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.sr, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.sc, pi)
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		rig.sess.mu.Lock()
+		defer rig.sess.mu.Unlock()
+		if n, m := len(rig.sess.pendingPublish), len(rig.sess.pendingPubRel); n+m != 0 {
+			return fmt.Errorf("%d PUBLISH and %d PUBREL entries still held", n, m)
+		}
+		return nil
+	})
 }
 
 // TestAdmissionContentionKeepsTheSubscriptionsOrder: an admission that loses ten consecutive
@@ -130,7 +163,7 @@ func TestAdmissionContentionKeepsTheSubscriptionsOrder(t *testing.T) {
 		rig.publish(t, i)
 	}
 	for i := 0; i < 3; i++ {
-		testMQTTCheckPubMsg(t, rig.sc, rig.sr, "ac/t", 2, []byte(fmt.Sprintf("m%d", i)))
+		rig.checkPub(t, fmt.Sprintf("m%d", i))
 	}
 	if got := seen.Load(); got < lost+1 {
 		t.Fatalf("fixture: %d admission attempts were made, want more than the %d defeated", got, lost)
@@ -250,17 +283,18 @@ func TestAdmissionKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T)
 	// A WARM-UP DELIVERY creates the generation's ledger, so every admission below CASes it at a
 	// nonzero expectation.
 	rig.publish(t, 0)
-	testMQTTCheckPubMsg(t, rig.sc, rig.sr, "ac/t", 2, []byte("m0"))
+	rig.checkPubSettled(t, "m0")
 	const lost = 10
 	if lost <= mqttForegroundAcquireAttempts {
 		t.Fatalf("fixture: %d lost attempts do not exceed the budget of %d", lost, mqttForegroundAcquireAttempts)
 	}
 	moved, outcomes, mu := testMoveLedgerInsideTheBoundary(t, rig.sess, "op-admit-publish", lost)
 	// ONE OFFER AT A TIME, so each is admitted singly: offers pushed together are admitted in a
-	// batch (the batched route's own test below).
+	// batch (the batched route's own test below). Each exchange is completed and settled before
+	// the next publish, so the only writes inside an admission's boundary are the fixture's.
 	for i := 1; i < 4; i++ {
 		rig.publish(t, i)
-		testMQTTCheckPubMsg(t, rig.sc, rig.sr, "ac/t", 2, []byte(fmt.Sprintf("m%d", i)))
+		rig.checkPubSettled(t, fmt.Sprintf("m%d", i))
 	}
 	if got := moved.Load(); got != lost {
 		t.Fatalf("fixture: the ledger was moved inside %d single admission attempt(s), want %d", got, lost)
@@ -276,7 +310,7 @@ func TestAdmissionKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T)
 // is refused as a stale expectation each time, re-attempted with the same deliveries, and the
 // whole backlog arrives in publish order.
 func TestAdmissionBatchKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-ledger", 1, nil)
+	rig := newTestBatchRig(t, "ab-ledger", 2, nil)
 	sess := rig.sess()
 	testCountContentionWaits(t, sess)
 	var extended atomic.Int32

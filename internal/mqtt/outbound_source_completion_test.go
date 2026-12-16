@@ -277,3 +277,54 @@ func TestUnitCSourceReplySurvivesReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAnExpiredSourceNeverProvesARecoveryRecord: a terminal register's source is gone from the stream
+// with its consumer present and its ack floor below it (Message Expiry, not a settlement). That ends
+// the register's own work, but it is no proof for a restored QoS 1 entry of the same source at
+// another identifier: the client may still hold that entry, so its record stays owed.
+func TestAnExpiredSourceNeverProvesARecoveryRecord(t *testing.T) {
+	f, r, seq := testUnitCTerminalSource(t, 1, false)
+	_ = f.e.asm.jsa.deleteMsg(mqttStreamName, r.Seq, true) // the fixture's source may be absent already
+	if state, absent := f.e.asm.inflightSourceClass(r); state != mqttInflightSourceComplete || !absent {
+		t.Fatalf("fixture: the source is not gone by absence alone: %v %v", state, absent)
+	}
+	sess := f.e.sess
+	sess.mu.Lock()
+	x := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: r.PI + 100, N: testQoS1CkNonce('e'), U: r.Dur, Q: r.Seq}
+	sess.recSetLocked().bySrc[mqttDeferredKey{jsDur: x.U, sseq: x.Q}] = &mqttRecEntry{e: x, state: mqttRecBlocked}
+	sess.mu.Unlock()
+	defer func() { sess.mu.Lock(); sess.fastRec = nil; sess.mu.Unlock() }()
+	sess.settleTerminalSource(f.subject, seq, r)
+	sess.mu.Lock()
+	rec := sess.recLocked(x.U, x.Q)
+	sess.mu.Unlock()
+	if rec == nil || rec.state != mqttRecBlocked {
+		t.Fatalf("a message gone by expiry proved the restored entry of its source settled: %+v", rec)
+	}
+}
+
+// TestAConfirmedPubRecProvesTheWaitingRecoveryRecord: a restored QoS 1 entry waits on its source,
+// which an acting QoS 2 exchange at another identifier maps. That exchange's PUBREC confirms the
+// source acknowledgement, after which no offer of the source follows: the confirmation itself
+// resolves the waiting entry, rather than leaving its identifier and unit held with nothing to send.
+func TestAConfirmedPubRecProvesTheWaitingRecoveryRecord(t *testing.T) {
+	f := testAbandonAdmitted(t, "pubrec-proves-recovery", 2)
+	e := f.e
+	e.asm.mu.Lock()
+	e.asm.testInflightSourceAck = func(string) error { return nil }
+	e.asm.mu.Unlock()
+	e.sess.mu.Lock()
+	x := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: f.pi + 100, N: testQoS1CkNonce('q'), U: testRealPubRelSrcDur, Q: f.sseq}
+	e.sess.recSetLocked().bySrc[mqttDeferredKey{jsDur: x.U, sseq: x.Q}] = &mqttRecEntry{e: x, state: mqttRecBlocked}
+	e.sess.mu.Unlock()
+	defer func() { e.sess.mu.Lock(); e.sess.fastRec = nil; e.sess.mu.Unlock() }()
+	if err := e.c.mqttProcessPubRec(f.pi, mqttReasonSuccess); err != nil {
+		t.Fatal(err)
+	}
+	testCustodyEventually(t, "the PUBREC's confirmed acknowledgement proves the waiting entry", func() bool {
+		e.sess.mu.Lock()
+		defer e.sess.mu.Unlock()
+		rec := e.sess.recLocked(x.U, x.Q)
+		return rec == nil || rec.state == mqttRecProven
+	})
+}

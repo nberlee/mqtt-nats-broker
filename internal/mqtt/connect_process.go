@@ -1569,6 +1569,9 @@ restoreSession:
 		tl.begin("ownership")
 		// ONE BATCH PER ACCEPTANCE (issue #133): the ownership and the record land together or
 		// not at all, so nothing is left standing to finalize or abandon.
+		if sessp {
+			es.flushFastCheckpointBeforeAccept()
+		}
 		ogen, otenure, ononce, oanchor, oerr := es.acceptOwnership(acceptTok, cid, asm.sessStreamEpoch,
 			!sessp, driveTargets, ownBudget, retryOK, stepAllow, mqttWillIsDelayed(c.mqtt.proto, cp.will, expiry))
 		if oerr == nil {
@@ -1582,6 +1585,10 @@ restoreSession:
 			c.setOutboundEntitlement(mqttOutboundEntitlement{Gen: ogen, Tenure: otenure})
 			es.mu.Lock()
 			es.boundEnt, es.boundEntOK = mqttOutboundEntitlement{Gen: ogen, Tenure: otenure}, true
+			// The new tenure's checkpoint writer stays closed until this resume restored the checkpoint
+			// it accepted (restoreFastCheckpoint): a callback or retrier of the resident object writing
+			// under the new tenure before then could replace the only stored copy of an entry.
+			es.fastRestorePending = true
 			es.mu.Unlock()
 			break
 		}
@@ -1844,6 +1851,14 @@ restoreSession:
 	// applying a release at the walk would free an identifier on a resume that never
 	// completed. Committed below, past every refusal return (issue #89).
 	var stagedReleases []mqttStagedRelease
+	if !sessp {
+		// Nothing to restore: the new tenure's writer may snapshot at once. A resume clears it only
+		// in restoreFastCheckpoint's installing section; a resume that fails before then leaves
+		// the writer closed, so nothing replaces the stored checkpoint the next resume reads.
+		es.mu.Lock()
+		es.fastRestorePending = false
+		es.mu.Unlock()
+	}
 	if sessp {
 		staged, err := es.recoverInflightRegisters(c)
 		if err != nil {
@@ -1853,6 +1868,14 @@ restoreSession:
 			return formatError(err)
 		}
 		stagedReleases = staged
+		// THE QOS 1 CHECKPOINT this resume accepted is installed after the registers and before any
+		// source interest (qos1_restore.go).
+		if rerr := es.restoreFastCheckpoint(c); rerr != nil {
+			c.Errorf("MQTT: refusing to resume session %q: %v", cid, rerr)
+			abortAcceptedResume()
+			refusePreConnack(mqttReasonImplementationSpecificError, rerr.Error())
+			return formatError(rerr)
+		}
 	}
 
 	// Reconcile the plain QoS 1/2 durables the record names BEFORE the CONNACK:
@@ -2744,6 +2767,10 @@ restoreSession:
 	// record-state check — so a recovery reservation released here is released on a resume
 	// that SUCCEEDED, which is what its release rule requires (issue #89).
 	es.commitStagedReleases(c, stagedReleases)
+	// A checkpoint entry a recovery reservation blocked can install now that it is released.
+	es.mu.Lock()
+	es.maybeCompleteFastRecoveryLocked()
+	es.mu.Unlock()
 	es.commitDisposalRecovery(c)
 
 	// Subscription restoration ran BEFORE the CONNACK above, which is issue #54's fix:

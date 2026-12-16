@@ -241,6 +241,11 @@ func (jsa *mqttJSA) retireGeneration(id, epoch, gen string, admit func() bool) e
 		case mqttOutstandingFenced:
 			// THE BOUND IS READ AFTER THE FENCE COMMITTED: nothing scoped to the generation can be
 			// written past it, so every one of its records lies at or below it.
+			// The QoS 1 checkpoint is written by its tenure's own expected-sequence writes, outside
+			// the fence's write boundary, so it is CLOSED first: no writer can land past the bound.
+			if cerr := jsa.closeQoS1Checkpoint(idHash, gen); cerr != nil {
+				return cerr
+			}
 			_, last, serr := jsa.streamSubjects(mqttSessStreamName, mqttOutboundAuthoritySubject(idHash))
 			if serr != nil {
 				return serr

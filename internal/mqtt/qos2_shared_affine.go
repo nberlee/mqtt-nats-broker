@@ -3399,8 +3399,10 @@ func mqttDeliverQ2AffineCb(sub *subscription, pc *client, _ *Account, subject, r
 	// and whether the entry was transmitted, which gates the expiry discard below.
 	var regNonce string
 	var expirable bool
+	var sampled *mqttEntryIdentity // the allocation an expiry discard below decides about
 	if pi != 0 {
 		if p := sess.pendingPublish[pi]; p != nil {
+			sampled = &mqttEntryIdentity{jsDur: p.jsDur, sseq: p.sseq, nonce: p.regNonce}
 			// PROVEN-UNSENT and releasable, exactly as the plain path gates it: a
 			// possibly-attempted or unresolved-intent entry may have reached the client
 			// and is never dropped on expiry (provenUnsentReleasableLocked).
@@ -3430,8 +3432,12 @@ func mqttDeliverQ2AffineCb(sub *subscription, pc *client, _ *Account, subject, r
 			// identifier is released and its register goes with it (R5), before the
 			// confirmed copy ack below, and the exclusion is handed off first because this
 			// delete can be refused or fail (issue #100, holistic review round 3, swept round 4).
-			// Normally a no-op, since expiry is decided before the register is written.
-			sess.dropProvenUnsentPublishEntry(pi, mqttLicenceOf(cc))
+			// Normally a no-op, since expiry is decided before the register is written. Bound to
+			// the allocation sampled above: an identifier reused since is another delivery's, and
+			// an entry the removal keeps still owes its copy, which is then not completed here.
+			if _, kept := sess.dropProvenUnsentEntry(pi, sampled, mqttLicenceOf(cc)); kept {
+				return
+			}
 			cc.mqttFinishQ2AffineDelivery(claimSubject, subject, reply)
 			return
 		}

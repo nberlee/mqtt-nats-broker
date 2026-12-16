@@ -24,10 +24,30 @@ import (
 // sites — none of which compares identifiers — are unaffected.
 func testDrainSetup(t *testing.T, s *Server, o *Options, clientID, topic string, qos byte, burnIn ...int) (*mqttTestConn, *mqttSession, uint16) {
 	t.Helper()
+	return testDrainSetupWith(t, s, o, clientID, topic, qos, nil, burnIn...)
+}
+
+// testDrainSetupDurableQoS1 is testDrainSetup at QoS 1 on the durable route (testRouteDurableQoS1),
+// for witnesses whose arm is a register-backed QoS 1 delivery; it verifies the delivery has one.
+func testDrainSetupDurableQoS1(t *testing.T, s *Server, o *Options, clientID, topic string) (*mqttTestConn, *mqttSession, uint16) {
+	t.Helper()
+	conn, sess, pi := testDrainSetupWith(t, s, o, clientID, topic, 1, func(sess *mqttSession) {
+		testRouteDurableQoS1(t, sess, testOnlyConsumerDurable(t, sess))
+	})
+	testRequireDurableQoS1(t, sess, pi)
+	return conn, sess, pi
+}
+
+func testDrainSetupWith(t *testing.T, s *Server, o *Options, clientID, topic string, qos byte,
+	before func(sess *mqttSession), burnIn ...int) (*mqttTestConn, *mqttSession, uint16) {
+	t.Helper()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: qos}}, []byte{qos})
 	testMQTTFlush(t, c, nil, r)
+	if before != nil {
+		before(testMQTTResidentSession(t, s, clientID))
+	}
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
@@ -60,6 +80,17 @@ func testDrainSetup(t *testing.T, s *Server, o *Options, clientID, topic string,
 type mqttTestConn struct {
 	c net.Conn
 	r *mqttReader
+}
+
+// testDrainReconnect drops the subscriber's connection and resumes its session on a new one. A QoS 1
+// delivery goes out once per connection ("The QoS 1 fast path"), so a drain's started delivery is
+// sent again, with DUP under its identifier, on the reconnect ([MQTT-4.4.0-1]), not on the
+// connection that sent it.
+func testDrainReconnect(t *testing.T, o *Options, clientID string, conn *mqttTestConn) {
+	t.Helper()
+	conn.c.Close()
+	conn.c, conn.r = testMQTTConnect(t, &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, conn.r, mqttConnAckRCConnectionAccepted, true)
 }
 
 // testConsumerCount reports how many ACTIVE (non-draining) consumers the session
@@ -117,6 +148,7 @@ func TestMQTTDrainDiscardsFreshMessages(t *testing.T) {
 
 	// The STARTED delivery is still redelivered, and only ever with the original
 	// payload.
+	testDrainReconnect(t, o, "fresh", conn)
 	got := testMQTTCheckPubMsgNoAck(t, conn.c, conn.r, "fresh/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if got != pi {
 		t.Errorf("redelivered identifier = %v, want the original %v", got, pi)
@@ -233,6 +265,7 @@ func TestMQTTDrainAdoptedByResubscribe(t *testing.T) {
 	}
 
 	// The started delivery is still owed and still completes...
+	testDrainReconnect(t, o, "adopt", conn)
 	got := testMQTTCheckPubMsgNoAck(t, conn.c, conn.r, "adopt/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if got != pi {
 		t.Errorf("redelivered identifier = %v, want the original %v", got, pi)
@@ -291,6 +324,11 @@ func TestMQTTDrainDiscardsWithheldDeliveries(t *testing.T) {
 	testMQTTReadConnAckV5(t, r)
 	testMQTTFlush(t, c, nil, r)
 
+	// Register-backed QoS 1: the drain claim is the durable route's (a fast delivery is the
+	// checkpoint's and never claimed). The route is decided per binding, so after the reconnect.
+	if rs := testMQTTResidentSession(t, s, "withheld"); rs != nil {
+		testRouteDurableQoS1(t, rs, testOnlyConsumerDurable(t, rs))
+	}
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "withheldpub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
@@ -466,6 +504,7 @@ func TestMQTTDrainNotAdoptedByQoS0Resubscribe(t *testing.T) {
 	}
 
 	// The started QoS 1 delivery still completes at ITS QoS, not the new one.
+	testDrainReconnect(t, o, "qos0adopt", conn)
 	got := testMQTTCheckPubMsgNoAck(t, conn.c, conn.r, "qos0adopt/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if got != pi {
 		t.Errorf("redelivered identifier = %v, want the original %v", got, pi)
@@ -550,6 +589,7 @@ func TestMQTTDrainAdoptionPreservesConsumerAccounting(t *testing.T) {
 	}
 
 	// Completing the adopted delivery must not refund a charge the adoption owns.
+	testDrainReconnect(t, o, "acct", conn)
 	got := testMQTTCheckPubMsgNoAck(t, conn.c, conn.r, "acct/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if got != pi {
 		t.Errorf("redelivered identifier = %v, want the original %v", got, pi)
@@ -663,6 +703,7 @@ func TestMQTTDrainSurvivesOrphanSweep(t *testing.T) {
 		t.Fatalf("the orphan sweep deleted the drained durable %q (err=%v); its started deliveries went with it", drainDur, err)
 	}
 	// And the delivery it was holding still completes.
+	testDrainReconnect(t, o, "sweep", conn)
 	got := testMQTTCheckPubMsgNoAck(t, conn.c, conn.r, "sweep/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if got != pi {
 		t.Errorf("redelivered identifier = %v, want the original %v", got, pi)
@@ -780,7 +821,11 @@ func TestMQTTDrainLevelUpCoversBothConsumers(t *testing.T) {
 		t.Fatalf("a drained consumer must leave cons (I7), got %d", n)
 	}
 
-	// Both started deliveries still complete.
+	// Both started deliveries still complete, resent on the reconnect (testDrainReconnect).
+	lc := &mqttTestConn{c: c, r: r}
+	testDrainReconnect(t, o, "levelup", lc)
+	c, r = lc.c, lc.r
+	defer c.Close()
 	for i := 0; i < 2; i++ {
 		flags, pi, _, payload := testMQTTReadPubPacket(t, r)
 		if flags&mqttPubFlagDup == 0 {
@@ -877,7 +922,7 @@ func TestMQTTDrainSurvivesConsumerInactivityThreshold(t *testing.T) {
 // production path. The surviving offline-survival property is asserted by
 // TestMQTTDrainSurvivesConsumerInactivityThreshold (safe-from-birth); the stream-forced
 // limit, which no consumer config can escape, is still refused at runtime
-// (drainingAllowed).
+// (drainingVerdictOf).
 
 // TestMQTTDrainStageRollbackKeepsTheSubscription is test 19 (I4): staging a drain
 // and removing the membership are one transaction. If the packet's save fails,
@@ -959,7 +1004,9 @@ func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	conn, sess, pi := testDrainSetup(t, s, o, "compfail", "compfail/topic", 1)
+	// Register-backed QoS 1 (testRouteDurableQoS1): its terminal carrier is the durable order; a fast
+	// claim settles its source first (TestFastDrainClaimHoldsItsIdentifierUntilItsRemovalLands).
+	conn, sess, pi := testDrainSetupDurableQoS1(t, s, o, "compfail", "compfail/topic")
 	defer conn.c.Close()
 
 	testMQTTUnsub(t, 1, conn.c, conn.r, []*mqttFilter{{filter: "compfail/topic"}})

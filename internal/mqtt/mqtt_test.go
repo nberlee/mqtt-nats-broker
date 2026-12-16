@@ -3950,14 +3950,13 @@ func TestMQTTConnAckFirstPacket(t *testing.T) {
 	wg.Wait()
 }
 
+// TestMQTTRedeliveryAckWait: an ordinary QoS 1 delivery takes the fast path, which writes each
+// allocation once per connection (docs/CONFORMANCE.md, "The QoS 1 fast path"): an unacknowledged
+// PUBLISH is not resent on the same connection after AckWait, and it is resent under its
+// identifier, with DUP set, when the client reconnects with its session ([MQTT-4.4.0-1]).
 func TestMQTTRedeliveryAckWait(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
-	// The cycle the reads below expect (each redelivery round offering foo1 and then foo2) holds
-	// only while AckWait exceeds two first deliveries: every QoS 1 delivery is admitted durably,
-	// a few JetStream round trips, before its frame is written, and foo2 is offered after foo1's
-	// write. That is about 50 ms each, 200 to 300 ms under -race on a loaded runner, where a
-	// 250 ms AckWait redelivered foo1 before foo2's first frame. One second keeps the margin.
 	o.MQTT.AckWait = time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
@@ -3967,42 +3966,6 @@ func TestMQTTRedeliveryAckWait(t *testing.T) {
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
-
-	// Every PUBLISH execution of identifier 1 that passed its write entry, so its bytes went
-	// out. AckWait (250 ms) keeps retransmitting foo1 until the PUBACK is processed, and an
-	// execution that entered before that is a legitimate retransmission still on its way. The
-	// ordering is CHECKED, not assumed: each execution reports whether its exchange already
-	// read as answered before its entry was decided, and one that did is an execution the
-	// PUBACK should have refused, counted as a violation and never as an owed frame.
-	subc := testMQTTGetClient(t, s, "sub")
-	subc.mu.Lock()
-	subSess := subc.mqtt.sess
-	subc.mu.Unlock()
-	var foo1Executions atomic.Int64
-	var afterAnswerMu sync.Mutex
-	var enteredAfterAnswer []uint16
-	countFoo1 := func(pi uint16, answeredBeforeEntry bool) {
-		if answeredBeforeEntry {
-			afterAnswerMu.Lock()
-			enteredAfterAnswer = append(enteredAfterAnswer, pi)
-			afterAnswerMu.Unlock()
-			return
-		}
-		if pi == 1 {
-			foo1Executions.Add(1)
-		}
-	}
-	subSess.testPublishWriteEntered.Store(&countFoo1)
-	defer subSess.testPublishWriteEntered.Store(nil)
-	checkNoEntryAfterAnswer := func() {
-		t.Helper()
-		afterAnswerMu.Lock()
-		defer afterAnswerMu.Unlock()
-		if len(enteredAfterAnswer) != 0 {
-			t.Errorf("PUBLISH executions of identifiers %v entered their write after their exchange was answered",
-				enteredAfterAnswer)
-		}
-	}
 
 	cipub := &mqttConnInfo{clientID: "pub", cleanSess: true}
 	cp, rp := testMQTTConnect(t, cipub, o.MQTT.Host, o.MQTT.Port)
@@ -4014,103 +3977,46 @@ func TestMQTTRedeliveryAckWait(t *testing.T) {
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
 
-	for i := 0; i < 2; i++ {
-		flags := mqttPubQos1
-		if i > 0 {
-			flags |= mqttPubFlagDup
-		}
-		pi1 := testMQTTCheckPubMsgNoAck(t, c, r, "foo", flags, []byte("foo1"))
-		pi2 := testMQTTCheckPubMsgNoAck(t, c, r, "foo", flags, []byte("foo2"))
-
-		if pi1 != 1 || pi2 != 2 {
-			t.Fatalf("Unexpected pi values: %v, %v", pi1, pi2)
-		}
+	pi1 := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("foo1"))
+	pi2 := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("foo2"))
+	if pi1 != 1 || pi2 != 2 {
+		t.Fatalf("Unexpected pi values: %v, %v", pi1, pi2)
 	}
-	// Ack first message
+	// AckWait re-offers both, and neither is written again on this connection.
+	testMQTTExpectNothingFor(t, r, 3*o.MQTT.AckWait)
+
+	// Ack the first message; the second stays unacknowledged.
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, 1)
-	// The foo1 retransmissions still owed to the wire are exactly those that entered their write
-	// before the PUBACK was processed, less the two already read: once the exchange is gone and
-	// its section closed, no further execution of identifier 1 can enter (the PUBACK refuses it at
-	// write entry), so the count is final.
-	for deadline := time.Now().Add(testMQTTTimeout); ; time.Sleep(2 * time.Millisecond) {
-		subSess.mu.Lock()
-		gone := subSess.pendingPublish[1] == nil
-		subSess.mu.Unlock()
-		if gone {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the PUBACK of identifier 1 was never processed")
-		}
-	}
-	testMQTTWaitSendSectionClosed(t, subSess, 1)
-	owedFoo1 := foo1Executions.Load() - 2
-	// Redelivery should only be for second message now. A foo1 frame is one of the owed
-	// retransmissions (in any interleaving with foo2), and one beyond them fails.
-	for foo2 := 0; foo2 < 2; {
-		flags, pi, _, payload := testMQTTGetPubMsgEx(t, c, r, "foo", nil)
-		if string(payload) == "foo1" {
-			if owedFoo1 <= 0 {
-				t.Fatalf("Expected payload foo2, got foo1 beyond the %d retransmissions that entered "+
-					"their write before the PUBACK", foo1Executions.Load()-2)
-			}
-			owedFoo1--
-			if flags != mqttPubQos1|mqttPubFlagDup || pi != 1 {
-				t.Fatalf("Unexpected owed foo1 retransmission: flags %x, pi %v", flags, pi)
-			}
-			continue
-		}
-		if string(payload) != "foo2" {
-			t.Fatalf("Expected payload foo2, got %q", payload)
-		}
-		if flags != mqttPubQos1|mqttPubFlagDup {
-			t.Fatalf("Expected flags to be %x, got %x", mqttPubQos1|mqttPubFlagDup, flags)
-		}
-		if pi != 2 {
-			t.Fatalf("Unexpected pi to be 2, got %v", pi)
-		}
-		foo2++
-	}
-	checkNoEntryAfterAnswer()
+	testMQTTFlush(t, c, nil, r)
 
-	// Restart client, should receive second message with pi==2
+	// Restart client, should receive second message with pi==2 and DUP set.
 	c.Close()
 	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
-	// Check that message is received with proper pi
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("foo2"))
 	if pi != 2 {
 		t.Fatalf("Unexpected pi to be 2, got %v", pi)
 	}
-	// Now ack second message
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, 2)
-	// Flush to make sure it is processed before checking client's maps
 	testMQTTFlush(t, c, nil, r)
 
-	// Look for the sub client
-	mc := testMQTTGetClient(t, s, "sub")
-	// The flush orders the READ LOOP, and this acknowledgement arrived while the
-	// redelivery's send section was still open, so its removal is parked on that section
-	// and is discharged by the delivery callback. Wait for the section, not for the maps.
-	mc.mu.Lock()
-	sendSess := mc.mqtt.sess
-	mc.mu.Unlock()
-	testMQTTWaitSendSectionClosed(t, sendSess, 2)
-	mc.mu.Lock()
-	sess := mc.mqtt.sess
-	sess.mu.Lock()
-	lpi := len(sess.pendingPublish)
-	var lsseq int
-	for _, sseqToPi := range sess.cpending {
-		lsseq += len(sseqToPi)
-	}
-	sess.mu.Unlock()
-	mc.mu.Unlock()
-	if lpi != 0 || lsseq != 0 {
-		t.Fatalf("Maps should be empty, got %v, %v", lpi, lsseq)
-	}
-	checkNoEntryAfterAnswer()
+	// The PUBACK settles the allocation through its confirmed source acknowledgement.
+	sess := testMQTTGetClient(t, s, "sub").mqtt.sess
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		var lsseq int
+		for _, sseqToPi := range sess.cpending {
+			lsseq += len(sseqToPi)
+		}
+		if lpi := len(sess.pendingPublish); lpi != 0 || lsseq != 0 || len(sess.fastSettling) != 0 {
+			return fmt.Errorf("maps should be empty, got %v, %v, settling %v", lpi, lsseq, len(sess.fastSettling))
+		}
+		return nil
+	})
+	// Nothing acknowledged is delivered again.
+	testMQTTExpectNothingFor(t, r, 2*o.MQTT.AckWait)
 }
 
 // [MQTT-4.4.0-1] On reconnect with CleanSession=0, the server must re-send
@@ -4559,13 +4465,8 @@ func TestMQTTAckWaitConfigChange(t *testing.T) {
 	}
 	sendMsg("foo", "msg1")
 
-	for i := 0; i < 2; i++ {
-		flags := mqttPubQos1
-		if i > 0 {
-			flags |= mqttPubFlagDup
-		}
-		testMQTTCheckPubMsgNoAck(t, c, r, "foo", flags, []byte("msg1"))
-	}
+	// Once: a QoS 1 delivery goes out once per connection ("The QoS 1 fast path").
+	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("msg1"))
 
 	// Restart the server with a different AckWait option value.
 	// Verify that MQTT sub restart succeeds. It will keep the
@@ -4581,11 +4482,7 @@ func TestMQTTAckWaitConfigChange(t *testing.T) {
 	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
-	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg1"))
 	fooPI := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg1"))
-	// Complete msg1 now that its redelivery is observed: left unacknowledged it keeps
-	// being redelivered every 250 ms on "foo", and under -race that redelivery lands before the
-	// "bar" delivery the next assertions read.
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, fooPI)
 	testMQTTFlush(t, c, nil, r)
 	// The durable the restart resumed still carries the original AckWait. Asked of JetStream
@@ -4600,20 +4497,13 @@ func TestMQTTAckWaitConfigChange(t *testing.T) {
 	// Create new subscription
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "bar", qos: 1}}, []byte{1})
 	sendMsg("bar", "msg2")
-	testMQTTCheckPubMsgNoAck(t, c, r, "bar", mqttPubQos1, []byte("msg2"))
-	// The bound only has to tell the new AckWait (10 ms) from the preserved one (250 ms). One
-	// redelivery is the AckWait plus a delivery round trip, and that round trip alone is 40-95 ms
-	// under -race and has exceeded 190 ms on a loaded runner (issue #157), so one interval cannot
-	// tell them apart. Six can: under the preserved value the sixth is due 1500 ms after the
-	// delivery this clock starts behind, against about 400 ms under the new one.
-	const redeliveries = 6
-	start := time.Now()
-	for i := 0; i < redeliveries; i++ {
-		testMQTTCheckPubMsgNoAck(t, c, r, "bar", mqttPubQos1|mqttPubFlagDup, []byte("msg2"))
-	}
-	if dur := time.Since(start); dur >= time.Second {
-		t.Fatalf("AckWait new value not used by new sub: %d redeliveries took %v", redeliveries, dur)
-	}
+	barPI := testMQTTCheckPubMsgNoAck(t, c, r, "bar", mqttPubQos1, []byte("msg2"))
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c, barPI)
+	testMQTTFlush(t, c, nil, r)
+	// The new subscription's durable takes the new AckWait. Asked of JetStream, as for "foo" above:
+	// a QoS 1 delivery is not resent on the connection that holds it, so no redelivery cadence on
+	// this connection could show the value.
+	testMQTTExpectSubAckWait(t, s, "sub", "bar", 10*time.Millisecond)
 	c.Close()
 }
 
@@ -4639,13 +4529,8 @@ func TestMQTTUnsubscribeWithPendingAcks(t *testing.T) {
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
 
-	for i := 0; i < 2; i++ {
-		flags := mqttPubQos1
-		if i > 0 {
-			flags |= mqttPubFlagDup
-		}
-		testMQTTCheckPubMsgNoAck(t, c, r, "foo", flags, []byte("msg"))
-	}
+	// Once: a QoS 1 delivery goes out once per connection ("The QoS 1 fast path").
+	testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("msg"))
 
 	testMQTTUnsub(t, 1, c, r, []*mqttFilter{{filter: "foo"}})
 	testMQTTFlush(t, c, nil, r)
@@ -4672,10 +4557,15 @@ func TestMQTTUnsubscribeWithPendingAcks(t *testing.T) {
 		t.Fatalf("Expected the consumer to be draining, got %v drain(s)", draining)
 	}
 
-	// It really is still deliverable: it is redelivered (DUP set) and PUBACK
-	// completes it.
+	// It really is still deliverable: it is redelivered (DUP set) on the reconnect, the resend
+	// [MQTT-4.4.0-1] requires, and PUBACK completes it.
+	c.Close()
+	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
+	defer c.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1|mqttPubFlagDup, []byte("msg"))
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
+	sess = testMQTTGetClient(t, s, "sub").mqtt.sess
 
 	// Completing the last claim retires the drain and its durable: the record no
 	// longer references it, so nothing is left behind.
@@ -6722,7 +6612,9 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 	c, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
+	// QoS 2: the registration this decides is the durable path's (an ordinary QoS 1 delivery
+	// takes the fast path, which registers nothing).
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
 
 	sess := testSubRevokeSession(t, s, "sub")
 	asm := testMQTTGetAccountSessionManager(t, s, "sub")
@@ -6952,7 +6844,7 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 		}
 		// The barrier is open again. Put a message through it, so a FRESH registration
 		// exists that the saved snapshot cannot know about.
-		hdr := fmt.Appendf(nil, "NATS/1.0\r\n%s:%d\r\n\r\n", mqttNatsHeader, 1)
+		hdr := fmt.Appendf(nil, "NATS/1.0\r\n%s:%d\r\n\r\n", mqttNatsHeader, 2)
 		full := append(append([]byte(nil), hdr...), []byte("interval")...)
 		if _, err := sess.jsa.storeMsg(mqttStreamSubjectPrefix+"foo", len(hdr), full); err != nil {
 			mu.Lock()
@@ -7054,7 +6946,7 @@ func TestMQTTSubDuplicateFilterRevivedFilterFailureRestagesTheDowngrade(t *testi
 
 	// The interval message may or may not reach the wire, and if it does its order against
 	// the SUBACK is not determined, so the reader tolerates both.
-	testMQTTSendSubOnly(t, 2, c, []*mqttFilter{{filter: "foo", qos: 0}, {filter: "foo", qos: 1}})
+	testMQTTSendSubOnly(t, 2, c, []*mqttFilter{{filter: "foo", qos: 0}, {filter: "foo", qos: 2}})
 	codes := testMQTTReadSubAckTolerantOfPubs(t, c, r, 2)
 	if len(codes) != 2 || codes[0] != 0 || codes[1] != mqttSubAckFailure {
 		t.Fatalf("expected SUBACK [0x00 0x80], got %v", codes)

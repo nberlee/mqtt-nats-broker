@@ -51,7 +51,8 @@ func TestAnActionAcquiredBeforeARemoteCleanStartStillWritesItsFrame(t *testing.T
 		props: mqttV5ConnPropsSessionExpiry(3600)}, bA.opts.MQTT.Host, bA.opts.MQTT.Port)
 	defer old.Close()
 	testMQTTReadConnAckV5(t, rOld)
-	testMQTTSubV5(t, old, rOld, 1, []mqttV5SubFilter{{topic: topic, opts: 1}})
+	// QoS 2: an acquired action is the durable path's (QoS 1 takes the fast path).
+	testMQTTSubV5(t, old, rOld, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
 
 	asmA := testMQTTGetGlobalASM(t, bA.s)
 	epoch := testAccountEpoch(asmA)
@@ -90,8 +91,10 @@ func TestAnActionAcquiredBeforeARemoteCleanStartStillWritesItsFrame(t *testing.T
 		bA.opts.MQTT.Host, bA.opts.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, rPub)
-	testMQTTPublishV5(t, pub, 1, 1, topic, payload)
-	testMQTTReadPubAckV5(t, rPub, 1)
+	testMQTTPublishV5(t, pub, 2, 1, topic, payload)
+	testMQTTReadPubRecV5(t, rPub, 1)
+	testMQTTSendPIPacket(mqttPacketPubRel|0x2, t, pub, 1)
+	testMQTTReadPIPacket(mqttPacketPubComp, t, rPub, 1)
 
 	var pi uint16
 	select {
@@ -133,7 +136,7 @@ func TestAnActionAcquiredBeforeARemoteCleanStartStillWritesItsFrame(t *testing.T
 	if _, rc, _ := testMQTTReadConnAckV5(t, rSucc); rc != mqttConnAckRCConnectionAccepted {
 		t.Fatalf("the successor's Clean Start was answered %#x", rc)
 	}
-	testMQTTSubV5(t, succ, rSucc, 1, []mqttV5SubFilter{{topic: topic, opts: 1}})
+	testMQTTSubV5(t, succ, rSucc, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
 	idHash := getHash(cid)
 	successor := asmA.jsa.loadOutboundAuthority(cid, epoch)
 	if successor.status != mqttOutboundValid || successor.rec.State != mqttAuthorityServing || successor.rec.Gen == gen {
@@ -160,8 +163,8 @@ func TestAnActionAcquiredBeforeARemoteCleanStartStillWritesItsFrame(t *testing.T
 	received, closed := testReadLateFrameOrClose(t, old, topic)
 	switch {
 	case received != nil:
-		if received.qos != 1 || received.pi != pi {
-			t.Fatalf("the late frame arrived as QoS %d identifier %d, want QoS 1 under its original identifier %d",
+		if received.qos != 2 || received.pi != pi {
+			t.Fatalf("the late frame arrived as QoS %d identifier %d, want QoS 2 under its original identifier %d",
 				received.qos, received.pi, pi)
 		}
 	case !closed:
