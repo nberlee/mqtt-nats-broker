@@ -4877,7 +4877,14 @@ continuously referenced record needs no agreement with the sweep.
   to an active drain, or the consumer's deletion or replacement is committed. A changed
   pointer alone is **not** evidence that disposal was authorized, and staging legitimately
   removes `cons[sid]` for a while — releasing there is what would let a definite UNSUBSCRIBE
-  failure restore the consumer and the membership with the retention already gone. The last
+  failure restore the consumer and the membership with the retention already gone. A
+  deletion is committed only behind a record that omits the durable: an UNSUBSCRIBE that
+  tears a retained adoption down (no drain staged) removes its consumer entry with the
+  membership changes and forces the packet's save, so the release follows a landed record
+  that no longer names the durable rather than one the packet never wrote or wrote before
+  the teardown; a definite failure puts the entry back, and an ambiguous write disposes of
+  it from the landed continuation
+  ([issue #254](https://github.com/nberlee/mqtt-nats-broker/issues/254)). The last
   step is incarnation disposal: a completed `clear()` drops them, an aborted one does not.
 
 #### Omission is owned by the retirement transition

@@ -305,8 +305,10 @@ type mqttSession struct {
 	// map is read by the record builder and by settlement.
 	//
 	// Released only by SETTLEMENT — a confirmed disposition that gives the sid ordinary
-	// membership, hands responsibility to an active drain, or commits its deletion. A
-	// changed cons pointer is not evidence that disposal was authorized. In-memory only:
+	// membership, hands responsibility to an active drain, or commits its deletion behind a
+	// record that omits the durable (an UNSUBSCRIBE forces that save,
+	// captureRetainedTeardownLocked). A changed cons pointer is not evidence that disposal was
+	// authorized. In-memory only:
 	// what it supports is NAMING, and naming is carried across a crash by the record it
 	// produced. See unsub_drain.go.
 	adoptedDrains map[string]*mqttDrain

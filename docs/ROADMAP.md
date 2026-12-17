@@ -1868,6 +1868,10 @@ them in order where a later lint change depends on an earlier cleanup.
   measured again as built, the takeover of an active owner with confirmations outstanding
   on its own, and the owner's external benchmark is run against it. QoS 2 is unchanged.
 
+- [x] An UNSUBSCRIBE that tears down a retained adoption saves the record omitting its durable
+  before the release. Done 2026-12-17
+  ([issue #254](https://github.com/nberlee/mqtt-nats-broker/issues/254)).
+
 - [ ] Decide what ends a PUBLISH action whose broker was killed between a flush's batched
   acquisition and its writes: up to 16 QoS 1/2 deliveries per subscription are then never
   sent to the resumed session (`docs/CONFORMANCE.md`, "A batched acquisition raises the
