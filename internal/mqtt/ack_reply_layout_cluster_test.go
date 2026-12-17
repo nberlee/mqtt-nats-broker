@@ -572,8 +572,11 @@ func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream
 			"the acknowledgement is not attributable to the recorded reply",
 			before.Delivered.Consumer, after.Delivered.Consumer, after.NumRedelivered)
 	}
+	if reason == mqttReasonSuccess {
+		// A successful PUBREC moves the exchange on: B owes the PUBREL.
+		ackLayoutReadPubRel(t, r2, 10*time.Second, pi)
+	}
 	testMQTTDisconnect(t, c2, nil)
-	_ = r2
 }
 
 // ackLayoutQoS2PubRel: the PUBREL consumer's v2 reply, delivered by a new leader to a broker
