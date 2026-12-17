@@ -912,6 +912,25 @@ there below are recorded in it.
   stream per tick; they now list the session subjects and load each by subject. Done
   2026-11-08 ([issue #179](https://github.com/nberlee/mqtt-nats-broker/issues/179)).
 
+- [ ] Determine whether the orphan sweep can remove a live incarnation's inbound QoS 2
+  hold. `TestOrphanSweepAdoptsATeardownWhileItsOwnerResumes` loses the resumed session's
+  hold about once in 30 runs under load, on `main` as on the #244 branch, with both sweep
+  graces at 0; alone it has not failed. Capture which sweep step deleted the hold in a
+  failing run, then fix the sweep, or close it as a test-only interleaving the production
+  grace excludes
+  ([issue #256](https://github.com/nberlee/mqtt-nats-broker/issues/256)).
+
+- [ ] Determine where two QoS 1 deliveries stayed for five minutes after a cross-broker
+  takeover. In one of eight active-takeover measurements on `main` at 7797874, before
+  ordinary QoS 1 moved to the fast path, B delivered all but two of 1,936 messages; the
+  consumer and B still tracked both at the 5-minute bound, and B's first PUBLISH came only
+  after 27.8 s. Not reproduced since, and no permanent loss is proven. The register route
+  it ran on still serves shared and retained QoS 1. Reproduce it on that commit with the
+  active-takeover workload of `TestMQTTOutboundTakeoverCost`, then name where they were
+  held (B's registers, the consumer's redelivery, the takeover replay's budget) and
+  whether they would have been redelivered
+  ([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)).
+
 ### 0.5 Small pre-alpha fixes
 
 Added 2026-10-26 at the user's request: three gaps `docs/CONFORMANCE.md` states that are
