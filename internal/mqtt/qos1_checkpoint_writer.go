@@ -100,7 +100,8 @@ func mqttQoS1CkEntryOf(pi uint16, ack *mqttPending) (mqttQoS1CheckpointEntry, bo
 	case ack.fastHold:
 		return mqttQoS1CheckpointEntry{D: mqttQoS1CkHold, P: pi, N: ack.regNonce}, true
 	case ack.kind == mqttPendingFast && ack.fast.attempted():
-		return mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: pi, N: ack.regNonce, U: ack.jsDur, Q: ack.sseq}, true
+		return mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: pi, N: ack.regNonce, U: ack.jsDur, Q: ack.sseq,
+			R: ack.fast.checkpointDseq()}, true
 	}
 	return mqttQoS1CheckpointEntry{}, false
 }

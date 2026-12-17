@@ -110,12 +110,15 @@ func (sess *mqttSession) bumpPI() uint16 {
 //
 // Lock held on entry
 func (sess *mqttSession) deferredNaksLocked() []string {
+	// FIRST the restored allocations' redelivery hints, under their own replay allowance: they already
+	// hold their units, so the withheld markers below get what is left of the new-delivery capacity.
+	hints := sess.takeRestoredHintsLocked()
 	if len(sess.deferred) == 0 {
-		return nil
+		return hints
 	}
 	capacity := sess.capacityAvailableLocked()
 	if capacity <= 0 {
-		return nil
+		return hints
 	}
 	type deferredNak struct {
 		key        mqttDeferredKey
@@ -147,7 +150,8 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	if len(all) > capacity {
 		all = all[:capacity]
 	}
-	subjects := make([]string, 0, len(all))
+	subjects := make([]string, 0, len(hints)+len(all))
+	subjects = append(subjects, hints...)
 	for _, n := range all {
 		delete(sess.deferred, n.key)
 		if _, fast := sess.deferredFast[n.key]; fast {
@@ -1107,6 +1111,9 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		// against the other would misread a live copy as reaped, release its packet
 		// identifier and skip its redelivery. See qos2_shared_affine.go.
 		jsDur string
+		// hint: a restored allocation's redelivery hint (qos1_restore.go), claimed only if it
+		// survives to the send; pi is 0 for a Blocked record's, which is read but never sent.
+		hint bool
 	}
 	bySeq := func(a, b pendingNak) int {
 		switch {
@@ -1129,23 +1136,32 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	jsa := sess.jsa
 	pubNaks := make([]pendingNak, 0, len(sess.pendingPublish))
 	for pi, ack := range sess.pendingPublish {
+		if mqttRestoredUntransmitted(ack) && ack.fast.hintArmed && mqttPendingRedeliverable(ack) {
+			// A RESTORED allocation is a candidate by its armed hint, captured at resume or not: a cold
+			// resume captured resumePubs before its restore installed anything (qos1_restore.go).
+			if subj := mqttRestoredHintSubject(ack); subj != _EMPTY_ {
+				pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, subj, ack.jsDur, true})
+			}
+			continue
+		}
 		if _, atResume := resumePubs[mqttPendingRef{pi, ack.sseq, ack.jsDur}]; !atResume {
 			continue
 		}
 		if !mqttPendingRedeliverable(ack) {
 			continue
 		}
-		subj := ack.jsAckSubject
-		if subj == _EMPTY_ && mqttRestoredUntransmitted(ack) {
-			// A restored fast allocation of a same-process resume: its discarded binding's reply,
-			// once (qos1_restore.go). The entry stays reply-less; the re-offer brings its own.
-			subj = sess.fastNakHints[mqttDeferredKey{jsDur: ack.jsDur, sseq: ack.sseq}]
-		}
-		if subj != _EMPTY_ {
-			pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, subj, ack.jsDur})
+		if subj := ack.jsAckSubject; subj != _EMPTY_ {
+			pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, subj, ack.jsDur, false})
 		}
 	}
-	sess.fastNakHints = nil
+	// And every Blocked record: its source is read with the rest, so a source gone excludes it before
+	// its install or a refused re-offer could ever arm it.
+	var blockedHinted []pendingNak
+	sess.recEach(func(rec *mqttRecEntry) {
+		if rec.state == mqttRecBlocked && rec.e.P != 0 && !rec.hintExcluded {
+			blockedHinted = append(blockedHinted, pendingNak{0, rec.e.Q, _EMPTY_, rec.e.U, true})
+		}
+	})
 	relNaks := make([]pendingNak, 0, len(sess.pendingPubRel))
 	for pi, ack := range sess.pendingPubRel {
 		if _, atResume := resumeRels[mqttPendingRef{pi, ack.sseq, ack.jsDur}]; !atResume {
@@ -1155,7 +1171,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			continue // a reservation's delivery is not this session's to re-offer
 		}
 		if ack.jsAckSubject != _EMPTY_ {
-			relNaks = append(relNaks, pendingNak{pi, ack.sseq, ack.jsAckSubject, _EMPTY_})
+			relNaks = append(relNaks, pendingNak{pi, ack.sseq, ack.jsAckSubject, _EMPTY_, false})
 		}
 	}
 	// The affine QoS 2 delivery path has to be re-established on resume for the
@@ -1187,7 +1203,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// sends them.
 	deferredNaks := make([]pendingNak, 0, len(sess.deferred))
 	for k, subj := range sess.deferred {
-		deferredNaks = append(deferredNaks, pendingNak{0, k.sseq, subj, k.jsDur})
+		deferredNaks = append(deferredNaks, pendingNak{0, k.sseq, subj, k.jsDur, false})
 	}
 	sess.setResumeCutoffLocked(c)
 	sess.mu.Unlock()
@@ -1217,7 +1233,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		firstSeq := si.State.FirstSeq
 		kept := make([]pendingNak, 0, len(pubNaks))
 		var gone []pendingNak
-		for _, n := range pubNaks {
+		for _, n := range append(pubNaks[:len(pubNaks):len(pubNaks)], blockedHinted...) {
 			if n.jsDur == q2AffDur && q2AffDur != _EMPTY_ {
 				// A session-affine QoS 2 copy: its sequence is a $MQTT_out sequence,
 				// so the $MQTT_msgs checks below say nothing about it. NAK it directly
@@ -1231,9 +1247,10 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 					reaped = true
 				}
 			}
-			if reaped {
+			switch {
+			case reaped:
 				gone = append(gone, n)
-			} else {
+			case n.pi != 0:
 				kept = append(kept, n)
 			}
 		}
@@ -1241,6 +1258,12 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		if len(gone) > 0 {
 			sess.mu.Lock()
 			for _, n := range gone {
+				// No hint for a source gone, on its record or any allocation installed for it since
+				// the read: its identifier and charge stay, out of every replay set.
+				sess.excludeRestoredHintLocked(n.jsDur, n.sseq)
+				if n.pi == 0 {
+					continue
+				}
 				// DECIDED under this final lock, never by the scan above: the scan ran,
 				// the lock was released for the stream lookups, and the entry can have
 				// been acknowledged, replaced, cancelled or entered a send section in
@@ -1360,10 +1383,22 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// independent callback is not, and that residual is pre-existing.
 	sess.mu.Lock()
 	live := pubNaks[:0]
+	hintsOpen := !sess.fastCkFencedLocked() && sess.fastCkAdmitsLocked(0)
 	for _, n := range pubNaks {
-		if ack := sess.pendingPublish[n.pi]; ack != nil && ack.sseq == n.sseq && ack.jsDur == n.jsDur {
-			live = append(live, n)
+		ack := sess.pendingPublish[n.pi]
+		if ack == nil || ack.sseq != n.sseq || ack.jsDur != n.jsDur {
+			continue
 		}
+		if n.hint {
+			// A hint goes only for the allocation it was collected for, still armed and eligible, and
+			// only while checkpoint admission is open; otherwise it stays armed for a later pass.
+			a := ack.fast
+			if !hintsOpen || !mqttRestoredUntransmitted(ack) || !a.hintArmed ||
+				a.denied || a.refusedHere || ack.sendNonce != _EMPTY_ {
+				continue
+			}
+		}
+		live = append(live, n)
 	}
 	pubNaks = live
 	// So is the deferred set, and against the LIVE markers: a delivery callback can have
@@ -1402,10 +1437,31 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	capacity := sess.replayAllowanceLocked(replay)
 	replayed := min(len(pubNaks), capacity)
 	deferredCap := sess.resumeDeferredAllowanceLocked(capacity, replayed)
-	sess.mu.Unlock()
 	slices.SortFunc(pubNaks, bySeq)
 	if len(pubNaks) > capacity {
 		pubNaks = pubNaks[:capacity]
+	}
+	// The surviving hints are CLAIMED here, under the lock their allowance was computed in; the rest
+	// stay armed. And this binding's hints are ready from here on: an allocation installed since the
+	// scan, or left out above, goes through the selector now and at every later pass.
+	sent := pubNaks[:0]
+	for _, n := range pubNaks {
+		if n.hint {
+			if n.ackSubject = sess.claimRestoredHintLocked(n.pi, sess.pendingPublish[n.pi]); n.ackSubject == _EMPTY_ {
+				continue
+			}
+		}
+		sent = append(sent, n)
+	}
+	pubNaks = sent
+	var lateHints []string
+	if sess.c == c {
+		sess.fastHintsReady = true
+		lateHints = sess.takeRestoredHintsLocked()
+	}
+	sess.mu.Unlock()
+	for _, subj := range lateHints {
+		pubNaks = append(pubNaks, pendingNak{ackSubject: subj})
 	}
 	for _, n := range pubNaks {
 		jsa.sendMsg(n.ackSubject, AckNak)

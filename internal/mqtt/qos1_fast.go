@@ -52,6 +52,28 @@ type mqttFastAlloc struct {
 	// an earlier frame), but later deliveries of its durable no longer wait behind it here; the next
 	// binding's restored allocation starts without it. Written and read under sess.mu.
 	refusedHere bool
+	// ckDseq is the consumer delivery sequence of the offer whose frame was first consumed for the
+	// allocation (the checkpoint entry's R), set once by the frame writer BEFORE bound is published, so
+	// a snapshot that sees the allocation attempted sees it too; a restored allocation starts with the
+	// accepted entry's.
+	ckDseq atomic.Uint64
+	// The restored allocation's REDELIVERY HINT (qos1_restore.go, takeRestoredHintsLocked), written
+	// and read under sess.mu. hintArmed is the one eligibility bit; hintExcluded only forbids arming
+	// (its source is gone: its charge must stay out of every replay set); hintReply, when set, is the
+	// subject to NAK instead of the one rebuilt from ckDseq.
+	hintArmed    bool
+	hintExcluded bool
+	hintReply    string
+}
+
+// checkpointDseq is the delivery sequence the allocation's checkpoint entry records (its R).
+func (a *mqttFastAlloc) checkpointDseq() uint64 {
+	return a.ckDseq.Load()
+}
+
+// restoreCheckpointDseq gives a restored allocation the accepted entry's R before any frame of it.
+func (a *mqttFastAlloc) restoreCheckpointDseq(dseq uint64) {
+	a.ckDseq.Store(dseq)
 }
 
 // consumedHere reports whether a frame of this allocation was consumed on THIS binding: the only
@@ -81,6 +103,9 @@ type mqttFastLicence struct {
 	seq        uint64
 	binding    *mqttConnBinding
 	alloc      *mqttFastAlloc
+	// dseq is the consumer delivery sequence of the offer this licence sends (0 when its reply does
+	// not name the allocation's source): the frame that consumes the licence records it as ckDseq.
+	dseq uint64
 }
 
 // key is the licence's execution key in the section's consume-once cell.
@@ -133,8 +158,12 @@ func (c *client) writeFastFrame(r mqttFrameRequest) (mqttOutputResult, error) {
 		c.wmu.Unlock()
 		return mqttOutputPrevented, fmt.Errorf("fast licence %q/%d has already executed", l.nonce, l.seq)
 	}
+	l.alloc.ckDseq.CompareAndSwap(0, l.dseq) // before bound: a snapshot seeing the attempt sees its R
 	l.alloc.boundOn.Store(l.binding)
 	l.alloc.bound.Store(true)
+	if h := mqttTestFastBoundHook.Get(); h != nil {
+		h(l.alloc)
+	}
 	if c.mqtt != nil && c.mqtt.sess != nil {
 		// The checkpoint's consumed-frame revision: an atomic, so the writer under c.wmu never
 		// takes the session lock.
@@ -220,6 +249,10 @@ func (sess *mqttSession) sendFastPublish(pc, cc *client, sub *subscription, pi u
 	}
 	return sec.tok.out.fast.alloc.bound.Load()
 }
+
+// mqttTestFastBoundHook sees a fast frame's allocation immediately after its attempt is published
+// (bound), under c.wmu, before the frame is written. Nil in production.
+var mqttTestFastBoundHook = new(mqttKnob[func(a *mqttFastAlloc)])
 
 // mqttTestFastSectionOpenHook sees a fast send section open, its licence minted and no frame consumed
 // yet, with no lock held. Nil in production.

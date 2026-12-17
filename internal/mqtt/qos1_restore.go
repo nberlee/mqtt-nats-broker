@@ -62,9 +62,9 @@ func (sess *mqttSession) restoreFastCheckpoint(c *client) error {
 	sess.fastRestorePending = false // the writer may snapshot once this section installed the entries
 	sess.kickFastWithheldReleaseLocked()
 	accepted := ck.Body.E // the stored bytes, reserved below whatever this restore installs
-	// THE OLD BINDING'S REPLIES, kept as hints only: a same-process resume knows the reply each of its
-	// fast allocations was last offered under, and a NAK on it brings the re-offer now instead of at
-	// AckWait. Nothing else of the discarded entry is adopted.
+	// THE OLD BINDING'S REPLIES, kept as hints only (takeRestoredHintsLocked): a same-process resume
+	// knows the reply each of its fast allocations was last offered under, which a NAK honours as well
+	// as the rebuilt one. Nothing else of the discarded entry is adopted.
 	hints := map[mqttDeferredKey]string{}
 	for _, ack := range sess.pendingPublish {
 		if ack != nil && ack.kind == mqttPendingFast && ack.jsAckSubject != _EMPTY_ {
@@ -90,17 +90,12 @@ func (sess *mqttSession) restoreFastCheckpoint(c *client) error {
 	// entry's own, and every entry nothing else holds is installed now (the rest when its blocker
 	// goes; while the identifier inventory is incomplete, none).
 	sess.fastRecoveryAcceptLocked(accepted)
-	sess.maybeCompleteFastRecoveryLocked()
-	sess.fastNakHints = nil
 	for k, subj := range hints {
-		// Only for an allocation this resume actually installed for the same source.
-		if pi, _ := sess.cpending.lookup(k.jsDur, k.sseq); pi != 0 && mqttRestoredUntransmitted(sess.pendingPublish[pi]) {
-			if sess.fastNakHints == nil {
-				sess.fastNakHints = make(map[mqttDeferredKey]string)
-			}
-			sess.fastNakHints[k] = subj
+		if rec := sess.recLocked(k.jsDur, k.sseq); rec != nil && rec.state == mqttRecBlocked {
+			rec.hintReply = subj // copied onto the allocation at its install
 		}
 	}
+	sess.maybeCompleteFastRecoveryLocked()
 	// THE ACCEPTED CHECKPOINT'S BYTES stay reserved until this tenure's first snapshot lands: the
 	// acceptance wrote them under this tenure, entries it then dropped (holds) included.
 	if w := sess.fastCkWriterLocked(); w.base == 0 {
@@ -284,3 +279,205 @@ func (sess *mqttSession) flushFastCheckpointBeforeAccept() {
 // mqttTestFastRestoreReadHook, when it returns an error, fails a resume's checkpoint read as an
 // unreadable store would. Nil in production.
 var mqttTestFastRestoreReadHook = new(mqttKnob[func(sess *mqttSession) error])
+
+// THE REDELIVERY HINT of a restored allocation (docs/ARCHITECTURE.md, "The QoS 1 fast path",
+// Restore). A restored allocation's re-offer would otherwise come at AckWait, and the restore's
+// ordering block holds every later offer of its durable behind it. Its accepted checkpoint entry
+// records the consumer delivery sequence R its frame was first consumed under, and a NAK on the
+// JetStream acknowledgement subject rebuilt from it (or on the same-process old binding's reply) asks
+// for that re-offer now: the pinned server honours a NAK by stream sequence and delivery sequence
+// alone, on the v1 layout it still subscribes. The hint is state of the allocation it belongs to,
+// copied from its recovery record at install, never a separate table: hintArmed is the one
+// eligibility bit, set at exactly two places (the install, and a restored re-offer refused because
+// checkpoint admission closed), neither of which arms an allocation whose source this binding's read
+// found gone (hintExcluded). ONE selector NAKs, under sess.mu, claiming what it selects: only once
+// this binding's initial replay is ready (fastHintsReady, reset at every bind), only while checkpoint
+// admission is open, in source order, and within the replay allowance of exactly the allocations it
+// selects, so an allocation it leaves out (denied, refused at this binding's packet size, its source
+// gone) keeps its Receive Maximum charge counted. A hint grants nothing: the allocation stays
+// untransmitted until its re-offer's frame is consumed, and AckWait stays the fallback (a lost NAK, a
+// server that stops honouring the v1 layout).
+
+// mqttRestoredSourceNakSubject is the v1 JetStream acknowledgement subject of delivery dseq of source
+// (dur, sseq), or empty when one of them is unknown.
+func mqttRestoredSourceNakSubject(dur string, sseq, dseq uint64) string {
+	if dur == _EMPTY_ || sseq == 0 || dseq == 0 {
+		return _EMPTY_
+	}
+	stream := mqttInflightSourceStream(dur)
+	// The v1 layout: <prefix><stream>.<consumer>.<delivery count>.<sseq>.<dseq>.<ts>.<pending>.
+	subj := jsAckPre + fmt.Sprintf("%s.%s.1.%d.%d.0.0", stream, dur, sseq, dseq)
+	if !mqttSourceAckReplyBinds(subj, stream, dur, sseq) {
+		return _EMPTY_
+	}
+	return subj
+}
+
+// mqttSourceDeliverySeq is the consumer delivery sequence of reply when it acknowledges exactly source
+// (dur, sseq), else 0.
+func mqttSourceDeliverySeq(reply, dur string, sseq uint64) uint64 {
+	if !mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(dur), dur, sseq) {
+		return 0
+	}
+	_, dseq, _, _, _ := ackReplyInfo(reply)
+	return dseq
+}
+
+// mqttRestoredHintSubject is the subject an armed allocation's hint NAKs.
+func mqttRestoredHintSubject(ack *mqttPending) string {
+	if ack.fast.hintReply != _EMPTY_ {
+		return ack.fast.hintReply
+	}
+	return mqttRestoredSourceNakSubject(ack.jsDur, ack.sseq, ack.fast.checkpointDseq())
+}
+
+// armRestoredHintLocked arms ack's hint and indexes it for the selector.
+//
+// Session lock held on entry.
+func (sess *mqttSession) armRestoredHintLocked(pi uint16, ack *mqttPending) {
+	ack.fast.hintArmed = true
+	if sess.fastHintPIs == nil {
+		sess.fastHintPIs = make(map[uint16]*mqttFastAlloc)
+	}
+	sess.fastHintPIs[pi] = ack.fast
+}
+
+// mqttRestoredHint is one selector candidate.
+type mqttRestoredHint struct {
+	pi  uint16
+	ack *mqttPending
+}
+
+// armedRestoredHintsLocked is every allocation whose hint may go now, in source order. An armed one
+// denied here, refused at this binding's packet size or already sent here is disarmed; one with a
+// section open stays armed for a later pass. The index only finds candidates: eligibility is the
+// allocation's own state.
+//
+// Session lock held on entry.
+func (sess *mqttSession) armedRestoredHintsLocked() []mqttRestoredHint {
+	var out []mqttRestoredHint
+	for pi, a := range sess.fastHintPIs {
+		ack := sess.pendingPublish[pi]
+		if ack == nil || ack.kind != mqttPendingFast || ack.fast != a || !a.hintArmed {
+			delete(sess.fastHintPIs, pi) // the allocation left, or was disarmed or claimed
+			continue
+		}
+		if !mqttRestoredUntransmitted(ack) || a.denied || a.refusedHere {
+			a.hintArmed = false
+			delete(sess.fastHintPIs, pi)
+			continue
+		}
+		if ack.sendNonce != _EMPTY_ {
+			continue
+		}
+		out = append(out, mqttRestoredHint{pi: pi, ack: ack})
+	}
+	slices.SortFunc(out, func(x, y mqttRestoredHint) int {
+		if c := cmp.Compare(x.ack.sseq, y.ack.sseq); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.ack.jsDur, y.ack.jsDur)
+	})
+	return out
+}
+
+// claimRestoredHintLocked disarms a selected allocation and returns the subject its NAK goes to.
+//
+// Session lock held on entry.
+func (sess *mqttSession) claimRestoredHintLocked(pi uint16, ack *mqttPending) string {
+	ack.fast.hintArmed = false
+	delete(sess.fastHintPIs, pi)
+	subj := mqttRestoredHintSubject(ack)
+	if h := mqttTestRestoredHintHook.Get(); h != nil && subj != _EMPTY_ && !h(sess, subj) {
+		return _EMPTY_
+	}
+	return subj
+}
+
+// mqttTestRestoredHintHook sees every claimed redelivery hint's subject, under sess.mu, before it is
+// NAKed; false suppresses the NAK (the claim stands). Nil in production.
+var mqttTestRestoredHintHook = new(mqttKnob[func(sess *mqttSession, subj string) bool])
+
+// restoredHintsOpenLocked reports whether the selector may take hints now: this binding's initial
+// replay is ready and checkpoint admission is open (a re-offer meeting it closed would be refused).
+//
+// Session lock held on entry.
+func (sess *mqttSession) restoredHintsOpenLocked() bool {
+	return sess.fastHintsReady && !sess.fastCkFencedLocked() && sess.fastCkAdmitsLocked(0)
+}
+
+// takeRestoredHintsLocked is THE selector: the armed allocations whose hints go now, claimed, within
+// the replay allowance of exactly the selected set. The caller NAKs the returned subjects after
+// releasing the session lock.
+//
+// Session lock held on entry.
+func (sess *mqttSession) takeRestoredHintsLocked() []string {
+	if len(sess.fastHintPIs) == 0 || !sess.restoredHintsOpenLocked() {
+		return nil
+	}
+	cands := sess.armedRestoredHintsLocked()
+	if len(cands) == 0 {
+		return nil
+	}
+	replay := make(map[uint16]*mqttPending, len(cands))
+	for _, h := range cands {
+		replay[h.pi] = h.ack
+	}
+	n := min(len(cands), sess.replayAllowanceLocked(replay))
+	out := make([]string, 0, n)
+	for _, h := range cands[:n] {
+		if subj := sess.claimRestoredHintLocked(h.pi, h.ack); subj != _EMPTY_ {
+			out = append(out, subj)
+		}
+	}
+	return out
+}
+
+// excludeRestoredHintLocked is THE EXCLUSION TRANSITION: this binding's source read found (dur, sseq)
+// gone, so neither its record nor any allocation installed for it may ever be armed here, and an armed
+// one is disarmed, whatever state either had when the read was taken. Its identifier and charge stay.
+//
+// Session lock held on entry.
+func (sess *mqttSession) excludeRestoredHintLocked(dur string, sseq uint64) {
+	if rec := sess.recLocked(dur, sseq); rec != nil {
+		rec.hintExcluded = true
+	}
+	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
+		if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast && ack.jsDur == dur && ack.sseq == sseq {
+			ack.fast.hintExcluded = true
+			ack.fast.hintArmed = false
+			delete(sess.fastHintPIs, pi)
+		}
+	}
+}
+
+// rearmRefusedRestoredHintLocked re-arms a restored allocation whose re-offer beginSendLocked refused
+// only because checkpoint admission is closed, with that re-offer's own reply, so the landing that
+// reopens admission NAKs it (fastCkLanded) instead of leaving it to AckWait.
+//
+// Session lock held on entry.
+func (sess *mqttSession) rearmRefusedRestoredHintLocked(cc *client, pi uint16, ack *mqttPending) {
+	if cc == nil || sess.c != cc || sess.fastCkFencedLocked() || sess.fastCkAdmitsLocked(0) {
+		return // not the admission refusal
+	}
+	if !mqttRestoredUntransmitted(ack) || ack.fast.hintExcluded || ack.fast.denied || ack.fast.refusedHere {
+		return
+	}
+	if mqttSourceDeliverySeq(ack.jsAckSubject, ack.jsDur, ack.sseq) == 0 {
+		return
+	}
+	ack.fast.hintReply = ack.jsAckSubject
+	sess.armRestoredHintLocked(pi, ack)
+}
+
+// resetRestoredHintsLocked starts a new binding's hints: not ready until its initial replay, and
+// nothing a previous binding armed stays armed (this binding re-derives arming at its own install).
+//
+// Session lock held on entry.
+func (sess *mqttSession) resetRestoredHintsLocked() {
+	sess.fastHintsReady = false
+	for pi, a := range sess.fastHintPIs {
+		a.hintArmed = false
+		delete(sess.fastHintPIs, pi)
+	}
+}

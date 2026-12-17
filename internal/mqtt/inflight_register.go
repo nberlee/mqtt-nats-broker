@@ -7306,6 +7306,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 			return none, false
 		}
 		if !sess.fastLicenceAllowedLocked(cc) {
+			sess.rearmRefusedRestoredHintLocked(cc, pi, ack)
 			return none, false
 		}
 	} else if !ack.transmitted && ack.markerSeq == 0 {
@@ -7353,7 +7354,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	if ack.kind == mqttPendingFast {
 		ack.fast.licences++
 		lic := &mqttFastLicence{gen: ack.ev.gen, nonce: ack.regNonce, pi: pi, seq: ack.fast.licences,
-			binding: cc.outBind, alloc: ack.fast}
+			binding: cc.outBind, alloc: ack.fast, dseq: mqttSourceDeliverySeq(ack.jsAckSubject, ack.jsDur, ack.sseq)}
 		tok := mqttSendToken{token: token, dup: ack.fast.attempted(),
 			out: &mqttPublishOutput{exec: mqttNewExecCell(cc), gen: ack.ev.gen, pi: pi, token: token, fast: lic}}
 		sess.sendsInFlight[pi] = &mqttSendHold{token: token, pubIdent: token, pubOut: tok.out}

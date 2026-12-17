@@ -55,6 +55,7 @@ func testObserveRecovery(sess *mqttSession) testRecoveryObservation {
 // disposition: the checkpoint names exactly hold(P, N) for it (never an open entry beside a hold at the
 // same identifier), it still occupies its Receive Maximum unit, and its source mapping is gone.
 func TestRestoredDeliveryPurgedByATeardownBecomesItsOwnHold(t *testing.T) {
+	testHoldRestoredHints(t) // X must stay unsent on the resumed binding until the teardown
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 20 * time.Second // no re-offer of X inside the test
 	s := testMQTTRunServer(t, o)

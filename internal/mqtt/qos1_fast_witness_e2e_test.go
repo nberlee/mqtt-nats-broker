@@ -1526,6 +1526,7 @@ func TestQoS1FastRestoreLeavesAStoredPubRelsIdentifier(t *testing.T) {
 // Fast Hold; a PUBACK on this binding for its identifier answers no frame this binding consumed, so it
 // releases neither the identifier nor the consumer.
 func TestQoS1FastPurgedRestoredHoldIgnoresAPubAckItNeverEarned(t *testing.T) {
+	testHoldRestoredHints(t) // the restored delivery must stay unsent here until the teardown
 	rig := newTestFastRig(t, "fw-purged-hold", time.Minute)
 	dur := testOnlyConsumerDurable(t, rig.sess)
 	rig.publish(0)

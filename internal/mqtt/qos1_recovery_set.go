@@ -54,6 +54,11 @@ type mqttRecEntry struct {
 	oldSection string // the old binding's condemned section holding P, until it ends
 	reply      string // the reply of its withheld offer
 	provenAt   uint64 // the writer's change count once its proof was recorded (Proven only)
+	// The binding-local half of its redelivery hint, copied onto its allocation at install
+	// (takeRestoredHintsLocked): the same-process old binding's last reply, and whether this binding's
+	// source read found the source gone (then it is never armed).
+	hintReply    string
+	hintExcluded bool
 	// WHICH ALLOCATIONS THE PROOFS DISCHARGE (discharges), the one decision a landing and a restore
 	// share: every proof is a confirmed settlement of the source, so it discharges every allocation of
 	// it that already existed when it was recorded, except one whose frame was consumed on this
@@ -154,6 +159,7 @@ func (sess *mqttSession) fastRecoveryAcceptLocked(entries []mqttQoS1CheckpointEn
 			r.bySrc[k] = rec
 		}
 		rec.e, rec.state, rec.oldSection = e, mqttRecBlocked, _EMPTY_
+		rec.hintReply, rec.hintExcluded = _EMPTY_, false // re-derived by this binding
 		if cur := sess.pendingPublish[e.P]; cur != nil && cur.kind == mqttPendingFast && cur.regNonce == e.N &&
 			cur.jsDur == e.U && cur.sseq == e.Q && cur.sendNonce != _EMPTY_ {
 			rec.oldSection = cur.sendNonce // its end hands the identifier back to this record
@@ -213,8 +219,17 @@ func (sess *mqttSession) maybeCompleteFastRecoveryLocked() {
 				continue
 			}
 			entry := mqttNewRestoredFastAllocation(rec.e.U, rec.e.Q, rec.e.N, sess.gen)
+			entry.fast.restoreCheckpointDseq(rec.e.R)
+			entry.fast.hintReply, entry.fast.hintExcluded = rec.hintReply, rec.hintExcluded
+			// ARMED here, the one install site: a recorded delivery sequence or the old binding's reply,
+			// never a source this binding found gone, and not one whose own saved re-offer the wake
+			// below NAKs anyway.
+			arm := (rec.e.R != 0 || rec.hintReply != _EMPTY_) && !rec.hintExcluded && rec.reply == _EMPTY_
 			if !sess.setPendingLocked(mqttPendingPublishMap, rec.e.P, mqttExpectEmpty(), entry) {
 				continue
+			}
+			if arm {
+				sess.armRestoredHintLocked(rec.e.P, entry)
 			}
 			sess.mapSourceLocked(rec.e.U, rec.e.Q, rec.e.P)
 			rec.state = mqttRecInstalled
@@ -224,38 +239,42 @@ func (sess *mqttSession) maybeCompleteFastRecoveryLocked() {
 	if restored > 0 {
 		sess.startFastRestoreReleaseLocked(sess.gen)
 	}
-	sess.wakeRecoveryRepliesLocked()
+	var hints []string
+	if restored > 0 {
+		// The install wake: what was just armed goes out paced, once this binding's replay is ready.
+		hints = sess.takeRestoredHintsLocked()
+	}
+	sess.wakeRecoveryRepliesLocked(hints...)
 }
 
 // wakeRecoveryRepliesLocked re-offers withheld offers whose wait is over: a record's own offer once it
-// is installed or proven; a later first delivery once no earlier record of its durable waits.
+// is installed or proven; a later first delivery once no earlier record of its durable waits. hints,
+// the redelivery hints an install just selected, are NAKed first, with them.
 //
 // Session lock held on entry.
-func (sess *mqttSession) wakeRecoveryRepliesLocked() {
-	r := sess.fastRec
-	if r == nil {
-		return
-	}
+func (sess *mqttSession) wakeRecoveryRepliesLocked(hints ...string) {
 	var wake []mqttDeferredKey
 	subj := map[mqttDeferredKey]string{}
-	for k, rec := range r.bySrc {
-		if rec.reply != _EMPTY_ && rec.state != mqttRecBlocked {
-			wake = append(wake, k)
-			subj[k] = rec.reply
-			rec.reply = _EMPTY_
+	if r := sess.fastRec; r != nil {
+		for k, rec := range r.bySrc {
+			if rec.reply != _EMPTY_ && rec.state != mqttRecBlocked {
+				wake = append(wake, k)
+				subj[k] = rec.reply
+				rec.reply = _EMPTY_
+			}
+		}
+		for k, reply := range r.orderReplies {
+			if !sess.recEarlierWaitsLocked(k.jsDur, k.sseq) {
+				wake = append(wake, k)
+				subj[k] = reply
+				delete(r.orderReplies, k)
+				// Until its re-offer reaches a callback, a later fresh source of its durable waits
+				// behind it on either route (earlierWithheldLocked), as for any NAKed withheld offer.
+				sess.noteDeferredNakedLocked(k)
+			}
 		}
 	}
-	for k, reply := range r.orderReplies {
-		if !sess.recEarlierWaitsLocked(k.jsDur, k.sseq) {
-			wake = append(wake, k)
-			subj[k] = reply
-			delete(r.orderReplies, k)
-			// Until its re-offer reaches a callback, a later fresh source of its durable waits
-			// behind it on either route (earlierWithheldLocked), as for any NAKed withheld offer.
-			sess.noteDeferredNakedLocked(k)
-		}
-	}
-	if len(wake) == 0 {
+	if len(hints) == 0 && len(wake) == 0 {
 		return
 	}
 	slices.SortFunc(wake, func(a, b mqttDeferredKey) int {
@@ -264,7 +283,7 @@ func (sess *mqttSession) wakeRecoveryRepliesLocked() {
 		}
 		return cmp.Compare(a.sseq, b.sseq)
 	})
-	subjs := make([]string, 0, len(wake))
+	subjs := append(make([]string, 0, len(hints)+len(wake)), hints...)
 	for _, k := range wake {
 		subjs = append(subjs, subj[k])
 	}
