@@ -903,11 +903,10 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 		sess.fastRecoveryProveSourceLocked(removed.jsDur, removed.sseq, 0, _EMPTY_)
 		sess.mu.Unlock()
 	default:
-		// QoS 1, a failed PUBREC, and any QoS 2 source that carried no register. The
-		// register goes first, then the ordinary fire-and-forget ack: a lost ack here
-		// costs one duplicate PUBLISH, which QoS 1 permits and which [MQTT-4.4.0-1]
-		// does not bind — it governs UNACKNOWLEDGED messages — so a confirmed round
-		// trip on the hottest path would buy nothing.
+		// A PUBACK or a failed PUBREC of an entry with no usable durable slot, and a
+		// PUBREC of a QoS 2 source that carried no register. The register goes first,
+		// then the ordinary fire-and-forget ack: a lost ack costs one re-offer, which the
+		// source's own retirement and acknowledged-source record answer.
 		releaseRegister(removed)
 		if !sess.disposalBlocksReply(jsAckSubject) {
 			_, _ = sess.submitSourceAck(jsAckSubject, false, nil)

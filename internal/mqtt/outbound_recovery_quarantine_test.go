@@ -189,7 +189,7 @@ func TestUnitCRecoveryOpaqueOrdinaryTwoPass(t *testing.T) {
 			e.s.closeWillDispatch()
 			dur := e.sess.idHash + "_ordinary"
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 			r, _ := e.loadRegister(t, pi)
 			_, marker := e.loadMarker(t, pi)
 			body, err := json.Marshal(r)

@@ -33,7 +33,7 @@ import (
 // Mutation M2: terminal duties skipped by the traversal -> the identifier is handed out.
 func TestResumeKeepsAnAbandonedExchangesIdentifier(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "t2-abandoned", 1)
+	f := testAbandonAdmitted(t, "t2-abandoned", 2)
 	if r := f.deny(); r != mqttAbandonDone {
 		t.Fatalf("fixture: the deny must abandon: %v", r)
 	}
@@ -96,7 +96,7 @@ func TestResumePubRelRecordAloneAuthorizesNothing(t *testing.T) {
 // its notification withheld — refuses the resume: no sendable entry is installed.
 func TestResumeRefusedWhenTheEntitlementIsSupersededMidWalk(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "t13-remote", 1)
+	f := testWithdrawAdmitted(t, "t13-remote", 2)
 	testRestart(f.e)
 	var loads atomic.Int32
 	f.e.asm.mu.Lock()
@@ -124,7 +124,7 @@ func TestResumeRefusedWhenTheEntitlementIsSupersededMidWalk(t *testing.T) {
 // schedule this; the client-ID gate holds through restoration. It is the check's unit test.)
 func TestResumeRefusedAfterALocalRebindMidWalk(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "t13-local", 1)
+	f := testWithdrawAdmitted(t, "t13-local", 2)
 	testRestart(f.e)
 	var loads atomic.Int32
 	f.e.asm.mu.Lock()
@@ -152,7 +152,7 @@ func TestResumeRefusedAfterALocalRebindMidWalk(t *testing.T) {
 // and nothing is restored.
 func TestResumeFinishesAWithdrawalCutBeforeItsDelete(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "t19-withdraw-cut", 1)
+	f := testWithdrawAdmitted(t, "t19-withdraw-cut", 2)
 	testEndExchangeRemotely(t, f)
 	testRestart(f.e)
 	if _, err := f.e.sess.recoverInflightRegisters(f.e.c); err != nil {
@@ -173,39 +173,39 @@ func TestResumeFinishesAWithdrawalCutBeforeItsDelete(t *testing.T) {
 	}
 }
 
-// T11. Owner-INDEPENDENT work still lands after a takeover: the client's own PUBACK, captured by
+// T11. Owner-INDEPENDENT work still lands after a takeover: the client's own refused PUBREC, captured by
 // the old connection, completes the exchange whatever tenure serves, because its justification
 // is the exchange's evidence (identity, phase, acquisition), not the connection's right to decide.
-// The negative fixture exercises ONE fence: a PUBACK naming the wrong acquisition is refused.
+// The negative fixture exercises ONE fence: a refused PUBREC naming the wrong acquisition is refused.
 //
-// Mutations M14 (entitlement equality added to opAdvanceExchangeAck -> the captured PUBACK is
+// Mutations M14 (entitlement equality added to opAdvanceExchangeAck -> the captured refused PUBREC is
 // refused) and M15a (the ack advance's Acq fence removed -> the wrong acquisition lands).
 func TestOwnerIndependentAckLandsAfterATakeover(t *testing.T) {
 	t.Parallel()
-	t.Run("captured PUBACK completes", func(t *testing.T) {
+	t.Run("captured refused PUBREC completes", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "t11-puback", 1)
+		f := testWithdrawAdmitted(t, "t11-puback", 2)
 		f.e.transmit(t, f.pi, testRealPubRelSrcDur, f.sseq, true)
 		testSupersedeTenure(t, f.e)
-		if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-			t.Fatalf("PUBACK: %v", err)
+		if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+			t.Fatalf("refused PUBREC: %v", err)
 		}
 		if x := f.exchange(t); x == nil || !mqttExchangePhaseEnded(x.Phase) {
-			t.Fatalf("the client's PUBACK must end the exchange after a takeover: %+v", x)
+			t.Fatalf("the client's refused PUBREC must end the exchange after a takeover: %+v", x)
 		}
 	})
 	t.Run("a wrong acquisition is refused", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "t11-wrong-acq", 1)
+		f := testWithdrawAdmitted(t, "t11-wrong-acq", 2)
 		f.e.transmit(t, f.pi, testRealPubRelSrcDur, f.sseq, true)
 		testSupersedeTenure(t, f.e)
 		cur, seq := f.register(t)
 		if _, err := f.e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 			ID: f.e.sess.id, Epoch: f.e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-ack",
-			Gen: f.gen, Nonce: f.lin, To: mqttExchangeTerminal, Acq: cur.Acq + 1,
+			Gen: f.gen, Nonce: f.lin, To: mqttExchangeRejected, Acq: cur.Acq + 1,
 			Register: cur, RegisterSeq: seq,
 		}); err == nil {
-			t.Fatal("a PUBACK naming another acquisition must be refused")
+			t.Fatal("a refused PUBREC naming another acquisition must be refused")
 		}
 		if x := f.exchange(t); x == nil || mqttExchangePhaseEnded(x.Phase) {
 			t.Fatalf("the refused advance must leave the exchange outstanding: %+v", x)
@@ -292,7 +292,7 @@ func TestDelayedAdmissionAgainstTheSuccessorsFinalize(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "t9-"+strings.ReplaceAll(tc.name, " ", "-"))
 			testReadyForRealPubRelDelivery(t, e)
-			e.admissionPrerequisites(t, testRealPubRelSrcDur, 1)
+			e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
 			e.acceptUnderServingAuthority(t)
 			var once atomic.Bool
 			e.asm.mu.Lock()
@@ -310,7 +310,7 @@ func TestDelayedAdmissionAgainstTheSuccessorsFinalize(t *testing.T) {
 			if pi == 0 || !isNew {
 				t.Fatalf("allocate: pi=%d isNew=%v", pi, isNew)
 			}
-			e.sess.admitInflightPublish(e.c, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
+			e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
 			e.asm.mu.Lock()
 			e.asm.testAdmitWrite = nil
 			e.asm.mu.Unlock()

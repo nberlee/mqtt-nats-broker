@@ -28,7 +28,7 @@ func TestFloorRetiresAModestSpanAtRest(t *testing.T) {
 	// Fixed numbers, deliberately not derived from the slack: the floor must bring a span of 100
 	// completed positions down to 64 or fewer at rest.
 	const n, atRest = 100, 64
-	f := testWithdrawAdmitted(t, "floor-at-rest", 1)
+	f := testWithdrawAdmitted(t, "floor-at-rest", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa

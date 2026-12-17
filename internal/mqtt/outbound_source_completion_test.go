@@ -105,7 +105,8 @@ func TestUnitCOrdinarySourceReplyShape(t *testing.T) {
 // independently asserted. The no-fact fixture contains no disposal or source owner.
 func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 	for _, abandoned := range []bool{false, true} {
-		for _, qos := range []byte{1, 2} {
+		// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+		for _, qos := range []byte{2} {
 			t.Run(fmt.Sprintf("fact=%v/qos=%d", abandoned, qos), func(t *testing.T) {
 				f, r, seq := testUnitCTerminalSource(t, qos, abandoned)
 				sess := f.e.sess
@@ -139,7 +140,7 @@ func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 // M-C24: submission and timeout mint no proof. A confirmed ACK can establish
 // completion even before a subsequent source read reflects the acknowledgement.
 func TestUnitCSourceCompletionRequiresConfirmation(t *testing.T) {
-	f, r, seq := testUnitCTerminalSource(t, 1, false)
+	f, r, seq := testUnitCTerminalSource(t, 2, false)
 	state := mqttInflightSourceLive
 	calls := 0
 	ackErr := errors.New("confirmation timed out")
@@ -190,7 +191,7 @@ func TestUnitCSourceCompletionRequiresConfirmation(t *testing.T) {
 func TestUnitCTerminalStageUsesDurableReply(t *testing.T) {
 	for _, abandoned := range []bool{false, true} {
 		t.Run(fmt.Sprint(abandoned), func(t *testing.T) {
-			f, r, seq := testUnitCTerminalSource(t, 1, abandoned)
+			f, r, seq := testUnitCTerminalSource(t, 2, abandoned)
 			want := r.SourceAckReply
 			if abandoned && want == f.exchange(t).Abandoned.Reply {
 				t.Fatal("fixture does not distinguish register reply from fact reply")
@@ -283,7 +284,7 @@ func TestUnitCSourceReplySurvivesReplacement(t *testing.T) {
 // the register's own work, but it is no proof for a restored QoS 1 entry of the same source at
 // another identifier: the client may still hold that entry, so its record stays owed.
 func TestAnExpiredSourceNeverProvesARecoveryRecord(t *testing.T) {
-	f, r, seq := testUnitCTerminalSource(t, 1, false)
+	f, r, seq := testUnitCTerminalSource(t, 2, false)
 	_ = f.e.asm.jsa.deleteMsg(mqttStreamName, r.Seq, true) // the fixture's source may be absent already
 	if state, absent := f.e.asm.inflightSourceClass(r); state != mqttInflightSourceComplete || !absent {
 		t.Fatalf("fixture: the source is not gone by absence alone: %v %v", state, absent)

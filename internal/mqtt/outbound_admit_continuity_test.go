@@ -73,7 +73,7 @@ func testContinuityOffer(t *testing.T, e *testInflightEnv, deliveries int) (uint
 	if pi == 0 || !isNew {
 		return 0, _EMPTY_, false
 	}
-	return pi, nonce, e.sess.admitInflightPublish(e.c, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
+	return pi, nonce, e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
 }
 
 // W5a. A DEFINITE admission failure (the batch never leaves; resolution proves it never landed):
@@ -83,20 +83,22 @@ func TestContinuityW5aDefiniteFailureAdmitsOnce(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "f097-w5a")
 	testReadyForRealPubRelDelivery(t, e)
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 1)
+	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
 	e.acceptUnderServingAuthority(t)
 	var fail atomic.Bool
+	var failed atomic.Int32
 	fail.Store(true)
 	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		if tr.Attempt.Kind == mqttTransitionAdmitExchange && fail.Load() {
+			failed.Add(1)
 			return 0, errors.New("test: the admission's batch never left")
 		}
 		return send()
 	}
 	e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
-	if _, _, ok := testContinuityOffer(t, e, 1); ok {
-		t.Fatal("fixture: the first admission must fail definitely")
+	if _, _, ok := testContinuityOffer(t, e, 1); ok || failed.Load() == 0 {
+		t.Fatalf("fixture: the first admission must fail definitely, at its batch (admitted %v, batches failed %d)", ok, failed.Load())
 	}
 	fail.Store(false)
 	var writes []string
@@ -143,7 +145,7 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 1)
+	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
 	e.acceptUnderServingAuthority(t)
 	w := &testW5bStanding{e: e, readFault: &atomic.Bool{}, resolveFault: &atomic.Bool{}}
 	w.readFault.Store(true)
@@ -179,7 +181,7 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 	w.firstSubject = mqttInflightSubject(e.sess.idHash, e.sess.gen, w.pi1)
 	firstSubject.Store(w.firstSubject)
 	e.sess.mu.Unlock()
-	admitted1 := e.sess.admitInflightPublish(e.c, w.pi1, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, w.nonce1, _EMPTY_, _EMPTY_, nil)
+	admitted1 := e.sess.admitInflightPublish(e.c, w.pi1, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, w.nonce1, _EMPTY_, _EMPTY_, nil)
 	e.sess.mu.Lock()
 	_, entry1 := e.sess.pendingPublish[w.pi1]
 	e.sess.mu.Unlock()

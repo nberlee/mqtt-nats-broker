@@ -111,7 +111,7 @@ func testDiscardSweepUntilCertified(t *testing.T, e *testOutboundEnv, gen string
 // T3a: in a discarded generation an abandoned delivery is owed its discard, not resolved as a duty
 // that "owes no further delivery" (M10).
 func TestDiscardedAbandonedDeliveryOwesItsDiscard(t *testing.T) {
-	f := testAbandonAdmitted(t, "f105-discard-t3a", 1)
+	f := testAbandonAdmitted(t, "f105-discard-t3a", 2)
 	f.deny()
 	f.requireAbandoned(t)
 	jsa, id, epoch := &f.e.asm.jsa, f.e.sess.id, f.e.asm.sessStreamEpoch

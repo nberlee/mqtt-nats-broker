@@ -7321,7 +7321,9 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	// A JETSTREAM RE-OFFER IS NOT RESENT TO AN MQTT 5.0 CONNECTION THAT MAY HOLD IT
 	// ([MQTT-4.4.0-1]): the re-offer exists because AckWait passed, not because the client asked,
 	// and 5.0 resends only on a reconnect with a session — a new cid, which passes. A 3.1.1
-	// connection keeps the retry, which its §4.4 permits (docs/CONFORMANCE.md). Decided HERE, at
+	// connection keeps the retry, which its §4.4 permits (docs/CONFORMANCE.md): a QoS 2 PUBLISH,
+	// since an ordinary QoS 1 one is the fast path's, refused above on both protocols, and a
+	// shared one is MQTT 5.0 only. Decided HERE, at
 	// the one opener every offer of a JetStream-backed entry reaches, and not at tracking: two
 	// offers can both pass trackPublish before the first one's write ends. Refused like any other
 	// unsendable entry, so the client's acknowledgement still settles the source. A retained
@@ -8694,18 +8696,31 @@ type mqttEntryIdentity struct {
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence) (removed *mqttPending, kept bool) {
+	removed, kept, _ = sess.dropProvenUnsentEntryFor(pi, want, lic, false)
+	return removed, kept
+}
+
+// dropProvenUnsentEntryFor is dropProvenUnsentEntry for a caller that settles a claimed source
+// through its drain (handOff): an entry whose source a drain claims keeps its register, its
+// identifier excluded, and is marked on the claim as a disposal the drain finalizer completes
+// (drainSeq.disposing). The finalizer releases the register through its release request, which
+// survives a failed claim-removal save and a restart; deleting the register here first would
+// leave a claim with no entry, no register and no request to finish it. handedOff reports that.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, handOff bool) (removed *mqttPending, kept, handedOff bool) {
 	sess.mu.Lock()
 	if want != nil {
 		if ack := sess.pendingPublish[pi]; ack == nil || ack.jsDur != want.jsDur || ack.sseq != want.sseq || ack.regNonce != want.nonce {
 			sess.mu.Unlock()
-			return nil, true
+			return nil, true, false
 		}
 	}
 	if ack := sess.pendingPublish[pi]; ack != nil && ack.fastHold {
 		// A FAST HOLD stands for a frame a binding consumed: it is never proven unsent, and only its
 		// PUBACK or the binding's discard removes it (qos1_fast.go).
 		sess.mu.Unlock()
-		return nil, true
+		return nil, true, false
 	}
 	if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast {
 		// A fast allocation has nothing durable to exclude or delete (qos1_fast.go). Proven unsent is
@@ -8713,16 +8728,26 @@ func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentit
 		// lock, and a frame consumed since must stay with I1.
 		if !sess.provenUnsentReleasableLocked(ack) {
 			sess.mu.Unlock()
-			return nil, true
+			return nil, true, false
 		}
 		removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 		sess.mu.Unlock()
-		return removed, false
+		return removed, false, false
 	}
 	if subject := sess.inflightSubjectLocked(pi); subject != _EMPTY_ {
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ &&
 			ack.jsDur != _EMPTY_ && ack.sseq != 0 {
 			sess.excludeIdentifierLocked(pi, subject, ack.regNonce)
+		}
+	}
+	if handOff {
+		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ {
+			if st := sess.drainSeqLocked(ack.jsDur, ack.sseq); st != nil && st.claimed && st.pi == pi {
+				st.disposing = true
+				removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				sess.mu.Unlock()
+				return removed, false, true
+			}
 		}
 	}
 	removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
@@ -8739,7 +8764,7 @@ func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentit
 		slot := removed.slot // a copy: no pointer into a pending entry escapes
 		sess.settleRecoveryDropExclusion(&slot, removed.regNonce, removed.jsDur, removed.sseq)
 	}
-	return removed, false
+	return removed, false, false
 }
 
 // discardUnsentDelivery is a source delivery's discard of its proven-unsent entry (Message
@@ -8748,15 +8773,28 @@ func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentit
 // consumed since the caller decided) is still a delivery owed to the client, so its source is left
 // outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
 //
+// A CLAIMED source's register is the drain finalizer's to release (dropProvenUnsentEntryFor's
+// hand-off), and the adoption of that drain waits for it (drainSidHoldLocked). Where the
+// finalizer nevertheless finds no drain owning the source, the register it was handed is deleted
+// here, through the same gated delete an unclaimed discard uses, before the source is settled.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) discardUnsentDelivery(cc *client, pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, reply string) {
-	removed, kept := sess.dropProvenUnsentEntry(pi, want, lic)
+	removed, kept, handedOff := sess.dropProvenUnsentEntryFor(pi, want, lic, true)
 	if kept {
 		return
 	}
-	if !sess.finalizeDrainSource(cc, removed) {
-		_, _ = sess.submitSourceAck(reply, false, nil)
+	if sess.finalizeDrainSource(cc, removed) {
+		return
 	}
+	if handedOff {
+		sess.deleteInflightRegisterFor(removed, mqttSlotDeleteComplete, lic)
+		if removed != nil && removed.slot.slotOK() {
+			slot := removed.slot
+			sess.settleRecoveryDropExclusion(&slot, removed.regNonce, removed.jsDur, removed.sseq)
+		}
+	}
+	_, _ = sess.submitSourceAck(reply, false, nil)
 }
 
 // settleRecoveryDropExclusion lifts the exclusion a RECOVERY DROP installed, and only

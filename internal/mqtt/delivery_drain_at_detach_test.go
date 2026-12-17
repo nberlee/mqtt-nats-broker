@@ -950,7 +950,7 @@ func TestWithheldWriterRule(t *testing.T) {
 		{"positive control: foreign, after the cutoff, drain issued, referenced, unmapped",
 			func(u *testDrainUnitEnv) mqttOfferOrigin { return mqttOriginOf(u.predSub, u.pred) }, mqttWithheldNAKOwed},
 		{"mapped sequence", func(u *testDrainUnitEnv) mqttOfferOrigin {
-			u.track(t, u.dur, 7, 1)
+			u.track(t, u.dur, 7, 2)
 			return mqttOriginOf(u.predSub, u.pred)
 		}, mqttWithheldRefused},
 		{"unreferenced durable", func(u *testDrainUnitEnv) mqttOfferOrigin {

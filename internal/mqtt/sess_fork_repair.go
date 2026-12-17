@@ -1164,6 +1164,8 @@ func (sess *mqttSession) applyGrantChangeLocked(ch mqttGrantChange, survivor *mq
 	// refuses only the rows that DESTROY the drain, which against the transition table below
 	// is exactly `live` (adoption erases it) and `absent` (the drop erases it); the two
 	// draining->draining rows preserve the survivor's drain either way and are left alone.
+	// An outstanding register release (a restored release request) refuses the same two
+	// rows: adoption or the drop would take the claim its release is recorded against.
 	//
 	// The `absent` row is NOT exempt, and an earlier revision's reasoning that it is — "our
 	// record's omission IS the acknowledged completion" — is refuted by this file's own
@@ -1180,7 +1182,7 @@ func (sess *mqttSession) applyGrantChangeLocked(ch mqttGrantChange, survivor *mq
 		switch sess.drainSidHoldLocked(sid) {
 		case mqttDrainHeldUnusableIdentity:
 			return false
-		case mqttDrainHeldPastPubRecIntent:
+		case mqttDrainHeldPastPubRecIntent, mqttDrainHeldReleaseOutstanding:
 			switch ch.ours.sidState(sid).kind() {
 			case mqttSidLive, mqttSidAbsent:
 				return false

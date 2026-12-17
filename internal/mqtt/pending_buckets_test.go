@@ -83,7 +83,7 @@ func TestPendingBucketsDoNotAccumulate(t *testing.T) {
 // whose only entry that was, goes with it.
 func TestAbandonedDeliveryLeavesNoPendingBucket(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-bucket", 1)
+	f := testAbandonAdmitted(t, "abandon-bucket", 2)
 	sess := f.e.sess
 	sess.mu.Lock()
 	entries := sess.cpending.entries(testRealPubRelSrcDur)

@@ -61,7 +61,7 @@ func testTombstoneLateAdmission(t *testing.T, clientID string, window testTombst
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	dur, sseq, qos := testRealPubRelSrcDur, testRealPubRelSrcSeq, byte(1)
+	dur, sseq, qos := testRealPubRelSrcDur, testRealPubRelSrcSeq, byte(2)
 	e.admissionPrerequisites(t, dur, qos)
 	e.sess.mu.Lock()
 	pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})

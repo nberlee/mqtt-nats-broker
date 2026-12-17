@@ -27,7 +27,7 @@ import (
 // W2 row D3). Three consumers stand in ONE pass, each unreferenced by any session and aged past
 // the grace window, so the absence of a reference - the sweep's original, wrong authority - would
 // license all three:
-//   - a LIVE name carrying an admitted QoS 1 obligation's dependency, which must survive: deleting
+//   - a LIVE name carrying an admitted ordinary (QoS 2) obligation's dependency, which must survive: deleting
 //     it destroys the redelivery the obligation is owed;
 //   - a name with NO ownership record, which must survive: a missing record means no claim landed,
 //     never that the name is free;
@@ -39,11 +39,11 @@ func TestPlainSweepDeletesOnlyARetiredName(t *testing.T) {
 	jsa := &e.asm.jsa
 	epoch := e.asm.sessStreamEpoch
 
-	// LIVE: claimed through the production claim, then depended on by an admitted QoS 1 delivery.
+	// LIVE: claimed through the production claim, then depended on by an admitted ordinary (QoS 2) delivery.
 	live := testClaimedSourceConsumer(t, e, "w2.sweep.live")
-	pi := e.trackAdmitted(t, live.name, 1, 1)
+	pi := e.trackAdmitted(t, live.name, 1, 2)
 	if pi == 0 {
-		t.Fatal("fixture: the QoS 1 delivery over the LIVE source was not admitted")
+		t.Fatal("fixture: the ordinary delivery over the LIVE source was not admitted")
 	}
 	if own, _, oerr := jsa.loadNameOwnershipPhysical(epoch, mqttOwnedStreamMsgs, live.name); oerr != nil ||
 		own == nil || own.State != mqttNameOwnLive || own.OwnerInc != live.inc {

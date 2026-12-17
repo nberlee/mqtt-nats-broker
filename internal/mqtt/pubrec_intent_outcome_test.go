@@ -459,7 +459,7 @@ func TestMQTTPubRecAdvanceReadsFreshAfterEachWait(t *testing.T) {
 			if what == "authority" {
 				// A second obligation whose own acknowledgement moves the authority.
 				dur := ie.sess.idHash + "_" + nuid.Next()
-				opi := ie.trackAdmitted(t, dur, 32, 1)
+				opi := ie.trackAdmitted(t, dur, 32, 2)
 				otherSubj = mqttInflightSubject(ie.sess.idHash, ie.sess.gen, opi)
 				cur, smsg, err := ie.asm.jsa.loadInflightRecord(otherSubj)
 				if err != nil || cur == nil || smsg == nil {
@@ -492,9 +492,11 @@ func TestMQTTPubRecAdvanceReadsFreshAfterEachWait(t *testing.T) {
 								return send()
 							}
 							moving.Store(true)
+							// The second obligation is ordinary, so QoS 2: its own ending
+							// acknowledgement at the PUBLISH is a refused PUBREC (Rejected).
 							_, aerr := ie.sess.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 								ID: ie.sess.id, Epoch: ie.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(),
-								Op: "op-ack-advance", Gen: ie.sess.gen, Nonce: other.Lin, To: mqttExchangeTerminal,
+								Op: "op-ack-advance", Gen: ie.sess.gen, Nonce: other.Lin, To: mqttExchangeRejected,
 								Acq: other.Acq, Register: other, RegisterSeq: otherSeq,
 							})
 							if aerr != nil {

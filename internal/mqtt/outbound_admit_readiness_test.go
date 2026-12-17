@@ -10,9 +10,10 @@ import (
 	"github.com/nats-io/nuid"
 )
 
-// testReadinessFixture is an admission's readiness world: a session with a source consumer (and
-// for QoS 2 the canonical PUBREL consumer) standing and claimed by name, the connection accepted
-// under the serving authority, and the names every readiness read targets.
+// testReadinessFixture is an ordinary admission's readiness world: a session with a source consumer
+// and the canonical PUBREL consumer standing and claimed by name (an ordinary admission is QoS 2
+// and depends on both), the connection accepted under the serving authority, and the names every
+// readiness read targets.
 type testReadinessFixture struct {
 	e        *testInflightEnv
 	o        *testJSAObserver
@@ -20,18 +21,17 @@ type testReadinessFixture struct {
 	pubRel   string
 	epoch    string
 	gen      string
-	qos      byte
 	srcInc   string
 	relInc   string
 	targets  map[string]bool // every read the readiness may make, both dependencies
 	relReads map[string]bool // the PUBREL dependency's reads alone
 }
 
-func testNewReadinessFixture(t *testing.T, qos byte) *testReadinessFixture {
+func testNewReadinessFixture(t *testing.T) *testReadinessFixture {
 	t.Helper()
 	e := testNewInflightEnv(t, "client-readiness-"+nuid.Next())
-	f := &testReadinessFixture{e: e, dur: e.sess.idHash + "_" + nuid.Next(), qos: qos}
-	e.admissionPrerequisites(t, f.dur, qos)
+	f := &testReadinessFixture{e: e, dur: e.sess.idHash + "_" + nuid.Next()}
+	e.admissionPrerequisites(t, f.dur, 2)
 	e.acceptUnderServingAuthority(t)
 	ent, _ := e.c.outboundEntitlement()
 	f.epoch, f.gen = e.asm.sessStreamEpoch, ent.Gen
@@ -52,10 +52,8 @@ func testNewReadinessFixture(t *testing.T, qos byte) *testReadinessFixture {
 		return own.OwnerInc
 	}
 	f.srcInc = add(mqttOwnedStreamMsgs, mqttStreamName, f.dur, map[string]bool{})
-	if qos >= 2 {
-		_, _, f.pubRel = mqttPubRelNames(e.sess.idHash, f.gen)
-		f.relInc = add(mqttOwnedStreamOut, mqttOutStreamName, f.pubRel, f.relReads)
-	}
+	_, _, f.pubRel = mqttPubRelNames(e.sess.idHash, f.gen)
+	f.relInc = add(mqttOwnedStreamOut, mqttOutStreamName, f.pubRel, f.relReads)
 	f.o = testObserveJSA(t, &e.asm.jsa)
 	return f
 }
@@ -66,14 +64,14 @@ func (f *testReadinessFixture) isRelRead(s string) bool { return f.relReads[s] }
 
 // assemble runs the admission's readiness and returns what it decided.
 func (f *testReadinessFixture) assemble() ([]mqttAdmitDependency, bool) {
-	return f.e.sess.assembleAdmitDeps(f.e.c, f.dur, f.qos, f.epoch, f.gen)
+	return f.e.sess.assembleAdmitDeps(f.e.c, f.dur, f.epoch, f.gen)
 }
 
 // The ownership a dependency's consumer name stands under is read ONCE per dependency: the record
 // that resolved the incarnation is the one judged. Scoped to the readiness alone — the write boundary reads the
 // ownership again (ownedLive), and that read is not this one.
 func TestReadinessReadsOwnershipOnce(t *testing.T) {
-	f := testNewReadinessFixture(t, 2)
+	f := testNewReadinessFixture(t)
 	m := f.o.mark()
 	if _, ok := f.assemble(); !ok {
 		t.Fatal("the fixture's dependencies must be ready")
@@ -123,7 +121,7 @@ func TestReadinessJudgeTable(t *testing.T) {
 		{name: "stream limit", store: limit, want: "inactivity limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testNewReadinessFixture(t, 1)
+			f := testNewReadinessFixture(t)
 			if tc.store != nil {
 				tc.store(t, f)
 			}
@@ -211,38 +209,35 @@ func TestReadinessRefusalCosts(t *testing.T) {
 	resSubj := func(f *testReadinessFixture) string { return mqttResourceSubject(f.e.sess.idHash, f.gen, f.srcInc) }
 	for _, tc := range []struct {
 		name   string
-		qos    byte
 		mutate mutateFn
 		ready  bool
 		reads  int
 	}{
-		{"proceeding", 1, nil, true, 4},
-		{"QoS 2 proceeding", 2, nil, true, 8},
-		{"ownership absent", 1, deleteSubject(ownSubj), false, 1},
-		{"ownership names another client", 1, rewriteOwnership(func(o *mqttNameOwnership) { o.ID = "client-other" }), false, 2},
-		{"ownership retired", 1, rewriteOwnership(func(o *mqttNameOwnership) { o.State = mqttNameOwnRetired }), false, 2},
-		{"resource absent", 1, deleteSubject(resSubj), false, 2},
-		{"resource names another consumer", 1, func(t *testing.T, f *testReadinessFixture) {
+		// Both dependencies proceed, four reads each.
+		{"proceeding", nil, true, 8},
+		// Dependency 1, the source, refused: dependency 2 is never read (asserted for every refusal).
+		{"ownership absent", deleteSubject(ownSubj), false, 1},
+		{"ownership names another client", rewriteOwnership(func(o *mqttNameOwnership) { o.ID = "client-other" }), false, 2},
+		{"ownership retired", rewriteOwnership(func(o *mqttNameOwnership) { o.State = mqttNameOwnRetired }), false, 2},
+		{"resource absent", deleteSubject(resSubj), false, 2},
+		{"resource names another consumer", func(t *testing.T, f *testReadinessFixture) {
 			testRewriteReadinessResource(t, f, func(r *mqttOutboundResource) {
 				r.Name = f.e.sess.idHash + "_" + nuid.Next()
 				// A second ownership read would follow the new name: count it too.
 				f.targets[mqttNameOwnershipSubject(mqttOwnedStreamMsgs, r.Name)] = true
 			})
 		}, false, 2},
-		{"stream inactivity limit", 1, func(t *testing.T, f *testReadinessFixture) {
+		{"stream inactivity limit", func(t *testing.T, f *testReadinessFixture) {
 			testImposeStreamInactivityLimit(t, f.e.s.nrc, mqttStreamName, time.Hour)
 		}, false, 3},
-		{"consumer absent", 1, func(t *testing.T, f *testReadinessFixture) {
+		{"consumer absent", func(t *testing.T, f *testReadinessFixture) {
 			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false, mqttDeleteForeground); err != nil {
 				t.Fatalf("fixture: deleting the consumer: %v", err)
 			}
 		}, false, 4},
-		// Dependency 1 refused at its ownership: dependency 2 is never read.
-		{"QoS 2, the source's ownership absent", 2, deleteSubject(ownSubj), false, 1},
-		{"QoS 2, the source's resource absent", 2, deleteSubject(resSubj), false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testNewReadinessFixture(t, tc.qos)
+			f := testNewReadinessFixture(t)
 			if tc.mutate != nil {
 				tc.mutate(t, f)
 			}
@@ -254,7 +249,7 @@ func TestReadinessRefusalCosts(t *testing.T) {
 			if n := f.o.sends(m, f.isReadinessRead); n != tc.reads {
 				t.Fatalf("the readiness made %d reads, want %d: %v", n, tc.reads, f.o.sentSubjects(m, f.isReadinessRead))
 			}
-			if !tc.ready && tc.qos >= 2 {
+			if !tc.ready {
 				if n := f.o.sends(m, f.isRelRead); n != 0 {
 					t.Fatalf("dependency 1's refusal still read dependency 2 (%d reads): %v", n, f.o.sentSubjects(m, f.isRelRead))
 				}

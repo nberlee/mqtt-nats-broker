@@ -369,7 +369,7 @@ func TestAVoidedRegisterCleanupReapsOnlyItsOwnMarker(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "voided-own-marker-"+map[bool]string{false: "own", true: "other"}[tc.other])
 			dur := e.sess.idHash + "_" + nuid.Next()
-			pi := e.track(t, dur, 900, 1)
+			pi := e.track(t, dur, 900, 2)
 			subject := e.regSubject(pi)
 			markerSubject := subject + "." + mqttInflightMarkerSuffix
 			rec, rmsg := e.loadRegister(t, pi)
@@ -424,7 +424,7 @@ func TestARecoveryDropDoesNotReapASuccessorsLoneMarker(t *testing.T) {
 	e := testNewInflightEnv(t, "recovery-drop-successor-marker")
 	dur := e.sess.idHash + "_" + nuid.Next()
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	subject := e.regSubject(pi)
 	markerSubject := subject + "." + mqttInflightMarkerSuffix
 	_, mmsg := e.loadMarker(t, pi)
@@ -483,7 +483,7 @@ func TestAnOwnedReapCapturesTheMarkerBeforeTheSibling(t *testing.T) {
 	t.Run("order", func(t *testing.T) {
 		e := testNewInflightEnv(t, "owned-reap-order")
 		dur := e.sess.idHash + "_" + nuid.Next()
-		pi := e.track(t, dur, 910, 1)
+		pi := e.track(t, dur, 910, 2)
 		subject := e.regSubject(pi)
 		markerSubject := subject + "." + mqttInflightMarkerSuffix
 		rec, rmsg := e.loadRegister(t, pi)
@@ -563,7 +563,7 @@ func TestAnOwnedReapCapturesTheMarkerBeforeTheSibling(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "owned-reap-unit-"+map[bool]string{false: "body", true: "owner"}[tc.emptyOwner])
 			dur := e.sess.idHash + "_" + nuid.Next()
-			pi := e.track(t, dur, 920, 1)
+			pi := e.track(t, dur, 920, 2)
 			subject := e.regSubject(pi)
 			markerSubject := subject + "." + mqttInflightMarkerSuffix
 			rec, rmsg := e.loadRegister(t, pi)

@@ -663,7 +663,7 @@ func TestPubCompLandsOverAnAuthorityWrite(t *testing.T) {
 			return send()
 		}
 		inPubComp.Store(false)
-		w.e.trackAdmitted(t, testRealPubRelSrcDur, 99, 1)
+		w.e.trackAdmitted(t, testRealPubRelSrcDur, 99, 2)
 		inPubComp.Store(true)
 		seq, err := send()
 		firstRefused.Store(err != nil)

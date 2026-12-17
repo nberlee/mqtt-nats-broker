@@ -27,13 +27,14 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 		{"intended", mqttInflightPubRelIntended, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "", false},
 		{"ready", mqttInflightPubRelReady, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "", false},
 		{"pending-drain", mqttInflightPubRelTerminal, mqttExchangeTerminalPendingDrain, 2, true, mqttInflightSourceUnknown, "", false},
-		{"fact-terminal", mqttInflightPublishTerminal, mqttExchangeTerminal, 1, true, mqttInflightSourceUnknown, "", false},
+		// The abandoned delivery is ordinary, so QoS 2: its ending at the PUBLISH phase is Rejected
+		// (an ordinary QoS 1 delivery, which a PUBACK ended Terminal, takes no register).
 		{"fact-rejected", mqttInflightPublishTerminal, mqttExchangeRejected, 2, true, mqttInflightSourceUnknown, "", false},
-		{"terminal-live", mqttInflightPublishTerminal, mqttExchangeTerminal, 1, false, mqttInflightSourceLive, "", false},
+		{"rejected-live", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceLive, "", false},
 		{"rejected-unknown", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceUnknown, "", false},
-		{"terminal-complete", mqttInflightPublishTerminal, mqttExchangeTerminal, 1, false, mqttInflightSourceComplete, "", false},
+		{"rejected-complete", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceComplete, "", false},
 		{"rejected-lost", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceLost, "", false},
-		{"ended-cleaned", mqttInflightPublishTerminal, mqttExchangeTerminal, 1, true, mqttInflightSourceComplete, "", true},
+		{"ended-cleaned", mqttInflightPublishTerminal, mqttExchangeRejected, 2, true, mqttInflightSourceComplete, "", true},
 		{"pre-landing", mqttInflightPublish, mqttExchangePublish, 2, false, mqttInflightSourceLive, "", false},
 		{"missing-slot", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "missing", false},
 		{"exchange-only", mqttInflightPubRelIntended, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "exchange-only", false},
@@ -350,7 +351,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 				// A separate no-fact exchange lacks its slot; the ordinary
 				// pair below must still be recovered in this same walk.
 				testReadyForRealPubRelDelivery(t, e)
-				f := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, 1)
+				f := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, 2)
 				_, seq := f.register(t)
 				missingPI = f.pi
 				if err := e.asm.jsa.deleteMsg(mqttSessStreamName, seq, true); err != nil {
@@ -363,7 +364,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 			// A synthetic absent source instead permits proven-unsent release.
 			dur := e.sess.idHash + "_ordinary"
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 			r, _ := e.loadRegister(t, pi)
 			_, marker := e.loadMarker(t, pi)
 			if r == nil || marker == nil || marker.Sequence == 0 {

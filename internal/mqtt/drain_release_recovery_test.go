@@ -41,7 +41,7 @@ func TestMQTTRecoveredDrainReleaseSettlesWithoutADelivery(t *testing.T) {
 	e := testNewInflightEnv(t, "rel-recovered")
 	dur := e.sess.idHash + "_" + nuid.Next()
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, _, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {
@@ -140,7 +140,7 @@ func TestMQTTDrainFinalizeKeepsItsRequestAcrossAFailedClaimRemoval(t *testing.T)
 	e := testNewInflightEnv(t, "rel-rebind")
 	dur := e.sess.idHash + "_" + nuid.Next()
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, smsg, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {
@@ -231,7 +231,7 @@ func TestMQTTDrainFinalizeSettlesItselfAfterADefiniteRemovalFailure(t *testing.T
 	e := testNewInflightEnv(t, "rel-definite")
 	dur := e.sess.idHash + "_" + nuid.Next()
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, _, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {

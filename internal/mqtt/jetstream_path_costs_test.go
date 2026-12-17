@@ -1131,7 +1131,9 @@ func (b *jsPathBench) flushAcc(t *testing.T) {
 // jsPathRefusalCosts measures, on whichever tree runs it, how many reads an admission's
 // readiness makes for each class of refusal: the "today" and "with the single ownership read"
 // columns of the readiness cost table come from running this on both arms. It uses only what both
-// trees have.
+// trees have. The admission measured is an ordinary one, which is QoS 2 and depends on the source
+// and the canonical PUBREL consumer; every refusal below is the source's, so it reads nothing of
+// the second dependency.
 func jsPathRefusalCosts(t *testing.T) {
 	type fixture struct {
 		e         *testInflightEnv
@@ -1142,10 +1144,10 @@ func jsPathRefusalCosts(t *testing.T) {
 		srcInc    string
 		readiness map[string]bool
 	}
-	setup := func(t *testing.T, qos byte) *fixture {
+	setup := func(t *testing.T) *fixture {
 		e := testNewInflightEnv(t, "bench-refusal-"+nuid.Next())
 		f := &fixture{e: e, dur: e.sess.idHash + "_" + nuid.Next(), readiness: map[string]bool{}}
-		e.admissionPrerequisites(t, f.dur, qos)
+		e.admissionPrerequisites(t, f.dur, 2)
 		e.acceptUnderServingAuthority(t)
 		ent, _ := e.c.outboundEntitlement()
 		f.epoch, f.gen = e.asm.sessStreamEpoch, ent.Gen
@@ -1161,10 +1163,8 @@ func jsPathRefusalCosts(t *testing.T) {
 			return own.OwnerInc
 		}
 		f.srcInc = add(mqttOwnedStreamMsgs, mqttStreamName, f.dur)
-		if qos >= 2 {
-			_, _, rel := mqttPubRelNames(e.sess.idHash, f.gen)
-			add(mqttOwnedStreamOut, mqttOutStreamName, rel)
-		}
+		_, _, rel := mqttPubRelNames(e.sess.idHash, f.gen)
+		add(mqttOwnedStreamOut, mqttOutStreamName, rel)
 		f.o = testObserveJSA(t, &e.asm.jsa)
 		return f
 	}
@@ -1196,15 +1196,14 @@ func jsPathRefusalCosts(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		qos    byte
 		mutate func(*testing.T, *fixture)
 	}{
-		{"proceeding", 1, nil},
-		{"ownership-absent", 1, del(ownSubj)},
-		{"ownership-foreign-client", 1, rewriteOwn(func(o *mqttNameOwnership) { o.ID = "client-other" })},
-		{"ownership-retired", 1, rewriteOwn(func(o *mqttNameOwnership) { o.State = mqttNameOwnRetired })},
-		{"resource-absent", 1, del(resSubj)},
-		{"resource-other-consumer", 1, func(t *testing.T, f *fixture) {
+		{"proceeding", nil},
+		{"ownership-absent", del(ownSubj)},
+		{"ownership-foreign-client", rewriteOwn(func(o *mqttNameOwnership) { o.ID = "client-other" })},
+		{"ownership-retired", rewriteOwn(func(o *mqttNameOwnership) { o.State = mqttNameOwnRetired })},
+		{"resource-absent", del(resSubj)},
+		{"resource-other-consumer", func(t *testing.T, f *fixture) {
 			r, _, err := f.e.asm.jsa.loadOutboundResource(f.e.sess.id, f.epoch, f.gen, f.srcInc)
 			if err != nil || r == nil {
 				t.Fatalf("fixture: %v", err)
@@ -1218,7 +1217,7 @@ func jsPathRefusalCosts(t *testing.T) {
 				t.Fatalf("fixture: %v", err)
 			}
 		}},
-		{"stream-inactivity-limit", 1, func(t *testing.T, f *fixture) {
+		{"stream-inactivity-limit", func(t *testing.T, f *fixture) {
 			js, err := f.e.s.nrc.JetStream()
 			if err != nil {
 				t.Fatalf("fixture: %v", err)
@@ -1233,22 +1232,20 @@ func jsPathRefusalCosts(t *testing.T) {
 				t.Fatalf("fixture: %v", err)
 			}
 		}},
-		{"consumer-absent", 1, func(t *testing.T, f *fixture) {
+		{"consumer-absent", func(t *testing.T, f *fixture) {
 			if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, f.dur, false, mqttDeleteForeground); err != nil {
 				t.Fatalf("fixture: %v", err)
 			}
 		}},
-		{"qos2-proceeding", 2, nil},
-		{"qos2-source-ownership-absent", 2, del(ownSubj)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := setup(t, tc.qos)
+			f := setup(t)
 			if tc.mutate != nil {
 				tc.mutate(t, f)
 			}
 			m := f.o.mark()
 			start := time.Now()
-			_, ok := f.e.sess.assembleAdmitDeps(f.e.c, f.dur, tc.qos, f.epoch, f.gen)
+			_, ok := f.e.sess.assembleAdmitDeps(f.e.c, f.dur, f.epoch, f.gen)
 			wall := time.Since(start)
 			n := f.o.sends(m, func(s string) bool { return f.readiness[s] })
 			if want := strings.HasSuffix(tc.name, "proceeding"); ok != want {

@@ -622,7 +622,7 @@ func TestMQTTDeferredSettlementExcludesOnlyARegisterBackedIdentifier(t *testing.
 	e := testNewInflightEnv(t, "client-deferred-exclusion")
 	dur := e.sess.idHash + "_deferred"
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -821,7 +821,7 @@ func TestMQTTTerminalCleanupHoldsAnUnconfirmedRelease(t *testing.T) {
 			e := testNewInflightEnv(t, "client-unconfirmed-"+nuid.Next())
 			dur := e.sess.idHash + "_" + nuid.Next()
 			sseq, reply := e.publishOfferedSource(t, dur)
-			pi := e.trackAdmitted(t, dur, sseq, 1, reply)
+			pi := e.trackAdmitted(t, dur, sseq, 2, reply)
 			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 
 			e.sess.mu.Lock()
@@ -927,7 +927,7 @@ func TestMQTTColdRecoveryDropReservesUntilItsDeleteIsProven(t *testing.T) {
 			e := testNewInflightEnv(t, "cold-drop-"+nuid.Next())
 			dur := e.sess.idHash + "_" + nuid.Next()
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 
 			// The source is acknowledged, so this register's classification reaches the
@@ -1096,7 +1096,7 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 			e := testNewInflightEnv(t, "expiry-drop-"+nuid.Next())
 			dur := e.sess.idHash + "_" + nuid.Next()
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 
 			// RECOVERED, which is the shape that reaches expiry holding a register: the
 			// entry is rebuilt from the durable record rather than from this process's

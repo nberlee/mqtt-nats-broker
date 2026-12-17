@@ -30,7 +30,7 @@ import (
 // names a tenure other than the serving one (or the serving one, when displaced is false).
 func displacedDisposalRig(t *testing.T, clientID string, displaced bool) (*testAbandonFix, *mqttDisposal) {
 	t.Helper()
-	f := testAbandonAdmitted(t, clientID, 1)
+	f := testAbandonAdmitted(t, clientID, 2)
 	e := f.e
 	ev := testAbandonEvidence(t, e, f.pi, f.subject)
 	e.sess.mu.Lock()

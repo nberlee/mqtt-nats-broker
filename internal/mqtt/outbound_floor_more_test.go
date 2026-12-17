@@ -81,7 +81,7 @@ func TestNoExchangeFilterReachesThePagedSubjectWalk(t *testing.T) {
 // stay within half the reclaimed positions plus one batch.
 func TestRelocationIsAmortizedOverReclaimedHistory(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t2d", 1)
+	f := testWithdrawAdmitted(t, "f112-t2d", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -143,7 +143,7 @@ func TestRelocationIsAmortizedOverReclaimedHistory(t *testing.T) {
 // the floor unit, which finishes the deletions with no ending, no admission and no manual kick.
 func TestDeletionOwedBelowTheFloorIsFinishedFromALedgerRead(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t6a", 1)
+	f := testWithdrawAdmitted(t, "f112-t6a", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -224,7 +224,7 @@ func TestAReclaimedLineageReleasesItsBindingAndItsCustody(t *testing.T) {
 // uncertainty was discharged and this one withheld allocation for the generation's life.
 func TestAReclaimedExchangesUncertaintyIsDischarged(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-uncx", 1)
+	f := testWithdrawAdmitted(t, "f112-uncx", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -353,7 +353,7 @@ func TestTheRecoverySweepJumpsTheRetiredPrefix(t *testing.T) {
 // Not parallel: the coordinator event seam is package-global, and every other installer is a
 // sequential test.
 func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
-	f := testWithdrawAdmitted(t, "f112-fg", 1)
+	f := testWithdrawAdmitted(t, "f112-fg", 2)
 	sess := f.e.sess
 	id := sess.id
 	const targetSeq = testRealPubRelSrcSeq + 50
@@ -470,7 +470,7 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		f.e.asm.mu.Unlock()
 		mqttTestForegroundEventV.Store(prevEv)
 	})
-	testWithdrawAdmitMore(t, f.e, targetSeq, 1)
+	testWithdrawAdmitMore(t, f.e, targetSeq, 2)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -564,7 +564,7 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 // under an announced foreground operation it yields before reading anything for the batch, and once
 // the foreground is gone it composes and advances.
 func TestFloorComposesNoBatchItCannotCommit(t *testing.T) {
-	f := testWithdrawAdmitted(t, "floor-compose-yield", 1)
+	f := testWithdrawAdmitted(t, "floor-compose-yield", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa

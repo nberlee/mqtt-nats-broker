@@ -127,7 +127,7 @@ func testW2LandedLineage(sess *mqttSession, pi uint16) (lin, nonce string, ok bo
 // bypassed, target one charge on E1 and the settlement lineage equal to the durable register's.
 func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "w2-register-only", 1)
+	f := testWithdrawAdmitted(t, "w2-register-only", 2)
 	e, sess := f.e, f.e.sess
 	testW2AcquireAndDrain(t, f)
 	occupant, _ := f.register(t)
@@ -150,6 +150,10 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 	if len(deps0) == 0 {
 		t.Fatal("fixture: the source carries no edge, so the dependency assertion is vacuous")
 	}
+	src0, rel0 := testOrdinaryEdges(t, e)
+	if !src0[f.lin] || !rel0[f.lin] {
+		t.Fatalf("fixture: E1 must stand on both resources (source %v, PUBREL %v)", src0[f.lin], rel0[f.lin])
+	}
 	nonce := testW2InstallSuccessorEntry(f)
 	if c := testW2Charges(sess); c != 1 {
 		t.Fatalf("fixture: %d charges before the replacement, want the occupant's one", c)
@@ -166,7 +170,7 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 
-	if !sess.admitInflightPublish(e.c, f.pi, 1, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
 		t.Fatal("the register-only replacement was refused")
 	}
 	// ROUTE WITNESS: the replacement arm wrote register-only, and that was the ladder's last
@@ -219,6 +223,11 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 	if deps1 := testW2SourceDeps(t, e); len(deps1) != len(deps0) {
 		t.Fatalf("the source's dependency set moved from %v to %v under a register-only replacement", deps0, deps1)
 	}
+	// Register-only continues E1 without adding an edge on EITHER resource.
+	if src1, rel1 := testOrdinaryEdges(t, e); len(src1) != len(src0) || len(rel1) != len(rel0) || !src1[f.lin] || !rel1[f.lin] ||
+		src1[heir.Nonce] || rel1[heir.Nonce] {
+		t.Fatalf("a register-only replacement moved an edge: source %v -> %v, PUBREL %v -> %v", src0, src1, rel0, rel1)
+	}
 	// TARGET (H2): the landed settlement names the lineage the durable register carries.
 	if lin, ln, ok := testW2LandedLineage(sess, f.pi); !ok || lin != heir.Lin || ln != heir.Nonce {
 		t.Fatalf("the landed settlement installed lineage %q / nonce %q (entry present %v), want the durable register's %q / %q",
@@ -246,7 +255,7 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 // on the shared ladder's create-only fallback.
 func TestFailedRegisterOnlyAttemptRetriesOnAFreshLineage(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "w2-l4-retry", 1)
+	f := testWithdrawAdmitted(t, "w2-l4-retry", 2)
 	e, sess := f.e, f.e.sess
 	testW2PossiblyAttempted(t, f)
 	occupant, occSeq := f.register(t)
@@ -318,7 +327,7 @@ func TestFailedRegisterOnlyAttemptRetriesOnAFreshLineage(t *testing.T) {
 		return send()
 	})
 
-	admitted := sess.admitInflightPublish(e.c, f.pi, 1, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -375,7 +384,7 @@ func TestRegisterOnlyLostResponseChargesOnce(t *testing.T) {
 		path := path
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "w2-h3-"+path, 1)
+			f := testWithdrawAdmitted(t, "w2-h3-"+path, 2)
 			e, sess := f.e, f.e.sess
 			testW2AcquireAndDrain(t, f)
 			testW2PossiblyAttempted(t, f)
@@ -417,7 +426,7 @@ func TestRegisterOnlyLostResponseChargesOnce(t *testing.T) {
 				return 0, errors.New("test: the register-only replacement's response was lost")
 			})
 
-			if !sess.admitInflightPublish(e.c, f.pi, 1, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+			if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
 				t.Fatal("the register-only replacement whose response was lost was not adopted")
 			}
 			if !lost.Load() || !handled.Load() {
@@ -488,7 +497,7 @@ func TestAReplacementRespectsAThirdStandingExchange(t *testing.T) {
 			mu.Unlock()
 		}
 	}))
-	f := testWithdrawAdmitted(t, "w2-replace-third", 1)
+	f := testWithdrawAdmitted(t, "w2-replace-third", 2)
 	e, sess := f.e, f.e.sess
 	jsa := &e.asm.jsa
 	epoch := e.asm.sessStreamEpoch
@@ -508,7 +517,7 @@ func TestAReplacementRespectsAThirdStandingExchange(t *testing.T) {
 	}
 	cNonce := mqttNewInflightNonce()
 	body, merr := json.Marshal(&mqttOutboundExchange{
-		ID: sess.id, Epoch: epoch, Gen: f.gen, Nonce: cNonce, PI: f.pi, QoS: 1,
+		ID: sess.id, Epoch: epoch, Gen: f.gen, Nonce: cNonce, PI: f.pi, QoS: 2,
 		Phase: mqttExchangePublish, AdmitTxn: mqttNewInflightNonce(), Tenure: auth.Tenure,
 	})
 	if merr != nil {
@@ -546,7 +555,7 @@ func TestAReplacementRespectsAThirdStandingExchange(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 
-	admitted := sess.admitInflightPublish(e.c, f.pi, 1, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
 	// ROUTE WITNESS: the ladder decided a pair replacement and its replacement arm wrote.
 	mu.Lock()
 	decided, w := pairDecided, append([]bool(nil), writes...)

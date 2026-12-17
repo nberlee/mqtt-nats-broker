@@ -16,9 +16,7 @@
 package mqtt
 
 import (
-	"encoding/json"
 	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,103 +185,5 @@ func TestMQTTAdmissionLadderSpacesOnlyCommittedAttempts(t *testing.T) {
 				t.Fatalf("%d contention waits after %d failed attempts %s, want %d", w, refused, tc.name, tc.wantWaits)
 			}
 		})
-	}
-}
-
-// TestMQTTFailedReplacementCreatesAtTheIncomingQoS: a same-delivery replacement preserves the
-// OCCUPANT's QoS on the record it writes, and when that attempt fails and the reread finds the
-// subject empty, the ladder's next write is a CREATE of a fresh exchange whose dependencies were
-// assembled for the INCOMING QoS. The create must carry that QoS, not the failed replacement's.
-//
-// Reached the way TestFailedRegisterOnlyAttemptRetriesOnAFreshLineage reaches its create: a
-// possibly-attempted QoS 2 occupant, a QoS 1 re-offer of the same delivery on its identifier, and
-// the occupant's register removed under the register-only attempt so it is refused and the subject
-// is empty. Every create composed afterwards is read at the commit seam. The occupant's exchange
-// still stands, so the fresh obligation is not admitted beside it; what is asserted is what the
-// create would write. Mutation: the reset beside the lineage reset removed, and the creates carry
-// QoS 2.
-func TestMQTTFailedReplacementCreatesAtTheIncomingQoS(t *testing.T) {
-	t.Parallel()
-	f := testWithdrawAdmitted(t, "ladder-qos-reset", 2)
-	e, sess := f.e, f.e.sess
-	testW2PossiblyAttempted(t, f)
-	occupant, occSeq := f.register(t)
-	if occupant == nil || occupant.QoS != 2 {
-		t.Fatalf("fixture: no QoS 2 occupant register: %+v", occupant)
-	}
-	nonce := testW2InstallSuccessorEntry(f)
-
-	var mu sync.Mutex
-	var refused, inRegisterOnly, subjectEmpty bool
-	var refusal error
-	var createQoS []byte
-	e.asm.mu.Lock()
-	e.asm.testAdmitWrite = func(_ *mqttSession, registerOnly bool, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-		mu.Lock()
-		first := registerOnly && !refused
-		mu.Unlock()
-		if !first {
-			return write()
-		}
-		if derr := e.asm.jsa.deleteMsg(mqttSessStreamName, occSeq, true); derr != nil {
-			return mqttOpOutcome{}, derr
-		}
-		mu.Lock()
-		inRegisterOnly = true
-		mu.Unlock()
-		out, err := write()
-		cur, _, lerr := e.asm.loadInflightRecord(f.subject)
-		mu.Lock()
-		inRegisterOnly, refused, refusal = false, true, err
-		subjectEmpty = lerr == nil && cur == nil
-		mu.Unlock()
-		return out, err
-	}
-	e.asm.mu.Unlock()
-	t.Cleanup(func() {
-		e.asm.mu.Lock()
-		e.asm.testAdmitWrite = nil
-		e.asm.mu.Unlock()
-	})
-	testSetTransitionCommit(t, e, func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
-		mu.Lock()
-		after := refused && !inRegisterOnly
-		mu.Unlock()
-		if !after || tr.Attempt == nil || tr.Attempt.Kind != mqttTransitionAdmitExchange {
-			return send()
-		}
-		for _, m := range tr.Extra {
-			if m.subj != f.subject || m.expect != 0 {
-				continue
-			}
-			var reg mqttInflightRecord
-			if err := json.Unmarshal(m.body, &reg); err != nil {
-				t.Errorf("decoding the create's register member: %v", err)
-				break
-			}
-			mu.Lock()
-			createQoS = append(createQoS, reg.QoS)
-			mu.Unlock()
-		}
-		return send()
-	})
-
-	sess.admitInflightPublish(e.c, f.pi, 1, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
-
-	mu.Lock()
-	defer mu.Unlock()
-	// ROUTE WITNESS: the register-only attempt was reached and refused, leaving the subject empty.
-	if !refused || refusal == nil || !subjectEmpty {
-		t.Fatalf("fixture: register-only attempt reached=%v refused with %v, subject empty after it=%v; want all",
-			refused, refusal, subjectEmpty)
-	}
-	if len(createQoS) == 0 {
-		t.Fatalf("no create reached the commit after the refused replacement (%v), so the reset was never exercised", refusal)
-	}
-	for _, q := range createQoS {
-		if q != 1 {
-			t.Fatalf("a create after the failed QoS 2 replacement writes register QoS %d, want the incoming QoS 1 (creates: %v)",
-				q, createQoS)
-		}
 	}
 }

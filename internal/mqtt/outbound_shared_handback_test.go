@@ -216,7 +216,7 @@ func TestSharedDenyNeverAcksTheGroupSource(t *testing.T) {
 	}
 
 	// CONTROL: an ordinary deny still acknowledges its own source.
-	g := testAbandonAdmitted(t, "shared-handback-t7-control", 1)
+	g := testAbandonAdmitted(t, "shared-handback-t7-control", 2)
 	olog := &testSourceAckLog{dur: testRealPubRelSrcDur}
 	mqttTestSourceAckObserver.Store(nil)
 	ofn := olog.record

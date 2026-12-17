@@ -64,13 +64,13 @@ var removalBacking = map[removalClass][]string{
 		"TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority"},
 	removalProvenUnsent:        {"TestMarkerStandingRemovalInstallsNoBinding"},
 	removalAbandonmentHandBack: {"TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier", "TestUnitCAbandonedAckHandler"},
-	removalRecoveryOwner:       {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLatePubAckAfterColdPeerResume"},
+	removalRecoveryOwner:       {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLateRefusedPubRecAfterColdPeerResume"},
 	removalRecoveryReservation: {"TestOpaqueAndRereadFailureStayConservative"},
 	removalAnsweredHandoff:     {"TestUnitCAbandonedAckDirectArrows"},
-	removalSink:                {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange"},
-	removalUntrackAnswered:     {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange"},
+	removalSink:                {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
+	removalUntrackAnswered:     {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
 	removalUntrackEnded:        {"TestAckRouteEndsByLineage", "TestEndedLineageIsNotReboundOnIdentifierReuse"},
-	removalUntrackUnanswered:   {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
+	removalUntrackUnanswered:   {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
 	removalUntrackBySettle:     {"TestEveryEntryRemovalHasAReason"},
 }
 

@@ -227,7 +227,7 @@ func testQueuedWithdrawal(t *testing.T, f *testWithdrawFix, nonce, lin string) *
 // Mutation m4: opWithdrawUnsent's allocation check (register nonce and lineage against the
 // request's) removed -> the standing allocation is withdrawn.
 func TestAnOwedBatchWithdrawalLeavesAnotherAllocation(t *testing.T) {
-	f := testWithdrawAdmitted(t, "batch-owed-successor", 1)
+	f := testWithdrawAdmitted(t, "batch-owed-successor", 2)
 	testHoldCustodyDispatcher(t, f.e.sess)
 	_, seq := f.register(t)
 	stale := mqttNewInflightNonce()
@@ -247,7 +247,7 @@ func TestAnOwedBatchWithdrawalLeavesAnotherAllocation(t *testing.T) {
 // TestAnOwedBatchWithdrawalIsRefusedAfterATakeover: once another tenure serves, the queued retry is
 // refused as unlicensed and retires, the original allocation still standing.
 func TestAnOwedBatchWithdrawalIsRefusedAfterATakeover(t *testing.T) {
-	f := testWithdrawAdmitted(t, "batch-owed-takeover", 1)
+	f := testWithdrawAdmitted(t, "batch-owed-takeover", 2)
 	testHoldCustodyDispatcher(t, f.e.sess)
 	w := testQueuedWithdrawal(t, f, f.nonce, f.lin)
 	testRewriteAuthority(t, f.e, func(a *mqttOutboundAuthority) { a.Tenure = mqttNewInflightNonce() })
@@ -268,7 +268,7 @@ func TestAnOwedBatchWithdrawalIsRefusedAfterATakeover(t *testing.T) {
 //
 // Mutation m5: the batch's recorder replaces -> the earlier record is lost.
 func TestADelayedBatchWithdrawalKeepsTheRetryAlreadyQueued(t *testing.T) {
-	f := testWithdrawAdmitted(t, "batch-owed-keep", 1)
+	f := testWithdrawAdmitted(t, "batch-owed-keep", 2)
 	testHoldCustodyDispatcher(t, f.e.sess)
 	f.e.sess.recordWithdrawOwed(f.gen, f.subject, f.nonce, f.lin, 7, mqttLicenceOf(f.e.c))
 	first := testOwedWithdrawal(f.e, f.lin)
@@ -285,7 +285,7 @@ func TestADelayedBatchWithdrawalKeepsTheRetryAlreadyQueued(t *testing.T) {
 // Mutation m6: a no-marker answer always retires -> the unreadable case loses its retry.
 func TestAnOwedWithdrawalOutlivesAnUnreadableMarker(t *testing.T) {
 	t.Run("unreadable, then readable", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "owed-marker-unread", 1)
+		f := testWithdrawAdmitted(t, "owed-marker-unread", 2)
 		testHoldCustodyDispatcher(t, f.e.sess)
 		w := testQueuedWithdrawal(t, f, f.nonce, f.lin)
 		markerSubj := f.subject + "." + mqttInflightMarkerSuffix
@@ -326,7 +326,7 @@ func TestAnOwedWithdrawalOutlivesAnUnreadableMarker(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testWithdrawAdmitted(t, "owed-marker-body", 1)
+			f := testWithdrawAdmitted(t, "owed-marker-body", 2)
 			testHoldCustodyDispatcher(t, f.e.sess)
 			w := testQueuedWithdrawal(t, f, f.nonce, f.lin)
 			if _, err := f.e.asm.jsa.storeMsg(f.subject+"."+mqttInflightMarkerSuffix, -1, tc.body()); err != nil {
@@ -350,7 +350,7 @@ func TestAnOwedWithdrawalOutlivesAnUnreadableMarker(t *testing.T) {
 // TestAnOwedWithdrawalOutlivesAnUndecodableRegister: a retry whose register reads but does not
 // decode is kept, and withdraws once the same allocation's register reads again.
 func TestAnOwedWithdrawalOutlivesAnUndecodableRegister(t *testing.T) {
-	f := testWithdrawAdmitted(t, "owed-register-undecodable", 1)
+	f := testWithdrawAdmitted(t, "owed-register-undecodable", 2)
 	testHoldCustodyDispatcher(t, f.e.sess)
 	w := testQueuedWithdrawal(t, f, f.nonce, f.lin)
 	smsg, err := f.e.asm.jsa.loadLastMsgFor(mqttSessStreamName, f.subject)

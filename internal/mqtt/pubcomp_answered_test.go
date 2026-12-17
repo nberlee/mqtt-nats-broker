@@ -305,14 +305,14 @@ func TestMQTTRetainedTerminalCleanupAdoptsTheObservedCounter(t *testing.T) {
 	testRetainedConverged(t, f, "the owner adopts the observed counter and finishes the slot")
 }
 
-// testAckReleaseFix admits one ordinary QoS 1 delivery whose PUBACK the test will process.
+// testAckReleaseFix admits one ordinary (QoS 2) delivery whose refused PUBREC the test will process.
 func testAckReleaseFix(t *testing.T, name string) (*testInflightEnv, uint16, string) {
 	t.Helper()
 	e := testNewInflightEnv(t, name)
 	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
 	dur := e.sess.idHash + "_plain"
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 1, reply)
+	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
 	e.sess.mu.Lock()
 	e.sess.c = e.c
 	e.sess.mu.Unlock()
@@ -348,7 +348,7 @@ var errTestAckContended = errors.New("test: transition is conditioned on the aut
 // wait and a fresh read, instead of waiting out the continuation's delay.
 //
 // Mutation M5: give the re-attempt loop a budget of one attempt -> one advance call, and the
-// register is still standing when the PUBACK returns.
+// register is still standing when the refused PUBREC returns.
 func TestMQTTAcknowledgedReleaseReattemptsAContendedAdvance(t *testing.T) {
 	e, pi, subject := testAckReleaseFix(t, "ack-release-contended")
 	calls, waits := testAckReleaseHooks(t, e, pi, func(n int64, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -357,7 +357,7 @@ func TestMQTTAcknowledgedReleaseReattemptsAContendedAdvance(t *testing.T) {
 		}
 		return write()
 	})
-	if err := e.c.mqttProcessPubAck(pi); err != nil {
+	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 2 || waits.Load() != 1 {
@@ -365,7 +365,7 @@ func TestMQTTAcknowledgedReleaseReattemptsAContendedAdvance(t *testing.T) {
 			"acknowledgement: %d advance calls, %d waits", calls.Load(), waits.Load())
 	}
 	if _, smsg, err := e.asm.loadInflightRecord(subject); err != nil || smsg != nil {
-		t.Fatalf("the acknowledged register must be gone when the PUBACK returns (err %v, present %v)", err, smsg != nil)
+		t.Fatalf("the acknowledged register must be gone when the refused PUBREC returns (err %v, present %v)", err, smsg != nil)
 	}
 }
 
@@ -383,14 +383,14 @@ func TestMQTTAcknowledgedReleaseAdoptsALandedAdvance(t *testing.T) {
 		}
 		return out, err
 	})
-	if err := e.c.mqttProcessPubAck(pi); err != nil {
+	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("a landed advance must be adopted, not advanced again: %d advance calls", calls.Load())
 	}
 	if _, smsg, err := e.asm.loadInflightRecord(subject); err != nil || smsg != nil {
-		t.Fatalf("the acknowledged register must be gone when the PUBACK returns (err %v, present %v)", err, smsg != nil)
+		t.Fatalf("the acknowledged register must be gone when the refused PUBREC returns (err %v, present %v)", err, smsg != nil)
 	}
 }
 
@@ -409,7 +409,7 @@ func TestMQTTAcknowledgedReleaseExhaustsToTheContinuation(t *testing.T) {
 		}
 		return write()
 	})
-	if err := e.c.mqttProcessPubAck(pi); err != nil {
+	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() != mqttForegroundAcquireAttempts || waits.Load() != mqttForegroundAcquireAttempts-1 {

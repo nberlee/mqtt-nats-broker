@@ -46,8 +46,17 @@ var errMQTTReplacementDepsNotReady = errors.New("the pair replacement's dependen
 //
 // life is the delivery callback's lifecycle (mqttDeliveryLifecycle): the ladder stops at the head
 // of any attempt after the first once it has ended. Nil outside a delivery callback.
+//
+// An ordinary admission is QoS 2: an ordinary QoS 1 delivery is the QoS 1 fast path's and takes no
+// register (qos1_fast.go), so anything else is refused here, before a single write.
 func (sess *mqttSession) admitInflightPublish(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce, q2AffClaim, q2AffCopy string,
 	life *mqttDeliveryLifecycle) bool {
+	if qos != 2 {
+		c.Warnf("MQTT: refusing to admit delivery %s/%d at QoS %d for client %q: an ordinary "+
+			"register-backed delivery is QoS 2", jsDur, sseq, qos, sess.id)
+		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
+		return false
+	}
 	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, q2AffClaim, q2AffCopy, nil, life)
 }
 
@@ -139,7 +148,7 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 	var deps []mqttAdmitDependency
 	if shared == nil {
 		var dok bool
-		deps, dok = sess.assembleAdmitDeps(c, jsDur, qos, epoch, auth.Gen)
+		deps, dok = sess.assembleAdmitDeps(c, jsDur, epoch, auth.Gen)
 		if !dok {
 			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 			return false
@@ -185,9 +194,10 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 			// mqttDecideMarker and set the register's lineage to match; opReplacePublish composes
 			// and commits it. Register-only CONTINUES a possibly-attempted occupant's obligation
 			// (no fresh dependencies). A pair replacement admits a FRESH obligation over a
-			// proven-unsent occupant, and its dependencies match the OCCUPANT's preserved QoS — an
-			// incoming QoS 1 replacing a QoS 2 occupant still owes the release — so they are
-			// assembled HERE against cur.QoS, not the incoming qos the create arm used.
+			// proven-unsent occupant, with the dependencies of the occupant's preserved QoS, which
+			// for an ordinary occupant is 2: an ordinary QoS 1 delivery takes no register, so an
+			// ordinary occupant of another QoS is a record this format does not define and is
+			// refused rather than replaced.
 			var repDeps []mqttAdmitDependency
 			var repShared *mqttAdmitShared
 			if !registerOnly && shared != nil {
@@ -198,8 +208,11 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 				}
 				repShared = shared
 			} else if !registerOnly {
+				if cur.QoS != 2 {
+					return 0, false, errMQTTReplacementDepsNotReady
+				}
 				var dok bool
-				repDeps, dok = sess.assembleAdmitDeps(c, jsDur, cur.QoS, epoch, auth.Gen)
+				repDeps, dok = sess.assembleAdmitDeps(c, jsDur, epoch, auth.Gen)
 				if !dok {
 					// A dependency that cannot be shown ready refuses the replacement; the ladder
 					// re-classifies and, after the bounded retries, AckWait re-offers.
@@ -270,26 +283,22 @@ func (sess *mqttSession) landedRegisterSeq(subject, nonce string) (uint64, error
 	return smsg.Sequence, nil
 }
 
-// assembleAdmitDeps resolves and READINESS-gates the resource dependencies an ordinary QoS 1/2
-// PUBLISH admission takes: the source consumer in the source-replay role, and for QoS 2 the
-// canonical PUBREL consumer in the canonical-pubrel role. Both are admitted in the same
-// admission for a QoS 2 PUBLISH. These two, with retained-material for a retained payload, are
-// the only roles an edge carries; no later act adds a role to this obligation.
-func (sess *mqttSession) assembleAdmitDeps(c *client, jsDur string, qos byte, epoch, gen string) ([]mqttAdmitDependency, bool) {
+// assembleAdmitDeps resolves and READINESS-gates the resource dependencies an ordinary PUBLISH
+// admission takes, which is QoS 2: the source consumer in the source-replay role and the canonical
+// PUBREL consumer in the canonical-pubrel role, both admitted in the same admission. These two,
+// with retained-material for a retained payload, are the only roles an edge carries; no later act
+// adds a role to this obligation.
+func (sess *mqttSession) assembleAdmitDeps(c *client, jsDur string, epoch, gen string) ([]mqttAdmitDependency, bool) {
 	srcInc, ok := sess.readyDependencyInc(c, mqttOwnedStreamMsgs, mqttStreamName, jsDur, epoch, gen)
 	if !ok {
 		return nil, false
 	}
-	deps := []mqttAdmitDependency{{Inc: srcInc, Role: mqttRoleSourceReplay}}
-	if qos >= 2 {
-		_, _, pubRelDur := mqttPubRelNames(sess.idHash, gen)
-		relInc, rok := sess.readyDependencyInc(c, mqttOwnedStreamOut, mqttOutStreamName, pubRelDur, epoch, gen)
-		if !rok {
-			return nil, false
-		}
-		deps = append(deps, mqttAdmitDependency{Inc: relInc, Role: mqttRoleCanonicalPubRel})
+	_, _, pubRelDur := mqttPubRelNames(sess.idHash, gen)
+	relInc, rok := sess.readyDependencyInc(c, mqttOwnedStreamOut, mqttOutStreamName, pubRelDur, epoch, gen)
+	if !rok {
+		return nil, false
 	}
-	return deps, true
+	return []mqttAdmitDependency{{Inc: srcInc, Role: mqttRoleSourceReplay}, {Inc: relInc, Role: mqttRoleCanonicalPubRel}}, true
 }
 
 // readyDependencyInc resolves a consumer name's owning resource incarnation from its

@@ -303,7 +303,8 @@ func TestRow2SharedQoS1PublishIsAnAcquiredAction(t *testing.T) {
 // Mutations: M8 (ordinary QoS 1/2 written raw — the guard never holds the acquisition), M5
 // (consume not consulted — the duplicate is written).
 func TestRow2OrdinaryPublishExecutesItsAcquisitionOnce(t *testing.T) {
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		qos := qos
 		t.Run(fmt.Sprintf("QoS %d", qos), func(t *testing.T) {
 			t.Parallel()

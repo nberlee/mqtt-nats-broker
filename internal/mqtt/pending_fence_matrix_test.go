@@ -53,7 +53,7 @@ func t36LifecycleRows() []t36Row {
 	}
 }
 
-// t36Fix is one ordinary QoS 1 allocation, tracked as a delivery callback tracks it, with its
+// t36Fix is one ordinary (QoS 2) allocation, tracked as a delivery callback tracks it, with its
 // admission's prerequisites standing.
 type t36Fix struct {
 	e       *testInflightEnv
@@ -69,7 +69,7 @@ type t36Fix struct {
 func newT36Fix(t *testing.T, clientID string) *t36Fix {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
-	f := &t36Fix{e: e, dur: e.sess.idHash + "_" + nuid.Next(), qos: 1}
+	f := &t36Fix{e: e, dur: e.sess.idHash + "_" + nuid.Next(), qos: 2}
 	f.sseq = e.publishSource(t, f.dur)
 	e.admissionPrerequisites(t, f.dur, f.qos)
 	e.acceptUnderServingAuthority(t)
@@ -164,7 +164,7 @@ func (f *t36Fix) independent(t *testing.T) (uint16, string) {
 	t.Helper()
 	dur := f.e.sess.idHash + "_" + nuid.Next()
 	sseq := f.e.publishSource(t, dur)
-	pi := f.e.trackAdmitted(t, dur, sseq, 1)
+	pi := f.e.trackAdmitted(t, dur, sseq, 2)
 	return pi, f.e.nonceOf(pi)
 }
 
@@ -640,7 +640,7 @@ func t36Row09DisposalContinuationIdentity(t *testing.T) {
 			f, n, seq := r.fence("f", 110)
 			r.exclude(r.e.sess, X, f, n)
 			successor := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 110, Dur: r.dur,
-				Seq: 99, QoS: 1, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 99, 1)})
+				Seq: 99, QoS: 2, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 99, 1)})
 			var newInst uint64
 			r.afterDelete = func(s uint64, err error) {
 				if s != seq || err != nil {
@@ -720,7 +720,7 @@ func t36Row11ColdTakeover(t *testing.T) {
 	// Another delivery, landed with its marker standing: ordinary recovery restores it.
 	dur2 := f.e.sess.idHash + "_" + nuid.Next()
 	sseq2 := f.e.publishSource(t, dur2)
-	pi2 := f.e.trackAdmitted(t, dur2, sseq2, 1)
+	pi2 := f.e.trackAdmitted(t, dur2, sseq2, 2)
 	if err := testSessSave(t, f.e.sess); err != nil {
 		t.Fatalf("persist the session record: %v", err)
 	}
@@ -797,7 +797,7 @@ func t36Row13SuccessorPreservation(t *testing.T) {
 	f, n, seq := r.fence("f", 110)
 	r.exclude(r.e.sess, X, f, n)
 	successor := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 110, Dur: r.dur,
-		Seq: 98, QoS: 1, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 98, 1)})
+		Seq: 98, QoS: 2, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 98, 1)})
 	r.fenceFound = func(uint16, string) {
 		if _, err := r.e.asm.jsa.storeInflightCAS(f, seq, successor); err != nil {
 			t.Errorf("replacing the fence with its successor: %v", err)
@@ -897,7 +897,7 @@ func t36Row15RecoveryWithoutCoverage(t *testing.T) {
 		t.Fatal("recovery must not manufacture a coverage obligation for a disposed fence")
 	}
 	// A late landing of the same allocation, then ordinary recovery.
-	f.e.landAdmission(t, f.pi, 1, f.dur, f.sseq, f.nonce)
+	f.e.landAdmission(t, f.pi, 2, f.dur, f.sseq, f.nonce)
 	again := f.coldResumeUnsaved(t)
 	if x := f.exchange(); x == nil || x.Phase != mqttExchangePublish {
 		t.Fatalf("ordinary recovery fabricates nothing for the late landing, got %+v", x)

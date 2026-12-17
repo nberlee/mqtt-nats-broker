@@ -93,20 +93,20 @@ func (f *testLateAckFix) entry() *mqttPending {
 }
 
 // T4. The drain-owned deny untracks a TRANSMITTED entry: its AckRoute is installed in the same
-// section, its register is preserved at publish, and the client's PUBACK on the same connection
+// section, its register is preserved at publish, and the client's refused PUBREC on the same connection
 // ends the exchange (Terminal), cleans the register and releases the charge.
 //
-// Mutation M5 (Unanswered skips install): no binding -> the PUBACK is dropped, the exchange stays
+// Mutation M5 (Unanswered skips install): no binding -> the refused PUBREC is dropped, the exchange stays
 // Publish.
-func TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange(t *testing.T) {
+func TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t4", 1)
+	f := testLateAckTransmitted(t, "f088-t4", 2)
 	f.untrackByDeny(t)
 	if f.entry() != nil {
 		t.Fatal("fixture: the deny must untrack the entry")
 	}
 	b := f.binding()
-	// Non-fatal: the install is the mechanism; the target (M5) is the late PUBACK ending the
+	// Non-fatal: the install is the mechanism; the target (M5) is the late refused PUBREC ending the
 	// exchange, evaluated below either way.
 	if b == nil || b.role != mqttAckRoleAckRoute {
 		t.Errorf("an UNANSWERED removal of a transmitted entry must install its AckRoute, got %+v", b)
@@ -121,12 +121,12 @@ func TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange(t *testing.T) {
 		t.Fatal("the unanswered exchange must keep its charge")
 	}
 	// The ACK reaches no entry: only the binding can route it (the resolver hit).
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
-	testCustodyEventually(t, "the late PUBACK ends the exchange", func() bool {
+	testCustodyEventually(t, "the late refused PUBREC ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	testCustodyEventually(t, "the terminal register is cleaned", func() bool {
 		cur, _ := f.register(t)
@@ -139,11 +139,11 @@ func TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange(t *testing.T) {
 }
 
 // T5. T4 to the untrack; broker A stops; a cold COMPLETE resume on peer B: recovery restores an
-// ACTING entry for p (its marker is gone: possibly attempted), and the client's PUBACK on B ends the
+// ACTING entry for p (its marker is gone: possibly attempted), and the client's refused PUBREC on B ends the
 // exchange through the ordinary path.
-func TestPreservedRegisterLatePubAckAfterColdPeerResume(t *testing.T) {
+func TestPreservedRegisterLateRefusedPubRecAfterColdPeerResume(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t5", 1)
+	f := testLateAckTransmitted(t, "f088-t5", 2)
 	f.untrackByDeny(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand on A, got %+v", b)
@@ -166,28 +166,28 @@ func TestPreservedRegisterLatePubAckAfterColdPeerResume(t *testing.T) {
 	if ent == nil || !ent.acts() {
 		t.Fatalf("B's recovery must restore an ACTING entry for the preserved register, got %+v", ent)
 	}
-	if err := pc.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK on B: %v", err)
+	if err := pc.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC on B: %v", err)
 	}
-	testCustodyEventually(t, "the PUBACK on B ends the exchange", func() bool {
+	testCustodyEventually(t, "the refused PUBREC on B ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
 // T9 (R1-F1). L1 on p ENDS (acknowledged): its removal is Ended and installs nothing. p is then
 // re-allocated to L2, which is transmitted and untracked UNANSWERED: its AckRoute names L2 (the
-// stale L1 is vetoed as an ended lineage), and the PUBACK ends L2.
+// stale L1 is vetoed as an ended lineage), and the refused PUBREC ends L2.
 func TestEndedLineageIsNotReboundOnIdentifierReuse(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t9", 1)
+	f := testLateAckTransmitted(t, "f088-t9", 2)
 	l1 := f.lin
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("L1's PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("L1's refused PUBREC: %v", err)
 	}
 	testCustodyEventually(t, "L1 ends and its charge comes back", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal && testCustodyCapacity(f.e.sess) == 1
+		return x != nil && x.Phase == mqttExchangeRejected && testCustodyCapacity(f.e.sess) == 1
 	})
 	testCustodyEventually(t, "L1's register is cleaned", func() bool { cur, _ := f.register(t); return cur == nil })
 	if f.binding() != nil {
@@ -200,7 +200,7 @@ func TestEndedLineageIsNotReboundOnIdentifierReuse(t *testing.T) {
 	if !ended {
 		t.Fatal("fixture: the ledger must know L1 ended (the veto's input)")
 	}
-	f2 := testWithdrawAdmitMore(t, f.e, f.sseq+1, 1)
+	f2 := testWithdrawAdmitMore(t, f.e, f.sseq+1, 2)
 	if f2.pi != f.pi || f2.lin == l1 {
 		t.Fatalf("fixture: L2 must reuse identifier %d under a new lineage, got %d / %q", f.pi, f2.pi, f2.lin)
 	}
@@ -211,27 +211,27 @@ func TestEndedLineageIsNotReboundOnIdentifierReuse(t *testing.T) {
 	if b == nil || b.role != mqttAckRoleAckRoute || b.ev.lin != f2.lin {
 		t.Fatalf("L2's AckRoute must name L2, got %+v", b)
 	}
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("L2's PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("L2's refused PUBREC: %v", err)
 	}
 	testCustodyEventually(t, "L2 ends", func() bool {
 		x := l2.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
-// T9, the LEDGER-ENDED schedule (M8's target). In T9 above L1's PUBACK is taken by A's handler,
+// T9, the LEDGER-ENDED schedule (M8's target). In T9 above L1's refused PUBREC is taken by A's handler,
 // whose ANSWERED untrack removes L1's entry before any ending is observed, and a completion run on
 // A itself retires any binding of the allocation it completed - so no stale binding can form
 // there. Here L1 is completed by ANOTHER session object of the same generation (peer B, which
-// restored L1 acting and took the client's PUBACK) while A's entry for L1 STILL STANDS; A's
+// restored L1 acting and took the client's refused PUBREC) while A's entry for L1 STILL STANDS; A's
 // ledger then observes the ending and removes the entry (removeLineageProjectionsLocked, ENDED).
 // That removal must install nothing (Ended, and the ended-lineage veto); then p is re-allocated on
-// A to L2, which is transmitted and untracked UNANSWERED: its AckRoute names L2 and the PUBACK
+// A to L2, which is transmitted and untracked UNANSWERED: its AckRoute names L2 and the refused PUBREC
 // ends L2.
 func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t9-ledger", 1)
+	f := testLateAckTransmitted(t, "f088-t9-ledger", 2)
 	// THE FLOOR UNIT IS HELD (issue #114): once L1's projection and register are both gone its
 	// ended-lineage entry is legitimately pruned, and this test reads that entry as its proof that
 	// A observed the ending. The prune's own conditions are the TestTheEndedLineageVetoExits... tests'.
@@ -260,13 +260,13 @@ func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 	if pent == nil || !pent.acts() {
 		t.Fatalf("fixture: B must restore L1 acting, got %+v", pent)
 	}
-	if err := pc.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("L1's PUBACK on B: %v", err)
+	if err := pc.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("L1's refused PUBREC on B: %v", err)
 	}
 	testCustodyEventually(t, "B ends L1 and cleans its register", func() bool {
 		x := f.exchange(t)
 		cur, _ := f.register(t)
-		return x != nil && x.Phase == mqttExchangeTerminal && cur == nil
+		return x != nil && x.Phase == mqttExchangeRejected && cur == nil
 	})
 	if f.entry() != ack {
 		t.Fatalf("fixture: A's entry for L1 must still stand after B's completion, got %+v", f.entry())
@@ -285,7 +285,7 @@ func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 	f.e.sess.mu.Lock()
 	f.e.sess.last_pi = f.pi - 1
 	f.e.sess.mu.Unlock()
-	f2 := testWithdrawAdmitMore(t, f.e, f.sseq+1, 1)
+	f2 := testWithdrawAdmitMore(t, f.e, f.sseq+1, 2)
 	if f2.pi != f.pi || f2.lin == l1 {
 		t.Fatalf("fixture: L2 must reuse identifier %d under a new lineage, got %d / %q", f.pi, f2.pi, f2.lin)
 	}
@@ -298,13 +298,13 @@ func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 	if b := l2.binding(); b == nil || b.role != mqttAckRoleAckRoute || b.ev.lin != f2.lin {
 		t.Errorf("L2's AckRoute must name L2, got %+v", b)
 	}
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("L2's PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("L2's refused PUBREC: %v", err)
 	}
 	// TARGET (M8).
 	testCustodyEventually(t, "L2 ends (Terminal)", func() bool {
 		x := l2.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
@@ -313,7 +313,7 @@ func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 // withdraws it (WithdrawnUnsent).
 func TestMarkerStandingRemovalInstallsNoBinding(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-t9b", 1)
+	f := testWithdrawAdmitted(t, "f088-t9b", 2)
 	f.e.sess.mu.Lock()
 	ent := f.e.sess.pendingPublish[f.pi]
 	f.e.sess.mu.Unlock()
@@ -344,7 +344,7 @@ func TestMarkerStandingRemovalInstallsNoBinding(t *testing.T) {
 // the evidence enum must keep MarkerStanding from installing an AckRoute.
 func TestMarkerStandingDrainWithdrawInstallsNoBinding(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-t9b-drain", 1)
+	f := testWithdrawAdmitted(t, "f088-t9b-drain", 2)
 	sess := f.e.sess
 	const sid = "sid-t9b-drain"
 	cc := &ConsumerConfig{Durable: testRealPubRelSrcDur}
@@ -380,7 +380,7 @@ func TestMarkerStandingDrainWithdrawInstallsNoBinding(t *testing.T) {
 // survives (no destruction on a cancellation's or a tombstone's say-so).
 func TestDoorRefusesAVanishedMarker(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-t13b", 1)
+	f := testWithdrawAdmitted(t, "f088-t13b", 2)
 	rec, seq := f.register(t)
 	var vanished bool
 	var opErr error
@@ -438,25 +438,27 @@ func testLateAckUnitBinding(sess *mqttSession, role mqttAllocationAckBindingRole
 // the exchange stays Publish; the right packet (PUBACK) then ends it (positive control).
 func TestBindingRefusesTheWrongAcknowledgement(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t7", 1)
+	// An ordinary obligation is QoS 2: the wrong acknowledgement is a PUBACK, and the right one
+	// that ends it at its PUBLISH is a refused PUBREC.
+	f := testLateAckTransmitted(t, "f088-t7", 2)
 	f.untrackByDeny(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand, got %+v", b)
 	}
-	_ = f.e.c.mqttProcessPubRec(f.pi, mqttReasonSuccess)
-	testCustodyStaysFor(t, "a PUBREC never advances a QoS 1 exchange", 200*time.Millisecond, func() bool {
+	_ = f.e.c.mqttProcessPubAck(f.pi)
+	testCustodyStaysFor(t, "a PUBACK never advances a QoS 2 exchange", 200*time.Millisecond, func() bool {
 		x := f.exchange(t)
 		return x != nil && x.Phase == mqttExchangePublish
 	})
 	if f.binding() == nil {
 		t.Fatal("a refused acknowledgement must not consume the binding")
 	}
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	testCustodyEventually(t, "the right acknowledgement ends it", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
@@ -696,7 +698,7 @@ func TestMQTTAckArrowClearsAKnownFalseCancellation(t *testing.T) {
 		}
 	})
 	t.Run("builder", func(t *testing.T) {
-		f := testLateAckTransmitted(t, "f088-t11b", 1)
+		f := testLateAckTransmitted(t, "f088-t11b", 2)
 		// The known-false write: an OCCUPANT cancellation over the transmitted register (marker
 		// gone), written at the raw boundary as the copy-and-CAS fallback would write it.
 		rec, seq := f.register(t)
@@ -718,12 +720,12 @@ func TestMQTTAckArrowClearsAKnownFalseCancellation(t *testing.T) {
 		}
 		f.e.asm.jsa.testTransitionCommit.Store(&hook)
 		t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
-		if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-			t.Fatalf("PUBACK: %v", err)
+		if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+			t.Fatalf("refused PUBREC: %v", err)
 		}
 		testCustodyEventually(t, "the acknowledged exchange ends", func() bool {
 			x := f.exchange(t)
-			return x != nil && x.Phase == mqttExchangeTerminal
+			return x != nil && x.Phase == mqttExchangeRejected
 		})
 		if advanced == nil || advanced.Cancelled || advanced.CancelOrigin != _EMPTY_ {
 			t.Fatalf("the advance must write the register with BOTH cancellation members cleared, got %+v", advanced)
@@ -850,7 +852,7 @@ func (p *testPeer) captureAdvance(t *testing.T, subject string) func() *mqttInfl
 // T5d. A TRANSMITTED ordinary exchange (marker consumed by its send intent) whose register carries
 // an OCCUPANT cancellation, cold-resumed on peer B. Recovery's cancellation classification meets
 // it with the marker ABSENT (witnessed first), so edit 4 routes it as the possibly-attempted
-// register it is: B restores it ACTING, the client's PUBACK ends the exchange, and the advance
+// register it is: B restores it ACTING, the client's refused PUBREC ends the exchange, and the advance
 // clears BOTH cancellation members (edit 3's refuted clearance).
 //
 // INPUT, STATED (R8-F2): the cancellation is written by the PRODUCTION writer
@@ -864,7 +866,7 @@ func (p *testPeer) captureAdvance(t *testing.T, subject string) func() *mqttInfl
 // disposition -> p is not restored acting.
 func TestMarkerlessCancelledRegisterRestoresActingOnColdResume(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t5d", 1)
+	f := testLateAckTransmitted(t, "f088-t5d", 2)
 	if f.markerStands() {
 		t.Fatal("fixture: the transmission must have consumed the unsent marker")
 	}
@@ -890,12 +892,12 @@ func TestMarkerlessCancelledRegisterRestoresActingOnColdResume(t *testing.T) {
 	}
 	t.Logf("observed: restored entry transmitted=%v (a retransmission carries DUP=1)", ent.transmitted)
 	advanced := p.captureAdvance(t, f.subject)
-	if err := p.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK on B: %v", err)
+	if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC on B: %v", err)
 	}
-	testCustodyEventually(t, "the PUBACK on B ends the exchange", func() bool {
+	testCustodyEventually(t, "the refused PUBREC on B ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	if a := advanced(); a == nil || a.Cancelled || a.CancelOrigin != _EMPTY_ {
 		t.Fatalf("the advance must clear BOTH cancellation members, got %+v", a)
@@ -905,7 +907,7 @@ func TestMarkerlessCancelledRegisterRestoresActingOnColdResume(t *testing.T) {
 // T5e. As T5d, but the register itself is NOT cancelled: the session record carries a DURABLY
 // COVERED verdict naming its nonce (staged, then serialized by a landed save). Recovery's
 // classification meets it on the verdict with the marker absent (witnessed first); B restores it
-// acting and the client's PUBACK ends it.
+// acting and the client's refused PUBREC ends it.
 //
 // INPUT, STATED (R8-F2): the verdict is staged through the production entry
 // (stageVoidVerdictLocked) invoked DIRECTLY over a transmitted allocation, and made
@@ -913,7 +915,7 @@ func TestMarkerlessCancelledRegisterRestoresActingOnColdResume(t *testing.T) {
 // register) is not demonstrated here. Boundary-hardening; recorded separately from M6's T5d.
 func TestCoveredVerdictRegisterRestoresActingOnColdResume(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t5e", 1)
+	f := testLateAckTransmitted(t, "f088-t5e", 2)
 	if f.markerStands() {
 		t.Fatal("fixture: the transmission must have consumed the unsent marker")
 	}
@@ -944,12 +946,12 @@ func TestCoveredVerdictRegisterRestoresActingOnColdResume(t *testing.T) {
 	if ent := p.entry(f.pi); ent == nil || !ent.acts() {
 		t.Fatalf("B's recovery must restore an ACTING entry for the verdict-named register, got %+v", ent)
 	}
-	if err := p.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK on B: %v", err)
+	if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC on B: %v", err)
 	}
-	testCustodyEventually(t, "the PUBACK on B ends the exchange", func() bool {
+	testCustodyEventually(t, "the refused PUBREC on B ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
@@ -1033,10 +1035,10 @@ func TestPreservedQoS2CompletesAcrossColdResume(t *testing.T) {
 // TestRecoveryHandoffRetiresTheAckRoute backs T13c's recovery-handoff reason: a resident
 // CONNECT's recovery on the SAME session object restores an acting entry for the allocation an
 // AckRoute names, and the AckRoute is removed (HANDOFF): the restored entry now owns the
-// acknowledgement, and the PUBACK ends the exchange through it.
+// acknowledgement, and the refused PUBREC ends the exchange through it.
 func TestRecoveryHandoffRetiresTheAckRoute(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-handoff", 1)
+	f := testLateAckTransmitted(t, "f088-handoff", 2)
 	f.untrackByDeny(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand, got %+v", b)
@@ -1050,12 +1052,12 @@ func TestRecoveryHandoffRetiresTheAckRoute(t *testing.T) {
 	if b := f.binding(); b != nil {
 		t.Fatalf("the restoration must hand the AckRoute off (removed), got %+v", b)
 	}
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
-	testCustodyEventually(t, "the restored entry's PUBACK ends the exchange", func() bool {
+	testCustodyEventually(t, "the restored entry's refused PUBREC ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 }
 
@@ -1077,7 +1079,7 @@ func TestDifferentSourceArmReservesAPossiblyAttemptedOccupant(t *testing.T) {
 	e.sess.mu.Lock()
 	e.sess.last_pi = 10
 	e.sess.mu.Unlock()
-	occ := e.landAdmission(t, 11, 1, dur, 7, mqttNewInflightNonce())
+	occ := e.landAdmission(t, 11, 2, dur, 7, mqttNewInflightNonce())
 	_, occMsg := e.loadRegister(t, 11)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 11)
 	ml := e.asm.jsa.loadOccupantMarkerLoad(subject)
@@ -1110,7 +1112,7 @@ func TestDifferentSourceArmReservesAPossiblyAttemptedOccupant(t *testing.T) {
 	if pi != 11 || !isNew {
 		t.Fatalf("fixture: the allocation must land on the occupied identifier 11, got %d (new %v)", pi, isNew)
 	}
-	if e.sess.admitInflightPublish(e.c, pi, 1, dur, 600, e.nonceOf(pi), _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, dur, 600, e.nonceOf(pi), _EMPTY_, _EMPTY_, nil) {
 		t.Fatal("an allocation over a possibly-attempted occupant of another delivery must not be admitted")
 	}
 	if !askedOccupant.Load() {
@@ -1140,7 +1142,7 @@ func TestDifferentSourceArmReservesAPossiblyAttemptedOccupant(t *testing.T) {
 func TestMQTTAcquisitionOverAGenuineCancellationIsRefused(t *testing.T) {
 	t.Parallel()
 	run := func(t *testing.T, clientID string, consumeMarker bool) {
-		f := testWithdrawAdmitted(t, clientID, 1)
+		f := testWithdrawAdmitted(t, clientID, 2)
 		cur, seq := f.register(t)
 		tomb := *cur
 		tomb.Cancelled, tomb.CancelOrigin = true, mqttCancelOriginOccupant
@@ -1220,7 +1222,7 @@ func TestMQTTAcquisitionOverAGenuineCancellationIsRefused(t *testing.T) {
 }
 
 // T16 (Q4). A verdict naming a TRANSMITTED allocation (marker gone) is no destruction licence: the
-// register is present and arm 4 reserves it before the late acknowledgement. The client's PUBACK
+// register is present and arm 4 reserves it before the late acknowledgement. The client's refused PUBREC
 // ends the exchange, terminal cleanup deletes the register through the door, and the door's
 // confirmed deletion RETIRES the verdict.
 //
@@ -1229,7 +1231,7 @@ func TestMQTTAcquisitionOverAGenuineCancellationIsRefused(t *testing.T) {
 // schedule is claimed (M1b's condition).
 func TestVerdictRetiredByTerminalCleanup(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f088-t16", 1)
+	f := testLateAckTransmitted(t, "f088-t16", 2)
 	f.e.sess.mu.Lock()
 	staged := f.e.sess.stageVoidVerdictLocked(mqttTestLicenceLocked(f.e.sess, nil), f.nonce)
 	f.e.sess.mu.Unlock()
@@ -1255,12 +1257,12 @@ func TestVerdictRetiredByTerminalCleanup(t *testing.T) {
 	if !verdicted() {
 		t.Fatal("fixture: the verdict must stand before the late ACK")
 	}
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
-	testCustodyEventually(t, "the late PUBACK ends the exchange", func() bool {
+	testCustodyEventually(t, "the late refused PUBREC ends the exchange", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	testCustodyEventually(t, "terminal cleanup deletes the register", func() bool {
 		cur, _ := f.register(t)
@@ -1290,7 +1292,7 @@ func TestInheritedReplacementCancellationEnrolsTheDrain(t *testing.T) {
 	e.sess.mu.Lock()
 	e.sess.last_pi = 10
 	e.sess.mu.Unlock()
-	occ := e.landAdmission(t, 11, 1, dur, sseq, mqttNewInflightNonce())
+	occ := e.landAdmission(t, 11, 2, dur, sseq, mqttNewInflightNonce())
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 11)
 	ml := e.asm.jsa.loadOccupantMarkerLoad(subject)
 	if err := e.asm.deleteInflightMarker(mqttMarkerCallerSender, subject, ml.seq, true); err != nil {
@@ -1323,7 +1325,7 @@ func TestInheritedReplacementCancellationEnrolsTheDrain(t *testing.T) {
 		return out, err
 	}
 	e.asm.mu.Unlock()
-	e.sess.admitInflightPublish(e.c, pi, 1, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil)
 	if !registerOnly.Load() {
 		t.Fatal("witness: the admission never landed a register-only replacement over the inherited occupant")
 	}
@@ -1369,7 +1371,7 @@ func TestMarkerBackedCancellationStillWithdraws(t *testing.T) {
 	t.Parallel()
 	t.Run("tombstone-then-door", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f088-t12-tomb", 1)
+		f := testWithdrawAdmitted(t, "f088-t12-tomb", 2)
 		_, seq := f.register(t)
 		out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce,
 			mqttLicenceOf(f.e.c))
@@ -1393,7 +1395,7 @@ func TestMarkerBackedCancellationStillWithdraws(t *testing.T) {
 	})
 	t.Run("teardown-ladder", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f088-t12-ladder", 1)
+		f := testWithdrawAdmitted(t, "f088-t12-ladder", 2)
 		f.e.sess.mu.Lock()
 		regs, _ := f.e.sess.purgeConsumerPendingLocked(testRealPubRelSrcDur, mqttTestLicenceLocked(f.e.sess, nil))
 		f.e.sess.mu.Unlock()
@@ -1510,11 +1512,11 @@ func TestEveryDestructiveRouteEndsOrPreserves(t *testing.T) {
 				for _, markerStanding := range []bool{true, false} {
 					var f *testWithdrawFix
 					if e == nil {
-						f = testWithdrawAdmitted(t, "f088-t15-"+en.name, 1)
+						f = testWithdrawAdmitted(t, "f088-t15-"+en.name, 2)
 						e = f.e
 					} else {
 						sseq++
-						f = testWithdrawAdmitMore(t, e, sseq, 1)
+						f = testWithdrawAdmitMore(t, e, sseq, 2)
 					}
 					cell := ds.name + "/marker-absent"
 					if markerStanding {
@@ -1594,7 +1596,7 @@ func TestWithdrawalDebtAcrossSameObjectReconnect(t *testing.T) {
 		t.Fatalf("not within 20s: %s", what)
 	}
 	setup := func(t *testing.T, clientID string) *world {
-		w := &world{f: testWithdrawAdmitted(t, clientID, 1)}
+		w := &world{f: testWithdrawAdmitted(t, clientID, 2)}
 		f := w.f
 		f.e.bind()
 		w.ent1, _ = f.e.c.outboundEntitlement()
@@ -1884,11 +1886,11 @@ func (p *testPeer) requireStaysConservative(t *testing.T, subject string) {
 // cold on peer B with the identifier space left incomplete:
 //   - `opaque`: a never-sent obligation q whose unsent marker B cannot read as q's (seam: the
 //     batched marker read answers a foreign allocation's marker). Recovery reserves q
-//     marker-opaque; the client's PUBACK for q is DECLINED (HEAD behaviour: whether the PUBLISH
+//     marker-opaque; the client's refused PUBREC for q is DECLINED (HEAD behaviour: whether the PUBLISH
 //     was sent is unknown) and the reservation, the register and the exchange are kept.
 //   - `reread`: a TRANSMITTED obligation q (marker consumed), whose pre-apply reread of its own
 //     register fails as a batch (seam: the second batched read naming q's register). Recovery
-//     installs NO entry for q; the PUBACK reaches no entry and no binding and is DROPPED.
+//     installs NO entry for q; the refused PUBREC reaches no entry and no binding and is DROPPED.
 //
 // In both, a successful point read of q's marker and a full dispatcher pass leave
 // piSpaceIncomplete set (requireStaysConservative), and nothing disconnects. Backs T13's
@@ -1900,7 +1902,7 @@ func TestOpaqueAndRereadFailureStayConservative(t *testing.T) {
 	t.Parallel()
 	t.Run("opaque", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f097-t27-opaque", 1)
+		f := testWithdrawAdmitted(t, "f097-t27-opaque", 2)
 		var patched atomic.Bool
 		p := testResumeOnPeerBatched(t, f, "node2-t27-opaque", testOpaqueMarkerSeam(t, f.subject, &patched))
 		if !patched.Load() {
@@ -1917,13 +1919,13 @@ func TestOpaqueAndRereadFailureStayConservative(t *testing.T) {
 			t.Fatalf("fixture: B must hold q as a non-acting marker-opaque reservation, got %+v", ent)
 		}
 		_, seqBefore := f.register(t)
-		if err := p.c.mqttProcessPubAck(f.pi); err != nil {
-			t.Fatalf("the declined PUBACK must not be an error (an error closes the connection): %v", err)
+		if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+			t.Fatalf("the declined refused PUBREC must not be an error (an error closes the connection): %v", err)
 		}
 		if got := p.entry(f.pi); got != ent {
-			t.Fatalf("the declined PUBACK must keep the reservation, got %+v", got)
+			t.Fatalf("the declined refused PUBREC must keep the reservation, got %+v", got)
 		}
-		testCustodyStaysFor(t, "the declined PUBACK advances nothing", 200*time.Millisecond, func() bool {
+		testCustodyStaysFor(t, "the declined refused PUBREC advances nothing", 200*time.Millisecond, func() bool {
 			x := f.exchange(t)
 			cur, seq := f.register(t)
 			return x != nil && x.Phase == mqttExchangePublish && cur != nil && seq == seqBefore
@@ -1935,7 +1937,7 @@ func TestOpaqueAndRereadFailureStayConservative(t *testing.T) {
 	})
 	t.Run("reread", func(t *testing.T) {
 		t.Parallel()
-		f := testLateAckTransmitted(t, "f097-t27-reread", 1)
+		f := testLateAckTransmitted(t, "f097-t27-reread", 2)
 		if f.markerStands() {
 			t.Fatal("fixture: the transmission must have consumed q's marker (the reread is asked only then)")
 		}
@@ -1971,16 +1973,16 @@ func TestOpaqueAndRereadFailureStayConservative(t *testing.T) {
 			t.Fatalf("a failed reread installs no entry for q, got %+v", ent)
 		}
 		_, seqBefore := f.register(t)
-		if err := p.c.mqttProcessPubAck(f.pi); err != nil {
-			t.Fatalf("the dropped PUBACK must not be an error (an error closes the connection): %v", err)
+		if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+			t.Fatalf("the dropped refused PUBREC must not be an error (an error closes the connection): %v", err)
 		}
-		testCustodyStaysFor(t, "the dropped PUBACK advances nothing", 200*time.Millisecond, func() bool {
+		testCustodyStaysFor(t, "the dropped refused PUBREC advances nothing", 200*time.Millisecond, func() bool {
 			x := f.exchange(t)
 			cur, seq := f.register(t)
 			return x != nil && x.Phase == mqttExchangePublish && cur != nil && seq == seqBefore
 		})
 		if got := p.entry(f.pi); got != nil {
-			t.Fatalf("no binding or entry may be invented for q by its PUBACK, got %+v", got)
+			t.Fatalf("no binding or entry may be invented for q by its refused PUBREC, got %+v", got)
 		}
 		p.requireStaysConservative(t, f.subject)
 	})
@@ -2086,8 +2088,8 @@ func testOrdinaryCancelledOccupant(t *testing.T, clientID string, markerAbsent b
 	e.sess.mu.Lock()
 	e.sess.last_pi = 10
 	e.sess.mu.Unlock()
-	occ := e.landAdmission(t, 11, 1, dur, sseq, mqttNewInflightNonce())
-	return testCancelledOccupantOn(t, e, dur, sseq, 1, occ, markerAbsent)
+	occ := e.landAdmission(t, 11, 2, dur, sseq, mqttNewInflightNonce())
+	return testCancelledOccupantOn(t, e, dur, sseq, 2, occ, markerAbsent)
 }
 
 // T22 (WP3 edit 7). A same-delivery occupant carrying an OCCUPANT cancellation whose marker is
@@ -2126,7 +2128,7 @@ func TestMarkerlessCancelledOccupantIsReplacedRegisterOnly(t *testing.T) {
 		e.asm.mu.Unlock()
 		// Non-fatal: the admission's verdict follows from the replacement below, which is the target
 		// (M26).
-		if !e.sess.admitInflightPublish(e.c, o.pi, 1, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+		if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
 			t.Errorf("the allocation over a refuted cancellation must be admitted (events %v)", o.log())
 		}
 		if !registerOnly.Load() {
@@ -2210,7 +2212,7 @@ func TestCancelledOccupantMarkerIndeterminateAbandons(t *testing.T) {
 		return write()
 	}
 	e.asm.mu.Unlock()
-	if e.sess.admitInflightPublish(e.c, o.pi, 1, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
 		t.Fatal("an allocation over a cancelled occupant whose marker is indeterminate must not be admitted")
 	}
 	if o.probes.Load() == 0 {
@@ -2296,17 +2298,17 @@ func TestAffineCancelledOccupantMarkerBackedCleanup(t *testing.T) {
 	t.Logf("observed events: %v", events)
 }
 
-// T1 (issue #99 takeover stranding, memory half). The client PUBACKs L on broker A; A's in-call
+// T1 (issue #99 takeover stranding, memory half). The client refused PUBRECs L on broker A; A's in-call
 // acknowledgement advances all fail and its terminal retry is held (barrier). The client resumes on peer
 // B, which takes a NEW tenure over the same generation: B's recovery restores L, its ledger holds
 // L's charge, and at Receive Maximum 1 B withholds a further delivery (the demand latch). After a B
 // dispatcher unit has READ L at Publish (the barrier's witness), A's retry is released and lands
 // (standing authority finishes an admitted obligation), with B's register still at A's acquisition.
 // TARGET: B's ledger drops L and releases its charge - durable AND memory release - with no
-// further offer, publish, PUBACK or resume, before AckWait; the withheld delivery is then admitted.
+// further offer, publish, refused PUBREC or resume, before AckWait; the withheld delivery is then admitted.
 //
 // IN-PROCESS RIG, STATED: two session managers sharing one JetStream (e.peer), the tenure takeover
-// written at the authority record, the PUBACK delivered to A's handler and "the deferred delivery
+// written at the authority record, the refused PUBREC delivered to A's handler and "the deferred delivery
 // leaves" represented by B's trackPublish admitting it. No real client: the client-visible half is
 // not on the wire.
 //
@@ -2314,7 +2316,7 @@ func TestAffineCancelledOccupantMarkerBackedCleanup(t *testing.T) {
 // its charge waits for AckWait -> fails.
 func TestTakeoverFailedAdvanceReleasesOnThePeerWithoutTraffic(t *testing.T) {
 	t.Parallel()
-	f := testLateAckTransmitted(t, "f097-t1", 1)
+	f := testLateAckTransmitted(t, "f097-t1", 2)
 	cur, _ := f.register(t)
 	if cur == nil {
 		t.Fatal("fixture: L's register must stand")
@@ -2346,8 +2348,8 @@ func TestTakeoverFailedAdvanceReleasesOnThePeerWithoutTraffic(t *testing.T) {
 		return out, err
 	}
 	f.e.asm.mu.Unlock()
-	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK on A: %v", err)
+	if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC on A: %v", err)
 	}
 	if advances.Load() == 0 {
 		t.Fatal("fixture: A's acknowledgement advance never ran")
@@ -2411,7 +2413,7 @@ func TestTakeoverFailedAdvanceReleasesOnThePeerWithoutTraffic(t *testing.T) {
 	releaseA()
 	testDriverWait(t, "A's retried advance lands L Terminal", 15*time.Second, func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	if e, _ := advErr.Load().(string); e != _EMPTY_ {
 		t.Fatalf("A's retried advance reported %s", e)
@@ -2455,7 +2457,7 @@ func TestTakeoverFailedAdvanceReleasesOnThePeerWithoutTraffic(t *testing.T) {
 // L is a QoS 2 exchange answered by a refused PUBREC (reason 0x80), so its ending is Rejected: an
 // output token is a register-backed exchange's (an ordinary QoS 1 delivery has none), and the
 // refused PUBREC is the QoS 2 answer that ends the exchange while its source is unacknowledged,
-// through the same terminal attempt and token refusal as a PUBACK.
+// through the same terminal attempt and token refusal as a refused PUBREC.
 //
 // IN-PROCESS RIG, STATED: A's delivery runs through the real callback (mqttDeliverMsgCbQoS12) on
 // the env's connection with a recording transport whose Write blocks (onWrite) and whose Close
@@ -2622,7 +2624,7 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 
 // T26 (C2 requirement 5). A BOUND exchange completes while allocation stays closed. Peer B resumes
 // cold with q (never sent) marker-opaque (seam), so B's identifier space is incomplete; a
-// different exchange p (transmitted on A) is restored ACTING. The client PUBACKs p; its first
+// different exchange p (transmitted on A) is restored ACTING. The client refused PUBRECs p; its first
 // acknowledgement advance fails (seam), and the terminal-retry worker carries it: p reaches
 // Terminal and its custody charge is released with no further offer and no resume, while
 // piSpaceIncomplete stays set and bumpPI allocates nothing throughout.
@@ -2631,8 +2633,8 @@ func TestLateAckWaitsForAnUncertifiedHoldersDrain(t *testing.T) {
 // reaches Terminal -> fails.
 func TestBoundExchangeCompletesWhileAllocationStaysClosed(t *testing.T) {
 	t.Parallel()
-	pf := testWithdrawAdmitted(t, "f097-t26", 1)
-	qf := testWithdrawAdmitMore(t, pf.e, testRealPubRelSrcSeq+1, 1)
+	pf := testWithdrawAdmitted(t, "f097-t26", 2)
+	qf := testWithdrawAdmitMore(t, pf.e, testRealPubRelSrcSeq+1, 2)
 	pf.e.bind()
 	pf.e.transmit(t, pf.pi, testRealPubRelSrcDur, pf.sseq, true)
 	if pf.markerStands() || !qf.markerStands() {
@@ -2669,8 +2671,8 @@ func TestBoundExchangeCompletesWhileAllocationStaysClosed(t *testing.T) {
 		return write()
 	}
 	p.asm.mu.Unlock()
-	if err := p.c.mqttProcessPubAck(pf.pi); err != nil {
-		t.Fatalf("PUBACK of p on B: %v", err)
+	if err := p.c.mqttProcessPubRec(pf.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC of p on B: %v", err)
 	}
 	deadline := time.Now().Add(testCustodyBound)
 	for {
@@ -2678,7 +2680,7 @@ func TestBoundExchangeCompletesWhileAllocationStaysClosed(t *testing.T) {
 			t.Fatal("allocation must stay closed throughout: only a complete resume reopens it")
 		}
 		x := pf.exchange(t)
-		if x != nil && x.Phase == mqttExchangeTerminal && !testCustodyHasExchange(p.sess, pf.lin) {
+		if x != nil && x.Phase == mqttExchangeRejected && !testCustodyHasExchange(p.sess, pf.lin) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -2707,7 +2709,7 @@ func TestBoundExchangeCompletesWhileAllocationStaysClosed(t *testing.T) {
 // the NEXT resume reads the store as it stands.
 func testOpaqueQOnPeer(t *testing.T, clientID string, qos ...byte) (*testWithdrawFix, *testPeer) {
 	t.Helper()
-	q := byte(1)
+	q := byte(2)
 	if len(qos) != 0 {
 		q = qos[0]
 	}
@@ -2731,7 +2733,7 @@ func testOpaqueQOnPeer(t *testing.T, clientID string, qos ...byte) (*testWithdra
 // T28a. After T27's `opaque` state, q's marker is AUTHORITATIVELY ABSENT at the next resume (it was
 // consumed: the PUBLISH may be on the wire). That resume - B's recovery re-run on the same session
 // object, as a CONNECT on B runs it - completes: it restores q ACTING, its retransmission carries
-// DUP=1, the client's PUBACK ends it (Terminal), piSpaceIncomplete is cleared by that recovery, and
+// DUP=1, the client's refused PUBREC ends it (Terminal), piSpaceIncomplete is cleared by that recovery, and
 // a fresh delivery allocates.
 func TestNextCompleteResumeRetransmitsAMarkerAbsentRegister(t *testing.T) {
 	t.Parallel()
@@ -2761,12 +2763,12 @@ func TestNextCompleteResumeRetransmitsAMarkerAbsentRegister(t *testing.T) {
 	if tok := pe.transmit(t, f.pi, testRealPubRelSrcDur, f.sseq, true); !tok.dup {
 		t.Fatalf("q's retransmission must carry DUP=1, got %+v", tok)
 	}
-	if err := p.c.mqttProcessPubAck(f.pi); err != nil {
-		t.Fatalf("PUBACK of q on B: %v", err)
+	if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC of q on B: %v", err)
 	}
-	testCustodyEventually(t, "the client's PUBACK ends q", func() bool {
+	testCustodyEventually(t, "the client's refused PUBREC ends q", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	p.sess.mu.Lock()
 	allocated := p.sess.bumpPI()
@@ -2826,7 +2828,7 @@ func TestNextCompleteResumeWithdrawsAMarkerStandingRegister(t *testing.T) {
 	}
 }
 
-// testTerminalRetryFix is T30's construction: a transmitted ordinary exchange whose PUBACK is
+// testTerminalRetryFix is T30's construction: a transmitted ordinary exchange whose refused PUBREC is
 // accepted into the terminal-retry worker at acq == k because its first advance fails (seam); the
 // retry's register read is observed (the instance load seam, a passthrough) and the second
 // advance attempt is counted.
@@ -2844,7 +2846,7 @@ type testTerminalRetryFix struct {
 
 func testAcceptedIntoRetry(t *testing.T, clientID string) *testTerminalRetryFix {
 	t.Helper()
-	r := &testTerminalRetryFix{testLateAckFix: testLateAckTransmitted(t, clientID, 1)}
+	r := &testTerminalRetryFix{testLateAckFix: testLateAckTransmitted(t, clientID, 2)}
 	cur, _ := r.register(t)
 	if cur == nil {
 		t.Fatal("fixture: the transmitted register must stand")
@@ -2874,8 +2876,8 @@ func testAcceptedIntoRetry(t *testing.T, clientID string) *testTerminalRetryFix 
 		return rec, smsg, err
 	}
 	e.asm.mu.Unlock()
-	if err := e.c.mqttProcessPubAck(r.pi); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := e.c.mqttProcessPubRec(r.pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	if r.advances.Load() != mqttForegroundAcquireAttempts {
 		t.Fatalf("fixture: the acknowledgement's whole in-call budget (%d advances) must have been attempted "+
@@ -2885,7 +2887,7 @@ func testAcceptedIntoRetry(t *testing.T, clientID string) *testTerminalRetryFix 
 		t.Fatalf("fixture: the failed advance must leave the exchange at Publish, got %+v", x)
 	}
 	if r.entry() != nil {
-		t.Fatal("fixture: the accepted PUBACK must have taken the entry (the retry worker owns it now)")
+		t.Fatal("fixture: the accepted refused PUBREC must have taken the entry (the retry worker owns it now)")
 	}
 	return r
 }
@@ -2919,7 +2921,7 @@ func (r *testTerminalRetryFix) readAcqs() []uint64 {
 	return append([]uint64(nil), r.reads...)
 }
 
-// T30a. The PUBACK accepted into the terminal-retry worker at acq == k (its in-call advances failed);
+// T30a. The refused PUBREC accepted into the terminal-retry worker at acq == k (its in-call advances failed);
 // the client reconnects to the same session object (same generation, new tenure) before the
 // retry; no new acquisition happens in between (the retry's own read finds Acq == k); the retry
 // completes the SAME acquisition (Terminal).
@@ -2930,7 +2932,7 @@ func TestAcceptedAckCompletesTheSameAcquisitionAcrossReconnect(t *testing.T) {
 	r.armed.Store(true)
 	testDriverWait(t, "the retry completes the acknowledged exchange", 10*time.Second, func() bool {
 		x := r.exchange(t)
-		return x != nil && x.Phase == mqttExchangeTerminal
+		return x != nil && x.Phase == mqttExchangeRejected
 	})
 	reads := r.readAcqs()
 	if len(reads) == 0 || reads[0] != r.k {
@@ -2944,10 +2946,10 @@ func TestAcceptedAckCompletesTheSameAcquisitionAcrossReconnect(t *testing.T) {
 
 // T30b. As T30a, but a SUCCESSOR acquisition k+1 of the same allocation lands before the retry.
 // The retry's read finds cur.Acq == k+1 != ref.acq (witness: the instance load seam) and takes
-// doneOverSurvivor: no advance from the old PUBACK, the successor keeps its token and Acq k+1,
+// doneOverSurvivor: no advance from the old refused PUBREC, the successor keeps its token and Acq k+1,
 // the exchange stays at Publish, and the identifier is handed off as excluded (doneOverSurvivor's
 // own effect). Subtest `drained`: the successor has ALSO drained (token clear) before the retry, so
-// only the captured-k comparison stands between the old PUBACK and a terminal advance.
+// only the captured-k comparison stands between the old refused PUBREC and a terminal advance.
 //
 // INPUT, STATED: the successor acquisition (and its drain) are written at the raw register
 // boundary in the acquisition's shape (Acq+1 with a token, then the token cleared).
@@ -2991,7 +2993,7 @@ func TestAcceptedAckDoesNotTerminalizeASuccessor(t *testing.T) {
 			defer r.e.sess.mu.Unlock()
 			return len(r.e.sess.terminalRetries) == 0 && r.e.sess.slotExclusionInstLocked(r.pi) != 0
 		})
-		testCustodyStaysFor(t, "the old PUBACK advances nothing", 300*time.Millisecond, func() bool {
+		testCustodyStaysFor(t, "the old refused PUBREC advances nothing", 300*time.Millisecond, func() bool {
 			x := r.exchange(t)
 			return x != nil && x.Phase == mqttExchangePublish && r.armedAdvances.Load() == 0
 		})
@@ -3758,7 +3760,10 @@ func TestNoNewDisconnectOrQoS0Degradation(t *testing.T) {
 		}
 		return gotZero
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	// A liveness bound, not a latency claim: each QoS 2 retransmission completes a PUBREC/PUBREL
+	// round trip with its durable writes before the QoS 0 delivery is judged, which a loaded
+	// tagged run stretched past 5 s.
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && !done() {
 		pkt, ok := testReadPkt(t, rs, time.Until(deadline))
 		if !ok {

@@ -128,13 +128,13 @@ func (l *testLongLived) publishSection(t *testing.T, pi uint16, sseq uint64) mqt
 
 // s3s1 is ONE QoS 1 exchange carrying S3 then S1: a section acquired and ended UNWRITTEN (its
 // drain records the acquisition ABANDONED), then a section that executes the next acquisition,
-// and the client's PUBACK ends the exchange. They share an exchange so that S3's delivery is
+// and the client's refused PUBREC ends the exchange. They share an exchange so that S3's delivery is
 // still completed: an abandoned section leaves the delivery owed.
 func (l *testLongLived) s3s1(t *testing.T, first bool) {
 	t.Helper()
 	e := l.e
 	sseq := l.nextSeq()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, sseq, 1)
+	pi := e.trackAdmitted(t, testRealPubRelSrcDur, sseq, 2)
 	subject := mqttInflightSubject(e.sess.idHash, l.gen, pi)
 
 	// S3: acquired, never written; its end drains it.
@@ -189,8 +189,8 @@ func (l *testLongLived) s3s1(t *testing.T, first bool) {
 			t.Fatal("S1: the executed PUBLISH wrote nothing")
 		}
 	}
-	if err := e.c.mqttProcessPubAck(pi); err != nil {
-		t.Fatalf("S1: the PUBACK for %d was refused: %v", pi, err)
+	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("S1: the refused PUBREC for %d was refused: %v", pi, err)
 	}
 	l.awaitEnded(t, pi, subject, "S3/S1")
 }

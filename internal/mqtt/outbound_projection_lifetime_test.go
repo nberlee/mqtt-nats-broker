@@ -80,7 +80,7 @@ func TestMQTTRecoveryProjectionLivesOnlyWhileCustodyHoldsItsLineage(t *testing.T
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "lifetime-"+route.name, 1)
+			f := testWithdrawAdmitted(t, "lifetime-"+route.name, 2)
 			if !testRestoredProjection(t, f) {
 				t.Fatal("fixture: the resume must install the delivery's projection")
 			}
@@ -119,7 +119,7 @@ func TestMQTTRecoveryProjectionLivesOnlyWhileCustodyHoldsItsLineage(t *testing.T
 // holds, and the identifier is free for new work.
 func TestMQTTRecoveryInstallGateRefusesAReleasedLineage(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-before-apply", 1)
+	f := testWithdrawAdmitted(t, "lifetime-before-apply", 2)
 	testCustodyRM1(t, f.e.sess)
 	testRestart(f.e)
 	var loads atomic.Int32
@@ -153,7 +153,7 @@ func TestMQTTRecoveryInstallGateRefusesAReleasedLineage(t *testing.T) {
 // shape validator rejects a lineage-less ordinary register first), so it is tested directly.
 func TestMQTTInstallGateRefusesAnEmptyLineage(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-empty-lineage", 1)
+	f := testWithdrawAdmitted(t, "lifetime-empty-lineage", 2)
 	cur, _ := f.register(t)
 	rec := *cur
 	rec.Lin = _EMPTY_
@@ -199,7 +199,7 @@ func TestMQTTRecoveryUncertainExchangeKeepsItsDelivery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "uncertain-delivery", 1)
+			f := testWithdrawAdmitted(t, "uncertain-delivery", 2)
 			lostSourceHook(f.e, mqttInflightSourceLive)
 			if tc.restart {
 				testRestart(f.e)
@@ -295,7 +295,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "duty-hole-delivery", 1)
+			f := testWithdrawAdmitted(t, "duty-hole-delivery", 2)
 			dutySubject, restore := testBreakDuty(t, f)
 			testRestart(f.e)
 			if _, err := f.e.sess.recoverInflightRegisters(f.e.c); err != nil {
@@ -350,7 +350,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 // is restored as work.
 func TestMQTTRecoveryAcceptedEndingVetoesAProvisionalHold(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "veto-provisional", 1)
+	f := testWithdrawAdmitted(t, "veto-provisional", 2)
 	_, restore := testBreakDuty(t, f)
 	testRestart(f.e)
 	var loads atomic.Int32
@@ -464,8 +464,8 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 	t.Parallel()
 	e, _, relSubject, _, _ := testPubRelReadyWorld(t, "no-new-population")
 	_ = relSubject
-	live := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+1, 1)
-	gone := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+2, 1)
+	live := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+1, 2)
+	gone := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+2, 2)
 	testEndExchangeRemotely(t, gone)
 	gen := e.sess.gen
 	// An unreached register and a PUBREL record alone.
@@ -505,7 +505,7 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 // the identifier come back.
 func TestMQTTRecoveryGateDrivenPassObservesARemoteCompletion(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-remote-completion", 1)
+	f := testWithdrawAdmitted(t, "lifetime-remote-completion", 2)
 	testCustodyRM1(t, f.e.sess)
 	if !testRestoredProjection(t, f) {
 		t.Fatal("fixture: the resume must install the delivery")

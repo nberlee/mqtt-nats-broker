@@ -62,7 +62,7 @@ func testRunSingleUnread(t *testing.T, clientID string, o testSingleUnreadOpts) 
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
 	f := &testSingleUnread{e: e, dur: testRealPubRelSrcDur, sseq: testRealPubRelSrcSeq}
-	e.admissionPrerequisites(t, f.dur, 1)
+	e.admissionPrerequisites(t, f.dur, 2)
 	e.sess.mu.Lock()
 	pi, isNew := e.sess.trackPublish(f.dur, testInflightAckSubject(f.dur, f.sseq, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
@@ -132,7 +132,7 @@ func testRunSingleUnread(t *testing.T, clientID string, o testSingleUnreadOpts) 
 		e.asm.testWithdrawUnsent = nil
 		e.asm.mu.Unlock()
 	})
-	f.stored = e.sess.admitInflightPublish(e.c, pi, 1, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil)
+	f.stored = e.sess.admitInflightPublish(e.c, pi, 2, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil)
 	if msg, _ := fixtureErr.Load().(string); msg != "" {
 		t.Fatalf("fixture: %s", msg)
 	}
@@ -281,7 +281,7 @@ func TestACancelledReplacementWithheldOverAnUnreadableMarkerIsWithdrawnByTheDisp
 		before: func(f *testSingleUnread) {
 			e := f.e
 			occupant = mqttNewInflightNonce()
-			e.landAdmission(t, f.pi, 1, f.dur, f.sseq, occupant)
+			e.landAdmission(t, f.pi, 2, f.dur, f.sseq, occupant)
 			e.asm.mu.Lock()
 			e.asm.testCustodyResolve = func(*mqttTransitionHandle, string) (mqttTransitionVerdict, bool) {
 				return mqttTransitionUnresolved, true

@@ -1860,7 +1860,10 @@ them in order where a later lint change depends on an earlier cleanup.
   route that still reached a register-backed ordinary QoS 1 delivery (a coverage fence, a
   tentative SUBSCRIBE consumer, an active or tentatively adopted drain, a pending restore,
   a source verdict that read a consumer inactivity limit) by withholding the offer, and
-  then deletes the durable QoS 1 arms; all of it is format 3 as this change ships it.
+  then deletes the durable QoS 1 arms: an ordinary register-backed admission is QoS 2
+  only, and a drain-claimed delivery discarded as never sent hands its register to the
+  drain's finalizer instead of being registered again; all of it is format 3 as this
+  change ships it.
   Retained and shared QoS 1 stay on the registers. The design is
   measured again as built, the takeover of an active owner with confirmations outstanding
   on its own, and the owner's external benchmark is run against it. QoS 2 is unchanged.

@@ -441,11 +441,14 @@ func (e *testInflightEnv) track(t *testing.T, dur string, sseq uint64, qos byte)
 // exchange is refused (ackExchangeFor). A test of acknowledgement or completion behaviour needs
 // the obligation production creates, which means the admission's own prerequisites first: a
 // serving authority, the source consumer standing physically and claimed by name through the
-// authority, and for QoS 2 the canonical PUBREL consumer. Each is created only if absent, so a
-// fixture that already built one keeps its configuration. sseq is carried into the register
-// unchanged.
+// authority, and the canonical PUBREL consumer. Each is created only if absent, so a fixture that
+// already built one keeps its configuration. sseq is carried into the register unchanged.
+//
+// An ordinary admission is QoS 2: an ordinary QoS 1 delivery takes the fast path and no register,
+// so a QoS 1 request is a fixture error, never reinterpreted as QoS 2.
 func (e *testInflightEnv) trackAdmitted(t *testing.T, dur string, sseq uint64, qos byte, offeredReply ...string) uint16 {
 	t.Helper()
+	testRequireOrdinaryAdmissionQoS(t, dur, qos)
 	e.admissionPrerequisites(t, dur, qos)
 	reply := testInflightAckSubject(dur, sseq, 1)
 	if len(offeredReply) != 0 {
@@ -474,11 +477,12 @@ func (e *testInflightEnv) trackAdmitted(t *testing.T, dur string, sseq uint64, q
 // the population production actually writes. It returns the landed register.
 func (e *testInflightEnv) landAdmission(t *testing.T, pi uint16, qos byte, dur string, sseq uint64, nonce string) *mqttInflightRecord {
 	t.Helper()
+	testRequireOrdinaryAdmissionQoS(t, dur, qos)
 	e.admissionPrerequisites(t, dur, qos)
 	e.acceptUnderServingAuthority(t)
 	ent, _ := e.c.outboundEntitlement()
 	epoch := e.asm.sessStreamEpoch
-	deps, ok := e.sess.assembleAdmitDeps(e.c, dur, qos, epoch, ent.Gen)
+	deps, ok := e.sess.assembleAdmitDeps(e.c, dur, epoch, ent.Gen)
 	if !ok {
 		t.Fatalf("the admission dependencies of %s/%d are not ready", dur, sseq)
 	}
@@ -496,11 +500,25 @@ func (e *testInflightEnv) landAdmission(t *testing.T, pi uint16, qos byte, dur s
 	return landed
 }
 
+// testRequireOrdinaryAdmissionQoS refuses, as a fixture error, an ordinary admission at any QoS but
+// 2: production admits none (admitInflightPublish), so a fixture landing one would build a
+// population the broker never writes.
+func testRequireOrdinaryAdmissionQoS(t *testing.T, dur string, qos byte) {
+	t.Helper()
+	if qos != 2 {
+		t.Fatalf("fixture error: an ordinary admission of %s at QoS %d is not a supported shape; "+
+			"an ordinary register-backed delivery is QoS 2", dur, qos)
+	}
+}
+
 // admissionPrerequisites builds what an ordinary admission depends on, each only if absent: a
 // serving authority, the source consumer standing physically and claimed by name through the
-// authority, and for QoS 2 the canonical PUBREL consumer.
+// authority, and the canonical PUBREL consumer. An ordinary admission is QoS 2, so building a
+// source-only world for a QoS 1 one is a fixture error: its admission would be refused before the
+// route a test names was ever reached.
 func (e *testInflightEnv) admissionPrerequisites(t *testing.T, dur string, qos byte) {
 	t.Helper()
+	testRequireOrdinaryAdmissionQoS(t, dur, qos)
 	e.installServingAuthority(t)
 	if ci, _ := e.asm.jsa.lookupConsumer(mqttStreamName, dur); ci == nil {
 		ccfg := &CreateConsumerRequest{Stream: mqttStreamName, Config: ConsumerConfig{
@@ -525,9 +543,13 @@ func (e *testInflightEnv) admissionPrerequisites(t *testing.T, dur string, qos b
 			t.Fatalf("claiming the source name %q: %v", dur, perr)
 		}
 	}
-	if qos >= 2 {
-		e.subscribePubRel(t)
+	// The PUBREL consumer's name is claimed under the connection's accepted entitlement, as a
+	// CONNECT is accepted before it subscribes, so a connection a fixture already gave MQTT state
+	// is accepted first.
+	if e.c.mqtt != nil {
+		e.acceptUnderServingAuthority(t)
 	}
+	e.subscribePubRel(t)
 }
 
 // acceptUnderServingAuthority records on the env's connection the entitlement the CONNECT accept
@@ -812,7 +834,7 @@ func TestMQTTInflightStoreReapsProvablyCompleteRegister(t *testing.T) {
 	// consults first (it never reads a consumer's absence as completion); sequence 7 is absent
 	// from the empty stream while that consumer exists, so the stale source is provably complete.
 	// Assertions unchanged.
-	stale := e.landAdmission(t, 11, 1, dur, 7, mqttNewInflightNonce())
+	stale := e.landAdmission(t, 11, 2, dur, 7, mqttNewInflightNonce())
 	_, staleMsg := e.loadRegister(t, 11)
 	staleSeq := staleMsg.Sequence
 
@@ -925,7 +947,7 @@ func TestMQTTInflightDeferredNeverRegistered(t *testing.T) {
 	e.sess.maxp = 1
 	e.sess.mu.Unlock()
 
-	pi := e.track(t, dur, 700, 1)
+	pi := e.track(t, dur, 700, 2)
 	if pi == 0 {
 		t.Fatalf("the first delivery must be tracked")
 	}
@@ -951,7 +973,7 @@ func TestMQTTInflightTerminalDeletesRegister(t *testing.T) {
 	e := testNewInflightEnv(t, "client-terminal")
 	dur := e.sess.idHash + "_" + nuid.Next()
 
-	pi := e.track(t, dur, 800, 1)
+	pi := e.track(t, dur, 800, 2)
 	e.sess.mu.Lock()
 	removed := e.sess.untrackPublishEntry(pi, testUntrackNoBinding)
 	e.sess.mu.Unlock()
@@ -970,7 +992,7 @@ func TestMQTTInflightConsumerPurgeDeletesRegisters(t *testing.T) {
 	e := testNewInflightEnv(t, "client-purge")
 	dur := e.sess.idHash + "_" + nuid.Next()
 
-	e.track(t, dur, 900, 1)
+	e.track(t, dur, 900, 2)
 	e.track(t, dur, 901, 2)
 	if n := e.countRegisters(t); n != 2 {
 		t.Fatalf("expected 2 registers, got %d", n)
@@ -1135,7 +1157,7 @@ func TestMQTTInflightRecoveryDropsCompletedSource(t *testing.T) {
 	dur := e.sess.idHash + "_" + nuid.Next()
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	// Remove the source message: with its consumer still present, absence proves the
 	// delivery was acknowledged.
 	if err := e.asm.jsa.deleteMsg(mqttStreamName, sseq, true); err != nil {
@@ -1711,7 +1733,7 @@ func TestMQTTInflightRecoveryKeepsInMemoryState(t *testing.T) {
 	dur := e.sess.idHash + "_" + nuid.Next()
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	e.sess.mu.Lock()
 	live := e.sess.pendingPublish[pi]
 	liveAck := testInflightAckSubject(dur, sseq, 1)
@@ -2264,7 +2286,7 @@ func TestMQTTInflightCancelledRegisterTombstoneFreesIdentifier(t *testing.T) {
 		e.sess.mu.Lock()
 		pi := e.sess.bumpPI()
 		e.sess.mu.Unlock()
-		e.landAdmission(t, pi, 1, dur, sseq, nonce)
+		e.landAdmission(t, pi, 2, dur, sseq, nonce)
 		subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 		if !markerStands {
 			ml := e.asm.jsa.loadOccupantMarkerLoad(subject)
@@ -2345,7 +2367,7 @@ func TestMQTTInflightTeardownLadderPersistsVerdict(t *testing.T) {
 	// Burn one identifier on a separate durable so a fresh allocator could not produce the
 	// one under test by accident (the trap in the file header).
 	sseqBurn := e.publishSource(t, burnDur)
-	e.track(t, burnDur, sseqBurn, 1)
+	e.track(t, burnDur, sseqBurn, 2)
 	sseq := e.publishSource(t, dur)
 	pi := e.track(t, dur, sseq, 2)
 	e.sess.mu.Lock()
@@ -2576,7 +2598,7 @@ func TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority(t *testing.T) {
 			e := testNewInflightEnv(t, "client-purge-auth-"+strconv.FormatBool(tc.disposeInside))
 			dur := e.sess.idHash + "_" + nuid.Next()
 			sseq := e.publishSource(t, dur)
-			e.admissionPrerequisites(t, dur, 1)
+			e.admissionPrerequisites(t, dur, 2)
 			e.acceptUnderServingAuthority(t)
 			e.sess.mu.Lock()
 			pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
@@ -2621,8 +2643,11 @@ func TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority(t *testing.T) {
 			e.asm.jsa.testTransitionCommit.Store(&hook)
 			t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
 
-			if e.sess.admitInflightPublish(e.c, pi, 1, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+			if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
 				t.Fatal("a cancelled allocation must not be released for sending")
+			}
+			if !once.Load() {
+				t.Fatal("fixture: the admission's batch never reached its commit, so the teardown was not staged inside it")
 			}
 			e.sess.mu.Lock()
 			_, stillHeld := e.sess.pendingPublish[pi]
@@ -2779,7 +2804,7 @@ func TestMQTTInflightRecoveryDropsVoidedTransmittedRegister(t *testing.T) {
 	// DURABLE, so a fresh allocator could not produce this one by accident (the trap in
 	// the file header) while the staging under test still names exactly one register.
 	sseqBurn := e.publishSource(t, burnDur)
-	e.track(t, burnDur, sseqBurn, 1)
+	e.track(t, burnDur, sseqBurn, 2)
 	sseq2 := e.publishSource(t, dur)
 	pi := e.track(t, dur, sseq2, 2)
 	if pi == 1 {
@@ -2860,7 +2885,7 @@ func TestMQTTInflightRolledBackTeardownRestoresTransmittedRegister(t *testing.T)
 	burnDur := e.sess.idHash + "_" + nuid.Next()
 
 	sseqBurn := e.publishSource(t, burnDur)
-	e.track(t, burnDur, sseqBurn, 1)
+	e.track(t, burnDur, sseqBurn, 2)
 	sseq2 := e.publishSource(t, dur)
 	pi := e.track(t, dur, sseq2, 2)
 
@@ -4862,7 +4887,7 @@ func TestMQTTInflightTombstonedVerdictIsRetiredWithProof(t *testing.T) {
 		e.sess.voidRegNonceLocked(nonce)
 		pi := e.sess.bumpPI()
 		e.sess.mu.Unlock()
-		landed := e.landAdmission(t, pi, 1, dur, sseq, nonce)
+		landed := e.landAdmission(t, pi, 2, dur, sseq, nonce)
 		if !e.sess.persistVoidedRegs(e.c) {
 			t.Fatalf("the verdict must be durable")
 		}
@@ -5454,7 +5479,7 @@ func TestMQTTInflightCancelledRegisterDeleteIsConfirmed(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 
-	if got := e.track(t, dur, sseq, 1); got != pi {
+	if got := e.track(t, dur, sseq, 2); got != pi {
 		t.Fatalf("the delivery must take the fenced identifier %d, got %d", pi, got)
 	}
 	if len(deleted) < 2 || deleted[0] != fenceMsg.Sequence || deleted[1] != fenceMsg.Sequence {
@@ -5532,7 +5557,7 @@ func TestMQTTInflightTeardownReapsRegisters(t *testing.T) {
 	e := testNewInflightEnv(t, "client-teardown")
 	dur := e.sess.idHash + "_" + nuid.Next()
 
-	e.track(t, dur, 1000, 1)
+	e.track(t, dur, 1000, 2)
 	e.track(t, dur, 1001, 2)
 	retiring := e.sess.gen
 	if n := e.countRegisters(t); n != 2 {

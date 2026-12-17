@@ -17,7 +17,7 @@ import (
 func TestConsult77DisplacedWindow(t *testing.T) {
 	for _, cut := range []string{"allow", "unreadable-landed"} {
 		t.Run(cut, func(t *testing.T) {
-			f, old := testUnitCOfferedDisposal(t, 1)
+			f, old := testUnitCOfferedDisposal(t, 2)
 			e, sess := f.e, f.e.sess
 			e.s.willWorkerWG.Wait()
 			testPersistAcceptedRecord(t, e)
@@ -274,7 +274,7 @@ func TestConsult77OutputEvidence(t *testing.T) {
 		}
 	})
 	t.Run("closed-without-acquisition", func(t *testing.T) {
-		f := testAbandonAdmitted(t, "c77-closed-section", 1)
+		f := testAbandonAdmitted(t, "c77-closed-section", 2)
 		e, sess := f.e, f.e.sess
 		e.s.closeWillDispatch()
 		e.s.willWorkerWG.Wait()

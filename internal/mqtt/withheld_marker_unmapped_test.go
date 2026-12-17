@@ -59,7 +59,7 @@ func testHasWithheldMarker(sess *mqttSession, dur string, sseq uint64) bool {
 // records one that has none.
 func TestWithheldMarkerIsNeverRecordedBesideAMappedExchange(t *testing.T) {
 	e, dur := testWithheldMarkerEnv(t)
-	e.track(t, dur, 5, 1)
+	e.track(t, dur, 5, 2)
 	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 1, jsDur: dur}}
 
 	var decided []bool
@@ -113,7 +113,7 @@ func TestMappingASourceConsumesItsWithheldMarker(t *testing.T) {
 // marker (the lower sequence) took the slot and the withheld delivery waited out AckWait.
 func TestAFreedSlotNAKsTheWithheldNewDeliveryNotAStartedExchange(t *testing.T) {
 	e, dur := testWithheldMarkerEnv(t)
-	e.track(t, dur, 5, 1)
+	e.track(t, dur, 5, 2)
 	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 1, jsDur: dur}}
 	held := testInflightAckSubject(dur, 6, 1)
 
