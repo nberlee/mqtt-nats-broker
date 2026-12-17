@@ -1074,6 +1074,7 @@ var pendingStructureEscapes = map[string]int{
 	"mqttProcessPublishReceived|ARG finalizeDrainSource":                1,
 	"mqttProcessPublishReceived|ARG intendPubRelSlot":                   2,
 	"mqttProcessPublishReceived|ARG phaseSlotToPubRelReady":             1,
+	"mqttProcessPublishReceived|ARG pubRecSourceReply":                  1,
 	"mqttProcessPublishReceived|ARG retrackPublishLocked":               3,
 	"mqttProcessPublishReceived|ARG scheduleIntentResolution":           2,
 	"mqttProcessPublishReceived|DEREFCOPY":                              1,

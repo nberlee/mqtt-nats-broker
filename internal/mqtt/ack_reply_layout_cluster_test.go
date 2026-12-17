@@ -439,7 +439,12 @@ func TestMQTTAckReplyLayoutV2Replicated(t *testing.T) {
 	obs := newAckObserver(t, a.nc)
 
 	t.Run("QoS1", func(t *testing.T) { ackLayoutQoS1(t, a, js, obs) })
-	t.Run("RefusedPubRecTakeover", func(t *testing.T) { ackLayoutRefusedPubRecTakeover(t, a, b, js, obs) })
+	t.Run("RefusedPubRecTakeover", func(t *testing.T) {
+		ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2t", "t/q2t", mqttReasonUnspecifiedError)
+	})
+	t.Run("PubRecTakeover", func(t *testing.T) {
+		ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2s", "t/q2s", mqttReasonSuccess)
+	})
 	t.Run("QoS2PubRel", func(t *testing.T) { ackLayoutQoS2PubRel(t, cb, db, js, obs) })
 	t.Run("SharedHandBack", func(t *testing.T) { ackLayoutSharedHandBack(t, cb, db, js, obs) })
 
@@ -485,18 +490,20 @@ func ackLayoutQoS1(t *testing.T, a *testClusterBroker, js jetstream.JetStream, o
 	awaitSettled(t, js, 10*time.Second, mqttStreamName, dur, sseq)
 }
 
-// ackLayoutRefusedPubRecTakeover: broker B acknowledges on the v2 reply broker A RECORDED, against
-// a consumer whose leader moved, with no redelivery in between. Only a register-backed delivery
+// ackLayoutPubRecTakeover: broker B acknowledges on the v2 reply broker A RECORDED, against a
+// consumer whose leader moved, with no redelivery in between. Only a register-backed delivery
 // records its reply: an ordinary QoS 1 one takes the fast path ("The QoS 1 fast path"), has no
 // register, and is redelivered after a takeover. So the exchange is QoS 2, answered on B by a
-// refused PUBREC (MQTT 5.0, reason 0x80): the answer that ends it while its source is
-// unacknowledged, whose terminal completion settles the source from the register's recorded reply.
-func ackLayoutRefusedPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver) {
-	const id, topic = "ack-q2t", "t/q2t"
+// PUBREC. A refused one (MQTT 5.0, reason 0x80) ends it while its source is unacknowledged, and
+// its terminal completion settles the source from the register's recorded reply; a successful one
+// moves it to PUBREL and confirms the source there, on the same recorded reply, because the entry
+// B recovered carries no reply of its own.
+func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver,
+	id, topic string, reason byte) {
 	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r, _ := ackLayoutConnect(t, a, ci)
 	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
-	ackLayoutPublish(t, a, 2, topic, "q2t")
+	ackLayoutPublish(t, a, 2, topic, id)
 	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
 	sess := ackLayoutSession(t, a, id)
 	dur, sseq := trackedSource(t, sess, pi)
@@ -550,8 +557,8 @@ func ackLayoutRefusedPubRecTakeover(t *testing.T, a, b *testClusterBroker, js je
 	if !sp {
 		t.Fatal("expected the session to be present on B")
 	}
-	if _, err := testMQTTWrite(c2, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
-		t.Fatalf("writing the refused PUBREC: %v", err)
+	if _, err := testMQTTWrite(c2, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), reason}); err != nil {
+		t.Fatalf("writing the PUBREC (reason %#x): %v", reason, err)
 	}
 
 	ob := obs.awaitPositive(t, 15*time.Second, mqttStreamName, dur, sseq)

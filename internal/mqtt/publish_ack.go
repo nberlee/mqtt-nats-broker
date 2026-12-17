@@ -823,7 +823,13 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 		// released, which would cost the redelivery its original identifier. A source
 		// ack that never lands means JetStream redelivers regardless — that was true
 		// before the register existed.
-		if aerr := sess.confirmInflightSourceAck(jsAckSubject); aerr != nil {
+		//
+		// An entry recovered from its register (a resume on another broker, a restart) carries
+		// no offer of its own until JetStream re-offers the source, but the register recorded
+		// the reply it was offered on: the confirmation uses that, exactly as terminal
+		// completion does, so a takeover's PUBREC settles the source now rather than at
+		// JetStream's next re-offer.
+		if aerr := sess.confirmInflightSourceAck(pubRecSourceReply(jsAckSubject, removed)); aerr != nil {
 			// The ack is unproven, so the source may still be pending and will be
 			// re-offered. Two things have to happen, and the second is the one that is
 			// easy to miss.
@@ -1270,4 +1276,18 @@ func (sess *mqttSession) dischargeQ2AffPubRelProof(c *client, pi uint16, rec mqt
 	}
 	as.reapQ2AffClaim(c.srv, ref.Claim)
 	return true
+}
+
+// pubRecSourceReply is the reply a successful PUBREC confirms the source on: the entry's current
+// offer, or, for an entry recovered from its register with no offer yet, the reply the register
+// recorded, provided it names exactly this source.
+func pubRecSourceReply(offered string, removed *mqttPending) string {
+	if offered != _EMPTY_ || removed == nil {
+		return offered
+	}
+	if reply := removed.registerSourceAckReply(); mqttSourceAckReplyBinds(reply,
+		mqttInflightSourceStream(removed.jsDur), removed.jsDur, removed.sseq) {
+		return reply
+	}
+	return _EMPTY_
 }
