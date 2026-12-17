@@ -1251,10 +1251,20 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   obligation is only to read what arrives and to answer on it verbatim. It parses by
   token count in exactly two places, `ackReplyInfo` (the sequences, delivery count and
   timestamp) and `mqttParseSourceAckReply` (stream, consumer, sequence: the in-flight
-  register's shape check and the shared-group source-ACK gate's scope); it never
-  rebuilds a reply, and the only literal comparisons of reply strings compare two copies
-  of ONE recorded `source_ack_reply` (record immutability, terminal-source ownership), so
-  no comparison spans the two layouts. Flow control (`$JS.FC`), the flag's other half,
+  register's shape check and the shared-group source-ACK gate's scope). It rebuilds a
+  reply in exactly one place, a restored fast-path allocation's redelivery hint
+  (`mqttRestoredSourceNakSubject`, "The QoS 1 fast path", Restore): the v1 subject
+  `$JS.ACK.<stream>.<consumer>.1.<sseq>.<dseq>.0.0` from the source and the delivery
+  sequence its checkpoint entry recorded, and only ever to NAK it. That rests on two facts
+  of the pin: the leader subscribes the v1 layout whatever `js_ack_fc_v2` says, and
+  `processNak` reads only the stream and delivery sequences (`adflr < dseq <= o.dseq`, the
+  stream sequence still pending), never the delivery count or the latest delivery's reply,
+  so a NAK on a source's first delivery sequence re-offers it after later deliveries and
+  across a consumer-leader change (`TestAStaleDeliverySequencesNakRedeliversItsSource`). A
+  server that stopped honouring either fact leaves the hint unanswered, and the re-offer
+  comes at AckWait. The only literal comparisons of reply strings compare two copies of ONE
+  recorded `source_ack_reply` (record immutability, terminal-source ownership), so no
+  comparison spans the two layouts. Flow control (`$JS.FC`), the flag's other half,
   never reaches the broker: no broker consumer sets `FlowControl`. Every node of the
   replicated test harness runs `js_ack_fc_v2`, and single-node tests run the pin's
   default, so CI reads both layouts. `TestMQTTAckReplyLayoutV2Replicated` is the witness
@@ -7471,9 +7481,14 @@ only: a restart drops Fast Holds, whose checkpoint entries name no source.
 **The checkpoint** (`qos1_checkpoint.go`, `qos1_checkpoint_writer.go`). One record per
 generation, `$MQTT.inflight.ob.qos1ck.<idHash>.<gen>` on `$MQTT_sess`, inside the
 generation purge filter: `{v, t: tenure, c: closed, e: entries}`, each entry `{d:"o", p,
-n, u: durable, q: sequence}` for an allocation possibly on the wire, or `{d:"h", p, n}`
-for a Fast Hold. The schema is closed and every field bounded, so an entry's worst-case
-size is known when its licence is granted. The body is bounded at 256 KiB, a format-3
+n, u: durable, q: sequence, r: delivery}` for an allocation possibly on the wire, or
+`{d:"h", p, n}` for a Fast Hold. `r` is the consumer delivery sequence of the offer whose
+frame was first consumed for the allocation, omitted when none was recorded; the frame
+writer sets it before it publishes the attempt (`writeFastFrame`), so a snapshot that sees
+the allocation attempted sees its `r`, a later frame never rewrites it, and a restored
+allocation keeps the accepted entry's. The schema is closed and every field bounded, so an
+entry's worst-case size is known when its licence is granted. The body is bounded at
+256 KiB, a format-3
 constant, and every NATS peer must allow a `max_payload` covering it with an acceptance
 batch member's headers (see "The NATS dependency contract"). An acceptance that installs a
 generation creates its checkpoint empty, create-only, in its own batch; a resume rewrites
@@ -7587,11 +7602,24 @@ Where the reconciled entries differ from the accepted checkpoint's, the writer i
 so a replacement snapshot lands with no send to trigger it and the accepted bytes stop
 being reserved. Each restored entry is an allocation (`prev` set, DUP on its next frame,
 never released on expiry), sent again under its identifier when its source is offered
-again. A same-process resume keeps the discarded binding's last reply for each restored
-source as a one-shot **NAK hint**, sent by `resendPendingRedelivery` with the resume's own
-expiry check, source order and Receive Maximum budget, so the re-offer comes at once; the
-entry itself keeps no reply until the re-offer brings one, and a hint grants nothing else.
-A restart or a resume on another broker has no hint, and the re-offer comes after AckWait.
+again. **The redelivery hint** (`qos1_restore.go`) brings that re-offer at once instead
+of at AckWait, after a restart and on another broker as on this one: a NAK on the
+acknowledgement subject rebuilt from the entry's `r` (or, on a same-process resume, on
+the discarded binding's last reply), which grants nothing else. The hint is state of the
+allocation, copied from its recovery record at install: one eligibility bit, armed at the
+install and by a re-offer refused only because checkpoint admission was closed, and never
+for a source this binding's replay found gone (its record and any allocation installed
+for it are excluded together, under the lock the read's result is applied in). One
+selector NAKs, claiming what it takes: only after this binding's initial replay (reset at
+every bind), only while checkpoint admission is open, in source order, within the replay
+allowance of exactly the allocations it takes, so a denied, packet-size-refused or reaped
+allocation keeps its Receive Maximum unit counted. The initial replay takes them with the
+register-backed redeliveries under one allowance, whether or not the resume captured them
+(a cold resume captures before its restore), and the freed-slot pass, the install and the
+landing that reopens admission take the rest. Promptness is best effort: a lost NAK, or a
+server that stops honouring the v1 layout, leaves the re-offer to AckWait. Unchanged: a
+record's own re-offer saved while it was Blocked is woken at its install without pacing,
+and a mapped redelivery is not held to the Receive Maximum at its callback.
 A PUBACK on the resumed connection before that resend is not eligible (only `bound` makes
 it so): the resend follows, and its PUBACK settles. A restored allocation nothing will
 offer again is released by its consumer's ack floor reaching its sequence, or the

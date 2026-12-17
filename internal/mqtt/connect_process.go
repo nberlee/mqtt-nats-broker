@@ -1371,6 +1371,9 @@ restoreSession:
 		// what the rebind guard requires; the capture only needs the same critical
 		// section, not a position within it (issue #40 unit 1).
 		c.mqtt.tracker = es.leases
+		// Same critical section as the bind: no redelivery hint is taken for this binding before
+		// its own initial replay, and none the predecessor armed stays armed (qos1_restore.go).
+		es.resetRestoredHintsLocked()
 		// The requested Session Expiry Interval and Clean flag are NOT applied
 		// here. This CONNECT has not been granted yet — the reconciliation phase
 		// below can still refuse it — and the accept save a few lines down would

@@ -120,9 +120,12 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   so it never takes a freed slot's NAK from a delivery waiting at the cap: that exchange
   is resent by the resume's replay, or after a restart or failover, whose rebuilt entry has
   no ack subject to NAK, at AckWait. A fast-path QoS 1 delivery restored from its checkpoint
-  is replayed the same way by a same-process resume, which NAKs the discarded connection's
-  last reply for it as a one-shot hint; after a restart or a resume on another broker it
-  waits for AckWait. A withheld source that is already past its exchange
+  is replayed at once by any resume, after a restart and on another broker too: its
+  checkpoint entry records the delivery sequence its frame was first sent under, and the
+  resume NAKs the acknowledgement subject rebuilt from it (`docs/ARCHITECTURE.md`, "The
+  QoS 1 fast path", Restore). It waits for AckWait only when no sequence was recorded,
+  when the NAK is lost, or on a server that stops honouring the v1 acknowledgement layout.
+  A withheld source that is already past its exchange
   (acknowledged, being disposed of, or past PUBREC) can still take one NAK, whose re-offer
   goes to that exchange's owner and transmits nothing
   ([issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162)). Spec5
@@ -3962,7 +3965,10 @@ Residuals:
   in a shared group its re-offer may go to another member. That wait is
   bounded by AckWait: a re-offer delayed past it (a loaded server, a short AckWait) no
   longer holds later offers back, and one can then overtake it, as it can for any delivery
-  JetStream re-offers after AckWait.
+  JetStream re-offers after AckWait. A resume's restored delivery asks for its own re-offer
+  at once (the redelivery hint), so the later offers of its durable wait an AckWait behind
+  it only when its checkpoint entry recorded no delivery sequence or the hint goes
+  unanswered.
 - **Retained-message deliveries are covered across a restart, and so is the identifier**
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c). An admitted
   retained QoS 1/2 delivery has a register, an exchange and a copy, so a restart restores
@@ -4279,10 +4285,12 @@ Residuals:
 - **Promptness, not continuity, still depends on the reconnect being same-process.**
   A register-backed identifier is restored either way, and a fast-path QoS 1 one when its
   checkpoint carried it ("An ordinary QoS 1 delivery keeps its
-  identifier ..." above), but the immediate NAK-driven redelivery needs a JetStream ack
-  subject from before the reconnect, which a recovered entry does not have (a same-process
-  resume keeps a fast-path delivery's as a one-shot hint) — so after a restart the
-  redelivery waits out `AckWait`.
+  identifier ..." above), but the immediate NAK-driven redelivery of a register-backed
+  delivery needs a JetStream ack subject from before the reconnect, which a recovered
+  register does not have, so after a restart its redelivery waits out `AckWait`. A
+  fast-path QoS 1 delivery is the exception: its checkpoint entry records the delivery
+  sequence its NAK subject is rebuilt from (the redelivery hint above), so it is
+  redelivered at once on any resume.
 - **An unaccountable identifier space withholds new QoS 1/2 deliveries rather than
   refusing the session.** If the durable identifier space cannot be fully accounted for
   on resume — the walk failed, a register's body is corrupt, two registers name one

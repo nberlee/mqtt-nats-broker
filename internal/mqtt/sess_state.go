@@ -38,10 +38,11 @@ type mqttSession struct {
 	// fastRestoreObserving: the restored-allocation release observer runs (qos1_restore.go). Guarded
 	// by mu.
 	fastRestoreObserving string
-	// fastNakHints: a same-process resume's one-shot redelivery hints, the discarded binding's reply
-	// subject per restored source (qos1_restore.go), consumed by resendPendingRedelivery. A hint
-	// grants nothing: it only asks JetStream for the re-offer AckWait would bring. Guarded by mu.
-	fastNakHints map[mqttDeferredKey]string
+	// fastHintPIs indexes the restored allocations whose redelivery hint is armed (qos1_restore.go,
+	// takeRestoredHintsLocked); eligibility is the allocation's own state. fastHintsReady: this
+	// binding's initial replay has run, so the selector may take hints. Guarded by mu.
+	fastHintPIs    map[uint16]*mqttFastAlloc
+	fastHintsReady bool
 	// fastSources: each source durable's fast-path eligibility verdict on the current binding
 	// (qos1_fast.go, fastSourceVerdictLocked). Guarded by mu.
 	fastSources map[string]*mqttFastSourceVerdict

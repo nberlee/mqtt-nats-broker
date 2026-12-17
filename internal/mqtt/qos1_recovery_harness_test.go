@@ -635,6 +635,7 @@ func TestRecoveryHarnessDrainRetiresAfterADeniedDeliverysLastOwnerLeaves(t *test
 // is turned into its own hold by a configured-off teardown; a warm resume then accepts the stored
 // bytes (open X or its hold). X's delivery route is gone: the resume must not install X again.
 func TestRecoveryHarnessTornDownDeliveryIsNotReinstalledByAWarmResume(t *testing.T) {
+	testHoldRestoredHints(t) // X must stay unsent on the resumed binding until the teardown
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 20 * time.Second
 	s := testMQTTRunServer(t, o)

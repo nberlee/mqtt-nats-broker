@@ -1864,9 +1864,13 @@ them in order where a later lint change depends on an earlier cleanup.
   only, and a drain-claimed delivery discarded as never sent hands its register to the
   drain's finalizer instead of being registered again; all of it is format 3 as this
   change ships it.
-  Retained and shared QoS 1 stay on the registers. The design is
-  measured again as built, the takeover of an active owner with confirmations outstanding
-  on its own, and the owner's external benchmark is run against it. QoS 2 is unchanged.
+  A takeover or restart re-offers each restored fast-path delivery at once: its checkpoint
+  entry records the consumer delivery sequence of its first frame, and the resuming broker
+  NAKs it under the Receive Maximum instead of waiting for AckWait.
+  Retained and shared QoS 1 stay on the registers. The as-built design and the takeover of
+  an active owner with confirmations outstanding were measured on this machine, done
+  2026-12-17; what remains is the owner's external benchmark run against it. QoS 2 is
+  unchanged.
 
 - [x] An UNSUBSCRIBE that tears down a retained adoption saves the record omitting its durable
   before the release. Done 2026-12-17

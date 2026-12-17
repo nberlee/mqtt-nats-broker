@@ -960,6 +960,15 @@ var pendingStructureFieldWrites = map[string]int{
 	"trackPublishAs|sseq|RESIDENT":                                  1,
 	"beginSendLocked|fast.licences|RESIDENT":                        1, // numbers the fast sections of the shared allocation, under sess.mu
 	"mqttNewRestoredFastAllocation|fast.prev|CONSTRUCTOR":           1,
+	// The restored allocation's redelivery hint (qos1_restore.go), under sess.mu: armed at install or
+	// by an admission-refused re-offer, claimed by the selector, disarmed by the exclusion transition.
+	"armRestoredHintLocked|fast.hintArmed|RESIDENT":              1,
+	"claimRestoredHintLocked|fast.hintArmed|RESIDENT":            1,
+	"excludeRestoredHintLocked|fast.hintArmed|RESIDENT":          1,
+	"excludeRestoredHintLocked|fast.hintExcluded|RESIDENT":       1,
+	"maybeCompleteFastRecoveryLocked|fast.hintExcluded|DETACHED": 1, // copied from its record before the install
+	"maybeCompleteFastRecoveryLocked|fast.hintReply|DETACHED":    1,
+	"rearmRefusedRestoredHintLocked|fast.hintReply|RESIDENT":     1, // the refused re-offer's own reply
 }
 var pendingStructureEscapes = map[string]int{
 	"abandonInflightRegister|ARG delete":                            1,
@@ -1144,7 +1153,7 @@ var pendingStructureEscapes = map[string]int{
 	"replayAllowanceLocked|ARG len":                                     2,
 	"resendPendingRedelivery|ARG len":                                   3,
 	"resendPendingRedelivery|ARG make":                                  1,
-	"resendPendingRedelivery|ARG mqttPendingRedeliverable":              1,
+	"resendPendingRedelivery|ARG mqttPendingRedeliverable":              2, // a resume-captured entry, and a restored allocation's armed hint
 	"resendPendingRedelivery|ARG provenUnsentReleasableLocked":          1,
 	"resendPendingRedelivery|ARG replayAllowanceLocked":                 1,
 	"resolveAckAttempt|ARG handOffAcknowledgedPublish":                  1,
@@ -1223,9 +1232,21 @@ var pendingStructureEscapes = map[string]int{
 	"settleUnsentRestoredLocked|ARG mqttExpectExactly":                  1, // a destructive purge turns a possibly-sent restored allocation into a Fast Hold, exact-replacing it under sess.mu
 	"settleUnsentRestoredLocked|ARG mqttNewFastHold":                    1, // the same replacement: the hold copies the allocation identity and its source durable
 	"settleUnsentRestoredLocked|ARG setPendingLocked":                   1, // the same replacement, through the writer
-	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             1, // a predicate read: only a restored, never-sent-here allocation takes a same-process NAK hint
-	"restoreFastCheckpoint|ARG mqttRestoredUntransmitted":               1, // a predicate read: a hint is kept only for an allocation the restore installed
+	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             2, // predicate reads: only a restored, never-sent-here allocation is a hint candidate, at the scan and at the final validation
+	"resendPendingRedelivery|ARG mqttRestoredHintSubject":               1, // a read: the subject its hint NAKs
+	"resendPendingRedelivery|ARG claimRestoredHintLocked":               1, // claims a surviving hint under the lock its allowance was computed in
+	"armedRestoredHintsLocked|ARG mqttRestoredUntransmitted":            1, // a predicate read
+	"armedRestoredHintsLocked|INLIT":                                    1, // a selector candidate, never stored beyond the call
+	"beginSendLocked|ARG rearmRefusedRestoredHintLocked":                1, // an admission-refused restored re-offer re-arms its hint
+	"claimRestoredHintLocked|ARG mqttRestoredHintSubject":               1, // a read
+	"maybeCompleteFastRecoveryLocked|ARG armRestoredHintLocked":         1, // arms what it installs
+	"rearmRefusedRestoredHintLocked|ARG armRestoredHintLocked":          1,
+	"rearmRefusedRestoredHintLocked|ARG mqttRestoredUntransmitted":      1, // a predicate read
+	"takeRestoredHintsLocked|ARG claimRestoredHintLocked":               1,
+	"takeRestoredHintsLocked|ARG make":                                  1, // the replay set's capacity
+	"takeRestoredHintsLocked|ARG replayAllowanceLocked":                 1, // the allowance of exactly the selected set
 }
 var pendingStructureOtherMapWrites = map[string]int{
 	"resendPendingRedelivery|replay": 1,
+	"takeRestoredHintsLocked|replay": 1, // the selector's replay set, for its allowance only
 }

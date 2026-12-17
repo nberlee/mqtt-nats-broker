@@ -29,7 +29,7 @@ func TestQoS1CheckpointRoundTripsInIdentifierOrder(t *testing.T) {
 	ck := mqttNewQoS1Checkpoint(testQoS1CkNonce('T'))
 	ck.E = []mqttQoS1CheckpointEntry{
 		{D: mqttQoS1CkHold, P: 9, N: testQoS1CkNonce('b')},
-		{D: mqttQoS1CkOpen, P: 3, N: testQoS1CkNonce('a'), U: "dur", Q: 17},
+		{D: mqttQoS1CkOpen, P: 3, N: testQoS1CkNonce('a'), U: "dur", Q: 17, R: 41},
 	}
 	b, err := mqttEncodeQoS1Checkpoint(ck)
 	if err != nil {
@@ -40,7 +40,7 @@ func TestQoS1CheckpointRoundTripsInIdentifierOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got.T != ck.T || got.C || len(got.E) != 2 || got.E[0].P != 3 || got.E[1].P != 9 ||
-		got.E[0].U != "dur" || got.E[0].Q != 17 || got.E[1].U != _EMPTY_ {
+		got.E[0].U != "dur" || got.E[0].Q != 17 || got.E[0].R != 41 || got.E[1].U != _EMPTY_ || got.E[1].R != 0 {
 		t.Fatalf("round trip: %+v", got)
 	}
 }
@@ -58,7 +58,10 @@ func TestQoS1CheckpointRefusesEveryShapeItDoesNotDefine(t *testing.T) {
 		"unknown disposition": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"s","p":1,"n":"` + n1 + `"}]}`,
 		"open without source": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"o","p":1,"n":"` + n1 + `"}]}`,
 		"hold with source":    `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"h","p":1,"n":"` + n1 + `","u":"d","q":4}]}`,
-		"identifier zero":     `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"h","p":0,"n":"` + n1 + `"}]}`,
+		"hold with delivery":  `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"h","p":1,"n":"` + n1 + `","r":7}]}`,
+		"zero delivery spelled": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"o","p":1,"n":"` + n1 +
+			`","u":"d","q":4,"r":0}]}`,
+		"identifier zero": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"h","p":0,"n":"` + n1 + `"}]}`,
 		"duplicate identifier": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"h","p":1,"n":"` + n1 +
 			`"},{"d":"h","p":1,"n":"` + n2 + `"}]}`,
 		"duplicate source": `{"v":1,"t":"` + ten + `","c":false,"e":[{"d":"o","p":1,"n":"` + n1 +
@@ -83,7 +86,7 @@ func TestQoS1CheckpointRefusesEveryShapeItDoesNotDefine(t *testing.T) {
 func TestQoS1CheckpointEntryNeverOutgrowsItsReservation(t *testing.T) {
 	dur := strings.Repeat("d", 40)
 	one := mqttNewQoS1Checkpoint(testQoS1CkNonce('T'))
-	one.E = []mqttQoS1CheckpointEntry{{D: mqttQoS1CkOpen, P: ^uint16(0), N: testQoS1CkNonce('a'), U: dur, Q: ^uint64(0)}}
+	one.E = []mqttQoS1CheckpointEntry{{D: mqttQoS1CkOpen, P: ^uint16(0), N: testQoS1CkNonce('a'), U: dur, Q: ^uint64(0), R: ^uint64(0)}}
 	b1, err := mqttEncodeQoS1Checkpoint(one)
 	if err != nil {
 		t.Fatal(err)
@@ -180,5 +183,33 @@ func TestOnlyAnAcceptanceCarriesACheckpoint(t *testing.T) {
 	tr := testAcceptCheckpointTransition(t, mqttTransitionBind, "g1", "g1", 7, mqttNewQoS1Checkpoint(testQoS1CkNonce('T')))
 	if err := mqttCheckTransitionKindRules(tr); err == nil || !strings.Contains(err.Error(), "only an acceptance writes") {
 		t.Fatalf("a bind carrying a checkpoint: %v, want the slot refusal", err)
+	}
+}
+
+// TestRestoredSourceNakSubjectAcknowledgesItsSource: the subject a hint NAKs is a JetStream
+// acknowledgement subject of exactly its source, carrying the recorded delivery sequence, and nothing
+// is rebuilt from a missing part.
+func TestRestoredSourceNakSubjectAcknowledgesItsSource(t *testing.T) {
+	const dur = "sess-dur_abc"
+	subj := mqttRestoredSourceNakSubject(dur, 17, 41)
+	if !mqttSourceAckReplyBinds(subj, mqttStreamName, dur, 17) {
+		t.Fatalf("%q does not acknowledge %s/17", subj, dur)
+	}
+	if sseq, dseq, _, _, _ := ackReplyInfo(subj); sseq != 17 || dseq != 41 {
+		t.Fatalf("%q carries stream %d delivery %d, want 17 and 41", subj, sseq, dseq)
+	}
+	if got := mqttSourceDeliverySeq(subj, dur, 17); got != 41 {
+		t.Fatalf("delivery sequence %d, want 41", got)
+	}
+	if got := mqttSourceDeliverySeq(subj, dur, 18); got != 0 {
+		t.Fatalf("a reply of another source yielded delivery sequence %d", got)
+	}
+	for _, c := range []struct {
+		dur        string
+		sseq, dseq uint64
+	}{{_EMPTY_, 17, 41}, {dur, 0, 41}, {dur, 17, 0}} {
+		if s := mqttRestoredSourceNakSubject(c.dur, c.sseq, c.dseq); s != _EMPTY_ {
+			t.Fatalf("%+v rebuilt %q", c, s)
+		}
 	}
 }

@@ -68,6 +68,10 @@ type mqttQoS1CheckpointEntry struct {
 	N string `json:"n"`
 	U string `json:"u,omitempty"` // the source durable (open only)
 	Q uint64 `json:"q,omitempty"` // the source stream sequence (open only)
+	// R is the consumer delivery sequence of the offer under which the allocation's frame was first
+	// consumed (open only; 0: none recorded). A resume rebuilds a NAK subject from it, a redelivery hint
+	// that grants nothing (mqttRestoredSourceNakSubject).
+	R uint64 `json:"r,omitempty"`
 }
 
 var errMQTTQoS1CheckpointMalformed = errors.New("malformed QoS 1 checkpoint")
@@ -169,8 +173,8 @@ func mqttValidateQoS1Checkpoint(ck *mqttQoS1Checkpoint) error {
 			}
 			srcs[k] = struct{}{}
 		case mqttQoS1CkHold:
-			if e.U != _EMPTY_ || e.Q != 0 {
-				return fmt.Errorf("%w: hold entry %d carries a source", errMQTTQoS1CheckpointMalformed, e.P)
+			if e.U != _EMPTY_ || e.Q != 0 || e.R != 0 {
+				return fmt.Errorf("%w: hold entry %d carries a source or a delivery sequence", errMQTTQoS1CheckpointMalformed, e.P)
 			}
 		default:
 			return fmt.Errorf("%w: entry %d has disposition %q", errMQTTQoS1CheckpointMalformed, e.P, e.D)
@@ -186,8 +190,8 @@ func mqttValidateQoS1Checkpoint(ck *mqttQoS1Checkpoint) error {
 func mqttQoS1CheckpointEntryWorstCase(durLen int) int {
 	maxPI := len(strconv.FormatUint(uint64(^uint16(0)), 10))
 	maxSeq := len(strconv.FormatUint(^uint64(0), 10))
-	// {"d":"o","p":65535,"n":"<nonce>","u":"<durable>","q":18446744073709551615},
-	return len(`{"d":"o","p":,"n":"","u":"","q":},`) + maxPI + mqttInflightNonceLen + durLen + maxSeq
+	// {"d":"o","p":65535,"n":"<nonce>","u":"<durable>","q":18446744073709551615,"r":18446744073709551615},
+	return len(`{"d":"o","p":,"n":"","u":"","q":,"r":},`) + maxPI + mqttInflightNonceLen + durLen + 2*maxSeq
 }
 
 // mqttQoS1CheckpointFrameBytes is the body's fixed part beside its entries for a tenure of tenureLen
