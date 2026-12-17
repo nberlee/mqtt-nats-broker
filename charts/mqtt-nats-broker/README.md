@@ -179,9 +179,9 @@ a kind cluster (`make helm-smoke`). What a customization adds is yours: a `merge
 Everything under `nats:` is the official NATS chart's own values
 (<https://github.com/nats-io/k8s>, `helm/charts/nats`, version 2.15.1), passed through
 untranslated, except one default: that chart's server image, `nats:2.15.1-alpine`, is
-below the broker's 2.15.2 floor, so `nats.container.image` defaults to
-`synadia/nats-server:2.15.2-alpine3.22`, the upstream publisher's own build of
-the same image, until the NATS chart ships one at the floor. The chart's defaults there
+below the broker's 2.15.4 floor, so `nats.container.image` defaults to
+`nats:2.15.4-alpine`, the same Docker Official image at the floor's tag, until the NATS
+chart ships one at the floor. The chart's defaults there
 enable JetStream with the consumer limit the broker needs, create the broker's account
 with the deny ACL for anonymous clients, take the four credential variables from
 `broker.credentials.secretName`, disable NATS Box, and run the server Restricted. For a

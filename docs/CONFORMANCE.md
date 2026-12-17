@@ -301,9 +301,10 @@ read into a positive claim of absence:
   `NewJSNoMessageFoundError()`, so a disk read failure, a corrupt block or a closing store
   is indistinguishable from an exhausted suffix. - A record whose deferred checksum check
   fails is **silently skipped** by `msgBlock.firstMatching` — and by `firstMatchingMulti`,
-  none of whose three lookups propagates any error — which returns a LATER record
-  successfully, with no error and no no-message response. Reproduced against the pinned
-  server on 2026-09-21. A walk can therefore complete, by any client-visible measure,
+  which skips a record whose lookup fails and goes on — which returns a LATER record
+  successfully, with no error and no no-message response. Reproduced on 2026-09-21, and
+  again against the pinned v2.15.4 on 2026-12-16. A walk can therefore complete, by any
+  client-visible measure,
   having never visited a record a healthy replica still retains. - A `STREAM.INFO` horizon
   samples `State` and `Cluster.Leader` independently, so an election between the two
   samples returns a lagging follower's state under the new leader's name. Refusing a
@@ -1337,7 +1338,10 @@ ledger is an empty inventory), the duty traversal's entries (a missing entry is 
 UNCERTAIN, fail-closed), exchanges, resources, name ownership and closure certificates.
 
 **[issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112)** (a
-create-only compare-and-swap admitted over an unreadable occupant). The
+create-only compare-and-swap admitted where the server could not look the subject up; at the
+pinned v2.15.4 an occupant still in the store's per-subject state is found even when its
+record cannot be read, and a per-subject lookup that fails still reads as an empty subject).
+The
 create-only writes: every transition outcome (and the ABORTED verdict that competes for
 the same subject), each closure, a creation's authority and a
 shard's first registry record, a reopen's session record, the first name-ownership claim
@@ -1695,14 +1699,14 @@ witness is kept with the lane and a report is drafted for filing after alpha.
 
 **What is true of this broker today.** `$MQTT.inflight.` uses a `MaxMsgsPer: 1` subject as
 a single-slot register: each rewrite limit-evicts the prior copy, and a terminal ack
-deletes the survivor at its exact sequence. On v2.15.1 (store paths unchanged in v2.15.2)
-a recovery that rebuilds a stream from raw blocks (a crash, an unclean shutdown, or a
+deletes the survivor at its exact sequence. On v2.15.1 and the pinned v2.15.4 a recovery
+that rebuilds a stream from raw blocks (a crash, an unclean shutdown, or a
 stale or missing `index.db`) can REVIVE an evicted copy when a neighbour keeps the
 register's storage block non-empty and the survivor carried an explicit-delete tombstone.
 A revived register is read back as a live pending delivery and reserves its packet
 identifier at the next resume. **Reproduced on a CLEAN shutdown too (2026-09-24,
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) PUBCOMP unit):** a
-minimal real-server witness (reproduced on v2.15.1; store paths unchanged in v2.15.2) — a
+minimal real-server witness (reproduced on v2.15.1 and on v2.15.4) — a
 `MaxMsgsPer: 1` register rewritten once (by a plain CAS, and separately by an atomic
 batch), a neighbour record, the survivor exact-deleted, the subject reading empty —
 revives the evicted first version after an ordinary `Shutdown()` and restart, in both
@@ -4690,7 +4694,7 @@ missing-close- observation fallback is unchanged.
 
 [issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183), tracked in
 `docs/known-upstream-issues.md` (BATCH-SYNC-UNDER-STREAM-LOCK). A CONNECT commits durable
-atomic batches on `$MQTT_sess` before its success CONNACK. In nats-server v2.15.2 an R1
+atomic batches on `$MQTT_sess` before its success CONNACK. In nats-server v2.15.4 an R1
 batch's staging store is synced while the stream's locks are held, so a CONNECT can wait
 for other clients' session-stream commits, background reclamation included, as well as
 its own staging sync. Same-ID clean starts right after a cleanup have exceeded the Paho
@@ -4837,7 +4841,7 @@ the failing rounds traced, no offer reached any broker callback. These remain:
   interest asynchronously, so a message selected under stale interest, or routed after the
   UNSUB, reaches no subscriber. Its `didNotDeliver` does not requeue the sequence in push
   mode (the pull branch does), so the message is redelivered only at AckWait although the
-  server knows it was not delivered. Pinned v2.15.2 and `main` alike
+  server knows it was not delivered. Pinned v2.15.4 and `main` alike
   (`docs/known-upstream-issues.md`, PUSH-DIDNOTDELIVER). The broker never sees a reply
   subject for it. The remaining failing rounds are consistent with this; they are not
   individually attributed.
@@ -6348,7 +6352,7 @@ rolling upgrade.
 [issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184), tracked in
 `docs/known-upstream-issues.md` (STREAMINFO-NOTFOUND-AFTER-CREATE). At startup the broker
 re-reads every `$MQTT_*` stream it created or found created by a peer. On a JetStream
-cluster, nats-server v2.15.2 can answer that read "stream not found" for a stream whose
+cluster, nats-server v2.15.4 can answer that read "stream not found" for a stream whose
 creation it has just acknowledged, and the broker treats "not found" as a refusal: its
 startup ends with `lookup stream "<name>" after create: stream not found (10059)` and the
 process exits. A supervisor restart (a Kubernetes pod, a container restart policy) brings
@@ -6496,7 +6500,7 @@ precedent established:
   `jetstream { limits { default_max_consumers: -1 } }`, or the account tier must carry an
   explicit positive `max_consumers` above the deployment's working set — a deployment
   prerequisite beside the cluster-wide version floor, and unenforced. It is stated
-  unconditionally because the floor (2.15.2) is above 2.15.0: every supported peer has the
+  unconditionally because the floor (2.15.4) is above 2.15.0: every supported peer has the
   option.
   Tracked as [issue #97](https://github.com/nberlee/mqtt-nats-broker/issues/97),
   whose decision (2026-10-12) is to keep this a deployment
@@ -6511,25 +6515,18 @@ precedent established:
   cannot enumerate peers without the system account. Neither is a later reconnect of the
   service connection to another server, a meta-leader change, or a peer downgraded while
   the broker runs; nor the server a client's auth-passthrough connection lands on. A
-  2.15.0 or 2.15.1 meta leader passes, because it reports the same API level as 2.15.2.
+  meta leader from 2.15.0 through 2.15.3 passes, because it reports the same API level as
+  2.15.4; a 2.15.3 peer elsewhere in the cluster can then report a committed consumer not
+  found while it recovers it (CONSUMERINFO-NONODE-NOTFOUND,
+  `docs/known-upstream-issues.md`), which the broker takes as absence and replaces that
+  client's durable.
   What such a peer does to the broker is whatever it lacks, surfacing as the request
   that needed it failing. The version on every peer stays a deployment prerequisite.
-
-- **A v2.15.3 peer can report a committed consumer not found while it recovers it.** It
-  is above the floor and passes every check, but while it holds a consumer's assignment
-  before the consumer's Raft node exists it answers consumer info "not found" after
-  500 ms, and that answer wins when the consumer's leader answers slower
-  (CONSUMERINFO-NONODE-NOTFOUND, `docs/known-upstream-issues.md`). The broker takes it as
-  absence and, on the client's next reconnect, replaces that client's durable, so the
-  messages the old durable still owed are skipped. v2.15.2 does not do this; the pin and
-  the floor stay there until a release carries
-  [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894). Run v2.15.2 on
-  every peer meanwhile.
 
 - **This project's own external conformance environments meet both prerequisites,
   and assert them.** All three launches — the two CI conformance jobs
   (`.github/workflows/ci.yml`) and `test/conformance/docker-compose.yml` — run
-  `synadia/nats-server:2.15.2-scratch` *by digest*, at the floor, with
+  `synadia/nats-server:2.15.4-scratch` *by digest*, at the floor, with
   `default_max_consumers: -1`. The digest rather than a tag is deliberate and stays: a
   floating tag moves the backing server with no repository change and no paired
   configuration edit, which is how two environments come to disagree about the server they
@@ -6583,7 +6580,7 @@ the compatibility boundary (no released contract exists for either):
   until the stream is fixed. Fixing it means the whole-bundle reset per the
   compatibility boundary — all seven broker-owned streams are one recreation unit, so
   recreating the offending stream alone is refused. The support floor is nats-server
-  2.15.2, which always understands `AllowMsgTTL`, as did every release back to 2.14.5.
+  2.15.4, which always understands `AllowMsgTTL`, as did every release back to 2.14.5.
 - **The two inherited upstream migrations are gone.** Pre-2.10 nats-server
   per-client `$MQTT_sess_<hash>` session streams and pre-2.10.10 single-subject
   retained messages are no longer transferred at startup — and they are no
@@ -6617,7 +6614,7 @@ bundle") restore every state they capture, witnessed in
   acknowledged above its consumer's acknowledgement floor is delivered to it again**,
   once, as a new delivery: DUP 0, under an identifier allocated afresh, which need not
   be the one it had
-  (`TestNetworkRestoreOfAReplicatedBundleReoffersAboveTheAckFloor`). nats-server 2.15.2
+  (`TestNetworkRestoreOfAReplicatedBundleReoffersAboveTheAckFloor`). nats-server 2.15.4
   writes a clustered consumer with acknowledgements pending at its floor. Completed QoS 2
   messages are not delivered again; a cold copy delivers neither again.
 - **A network backup of a `$MQTT_rmsgs` with `Sources` is not a coherent capture of the
@@ -6696,7 +6693,7 @@ The probes, the exit status and the frozen records are one definition
   a consumer create being applied and placed, or about the other streams' leaders. The
   embedded meta check passes a meta replica that is catching up, and the external topology
   has no local meta check at all, since the broker does not own the server. nats-server
-  2.15.2 serves info requests behind other API requests, so under heavy API load a probe
+  2.15.4 serves info requests behind other API requests, so under heavy API load a probe
   can time out and withdraw a pod whose own requests are being served. The handler's answer
   can wait on nats.go's connection mutex during a reconnect, as the connection check
   already did. Readiness only steers the Service: a client that reaches a withdrawn broker
@@ -7199,8 +7196,8 @@ at all ([issue #56](https://github.com/nberlee/mqtt-nats-broker/issues/56)).
 `MQTT.AckWait` has no command-line flag or environment variable, and the standalone
 command leaves it at zero, selecting the broker's default. Programmatic callers can supply
 a positive duration, which the broker forwards unchanged to JetStream; `ValidateOptions`
-rejects negative values but imposes no upper bound. In the pinned nats-server v2.15.2
-source (consumer validation is unchanged from v2.15.1), consumer validation accepts
+rejects negative values but imposes no upper bound. In the pinned nats-server v2.15.4
+source (its handling of `AckWait` is unchanged from v2.15.1), consumer validation accepts
 `time.Duration(math.MaxInt64)`, but `consumer.ackWait` adds a 1 ms timer delay without
 overflow checking. Source tracing shows that this can produce a negative pending-message
 timer interval and repeated immediate timer resets while a delivery remains

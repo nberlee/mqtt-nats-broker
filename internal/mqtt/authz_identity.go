@@ -487,8 +487,9 @@ func (p *mqttSubjectPermissions) deniesDelivery(subject, queue string) bool {
 // entry's queue pattern, matched with SubjectMatchesFilter. The serve judges a copy's real
 // subject with it (checkRetainedServeVerdict) and the transmission the subject rebuilt from
 // the copy's topic (checkRetainedTopicDenyVerdict); keeping one rule on both keeps which
-// copies a serve admits, and so which take an in-flight slot, as it was. A nil receiver
-// denies nothing.
+// copies a serve admits, and so which take an in-flight slot, as it was. From nats-server
+// v2.15.3 SubjectMatchesFilter reads a token that only begins with "*" literally, so this
+// rule and admitsDelivery agree on such a token. A nil receiver denies nothing.
 func (p *mqttSubjectPermissions) deniesOnRetainedRoute(subject, queue string) bool {
 	if p == nil {
 		return false
@@ -510,7 +511,8 @@ func (p *mqttSubjectPermissions) deniesOnRetainedRoute(subject, queue string) bo
 // mqttPermissionMatches reports whether the permission entry filter matches the concrete
 // subject as nats-server reads the entry: a token is a wildcard only when it is a whole "*"
 // (one token) or ">" (one or more), so an entry token that merely begins with "*" is
-// literal, which SubjectMatchesFilter does not honor.
+// literal, which SubjectMatchesFilter honors only from nats-server v2.15.3; this rule is
+// stated here rather than borrowed.
 func mqttPermissionMatches(subject, filter string) bool {
 	st := strings.Split(subject, ".")
 	ft := strings.Split(filter, ".")
@@ -536,7 +538,8 @@ func mqttQueueMatches(queue, pattern string) bool {
 		return true
 	}
 	// nats-server reads the pattern as a wildcard only when a whole token is "*" or ">";
-	// SubjectMatchesFilter would also take a token that merely begins with "*".
+	// SubjectMatchesFilter before v2.15.3 also took a token that merely begins with "*",
+	// so the whole-token check stays ahead of it.
 	return mqttHasWildcardToken(pattern) && server.SubjectMatchesFilter(queue, pattern)
 }
 

@@ -115,14 +115,54 @@ with open(path, "w") as f:
 PY
 }
 
+# edit_in_funcs is edit confined to the bodies of the named top-level functions (from a
+# `func` line naming one, up to the next top-level `func` line): the anchor must match
+# exactly `want` times there, and an occurrence outside them is neither counted nor
+# changed. For an anchor whose text the server repeats in a function the mutation must
+# not reach. Every named function must exist, so a rename aborts rather than shrinking
+# the mutation.
+edit_in_funcs() {
+  local file=$1 want=$2 from=$3 to=$4
+  shift 4
+  case $from in
+    *"
+"*) die "mutation patterns must be single-line, got: $from" ;;
+  esac
+  python3 - "$file" "$want" "$from" "$to" "$@" <<'PY' || die "scoped mutation failed in $file: $from"
+import re, sys
+path, want, old, new, funcs = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5:]
+lines = open(path).read().split("\n")
+func_re = re.compile(r"^func (?:\([^)]*\) )?([A-Za-z_][A-Za-z0-9_]*)\(")
+current, seen, got = None, set(), 0
+for i, line in enumerate(lines):
+    m = func_re.match(line)
+    if m:
+        current = m.group(1)
+        if current in funcs:
+            seen.add(current)
+    if current in funcs and old in line:
+        got += line.count(old)
+        lines[i] = line.replace(old, new)
+missing = [f for f in funcs if f not in seen]
+if missing:
+    sys.exit(f"functions not found: {', '.join(missing)}")
+if got != want:
+    sys.exit(f"pattern matched {got} times inside {', '.join(funcs)}, want {want}")
+open(path, "w").write("\n".join(lines))
+PY
+}
+
 apply_mutation() {
   local tree=$1 name=$2
   case $name in
     m-term-guard)
-      # Raft's refusal of a proposal whose captured term is no longer current.
-      edit "$tree/server/raft.go" 2 \
+      # Raft's refusal of a proposal whose captured term is no longer current, in both
+      # proposal paths. From v2.15.3 SendSnapshot carries the same guard; it is not a
+      # proposal, so the mutation is scoped to the two that are.
+      edit_in_funcs "$tree/server/raft.go" 2 \
         'if state := n.State(); state != Leader || term != n.term {' \
-        'if state := n.State(); state != Leader {'
+        'if state := n.State(); state != Leader {' \
+        proposeLocked ProposeMulti
       ;;
     m-captured-term)
       # JetStream's propagation of the term the operation captured: the fixture

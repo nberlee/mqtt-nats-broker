@@ -27,19 +27,15 @@ chapters P and U by name) and none is an alpha blocker. The alpha gate owes only
 the dependency floor: when a correction ships, the pin and the documented floor
 move onto it and the item is ticked.
 
-Pin: `nats-server v2.15.2`, moved from v2.15.1 on 2026-10-27 (v2.15.3, the latest release,
-is not adopted). The issues recorded before that pin (MAXMSGSPER-REVIVAL, issue #110,
-issue #111, issue #112, INPROCESS-REFUSAL and CALLOUT-CONN-TYPES) were re-reproduced on
-v2.15.1 on 2026-10-11 with their real-server witnesses, and the store functions each one
-cites are byte-identical between v2.15.0 and v2.15.1 (`docs/ARCHITECTURE.md`, "The
-v2.15.0 → v2.15.1 audit") and again between v2.15.1 and v2.15.2 ("The v2.15.1 → v2.15.2
-audit": the one store change, `readStreamState`'s bounds checks, touches only a malformed
-index state file). Their
-witnesses were not re-run on v2.15.2. CALLOUT-CONN-TYPES is corrected in v2.15.2, and its
-witness was re-run on both. The earlier check against `main` (`v2.16.0-dev`) dates from
-each issue's own section and was not repeated. v2.15.3 was assessed on 2026-11-13 and is
-not adopted: it introduces CONSUMERINFO-NONODE-NOTFOUND, below. Each issue recorded
-later names the versions and `main` revision it was tested on in its own section.
+Pin: `nats-server v2.15.4`, moved from v2.15.2 on 2026-12-16 with the floor; v2.15.3 was
+never pinned. Unlike the bump before it, the delta changes the store and the JetStream files
+(`docs/ARCHITECTURE.md`, "The v2.15.2 → v2.15.4 audit"), so every issue below with a
+witness was re-run on v2.15.4 on 2026-12-16, beside v2.15.2 (and v2.15.3 where it brackets
+a
+change). CONSUMERINFO-NONODE-NOTFOUND is corrected in v2.15.4; issue #112's witness stops
+reproducing from v2.15.3 without an upstream correction (its section); every other issue
+still reproduces. CALLOUT-CONN-TYPES is corrected in v2.15.2. Each issue's section names the
+versions and `main` revision it was tested on.
 DRAIN-ACROSS-RECONNECT, a nats.go defect, is corrected in nats.go v1.56.0, the client pin
 since 2026-11-17.
 
@@ -47,15 +43,15 @@ since 2026-11-17.
 
 | ID | One line | Upstream | Blocks | Status |
 |---|---|---|---|---|
-| MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every admitted QoS 1/2 register in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.1; store paths unchanged in v2.15.2 |
-| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.1; store paths unchanged in v2.15.2 |
-| [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.1; store paths unchanged in v2.15.2 |
-| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | To be filed | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Witness ready, not yet filed; reproduces on v2.15.1; store paths unchanged in v2.15.2 |
-| INPROCESS-REFUSAL | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | To be reported to nats.go and nats-server after the alpha (ROADMAP section 8) | embedded mode's refusal latency for a wrong MQTT credential or service credential (a stated residual, not a blocker) | Witness ready; reproduces on v2.15.1 with nats.go v1.54.0; `InProcessConn` unchanged on `main` |
-| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness (6 of 200 rounds wait for AckWait); same source on `main` |
-| CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894) (open, LGTM) fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | moving the pin and the floor to v2.15.3; a deployment that runs v2.15.3 servers anyway (a stated residual) | Reproduced on v2.15.3 (2 of 3), not on v2.15.2 (0); pin held at v2.15.2 |
-| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering on `main` |
-| STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 with an embedded-cluster witness (6 of 2400 reads); handler unchanged on `main` |
+| MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every admitted QoS 1/2 register in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.4 |
+| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
+| [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
+| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | To be filed | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Not yet filed; the witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused), while a per-subject lookup that fails still reads as an empty subject |
+| INPROCESS-REFUSAL | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | To be reported to nats.go and nats-server after the alpha (ROADMAP section 8) | embedded mode's refusal latency for a wrong MQTT credential or service credential (a stated residual, not a blocker) | Witness ready; reproduces on v2.15.4 with nats.go v1.56.0; `InProcessConn` unchanged on `main` |
+| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
+| CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**: reproduced on v2.15.3 (2 of 9 runs), not on v2.15.4 (0 of 9), and again on v2.15.4 with the fix reverted (3 of 9); closed by the v2.15.4 pin and floor |
+| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` |
+| STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
 
 ## MAXMSGSPER-REVIVAL: a limit-evicted record revives on raw-block recovery
 
@@ -185,6 +181,12 @@ current write boundary refuses its fixture shape before anything is stored; ther
 only the pin moved to v2.15.1, the limit-evicted first version revives after a clean
 restart in both the plain-CAS and atomic-batch modes.
 
+**Re-run on v2.15.4 (2026-12-16): both witnesses reproduce.** The minimal witness prints
+`RESURRECTED seq=3` in 3 of 3 runs on v2.15.2 and on v2.15.4, with the control clean; the
+harness witness at `1b2a49a`, with only the pin moved, revives in both modes on both. The
+v2.15.4 recovery changes (empty blocks kept for their tombstones) leave limit removals
+writing no tombstone.
+
 **Unblock.** An upstream correction plus a reviewed pin bump closes this defect and
 the register path is no longer exposed. Neither
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) unit waits on it:
@@ -203,8 +205,8 @@ failure as its own end. The supported suffix enumerations it reaches (with
 the [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) and
 [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) exposure.
 Receiver is `msgBlock`: `firstMatching` returns early only
-on `errPartialCache`/`errNoCache`, and `firstMatchingMulti`'s three `cacheLookup`
-sites do not propagate the error (one discards it and reports success). Filed as
+on `errPartialCache`/`errNoCache`, and `firstMatchingMulti` (rewritten in v2.15.3 around
+one lookup site) skips a record whose lookup fails and goes on. Filed as
 [nats-server#8632](https://github.com/nats-io/nats-server/issues/8632). Reproduced
 against `v2.15.0`; byte-identical on `main` as of the filing date. Unblock: an
 upstream correction plus a reviewed pin bump.
@@ -213,6 +215,10 @@ upstream correction plus a reviewed pin bump.
 the later record and never the damaged one, with no error and no gap; the undamaged
 control delivers both. Upstream status on that date: #8632 is open, and the latest
 maintainer comment there (2026-09-22) treats a checksum failure as lost data.
+
+**Re-run on v2.15.4 (2026-12-16): reproduces**, although `LoadNextMsg`, `firstMatching` and
+`firstMatchingMulti` changed: the enumeration skips the damaged record with no error and no
+gap, and the control delivers both.
 
 ## issue #111: a point-read failure reads as absence
 
@@ -226,6 +232,9 @@ different repair. Tracked under #8632 rather than filed separately.
 
 **Re-run on v2.15.1 (2026-10-11): reproduces.** A point read of the damaged sequence still
 answers `message not found`.
+
+**Re-run on v2.15.4 (2026-12-16): reproduces.** Both the read by sequence and the
+last-for-subject read of the damaged record answer `message not found`.
 
 **The point-read absence census was RETIRED on 2026-10-15.** Its two checks that state a
 transport fact survive as `internal/mqtt/jsa_msgget_transport_test.go`: every point read
@@ -251,6 +260,22 @@ before. The two witness variants print output identical to a v2.15.0 run of the 
 module. On #8632 the maintainer's 2026-09-22 comment says an expectation of zero "still
 legitimately passes" over a record that failed its checksum.
 
+**Re-run on v2.15.4 (2026-12-16): the witness no longer reproduces, from v2.15.3.** With a
+damaged occupant that is not the stream's last record, the create-only publish and a
+one-member atomic batch are both refused (`wrong last sequence: 1`) on v2.15.3 and v2.15.4,
+and both admitted on v2.15.2. The change is PR
+[#8807](https://github.com/nats-io/nats-server/pull/8807), a performance change: both
+admission checks look the subject up with `LoadLastSeq`, which answers from per-subject
+state without reading the record, so an occupant still in that state is found. It is not a
+correction of the conflation, and the issue stays open:
+
+- `LoadLastSeq` discards the error of its per-subject lookup (`lastSeqLocked`) and reports
+  "not found", so a create-only write over a subject whose per-subject state cannot be loaded
+  or recalculated is still admitted. That is a source reading; no witness reaches it yet.
+- The server now answers the damaged subject both ways: the expectation check reports the
+  occupant at sequence 1 while every read of it answers `message not found` (issue #110 and
+  issue #111, which still reproduce).
+
 ## INPROCESS-REFUSAL: a refused in-process connect waits out the write deadline
 
 **What.** A client connecting through `Server.InProcessConn` (nats.go's `InProcessServer`
@@ -275,7 +300,9 @@ a client that is itself blocked writing.
 **Witness.** A test outside this repository:
 one server from a configuration file, a wrong-password connect and an over-limit connect,
 each over TCP and in-process; it requires the in-process refusal to match the TCP error
-within the 2 s connect timeout, and fails on both cases on v2.15.1.
+within the 2 s connect timeout, and fails on both cases on v2.15.1, and again on v2.15.4
+with nats.go v1.56.0 (both in-process refusals take 10 s and report a closed pipe, while
+TCP refuses in under 1 ms; 2026-12-16).
 
 **Here.** Embedded mode refuses a wrong MQTT credential about 10 s late, and a wrong
 service credential fails startup after the same delay with the pipe error.
@@ -309,7 +336,9 @@ to nobody.
 **Where.** `server/consumer.go` `didNotDeliver` and `loopAndGatherMsgs`, v2.15.2 and
 `main` (checked 2026-11-04). No existing upstream issue found. Witness (outside this repository):
 a racing publisher, the subscription drained before resubscribing; 6 of 200 rounds are
-redelivered only at AckWait.
+redelivered only at AckWait. Re-run on 2026-12-16 with the versions interleaved: 24 of 600
+rounds on v2.15.2 and 17 of 600 on v2.15.4, every late one at AckWait; `didNotDeliver` is
+unchanged in v2.15.4.
 
 **Here.** The remaining part of a QoS 1/2 offer racing its subscriber's detach
 (`docs/CONFORMANCE.md`). The broker never sees a reply subject for such a push and does
@@ -356,8 +385,14 @@ reported not found in 2 of 3 runs on v2.15.3 and in none on v2.15.2. Without the
 delay, over 2.5 million replies gave none on either.
 
 **Upstream.** PR [#8894](https://github.com/nats-io/nats-server/pull/8894), "Consumer info
-not found for consumer without Raft node yet", open and approved on 2026-11-16. The pin and
-the floor stay at v2.15.2 and move to the release that carries the fix.
+not found for consumer without Raft node yet", released in v2.15.4: a member holding a
+committed assignment without its node no longer answers, and only an assignment still in
+flight is answered "not found".
+
+**Fixed in v2.15.4 (2026-12-16).** With both witness-only delays, a committed consumer was
+reported not found in 2 of 9 runs on v2.15.3 and in 0 of 9 on v2.15.4; on the v2.15.4 tree
+with the fix reverted, in 3 of 9, so the witness still discriminates. The pin and the floor
+moved to v2.15.4 that day.
 
 ## BATCH-SYNC-UNDER-STREAM-LOCK: an R1 batch commit syncs while holding the stream's locks
 
@@ -393,7 +428,10 @@ the transport and the reply's delivery.
 
 **Upstream.** To be reported by the owner; no matching issue was found in a search on
 2026-11-17 (#8810, group commit for `sync_interval: always`, is adjacent). The same
-ordering is on `main` at `fc69bed`. When a release syncs outside the stream-wide locks,
+ordering is on `main` at `fc69bed`, and in v2.15.4 (`readyForCommit`, `newBatchStore` and
+`FlushAllPending` are unchanged; a 2026-12-16 run on a memory-backed filesystem shows the
+waits on both versions but cannot measure a sync). When a release syncs outside the
+stream-wide locks,
 the pin moves onto it and CONNECT latency is re-measured: a correction cannot by itself
 guarantee that a CONNECT's own batch syncs finish within 300 ms.
 
@@ -426,5 +464,8 @@ of 400.
 **Upstream.** To be reported by the owner; no matching issue was found in a search on
 2026-11-21. The consumer-info analogue was fixed by PR
 [#8894](https://github.com/nats-io/nats-server/pull/8894) (CONSUMERINFO-NONODE-NOTFOUND,
-above); the stream-info handler is unchanged on `main` at `a0385c9`. When a release stops
+above); the stream-info handler is unchanged on `main` at `a0385c9` and in v2.15.4, where
+the
+witness gives 6 of 2700 reads "not found", each right after that reader's own create
+(4 of 2700 on v2.15.2, 2026-12-16). When a release stops
 answering "not found" for an assigned stream, the pin moves onto it.

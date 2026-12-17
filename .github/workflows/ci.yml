@@ -511,7 +511,7 @@ jobs:
         # it. This job runs no Python suite, but it does run that check.
         with: { python-version: '3.x' }
       - name: start NATS with JetStream
-        # Pinned by digest at the 2.15.2 floor, NOT `latest`: a floating tag would
+        # Pinned by digest at the 2.15.4 floor, NOT `latest`: a floating tag would
         # move the backing server with no repository change and no paired config
         # edit. The image is the upstream publisher's synadia/nats-server on Docker
         # Hub (built by nats-io/nats-docker), not the Docker Official `nats` image,
@@ -523,7 +523,7 @@ jobs:
         run: |
           docker run -d --name nats -p 4222:4222 -p 8222:8222 \
             -v "$PWD/test/conformance/nats-plain.conf:/etc/nats/nats.conf:ro" \
-            synadia/nats-server:2.15.2-scratch@sha256:4156d44c6d5f08767a8eaee26255280245ca0063ec64dfbdfcb1e58db7e45c99 -c /etc/nats/nats.conf
+            synadia/nats-server:2.15.4-scratch@sha256:b860fa88921373f37bd1c614fd803706ed1aebe23fcf76679d9a876078ada361 -c /etc/nats/nats.conf
       - name: build broker
         run: go build -o mqtt-nats-broker ./cmd/mqtt-nats-broker
       - name: build mqtt-conformance
@@ -569,13 +569,13 @@ jobs:
       - uses: actions/setup-python@v7
         with: { python-version: '3.x' }
       - name: start NATS with JetStream + deny ACL
-        # Digest-pinned at the 2.15.2 floor, same image, for the same reason as the job above;
+        # Digest-pinned at the 2.15.4 floor, same image, for the same reason as the job above;
         # see docs/CONFORMANCE.md. Port 8222 is the monitoring endpoint run.sh
         # reads to assert the version and the effective consumer limit.
         run: |
           docker run -d --name nats -p 4222:4222 -p 8222:8222 \
             -v "$PWD/test/conformance/nats.conf:/etc/nats/nats.conf:ro" \
-            synadia/nats-server:2.15.2-scratch@sha256:4156d44c6d5f08767a8eaee26255280245ca0063ec64dfbdfcb1e58db7e45c99 -c /etc/nats/nats.conf
+            synadia/nats-server:2.15.4-scratch@sha256:b860fa88921373f37bd1c614fd803706ed1aebe23fcf76679d9a876078ada361 -c /etc/nats/nats.conf
       - name: build broker
         run: go build -o mqtt-nats-broker ./cmd/mqtt-nats-broker
       - name: run broker (auth passthrough + deny)
