@@ -49,8 +49,11 @@ func TestSubscribeAdmissionAgreesWithNATS(t *testing.T) {
 		{"starprefix", "foo.*abc", "", true},
 		{"queuelit", "foo.x", "zarchive", true},
 		{"queuelit", "foo.x", "*archive", false},
-		{"queuemixd", "foo.x", "zarchive.q", false},
-		{"queuemixd", "foo.x", "other.q", false}, // and here
+		// "*archive.*" holds a whole "*" token, so it is a pattern; its "*archive" token is
+		// literal at the pin (nats-server v2.15.3 and later), so only that literal matches.
+		{"queuemixd", "foo.x", "zarchive.q", true},
+		{"queuemixd", "foo.x", "other.q", true},
+		{"queuemixd", "foo.x", "*archive.q", false},
 		{"twolevels", "foo", "", true},
 		{"twolevels", "foo.a.b", "", false},
 	}

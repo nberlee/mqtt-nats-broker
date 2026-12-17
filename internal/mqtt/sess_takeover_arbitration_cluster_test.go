@@ -79,7 +79,7 @@ func TestMQTTTakeoverCreateRaceReplicated(t *testing.T) {
 	//     one winner, a DEFINITE loser, and the winner's bytes surviving.
 	//   - NATS SERVER owns and tests the pre-proposal MECHANISM. The in-process rejection
 	//     is checkMsgHeadersPreClusteredProposal's expectedPerSubjectInProcess check
-	//     (jetstream_batching.go, v2.15.2); its direct guard coverage is the
+	//     (jetstream_batching.go, v2.15.4); its direct guard coverage is the
 	//     "expect-per-subj-in-process" case in jetstream_batching_test.go, and
 	//     jetstream_cluster_4_test.go seeds expectedPerSubjectInProcess on an R3 stream and
 	//     requires the publish to be rejected with the constant-sequence error.

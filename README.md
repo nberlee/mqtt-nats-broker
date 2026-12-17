@@ -164,7 +164,7 @@ helm install broker oci://ghcr.io/nberlee/charts/mqtt-nats-broker \
   --version 0.1.0-alpha.1   # one embedded broker with its own JetStream
 ```
 
-The broker needs nats-server 2.15.2 (not 2.15.3) with one server option set; the
+The broker needs nats-server 2.15.4 or newer with one server option set; the
 prerequisites and both images are in [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ## Conformance

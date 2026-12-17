@@ -13,6 +13,15 @@ it reads and writes, and the nats-server version the embedded image runs
 removed or given a new default, its replacement if any, and what an operator must do
 (`docs/ARCHITECTURE.md`, "The configuration surface").
 
+## [Unreleased]
+
+- **Persisted format:** `3`; this change does not alter it.
+- **nats-server:** requires 2.15.4 on every JetStream peer; the embedded image runs
+  2.15.4. A deployment on 2.15.2 upgrades every peer before the broker: the broker
+  refuses to start against a server below the floor. 2.15.4 carries
+  [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894), so the
+  2.15.3 consumer-info defect below no longer applies.
+
 ## [0.1.0-alpha.1] - 2026-11-22
 
 The first published release.

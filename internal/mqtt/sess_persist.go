@@ -189,16 +189,17 @@ type mqttSessSaveDetail struct {
 // erases a record another broker was acknowledged for, within a single leader term
 // and with no rejection anywhere.
 //
-// The dependency honors it at both boundaries (nats-server v2.15.2): the store folds
-// a not-found subject to fseq 0 (server/stream.go), and the clustered pre-proposal
-// check does the same AND enrolls the write in the in-process contention checks
-// (server/jetstream_batching.go), which is what makes a concurrent create fail 10164
-// rather than silently interleave.
+// The dependency honors it at both boundaries (nats-server v2.15.4): the store looks
+// up the subject's last sequence (LoadLastSeq) and folds a not-found subject to fseq 0
+// (server/stream.go), and the clustered pre-proposal check does the same AND enrolls
+// the write in the in-process contention checks (server/jetstream_batching.go), which
+// is what makes a concurrent create fail 10164 rather than silently interleave.
 //
 // So a create can now be REJECTED, which is a new outcome for its callers: 10071 for
-// a subject that is no longer empty — and, deliberately, for a load error the server
-// folds into the same code, so 10071 never proves a record exists — and 10164 for
-// contention. Both are mqttIsRecordCASRejection, so the write is CERTAIN not to have
+// a subject that is no longer empty, and 10164 for contention. 10071 is never read as
+// proof that a record exists; and a lookup the server cannot complete reads as an empty
+// subject, admitting the create rather than rejecting it (issue #112,
+// docs/known-upstream-issues.md). Both are mqttIsRecordCASRejection, so the write is CERTAIN not to have
 // stored anything; what turns that certainty into progress is the CONNECT's re-drive.
 // See sess_uncertain.go and the re-drive in mqttProcessConnect.
 func mqttFrameRecordWrite(seq uint64, body []byte) ([]byte, int) {

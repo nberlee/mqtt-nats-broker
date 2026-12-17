@@ -77,22 +77,22 @@ current `nats-server/v2` dependency in `go.mod` and exercised in CI. The broker
 does not maintain alternate code paths for older JetStream APIs or semantics.
 When the dependency advances, plans may adopt the new current behavior directly.
 
-The floor is **nats-server 2.15.2**. Older releases are unsupported outright: there
+The floor is **nats-server 2.15.4**. Older releases are unsupported outright: there
 are no fallbacks. Every JetStream peer must meet the floor; a mixed-version cluster
-is unsupported. v2.15.3 is above the floor but not adopted: it reports a committed consumer
-not found while a member recovers it (CONSUMERINFO-NONODE-NOTFOUND,
-`docs/known-upstream-issues.md`), a residual stated in `docs/CONFORMANCE.md`. An embedded
+is unsupported. The floor skips v2.15.3, which reports a committed consumer not found while
+a member recovers it (CONSUMERINFO-NONODE-NOTFOUND, `docs/known-upstream-issues.md`); 2.15.4
+carries the correction. An embedded
 server (see "Embedded NATS") is the pinned module itself, so
 it meets the floor by construction.
 
 **The NATS dependency contract.** What every JetStream peer must provide, stated once:
 
 - **Version:** nats-server at or above the floor, ordered by SemVer 2.0.0 precedence: a
-  prerelease of the floor (`2.15.2-RC.1`) is below it, a prerelease of a later release
-  (`2.15.3-RC.1`) above it, and a version that is not a semantic version is refused rather
+  prerelease of the floor (`2.15.4-RC.1`) is below it, a prerelease of a later release
+  (`2.15.5-RC.1`) above it, and a version that is not a semantic version is refused rather
   than ordered.
 - **JetStream API level:** at or above the pinned server's `JSApiLevel`, which is **5** at
-  2.15.2. One level spans a release line (2.15.0 to 2.15.2 all report 5), so the level
+  2.15.4. One level spans a release line (2.15.0 to 2.15.4 all report 5), so the level
   cannot stand in for the version; it is checked because it reaches a peer the version
   check does not.
 - **Server settings:** JetStream enabled for the service account; header support not
@@ -135,7 +135,7 @@ The pin and the floor name the same release, so the tested contract and the supp
 population stay one statement. Nothing in this broker is conditional on the version, and
 nothing may be built against the assumption that a peer predates the floor.
 
-At 2.15.2 the floor also names the release where an auth callout's issued user is held to
+The floor is past 2.15.2, the release where an auth callout's issued user is held to
 its `allowed_connection_types` (CALLOUT-CONN-TYPES, `docs/known-upstream-issues.md`), so a
 deployment's callout restriction is enforced (`docs/AUTHENTICATION.md`). The broker relies
 on neither behavior.
@@ -740,9 +740,9 @@ Correctness rests on these specific semantics, each stated as the contract the
 code assumes. This is the list a version bump has to re-verify — it is what makes
 the "no fallbacks" stance reviewable rather than implicit.
 
-The pinned dependency is **nats-server v2.15.2**, with `nats.go` 1.56.0. This is the
+The pinned dependency is **nats-server v2.15.4**, with `nats.go` 1.56.0. This is the
 *pin*, the version CI builds and tests against, and it is a different statement from the
-deployment floor above, which is **2.15.2** on every JetStream peer; the two name the same
+deployment floor above, which is **2.15.4** on every JetStream peer; the two name the same
 release. The pin carries the fix to the upstream `CONSUMER.CREATE` versus `CONSUMER.LIST`
 data race
 ([`nats-io/nats-server#8478`](https://github.com/nats-io/nats-server/pull/8478)):
@@ -763,8 +763,9 @@ what turns the paragraph above into a gate rather than an aspiration. Every muta
 the run aborts, so a bump that moves an anchor re-points that mutation rather than scoring
 a surviving mutant (see `test/depproof/README.md`). `batch := &batchApply{}` is still the
 `monitorStream` goroutine local and `n.Processed(ce.Index, min(maxApplied, ce.Index))` is
-verbatim (read unchanged at the GA and the v2.15.1 bump, and the files holding them are
-byte-identical in v2.15.2), so the Raft-layer barrier the accept-batch fixture expresses
+verbatim (read unchanged at the GA and the v2.15.1 bump, the files holding them
+byte-identical in v2.15.2, and both lines unchanged and still inside `monitorStream` in
+v2.15.4), so the Raft-layer barrier the accept-batch fixture expresses
 still describes the same state.
 
 #### The v2.15.0 → v2.15.1 audit
@@ -887,6 +888,90 @@ and a comment in `jetstream.go`. This records what the client changed.
   `connect`, `timeoutWriter`, the `FlusherTimeout` install) is byte-identical;
   `processConnectInit` and `sendConnect` changed only on the TLS-after-INFO branches.
 
+#### The v2.15.2 → v2.15.4 audit
+
+The pin moved over two releases at once; v2.15.3 was never pinned. Every function, type,
+constant and variable of the non-test server files was compared across both steps, and every
+row of this list, every store site `docs/known-upstream-issues.md` cites, every
+`make depproof` anchor and every symbol `internal/mqtt/shim_natsalias.go` aliases was read
+from its entry. Unlike the previous patch, the JetStream files changed: `filestore.go`,
+`memstore.go`, `stream.go`, `consumer.go`, `jetstream_cluster.go`, `jetstream_batching.go`,
+`jetstream_api.go` and `raft.go` among them. `JSApiLevel` is still 5, `js_ack_fc_v2` still
+defaults to off, no aliased symbol changed shape, and no server-owned consumer metadata key
+was added. Each theme below names what it reaches here.
+
+- **Consumer info** (`jsConsumerInfoRequest`). v2.15.3 made a member that holds a consumer's
+  assignment but has no Raft node for it answer "consumer not found" (10014) after 500 ms
+  ([`nats-io/nats-server#8741`](https://github.com/nats-io/nats-server/pull/8741)), which
+  is CONSUMERINFO-NONODE-NOTFOUND and why v2.15.3 was not adopted. v2.15.4 answers that way
+  only for an assignment that is still in flight; a member holding a committed assignment
+  without its node does not answer, leaving the reply to the consumer's leader
+  ([`nats-io/nats-server#8894`](https://github.com/nats-io/nats-server/pull/8894)). Consumer
+  lookups read the stream's consumer map under its own lock rather than the stream's
+  ([`nats-io/nats-server#8939`](https://github.com/nats-io/nats-server/pull/8939)), so a
+  consumer info, create or delete no longer waits behind a writer of the same stream.
+- **Per-subject expectations** (`processJetStreamMsgWithBatch`,
+  `checkMsgHeadersPreClusteredProposal`). From v2.15.3 both look the subject up with
+  `LoadLastSeq`, which answers a literal subject from per-subject state without reading the
+  record and reports a lookup it could not complete as not found. The "Per-subject CAS" row
+  states the consequence for [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112).
+  The in-process refusals (10164), their ordering and `canConsistencyCheck` are unchanged.
+  v2.15.4 checks the account's JetStream limits against the whole batch so far before the
+  proposal, so a write that would exceed them is refused before anything is proposed and an
+  R1 atomic batch no longer commits partially at a limit
+  ([`nats-io/nats-server#8907`](https://github.com/nats-io/nats-server/pull/8907)).
+- **The store** (`filestore.go`, `memstore.go`). v2.15.3: subject scans and pending counts
+  stop early and skip deleted ranges, `firstMatchingMulti` was rewritten around one lookup
+  site, and recovery returns errors instead of panicking. v2.15.4: recovery, truncation and
+  compaction keep tombstones around emptied blocks
+  ([`nats-io/nats-server#8920`](https://github.com/nats-io/nats-server/pull/8920)), and the
+  per-subject limit loop stops when a removal does not lower the subject's count. Limit
+  removals still write no tombstone, and `removeMsgFromBlock`, `enforceMsgPerSubjectLimit`
+  and `removeMsgViaLimits` keep their shape, so the mechanism MAXMSGSPER-REVIVAL describes
+  is still there. `memStore.PurgeEx` now clamps the cutoff only when it is at or below the
+  subject's last sequence, which purges the same set.
+- **Deduplication** (`rebuildDedupe`, v2.15.3). Rebuilt entries expire at the end of their
+  original window rather than a full window after the restart, so an identity can expire
+  sooner after a restart. "Deduplication entries outlive their messages" still holds:
+  `storeMsgId`, `checkMsgId` and `deleteMsg` are unchanged.
+- **Consumers** (`consumer.go`). A push consumer whose deliver subject is reserved to
+  JetStream or to service replies is refused (v2.15.3); every deliver subject here is under
+  `$MQTT.`. `normalizeConsumerConfig` writes the default inactivity threshold into the
+  configuration of a non-durable consumer that sends none (v2.15.4; v2.15.2 applied it at
+  run time only), so a configuration comparison now sees it; the two configurations this
+  broker creates with `ActionCreate`, which the server compares
+  (`mqttRetainedObserverConfig`, `mqttSessRecordWatchConsumerConfig`), set a threshold of
+  their own. A stream purge keeps queued redeliveries of messages it did not remove
+  ([`nats-io/nats-server#8990`](https://github.com/nats-io/nats-server/pull/8990)).
+  Redeliveries are still served before the `MaxAckPending` check, and `didNotDeliver` and
+  `deleteNotActive` are unchanged. `js_ack_fc_v2` became reloadable and is read per delivery
+  ([`nats-io/nats-server#8999`](https://github.com/nats-io/nats-server/pull/8999)), so a
+  reload changes the layout existing consumers emit; a leader still subscribes both layouts.
+- **Raft** (`raft.go`). `SendSnapshot` takes the caller's term and refuses a stale one with
+  the same guard the two proposal paths carry; `depproof`'s `m-term-guard` is scoped to
+  `proposeLocked` and `ProposeMulti` so it still mutates exactly the proposal refusal. The
+  readiness envelope (`Processed`, `isLeaderOverrun`, `switchToLeader`, `proposeLocked`,
+  `ProposeMulti`) is unchanged, and both `monitorStream` lines named above are verbatim.
+- **Subject matching** ([`nats-io/nats-server#8765`](https://github.com/nats-io/nats-server/pull/8765),
+  v2.15.3). A token that begins with `*` is no longer matched as if it were `*`:
+  `SubjectMatchesFilter("a.xtemp", "a.*temp")` is true on v2.15.2 and false from v2.15.3.
+  This reaches the broker's own matchers that use the server's matching
+  (`mqttSubjectMatchesFilter`, `mqttNoLocalFilterReaches`): an MQTT filter level such as
+  `*temp` is a literal in MQTT, and it now matches only itself
+  (`TestALevelContainingAWildcardCharacterMatchesOnlyItself`, which fails on v2.15.2). It
+  reaches the retained route's DENY rule (`deniesOnRetainedRoute`) the same way: a deny
+  token that only begins with `*` now denies only itself, which is what the server and
+  `admitsDelivery` already applied, so the retained route no longer refuses copies the
+  server would deliver.
+- **Unchanged rows**: `jsStreamInfoRequest` and its assignment lookups
+  (STREAMINFO-NOTFOUND-AFTER-CREATE), `jsMsgGetRequest`, both consumer-list handlers, the
+  atomic-batch apply path, `readyForCommit`, `newBatchStore` and `FlushAllPending`
+  (BATCH-SYNC-UNDER-STREAM-LOCK), the API dispatch queue, and the in-process connection's
+  refusal path (INPROCESS-REFUSAL).
+- **The server's own MQTT listener**, auth, JWT and resolvers, post-quantum keys, OCSP,
+  leafnodes, gateways, routes, reload and monitoring: not reached beyond the above (this
+  broker runs its own MQTT listener and uses no leafnodes or gateways).
+
 #### The v2.15.0-RC.1 → v2.15.0 GA audit
 
 Four of the functions named in this list moved between the RC and the GA, and one
@@ -993,13 +1078,19 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   accepted only if the subject's last sequence matches, **except for an expectation of
   ZERO, where the pinned server accepts it after a store read it could not complete. That
   is [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112)**, and this row
-  is the contract it faults. `LoadLastMsg` (`server/filestore.go:9531`) normalizes a
-  failed lookup, and any nil message, to `ErrStoreMsgNotFound`, and both admission checks
-  then clear exactly that error when the expectation is zero: at `server/stream.go:6703`
-  on the standalone path and at `server/jetstream_batching.go:801` on the clustered
+  is the contract it faults. Both admission checks look the subject up with
+  `LoadLastSeq` (`server/filestore.go`), which for a literal subject answers from the
+  store's per-subject state without reading the record, and discards the error of that
+  lookup (`lastSeqLocked`): per-subject state that cannot be loaded or recalculated, or a
+  closed store, yields sequence 0, reported as `ErrStoreMsgNotFound`. Both checks then
+  clear exactly that error when the expectation is zero: in
+  `processJetStreamMsgWithBatch` (`server/stream.go`) on the standalone path and in
+  `checkMsgHeadersPreClusteredProposal` (`server/jetstream_batching.go`) on the clustered
   preproposal path. So in **both deployment modes** a **create-only** store is admitted
-  over a record that exists and could not be read. A NONZERO expectation is not defeated
-  by that conversion. Every claim below in this row concerns proposal ORDERING and is
+  over a record the server could not look up. An occupant present in per-subject state is
+  found whether or not its record can be read, so a zero expectation over it is refused,
+  and a NONZERO expectation is never satisfied by a failed lookup. Every claim below in
+  this row concerns proposal ORDERING and is
   unaffected; [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) is an
   occupancy question, not an ordering one, and it is not closed by
   [issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34)'s route inventory.
@@ -1058,8 +1149,9 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   would report success for a purge that removed nothing; the two stores agree on the
   cutoff's **semantics** while differing in mechanics (`fileStore.PurgeEx` clamps a block's
   upper bound only when the cutoff falls inside that block's filtered range,
-  `filestore.go:10048`, where `memStore.PurgeEx` sets it unconditionally,
-  `memstore.go:1481`); and the clustered path proposes the whole request through Raft
+  `fileStore.PurgeEx`, where `memStore.PurgeEx` sets it whenever the cutoff is at or
+  below the subject's last sequence); and the clustered path proposes the whole request
+  through Raft
   (`jetstream_cluster.go:8816`) substituting a leader-stamped `LastSeq+1` **only when
   `Sequence == 0`** (`:4308-4317`), so a non-zero cutoff travels verbatim and upstream
   itself treats `Sequence: 0` as the shape needing care. The corollary that matters: an
@@ -1245,7 +1337,7 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   and the account-name hash before the stream:
   `$JS.ACK.<domain>.<acchash>.<stream>.<consumer>.<dc>.<sseq>.<dseq>.<ts>.<pending>`. The
   server option `js_ack_fc_v2` selects which one a consumer EMITS (`consumer.ackReply`);
-  at the v2.15.2 pin it is off, and upstream's `main` states it becomes the default in
+  at the v2.15.4 pin it is off, and upstream's `main` states it becomes the default in
   2.16.0. Whatever it emits, the leader of an acknowledging consumer subscribes BOTH
   layouts (`consumer.go` `setLeader`), so either reply is accepted. The broker's
   obligation is only to read what arrives and to answer on it verbatim. It parses by
@@ -1643,7 +1735,7 @@ names and never adopts it, and its inactivity threshold reaps it (see "Per-run e
 consumer identity").
 
 **A network snapshot on a clustered JetStream loses the acknowledgements above the
-floor.** nats-server 2.15.2 snapshots a consumer on a clustered server from consumer
+floor.** nats-server 2.15.4 snapshots a consumer on a clustered server from consumer
 info, which has no sparse pending state, and writes one with acknowledgements pending at
 its ACK FLOOR; the selector is the server being clustered, not the stream's replica count.
 After a restore every stored delivery above the floor is offered again. An acknowledged
@@ -17025,7 +17117,9 @@ What the answer yields is a **snapshot**, taken once and never refreshed:
   a subject only a queue-scoped allow entry covers still passes, since which queue may
   hold the subscription is NATS's decision at the SUB. The retained route keeps its DENY
   rule (`deniesOnRetainedRoute`: deny entries and queue patterns matched with
-  `SubjectMatchesFilter`), at the serve on the copy's real subject and at the transmission
+  `SubjectMatchesFilter`, which from nats-server v2.15.3 reads a token that only begins
+  with `*` literally, as `admitsDelivery` and the server itself do), at the serve on the
+  copy's real subject and at the transmission
   (a replay at resume, and the send that follows a serve) on a subject rebuilt from the
   MQTT topic (`checkRetainedTopicDenyVerdict`), so the two agree and which copies a serve
   admits, and so which take an in-flight slot, is what it was. The serve adds the ALLOW

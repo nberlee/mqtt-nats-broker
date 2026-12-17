@@ -1541,7 +1541,10 @@ boundary ruling itself is restated there. Each closes when upstream ships a corr
 the pin moves onto it under the ordinary reviewed-bump procedure; none is an alpha blocker.
 At the v2.15.1 pin (2026-10-11) the store functions all four cite are byte-identical to
 v2.15.0 and every witness still reproduces, so none closed with that bump; at the v2.15.2
-pin (2026-10-27) they are byte-identical again, so none closed with that one either.
+pin (2026-10-27) they are byte-identical again, so none closed with that one either. At the
+v2.15.4 pin (2026-12-16) the store paths changed, every witness was re-run, and none closed:
+issue #112's witness stops reproducing without an upstream correction
+(`docs/known-upstream-issues.md`).
 
 [issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183), a reconnecting
 client's CONNECT missing the Paho suite's 0.3 s CONNACK read, moved here from section 2 on
@@ -2009,10 +2012,13 @@ them in order where a later lint change depends on an earlier cleanup.
   their latest, and golangci-lint to 2.15.0; nats-server 2.15.3 assessed and not adopted
   (CONSUMERINFO-NONODE-NOTFOUND, `docs/known-upstream-issues.md`). Done 2026-11-16.
 
-- [ ] Move the pin and the floor to the nats-server release that carries
-  [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894) (expected 2.15.4).
-  Not a first-alpha prerequisite: the first alpha ships on 2.15.2 (owner decision
-  2026-11-17).
+- [x] Move the pin and the floor to nats-server 2.15.4, which carries
+  [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894); the chart's
+  optional NATS and the shared-pod example run `nats:2.15.4-alpine`. Done 2026-12-16.
+
+- [ ] Establish whether an MQTT client's user-JWT `max_payload` and `max_subscriptions` hold
+  on the traffic that rides the service connection, which the broker's MQTT layer does not
+  limit by them ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
 
 - [x] Enable `js_ack_fc_v2` in clustered CI (`TestMQTTAckReplyLayoutV2Replicated`); a
   service grant positional on the v1 layout silently denies every v2 acknowledgement
