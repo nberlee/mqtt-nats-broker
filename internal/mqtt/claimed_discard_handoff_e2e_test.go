@@ -150,9 +150,11 @@ func newTestClaimedDiscardRigAt(t *testing.T, id string, regrant byte) *testClai
 	}
 	rig.sess.mu.Lock()
 	st := rig.claimLocked()
+	claimedHere := st != nil && st.claimed && st.pi == rig.pi
+	desc := fmt.Sprintf("%+v", st)
 	rig.sess.mu.Unlock()
-	if st == nil || !st.claimed || st.pi != rig.pi {
-		t.Fatalf("fixture: the drain does not claim the open-section delivery at %d: %+v", rig.pi, st)
+	if !claimedHere {
+		t.Fatalf("fixture: the drain does not claim the open-section delivery at %d: %s", rig.pi, desc)
 	}
 	return rig
 }
@@ -271,8 +273,9 @@ func TestClaimedDiscardHoldsTheDrainAgainstAdoption(t *testing.T) {
 	}
 	rig.sess.mu.Lock()
 	st := rig.claimLocked()
+	stillClaimed := st != nil && st.claimed
 	rig.sess.mu.Unlock()
-	if st == nil || !st.claimed {
+	if !stillClaimed {
 		t.Fatal("the re-SUBSCRIBE took the claim from the drain")
 	}
 	rig.requireRemovalFailed()
@@ -350,8 +353,9 @@ func TestClaimedDiscardHoldsTheDrainBeforeItsReleaseIsRecorded(t *testing.T) {
 	}
 	rig.sess.mu.Lock()
 	st := rig.claimLocked()
+	stillClaimed := st != nil && st.claimed
 	rig.sess.mu.Unlock()
-	if st == nil || !st.claimed {
+	if !stillClaimed {
 		t.Fatal("the re-SUBSCRIBE took the claim from the drain")
 	}
 	rig.failSave.Store(false)
