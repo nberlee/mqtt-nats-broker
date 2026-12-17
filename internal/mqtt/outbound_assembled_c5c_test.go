@@ -60,7 +60,8 @@ func testUnitCColdPeer(t *testing.T, old *testInflightEnv) *testInflightEnv {
 // unresolved, deletion entrance, then a different process's reconstruction.
 // Safety re-offers and no-traffic convergence use different fixtures.
 func TestUnitCAckFirstCrash(t *testing.T) {
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		for _, source := range []mqttInflightSourceState{mqttInflightSourceLive, mqttInflightSourceUnknown} {
 			for _, mode := range []string{"safety", "not-applied", "applied-lost"} {
 				for _, refused := range []bool{false, true} {
@@ -420,7 +421,7 @@ func TestUnitCImmutableFactAtAckBoundary(t *testing.T) {
 		qos  byte
 		to   mqttExchangePhase
 	}{
-		{"puback", 1, mqttExchangeTerminal},
+		// No "puback" row: an abandoned ordinary delivery is QoS 2.
 		{"failed-pubrec", 2, mqttExchangeRejected},
 		{"pubrec", 2, mqttExchangePubRecObserved},
 	} {
@@ -502,7 +503,8 @@ func TestUnitCImmutableFactAtAckBoundary(t *testing.T) {
 // T-C3/T-C4's cold abandoned-first leg: recovery's binding must route an
 // actual packet, independently of any restored PUBLISH scheduling entry.
 func TestUnitCColdAbandonedTerminalAck(t *testing.T) {
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		t.Run(fmt.Sprint(qos), func(t *testing.T) {
 			f := testAbandonAdmitted(t, "c5c-cold-ack", qos)
 			if f.deny() != mqttAbandonDone {

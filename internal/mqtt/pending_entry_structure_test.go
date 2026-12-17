@@ -1003,8 +1003,9 @@ var pendingStructureEscapes = map[string]int{
 	"continueAbandonedRetainedPubRel|INLIT":                              1,
 	"drainClaimDispositionLocked|ARG provenUnsentReleasableLocked":       1,
 	"drainClaimEligibleLocked|RETURN":                                    1,
-	"dropProvenUnsentEntry|ARG deleteInflightRegisterFor":                1,
-	"dropProvenUnsentEntry|RETURN":                                       2,
+	"dropProvenUnsentEntry|RETURN":                                       1, // the wrapper of dropProvenUnsentEntryFor
+	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterFor":             1,
+	"dropProvenUnsentEntryFor|RETURN":                                    3,
 	"durableRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"endSendCore|ARG handOffAcknowledgedPublish":                         2,
 	"endSendCore|ARG deleteInflightRegisterFor":                          1,
@@ -1042,6 +1043,7 @@ var pendingStructureEscapes = map[string]int{
 	"mqttAckSnapshot|RETURN":                                            1,
 	"mqttDeliverQoS12Offer|ARG provenUnsentReleasableLocked":            1,
 	"discardUnsentDelivery|ARG finalizeDrainSource":                     1, // a proven-unsent delivery's discard (expiry, at delivery or flush; oversize)
+	"discardUnsentDelivery|ARG deleteInflightRegisterFor":               1, // a handed-off register whose drain no longer owns the source
 	"mqttDeliverQ2AffineCb|ARG provenUnsentReleasableLocked":            1,
 	"mqttExpectCaptured|ARG mqttExpectExactly":                          1,
 	"mqttExpectExactly|INLIT":                                           1,
@@ -1183,7 +1185,7 @@ var pendingStructureEscapes = map[string]int{
 	"withdrawRetainedUnsent|DEREFCOPY":                                  1,
 	"withdrawRetainedUnsent|INLIT":                                      1,
 	"drainFastEntryLocked|ARG provenUnsentReleasableLocked":             1,
-	"dropProvenUnsentEntry|ARG provenUnsentReleasableLocked":            1,
+	"dropProvenUnsentEntryFor|ARG provenUnsentReleasableLocked":         1,
 	"endSendCore|ARG beginFastSettlementLocked":                         1,
 	"endSendCore|ARG fastRecoverySectionEndLocked":                      1,
 	"recoverDrains|ARG mqttRestoredUntransmitted":                       1,

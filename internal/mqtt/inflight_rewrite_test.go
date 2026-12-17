@@ -179,7 +179,7 @@ func TestMQTTInflightVerdictReapForgetsOnlyOnProof(t *testing.T) {
 	e := testNewInflightEnv(t, "client-verdict-property")
 	dur := e.sess.idHash + "_plain"
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	vrec, smsg := testRegisterAt(t, e, pi)
 	nonce := e.nonceOf(pi)
 
@@ -306,7 +306,7 @@ func TestMQTTInflightSendSectionHoldsTheIdentifier(t *testing.T) {
 	e := testNewInflightEnv(t, "client-send-section")
 	dur := e.sess.idHash + "_plain"
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -376,7 +376,7 @@ func TestMQTTInflightTerminalAckParksWhileASendIsInFlight(t *testing.T) {
 	e := testNewInflightEnv(t, "client-send-park")
 	dur := e.sess.idHash + "_plain"
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 1, reply)
+	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -430,16 +430,69 @@ func TestMQTTInflightTerminalAckParksWhileASendIsInFlight(t *testing.T) {
 	e.waitRegisterCount(t, 0)
 }
 
-// The real acknowledgement path parks, not just the primitive: a PUBACK arriving while
+// The real acknowledgement path parks, not just the primitive: a refused PUBREC arriving while
 // this entry's transmission is still out leaves the identifier resident and its register
 // standing until the write returns.
-func TestMQTTInflightPubAckParksThroughTheAckPath(t *testing.T) {
+func TestMQTTInflightRefusedPubRecParksThroughTheAckPath(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-puback-park")
 	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
 	dur := e.sess.idHash + "_plain"
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 1, reply)
+	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+
+	e.sess.mu.Lock()
+	e.sess.c = e.c
+	token, ok := e.sess.beginSendLocked(e.c, pi, dur, sseq)
+	e.sess.mu.Unlock()
+	if !ok {
+		t.Fatal("the entry must be reservable")
+	}
+
+	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
+	}
+	e.sess.mu.Lock()
+	entry := e.sess.pendingPublish[pi]
+	e.sess.mu.Unlock()
+	if entry == nil {
+		t.Fatal("a refused PUBREC that freed the identifier mid-write lets bumpPI re-mint it under the blocked PUBLISH")
+	}
+	// A refused PUBREC parks as its own kind, the failed-PUBREC settlement.
+	if entry.sendSettle.kind != mqttSendSettlePubRecFailed {
+		t.Fatalf("the acknowledgement must park its freeing half: %+v", entry.sendSettle)
+	}
+	if rec, _ := e.loadRegister(t, pi); rec == nil {
+		t.Fatal("the register delete belongs to the parked continuation, not to the acknowledgement")
+	}
+
+	e.sess.endSend(e.c, pi, token.token)
+	e.sess.mu.Lock()
+	after := e.sess.pendingPublish[pi]
+	e.sess.mu.Unlock()
+	if after != nil {
+		t.Fatal("endSend must complete the acknowledgement's freeing half")
+	}
+	// The deferred register delete is the terminal continuation's, handed off by endSend
+	// rather than run on its goroutine (handOffAcknowledgedPublish), and any attempt that
+	// cannot confirm is retried by design — so it is observed when it lands.
+	e.waitRegisterCount(t, 0)
+}
+
+// The same parking on the delivery a PUBACK still acknowledges: a SHARED QoS 1 delivery (an
+// ordinary one is QoS 2, above). A PUBACK arriving while its transmission is still out parks as
+// the acknowledgement's own kind and leaves the identifier resident and its register standing
+// until the write returns.
+func TestMQTTInflightSharedPubAckParksThroughTheAckPath(t *testing.T) {
+	t.Parallel()
+	e := testNewInflightEnv(t, "client-shared-puback-park")
+	const group, filter = "g", "puback.park"
+	_, _, dur := mqttSharedNames(group, filter, 1)
+	sseq := e.publishSourceGroup(t, dur, group, filter, filter)
+	pi := e.track(t, dur, sseq, 1)
+	if rec, _ := e.loadRegister(t, pi); rec == nil || rec.QoS != 1 || !mqttIsSharedDurable(rec.Dur) {
+		t.Fatalf("fixture: a shared QoS 1 register is required: %+v", rec)
+	}
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -472,10 +525,6 @@ func TestMQTTInflightPubAckParksThroughTheAckPath(t *testing.T) {
 	if after != nil {
 		t.Fatal("endSend must complete the acknowledgement's freeing half")
 	}
-	// The deferred register delete is the terminal continuation's, handed off by endSend
-	// rather than run on its goroutine (handOffAcknowledgedPublish), and any attempt that
-	// cannot confirm is retried by design — so it is observed when it lands.
-	e.waitRegisterCount(t, 0)
 }
 
 // Every identifier-bearing transmission is inside a send section — asserted
@@ -1393,7 +1442,7 @@ func TestMQTTInflightSendSectionSurvivesTheDiscard(t *testing.T) {
 	e := testNewInflightEnv(t, "client-send-discard")
 	dur := e.sess.idHash + "_plain"
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	e.sess.mu.Lock()
 	e.sess.c = e.c
 	token, ok := e.sess.beginSendLocked(e.c, pi, dur, sseq)
@@ -2025,7 +2074,7 @@ func TestMQTTInflightAnInertHoldIsTakenOverNotRefused(t *testing.T) {
 	e := testNewInflightEnv(t, "client-inert-takeover")
 	dur := e.sess.idHash + "_plain"
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 
 	// A debt from a connection that is gone: present in the registry, reserving nothing.
 	e.sess.mu.Lock()

@@ -102,7 +102,7 @@ func TestRecoveryAppliesTheFloorEndToEnd(t *testing.T) {
 	// A real source and a real exchange, TRANSMITTED — so the marker is gone and recovery
 	// classifies the entry possibly-attempted, which is what makes the delivery owed.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 
@@ -144,7 +144,7 @@ func TestAFailedWalkLeavesTheApplyProvenanceBehind(t *testing.T) {
 	e := testNewInflightEnv(t, "client-floor-failed-walk")
 	dur := e.sess.idHash + "_" + nuid.Next()
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 

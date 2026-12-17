@@ -130,7 +130,8 @@ func TestAckEndingLeavesItsHoldOwed(t *testing.T) {
 // abandonment — which is not an ending — releases nothing.
 func TestWithdrawalReleasesAndAbandonmentKeepsTheHolds(t *testing.T) {
 	t.Parallel()
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		f := testWithdrawAdmitted(t, "holds-withdraw-q"+string('0'+qos), qos)
 		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), true)
 		if removed, _ := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
@@ -139,7 +140,8 @@ func TestWithdrawalReleasesAndAbandonmentKeepsTheHolds(t *testing.T) {
 		f.requireWithdrawnAndGone(t)
 		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), false)
 	}
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		f := testAbandonAdmitted(t, "holds-abandon-q"+string('0'+qos), qos)
 		f.deny()
 		f.requireAbandoned(t)
@@ -428,7 +430,7 @@ func TestEndingBatchCarriesNoUnrelatedResource(t *testing.T) {
 		}
 	})
 	t.Run("withdraw", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "holds-h2-withdraw", 1)
+		f := testWithdrawAdmitted(t, "holds-h2-withdraw", 2)
 		jsa := &f.e.asm.jsa
 		id, epoch := f.e.sess.id, f.e.asm.sessStreamEpoch
 		other := &mqttOutboundResource{ID: id, Epoch: epoch, Gen: f.gen, Inc: "inc-other",

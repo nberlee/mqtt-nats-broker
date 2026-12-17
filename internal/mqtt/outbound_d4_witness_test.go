@@ -24,16 +24,16 @@ import (
 // route parks a NON-ACK kind first and then loses the client's acknowledgement to it.
 
 // W6b. Drain-owned DenyRelease: the section is OPEN (its write not yet returned), the drain
-// claims the delivery, an ACL-denied redelivery parks DenyRelease; the client's PUBACK arrives on
+// claims the delivery, an ACL-denied redelivery parks DenyRelease; the client's refused PUBREC arrives on
 // the same connection either after the write returned or while it is still out. RECORDS the
 // parked kind and whether the exchange completes.
-func TestD4W6bDrainOwnedDenyReleaseThenPubAck(t *testing.T) {
+func TestD4W6bDrainOwnedDenyReleaseThenRefusedPubRec(t *testing.T) {
 	t.Parallel()
 	for _, order := range []string{"ack-after-write", "ack-during-write"} {
 		order := order
 		t.Run(order, func(t *testing.T) {
 			t.Parallel()
-			w := testWithdrawAdmitted(t, "f097-w6b-"+order[:9], 1)
+			w := testWithdrawAdmitted(t, "f097-w6b-"+order[:9], 2)
 			f := &testLateAckFix{testWithdrawFix: w, reply: testInflightAckSubject(testRealPubRelSrcDur, w.sseq, 2)}
 			testCustodyRM1(t, f.e.sess)
 			f.e.bind()
@@ -60,22 +60,22 @@ func TestD4W6bDrainOwnedDenyReleaseThenPubAck(t *testing.T) {
 			switch order {
 			case "ack-after-write":
 				f.e.sess.endPublishSend(f.e.c, f.pi, tok, intent, true)
-				if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-					t.Fatalf("PUBACK: %v", err)
+				if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+					t.Fatalf("refused PUBREC: %v", err)
 				}
 			case "ack-during-write":
-				if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
-					t.Fatalf("PUBACK: %v", err)
+				if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
+					t.Fatalf("refused PUBREC: %v", err)
 				}
-				t.Logf("W6b during-write: parked kind after the PUBACK = %d (DenyRelease=%d, AckComplete=%d)",
+				t.Logf("W6b during-write: parked kind after the refused PUBREC = %d (DenyRelease=%d, AckComplete=%d)",
 					parked(), mqttSendSettleDenyRelease, mqttSendSettleAckComplete)
 				f.e.sess.endPublishSend(f.e.c, f.pi, tok, intent, true)
 			}
 			b := f.binding()
 			t.Logf("W6b %s: binding after the section = %+v", order, b)
-			testCustodyEventually(t, "the client's PUBACK ends the exchange", func() bool {
+			testCustodyEventually(t, "the client's refused PUBREC ends the exchange", func() bool {
 				x := f.exchange(t)
-				return x != nil && x.Phase == mqttExchangeTerminal
+				return x != nil && x.Phase == mqttExchangeRejected
 			})
 		})
 	}

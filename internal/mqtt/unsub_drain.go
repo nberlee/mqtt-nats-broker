@@ -68,7 +68,7 @@ import (
 type drainPhase uint8
 
 const (
-	// drainPublish: the payload may be (re)delivered. QoS 1 never leaves it.
+	// drainPublish: the payload may be (re)delivered.
 	drainPublish drainPhase = iota
 	// drainPubRelUncertain: past PUBREC, but whether the PUBREL record exists is
 	// unknown. The payload is never resent (the durable intent forbids it) and the
@@ -277,6 +277,13 @@ type drainSeq struct {
 	intent bool
 	// pi is the packet identifier this delivery is using.
 	pi uint16
+	// disposing marks a claimed delivery whose proven-unsent entry was discarded (Message Expiry, a
+	// Maximum Packet Size refusal) with its register handed to this drain's finalizer
+	// (dropProvenUnsentEntryFor). In memory only: set in the section that excludes the identifier
+	// and untracks the entry, cleared when the claim's removal lands. While it stands the drain
+	// holds its sid (drainSidHoldLocked), so no adoption takes the claim from the finalizer before
+	// its release request exists; after a restart the preserved register restores the mapping.
+	disposing bool
 	// rel is the in-memory half of the persisted release request (L4). Non-nil means
 	// this entry has release work outstanding against the exchange it names, and that
 	// obligation OUTLIVES the entry's claim: it survives source pruning, it overrides a
@@ -1969,6 +1976,7 @@ func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uin
 		// Proven durable: the guard comes off and the ack below is authorized.
 		sess.mu.Lock()
 		st.unclaimUnconfirmed = false
+		st.disposing = false
 		sess.mu.Unlock()
 	case saveDefinitelyFailed:
 		definiteFailure = true
@@ -1993,6 +2001,7 @@ func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uin
 		sess.retainOnLanded(func(recordTx) {
 			sess.mu.Lock()
 			st.unclaimUnconfirmed = false
+			st.disposing = false
 			ackNow := st.ack
 			sess.mu.Unlock()
 			if ackNow != _EMPTY_ {
@@ -2386,8 +2395,10 @@ func (sess *mqttSession) drainOwesPubRelLocked(d *mqttDrain) bool {
 		}
 		// Identity-matched, not merely present: the identifier is reused by later
 		// exchanges, so an entry that names a different durable or sequence is another
-		// exchange and says nothing about this one.
-		if ack := sess.pendingPublish[st.pi]; ack != nil && ack.qos == 2 &&
+		// exchange and says nothing about this one. Every claimed exchange is QoS 2 (an
+		// ordinary QoS 1 delivery is the fast path's and never claimed; a shared
+		// subscription is never drained), so its standing entry owes a PUBREL path.
+		if ack := sess.pendingPublish[st.pi]; ack != nil &&
 			ack.jsDur == d.cc.Durable && ack.sseq == sseq {
 			return true
 		}
@@ -3714,6 +3725,11 @@ const (
 	// durable no record names, and a sibling sweep acts on exactly that. A definite failure
 	// clears the mark and the filter is servable again.
 	mqttDrainHeldRemovalOutstanding
+	// mqttDrainHeldReleaseOutstanding: a claimed delivery's register release is outstanding (a
+	// proven-unsent discard handed it to the finalizer, or a release request stands). An adoption
+	// would take the claim, and with it the finalizer's lookup, so the register would outlive
+	// every owner. Released when the claim's removal lands.
+	mqttDrainHeldReleaseOutstanding
 )
 
 // reason renders the hold for the two refusal messages. It is load-bearing rather than
@@ -3738,6 +3754,9 @@ func (h mqttDrainHold) reason() string {
 		return "has an outstanding reference-removal write, so its durable may already be " +
 			"unreferenced and must not be reused; the filter is servable again once that " +
 			"write is resolved"
+	case mqttDrainHeldReleaseOutstanding:
+		return "has a claimed delivery whose in-flight register release is outstanding; the " +
+			"filter is servable again once that release and the claim's removal land"
 	}
 	return _EMPTY_
 }
@@ -3800,6 +3819,9 @@ func (sess *mqttSession) drainSidHoldLocked(sid string) mqttDrainHold {
 		}
 		if st.intent {
 			hold = mqttDrainHeldPastPubRecIntent
+		}
+		if (st.disposing || st.rel != nil) && hold == mqttDrainNotHeld {
+			hold = mqttDrainHeldReleaseOutstanding
 		}
 	}
 	return hold

@@ -156,7 +156,8 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 
 // mqttDeliveryHoldable reports whether this subscription's offers may be held: a non-shared QoS 1/2
 // subscription, or a shared one granted QoS 1 while the experimental affine shared QoS 2 option is
-// off. Its collected offers are only the fresh QoS 1 deliveries (publish_deliver.go's batchable);
+// off. Its collected offers are the fresh register-backed deliveries (publish_deliver.go's batchable:
+// a non-shared QoS 2 one, a shared QoS 1 one with its acquisition);
 // a shared QoS 0 delivery and a hand-back flush what was collected before acting. With the affine
 // option on, a shared subscription never holds: the affine move ignores its flush's result, so it
 // must never meet a collected run.

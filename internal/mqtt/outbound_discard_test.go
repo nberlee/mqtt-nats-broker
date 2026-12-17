@@ -209,7 +209,8 @@ func TestDiscardPreservesAnEnding(t *testing.T) {
 // T5, the abandonment: a DeliveryAbandoned obligation is discarded with its immutable abandonment
 // fact preserved, and its holds — which the abandonment kept — are released.
 func TestDiscardPreservesTheAbandonmentFact(t *testing.T) {
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		f := testAbandonAdmitted(t, "f105-discard-abandoned-q"+string('0'+qos), qos)
 		f.deny()
 		f.requireAbandoned(t)

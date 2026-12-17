@@ -175,7 +175,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	e.sess.mu.Lock()
 	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()
-	admitted := e.landAdmission(t, pi, 1, dur, sseq, mqttNewInflightNonce())
+	admitted := e.landAdmission(t, pi, 2, dur, sseq, mqttNewInflightNonce())
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	_, amsg := e.loadRegister(t, pi)
 
@@ -196,7 +196,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	// `pending-create` would be refused at the member check above, so the cancellation would not
 	// land at all: the forged provenance is caught by the boundary AND by this assertion.
 	t.Run("(b) production: the copy-and-CAS fallback writes an occupant cancellation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "f088-t34b-prod", 1)
+		f := testWithdrawAdmitted(t, "f088-t34b-prod", 2)
 		ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 		if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 			t.Fatalf("fixture: consuming the marker: %v", err)
@@ -344,19 +344,37 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	})
 }
 
-// testCopiedFreshTombstone builds T35's record: a freshly ADMITTED ordinary QoS 1 register
-// (exchange at Publish, Lin == Nonce, Acq 0), whose marker an intent consumed, cancelled by the
-// copy-and-CAS fallback. Its body equals the sparse fence form field for field except its
-// provenance, which says `occupant`.
+// testCopiedFreshTombstone builds T35's record: a freshly ADMITTED QoS 1 register (exchange at
+// Publish, Lin == Nonce, Acq 0), whose marker an intent consumed, cancelled by the copy-and-CAS
+// fallback. Its body equals the sparse fence form field for field except its provenance, which says
+// `occupant`. The sparse form is QoS 1, and the register-backed QoS 1 delivery this format admits is
+// a SHARED one (an ordinary delivery is QoS 2, whose copied tombstone already differs from the fence
+// in its QoS), so the register is a shared delivery's: the one population where only the
+// provenance tells the two apart.
 func testCopiedFreshTombstone(t *testing.T, clientID string) (*testWithdrawFix, *mqttInflightRecord, uint64) {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 1)
+	e := testNewInflightEnv(t, clientID)
+	const group, filter = "g", "copied.tombstone"
+	_, _, dur := mqttSharedNames(group, filter, 1)
+	sseq := e.publishSourceGroup(t, dur, group, filter, filter)
+	pi := e.track(t, dur, sseq, 1)
+	e.sess.mu.Lock()
+	subject, gen := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi), e.sess.gen
+	e.sess.mu.Unlock()
+	cur, _, lerr := e.asm.loadInflightRecord(subject)
+	if lerr != nil || cur == nil || cur.State != mqttInflightPublish || cur.QoS != 1 || cur.Lin != cur.Nonce || cur.Acq != 0 {
+		t.Fatalf("fixture: a freshly admitted QoS 1 shared register is required: %+v (%v)", cur, lerr)
+	}
+	f := &testWithdrawFix{e: e, pi: pi, subject: subject, gen: gen, lin: cur.Lin, nonce: cur.Nonce, sseq: sseq}
+	if x := f.exchange(t); x == nil || x.Phase != mqttExchangePublish {
+		t.Fatalf("fixture: the shared delivery's exchange is not at Publish: %+v", x)
+	}
 	ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 	if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 		t.Fatalf("deleting the marker: %v", err)
 	}
 	_, seq := f.register(t)
-	if _, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce,
+	if _, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, dur, f.sseq, seq, f.nonce,
 		mqttLicenceOf(f.e.c)); err != nil {
 		t.Fatalf("the copy-and-CAS fallback must land: %v", err)
 	}
@@ -371,6 +389,10 @@ func testCopiedFreshTombstone(t *testing.T, clientID string) (*testWithdrawFix, 
 	}
 	return f, rec, rseq
 }
+
+// testCopiedFreshTombstoneEnding is the phase an acknowledgement ends testCopiedFreshTombstone's
+// exchange at: a QoS 1 delivery's PUBACK ends it Terminal.
+const testCopiedFreshTombstoneEnding = mqttExchangeTerminal
 
 // T35. A copied fresh-admission tombstone is NOT a fence: the provenance, not the body, decides.
 // Route subtests: the classifier, the door and recovery each refuse to treat it as a fence.
@@ -680,7 +702,7 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 			e := testNewInflightEnv(t, "f088-t41-"+map[bool]string{false: "pre", true: "post"}[tc.afterOpening])
 			dur := e.sess.idHash + "_" + nuid.Next()
 			sseq := e.publishSource(t, dur)
-			e.admissionPrerequisites(t, dur, 1)
+			e.admissionPrerequisites(t, dur, 2)
 			e.acceptUnderServingAuthority(t)
 			e.sess.mu.Lock()
 			pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
@@ -705,7 +727,7 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if e.sess.admitInflightPublish(e.c, pi, 1, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+			if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
 				t.Fatal("a cancelled allocation must not be admitted")
 			}
 			if tc.afterOpening && !reached {

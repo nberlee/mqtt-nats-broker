@@ -30,7 +30,7 @@ import (
 // - and must release its custody reservation, so the session's Receive Maximum is not charged for
 // an obligation that does not exist.
 
-// testAdmitLosesToClosureRig is one ordinary QoS 1 allocation, tracked and ready to admit at
+// testAdmitLosesToClosureRig is one ordinary (QoS 2) allocation, tracked and ready to admit at
 // Receive Maximum 1, on a connection whose transport records every byte.
 type testAdmitLosesToClosureRig struct {
 	e     *testInflightEnv
@@ -45,9 +45,9 @@ func testNewAdmitLosesToClosureRig(t *testing.T, clientID string) *testAdmitLose
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
 	testCustodyRM1(t, e.sess)
-	// The source claimed by name through the authority, as production claims it before CREATE:
+	// Both dependencies claimed by name through the authority, as production claims them before CREATE:
 	// without it readiness refuses before the ladder and no race is ever staged.
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 1)
+	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
 	tc := &testFrameConn{}
 	if e.c.nc != nil {
 		t.Fatal("fixture: the rig connection already has a transport")
@@ -80,7 +80,7 @@ func (r *testAdmitLosesToClosureRig) closeGeneration(t *testing.T) error {
 }
 
 func (r *testAdmitLosesToClosureRig) admit() bool {
-	return r.e.sess.admitInflightPublish(r.e.c, r.pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq,
+	return r.e.sess.admitInflightPublish(r.e.c, r.pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq,
 		r.nonce, _EMPTY_, _EMPTY_, nil)
 }
 

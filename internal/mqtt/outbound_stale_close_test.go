@@ -116,7 +116,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 	t.Parallel()
 	t.Run("close first", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-close-first", 1)
+		f := testWithdrawAdmitted(t, "stale-close-first", 2)
 		stale := mqttLicenceOf(f.e.c)
 		c2 := testSuccessor(t, f.e)
 		testStaleCloses(t, f, stale)
@@ -124,7 +124,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 	})
 	t.Run("resume first", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-resume-first", 1)
+		f := testWithdrawAdmitted(t, "stale-resume-first", 2)
 		stale := mqttLicenceOf(f.e.c)
 		c2 := testSuccessor(t, f.e)
 		testRestart(f.e)
@@ -142,7 +142,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 // Mutation M11: the entitlement checked, then committed in a separate write.
 func TestStaleCloseLosesToATakeoverBetweenLoadAndCommit(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "stale-close-pause", 1)
+	f := testWithdrawAdmitted(t, "stale-close-pause", 2)
 	lic := mqttLicenceOf(f.e.c)
 	var took bool
 	r := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, lic, func() {
@@ -170,7 +170,7 @@ func TestStaleCloseLosesToATakeoverBetweenLoadAndCommit(t *testing.T) {
 // Mutation M13b: verdict staging without the binding check.
 func TestVerdictStagingNeedsTheBoundEntitlement(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "verdict-staging", 1)
+	f := testWithdrawAdmitted(t, "verdict-staging", 2)
 	e := f.e
 	stale := mqttLicenceOf(e.c)
 	before := mqttNewInflightNonce()
@@ -203,7 +203,7 @@ func TestDuplicateSourceAmbiguitySurvivesAStaleClose(t *testing.T) {
 	e := testNewInflightEnv(t, "stale-close-duplicate")
 	testReadyForRealPubRelDelivery(t, e)
 	for _, pi := range []uint16{3, 4} {
-		e.landAdmission(t, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, mqttNewInflightNonce())
+		e.landAdmission(t, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, mqttNewInflightNonce())
 	}
 	stale := mqttLicenceOf(e.c)
 	c2 := testSuccessor(t, e)
@@ -242,7 +242,7 @@ func TestDuplicateSourceAmbiguitySurvivesAStaleClose(t *testing.T) {
 // Mutation M-detach: boundEnt cleared on detach -> the detached close's verdict is refused.
 func TestDetachedCloseStagesItsVerdict(t *testing.T) {
 	// NOT parallel: installs a process-global delete hook.
-	f := testWithdrawAdmitted(t, "detached-close", 1)
+	f := testWithdrawAdmitted(t, "detached-close", 2)
 	e := f.e
 	lic := mqttLicenceOf(e.c)
 	_, seq := f.register(t)
@@ -291,7 +291,7 @@ func TestDetachedCloseStagesItsVerdict(t *testing.T) {
 // deleted.
 func TestStaleCloseDoesNotDestroyOverAnUnreadableExchange(t *testing.T) {
 	// NOT parallel: installs a process-global load hook.
-	f := testWithdrawAdmitted(t, "stale-close-unreadable", 1)
+	f := testWithdrawAdmitted(t, "stale-close-unreadable", 2)
 	e := f.e
 	stale := mqttLicenceOf(e.c)
 	testSuccessor(t, e)
@@ -325,7 +325,7 @@ func TestStaleCloseDoesNotDestroyOverAnUnreadableExchange(t *testing.T) {
 // Mutation M-nomarker: the no-marker arm deletes directly again -> the register is gone.
 func TestNoMarkerWithdrawalNeverDestroysWithoutAFence(t *testing.T) {
 	// NOT parallel: installs a process-global load hook.
-	f := testWithdrawAdmitted(t, "stale-close-nomarker", 1)
+	f := testWithdrawAdmitted(t, "stale-close-nomarker", 2)
 	e := f.e
 	lic := mqttLicenceOf(e.c)
 	markerSubject := mqttInflightMarkerSubject(e.sess.idHash, f.gen, f.pi)

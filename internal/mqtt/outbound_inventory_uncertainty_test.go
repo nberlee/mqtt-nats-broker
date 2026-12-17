@@ -9,7 +9,7 @@ import (
 	"github.com/nats-io/nuid"
 )
 
-// testTraversalFixture is a generation with three outstanding QoS 1 deliveries, admitted as
+// testTraversalFixture is a generation with three outstanding ordinary (QoS 2) deliveries, admitted as
 // production admits them, its custody settled so nothing else reads its inventory meanwhile.
 type testTraversalFixture struct {
 	e          *testInflightEnv
@@ -24,7 +24,7 @@ func testNewTraversalFixture(t *testing.T) *testTraversalFixture {
 	dur := e.sess.idHash + "_" + nuid.Next()
 	f := &testTraversalFixture{e: e, epoch: e.asm.sessStreamEpoch}
 	for _, seq := range []uint64{10, 11, 12} {
-		pi := e.trackAdmitted(t, dur, seq, 1)
+		pi := e.trackAdmitted(t, dur, seq, 2)
 		rec, _ := e.loadRegister(t, pi)
 		if rec == nil {
 			t.Fatalf("fixture: register %d did not land", pi)
@@ -76,13 +76,13 @@ func TestTraversalUnansweredExchangeIsUncertain(t *testing.T) {
 	// another (docs/ARCHITECTURE.md, "Identifier exclusivity reads the inventory").
 	ent, _ := f.e.c.outboundEntitlement()
 	dur := f.e.sess.idHash + "_" + nuid.Next()
-	f.e.admissionPrerequisites(t, dur, 1)
-	deps, ok := f.e.sess.assembleAdmitDeps(f.e.c, dur, 1, f.epoch, ent.Gen)
+	f.e.admissionPrerequisites(t, dur, 2)
+	deps, ok := f.e.sess.assembleAdmitDeps(f.e.c, dur, f.epoch, ent.Gen)
 	if !ok {
 		t.Fatal("fixture: the fresh dependency must be ready")
 	}
 	admit := func(pi uint16, seq uint64) error {
-		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: dur, Seq: seq, QoS: 1, Nonce: mqttNewInflightNonce()})
+		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: dur, Seq: seq, QoS: 2, Nonce: mqttNewInflightNonce()})
 		_, aerr := f.e.sess.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 			ID: f.e.sess.id, Epoch: f.epoch, Txn: mqttNewInflightNonce(), Op: "op-admit-publish",
 			Gen: ent.Gen, Tenure: ent.Tenure, Register: rec, Deps: deps,
@@ -101,7 +101,7 @@ func TestTraversalUnansweredExchangeIsUncertain(t *testing.T) {
 func TestTraversalNoExchangeDutyIssuesNoExchangeRead(t *testing.T) {
 	e := testNewInflightEnv(t, "client-traversal-empty-"+nuid.Next())
 	dur := e.sess.idHash + "_" + nuid.Next()
-	e.admissionPrerequisites(t, dur, 1) // a source resource and its duty, no obligation
+	e.admissionPrerequisites(t, dur, 2) // the source and PUBREL resources and their duties, no obligation
 	e.acceptUnderServingAuthority(t)
 	ent, _ := e.c.outboundEntitlement()
 	testWaitCustodySettled(t, e.sess, 5*time.Second)

@@ -155,9 +155,10 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	if sess.asm != nil {
 		epoch = sess.asm.sessStreamEpoch
 	}
-	// THE DEPENDENCIES, readiness-gated once per QoS present: every delivery of one subscription
-	// depends on the same source consumer, and a QoS 2 one on the generation's PUBREL consumer too.
-	depsByQoS := make(map[byte][]mqttAdmitDependency)
+	// THE DEPENDENCIES, readiness-gated once: every ordinary delivery of one subscription is QoS 2
+	// and depends on the same source consumer and the generation's PUBREL consumer.
+	var deps []mqttAdmitDependency
+	depsRead := false
 	var ready []*mqttBatchAdmission
 	for _, it := range open {
 		if mqttIsSharedDurable(it.jsDur) {
@@ -171,13 +172,18 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 			ready = append(ready, it)
 			continue
 		}
-		deps, ok := depsByQoS[it.qos]
-		if !ok {
+		if it.qos != 2 {
+			// An ordinary register-backed delivery is QoS 2; an ordinary QoS 1 one is the fast
+			// path's (admitInflightPublish refuses the same).
+			abandon([]*mqttBatchAdmission{it})
+			continue
+		}
+		if !depsRead {
+			depsRead = true
 			var dok bool
-			if deps, dok = sess.assembleAdmitDeps(c, it.jsDur, it.qos, epoch, auth.Gen); !dok {
+			if deps, dok = sess.assembleAdmitDeps(c, it.jsDur, epoch, auth.Gen); !dok {
 				deps = nil
 			}
-			depsByQoS[it.qos] = deps
 		}
 		if deps == nil {
 			abandon([]*mqttBatchAdmission{it})
@@ -189,7 +195,7 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	if len(ready) == 0 {
 		return
 	}
-	sess.runAdmissionBatch(c, gen, epoch, auth, depsByQoS, ready, abandon, life, fg)
+	sess.runAdmissionBatch(c, gen, epoch, auth, deps, ready, abandon, life, fg)
 }
 
 // admissionBatchPreamble is runInflightAdmission's preamble for each delivery: the allocation must
@@ -255,7 +261,7 @@ func (sess *mqttSession) admissionBatchPreamble(c *client, items []*mqttBatchAdm
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
-	depsByQoS map[byte][]mqttAdmitDependency, items []*mqttBatchAdmission, abandon func([]*mqttBatchAdmission),
+	deps []mqttAdmitDependency, items []*mqttBatchAdmission, abandon func([]*mqttBatchAdmission),
 	life *mqttDeliveryLifecycle, fg mqttForegroundHandle) {
 
 	for len(items) > 0 {
@@ -267,7 +273,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 			sess.admitBatchDeliverySingly(c, gen, items[0], life)
 			return
 		}
-		rest, single := sess.attemptAdmissionBatch(c, gen, epoch, auth, depsByQoS, items, abandon, life, fg)
+		rest, single := sess.attemptAdmissionBatch(c, gen, epoch, auth, deps, items, abandon, life, fg)
 		if single != nil {
 			if life.over() {
 				abandon(append([]*mqttBatchAdmission{single}, rest...))
@@ -285,7 +291,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
-	depsByQoS map[byte][]mqttAdmitDependency, items []*mqttBatchAdmission,
+	deps []mqttAdmitDependency, items []*mqttBatchAdmission,
 	abandon func([]*mqttBatchAdmission), life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (rest []*mqttBatchAdmission, single *mqttBatchAdmission) {
 
 	ext := newDeliveryContentionExtension(sess, c, life)
@@ -311,7 +317,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 			if mqttIsSharedDurable(it.jsDur) {
 				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Shared: it.shared}
 			} else {
-				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Deps: depsByQoS[it.qos]}
+				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Deps: deps}
 			}
 		}
 		out, err := sess.admitWrite(false, func() (mqttOpOutcome, error) {
@@ -381,7 +387,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 				return items[1:], items[0]
 			}
 			// The deliveries before k are admitted first, as a batch of their own; k follows singly.
-			sess.runAdmissionBatch(c, gen, epoch, auth, depsByQoS, items[:k], abandon, life, fg)
+			sess.runAdmissionBatch(c, gen, epoch, auth, deps, items[:k], abandon, life, fg)
 			return items[k+1:], items[k]
 		}
 	}

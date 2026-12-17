@@ -29,7 +29,7 @@ import (
 // entry check, whose premise is that nothing was written, is never met, and nothing is written for
 // the item afresh.
 
-// testReadBackBatch tracks ordinary QoS 1 deliveries of one subscription for a batched admission on
+// testReadBackBatch tracks ordinary (QoS 2) deliveries of one subscription for a batched admission on
 // the real store.
 type testReadBackBatch struct {
 	e      *testInflightEnv
@@ -47,7 +47,7 @@ func testNewReadBackBatchOf(t *testing.T, clientID string, n int) *testReadBackB
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	dur, qos := testRealPubRelSrcDur, byte(1)
+	dur, qos := testRealPubRelSrcDur, byte(2)
 	e.admissionPrerequisites(t, dur, qos)
 	b := &testReadBackBatch{e: e}
 	for sseq := uint64(41); sseq < 41+uint64(n); sseq++ {

@@ -68,11 +68,11 @@ func TestMQTTInflightRecoveryConsumesAProvenUnsentRegisterOverALostSource(t *tes
 			e := testNewInflightEnv(t, "client-f102-"+nuid.Next())
 			dur := e.sess.idHash + "_" + nuid.Next()
 
-			// An ordinary QoS 1 SINGLETON: not shared, not affine, not cancelled, not
+			// An ordinary (QoS 2) SINGLETON: not shared, not affine, not cancelled, not
 			// retired, no drain. Every one of those is diverted before the routing site,
 			// so a fixture carrying one would never reach the arm under test.
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 			if tc.transmitted {
 				e.transmit(t, pi, dur, sseq, true)
 				e.waitMarkerAbsent(t, pi)
@@ -144,7 +144,7 @@ func TestMQTTInflightDrainOwnedRegisterIsNeverConsumedByTheSourceArm(t *testing.
 			// Proven-unsent — marker present — which is exactly the shape the source arm
 			// would otherwise consume.
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
+			pi := e.track(t, dur, sseq, 2)
 
 			// The drain OWNS this delivery: claimed, and addressing this same identifier.
 			// computeDrainRegisterStateLocked requires both, and rejects neither a
@@ -200,7 +200,7 @@ func TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot(t *testing.T
 	dur := e.sess.idHash + "_" + nuid.Next()
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 
 	e.sess.mu.Lock()
 	e.sess.rmax = 1
@@ -266,7 +266,7 @@ func TestMQTTInflightLostSourcePossiblyAttemptedKeepsItsSourceMapping(t *testing
 
 	// Possibly-attempted: transmitted, so the marker is gone.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 
@@ -326,7 +326,7 @@ func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) 
 
 	// Proven-unsent over a Lost source: the marker-proven drop.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 1)
+	pi := e.track(t, dur, sseq, 2)
 	subject := e.regSubject(pi)
 
 	var markerLoads int
@@ -380,9 +380,9 @@ func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) 
 // A plain QoS 2 PUBLISH-phase register on a non-shared durable is a CUSTODY candidate, so
 // it goes through claimRecoveredTransferableInflight and comes back as a REBUILT
 // mqttRecoveredInflightReg. The routing verdict was decided before that contest, so a
-// rebuild that forgets to carry it turns a droppable pair back into a reservation — and
-// nothing else in the suite would notice, because every other issue #104 fixture is QoS 1 and
-// never enters the contest at all.
+// rebuild that forgets to carry it turns a droppable pair back into a reservation. Every
+// ordinary register is QoS 2, so every issue #104 fixture enters the contest; this one pins the
+// rebuild arms by name.
 //
 // Two arms, because the rebuilds are not interchangeable. The successful CAS and the
 // moved-and-ours reread each produce an eligible PUBLISH register that returns to the

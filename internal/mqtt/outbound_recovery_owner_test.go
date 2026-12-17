@@ -116,7 +116,7 @@ func TestConsult71DemotedOrdinaryResume(t *testing.T) {
 	e.s.closeWillDispatch()
 	dur := e.sess.idHash + "_ordinary"
 	seq := e.publishSource(t, dur)
-	pi := e.track(t, dur, seq, 1)
+	pi := e.track(t, dur, seq, 2)
 	e.sess.mu.Lock()
 	old := e.sess.pendingPublish[pi]
 	testDemoteInPlace(old)
@@ -211,7 +211,7 @@ func TestConsult71CancelledRecoveryHandoff(t *testing.T) {
 	e.s.closeWillDispatch()
 	dur := e.sess.idHash + "_source"
 	seq := e.publishSource(t, dur)
-	pi := e.track(t, dur, seq, 1)
+	pi := e.track(t, dur, seq, 2)
 	r, oldSeq := e.loadRegister(t, pi)
 	r.Cancelled, r.CancelOrigin = true, mqttCancelOriginOccupant // issue #90: an occupant CAS
 	body, err := json.Marshal(r)

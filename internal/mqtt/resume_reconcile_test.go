@@ -125,7 +125,7 @@ func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 	}
 }
 
-// testPendingFixture is a session with three pending QoS 1 deliveries, as a same-broker resume
+// testPendingFixture is a session with three pending ordinary (QoS 2) deliveries, as a same-broker resume
 // finds them.
 func testPendingFixture(t *testing.T) (*testInflightEnv, string, []uint16, map[mqttPendingRef]struct{}) {
 	t.Helper()
@@ -133,7 +133,7 @@ func testPendingFixture(t *testing.T) (*testInflightEnv, string, []uint16, map[m
 	dur := e.sess.idHash + "_" + nuid.Next()
 	var pis []uint16
 	for _, seq := range []uint64{910, 911, 912} {
-		pis = append(pis, e.track(t, dur, seq, 1))
+		pis = append(pis, e.track(t, dur, seq, 2))
 	}
 	e.sess.mu.Lock()
 	snapshot := mqttPendingRefs(e.sess.pendingPublish)

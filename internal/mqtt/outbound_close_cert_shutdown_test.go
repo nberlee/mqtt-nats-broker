@@ -82,7 +82,7 @@ func testClosedChan(ch <-chan struct{}) bool {
 // Without the join, shutdown closes quitCh with the write outstanding, which is the loss the
 // join exists to prevent; nothing here is timed, every step is a fence.
 func TestGracefulShutdownJoinsTheClosureCertificateWrite(t *testing.T) {
-	sec := testRow2OpenSection(t, "cert-shutdown", 1)
+	sec := testRow2OpenSection(t, "cert-shutdown", 2)
 	sec.acquire(t)
 	e := sec.e
 	b := e.c.outBind
@@ -133,7 +133,7 @@ func TestGracefulShutdownJoinsTheClosureCertificateWrite(t *testing.T) {
 // join cannot return until that write has run: a token taken at launch instead would leave a
 // claimed write no join can see, and every other certifier finds the attempt already claimed.
 func TestCertificateJoinCoversAClaimedButUnlaunchedWrite(t *testing.T) {
-	sec := testRow2OpenSection(t, "cert-claim-gap", 1)
+	sec := testRow2OpenSection(t, "cert-claim-gap", 2)
 	sec.acquire(t)
 	e := sec.e
 	b := e.c.outBind

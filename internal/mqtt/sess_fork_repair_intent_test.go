@@ -287,3 +287,65 @@ func TestForkRepairRefusedFilterIsCountedAsAConflictAndTheMergeCompletes(t *test
 		t.Error("the applicable filter must reach the membership map")
 	}
 }
+
+// TestForkRepairRefusesTheDestructiveRowsOverAnOutstandingRelease: a restored drain whose
+// PUBLISH-phase claim carries a release request (a register release recorded and not yet
+// finished) is held like a past-PUBREC intent: adopting or dropping it would take the claim the
+// release is recorded against, and the register would outlive every owner. The equal row still
+// applies.
+func TestForkRepairRefusesTheDestructiveRowsOverAnOutstandingRelease(t *testing.T) {
+	t.Parallel()
+	const subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.5"
+	for _, row := range []string{"live", "absent", "equal"} {
+		t.Run(row, func(t *testing.T) {
+			t.Parallel()
+			filter, dur := "f/rel-"+row, "rel-"+row+"-dur"
+			d := mqttDrainFromPersisted(testPersistedDrain(dur, mqttPersistedDrainSeq{
+				Seq: 23, PI: 5,
+				Rel: &mqttPersistedDrainRelease{Subject: subject, Nonce: mqttNewInflightNonce(), Acq: 1},
+			}))
+			if d == nil {
+				t.Fatal("the drain must restore")
+			}
+			sess := &mqttSession{
+				drains:     map[string]*mqttDrain{filter: d},
+				drainByDur: map[string]*mqttDrain{dur: d},
+				subs:       map[string]byte{},
+			}
+			sess.mu.Lock()
+			held := sess.drainSidHoldLocked(filter)
+			sess.mu.Unlock()
+			if held != mqttDrainHeldReleaseOutstanding {
+				t.Fatalf("the fixture must be held by its outstanding release: %v", held)
+			}
+			survivor := &mqttGrantEntry{sids: map[string]mqttSidState{filter: {drain: testPersistedDrain(dur)}}}
+			var ours *mqttGrantEntry
+			switch row {
+			case "live":
+				ours = &mqttGrantEntry{
+					mqttGrantTerms: mqttGrantTerms{present: true, qos: 2},
+					sids:           map[string]mqttSidState{filter: {con: testConsumerConfig(dur)}},
+				}
+			case "absent":
+				ours = &mqttGrantEntry{}
+			case "equal":
+				pd := testPersistedDrain(dur)
+				ours = &mqttGrantEntry{sids: map[string]mqttSidState{filter: {drain: pd}}}
+				survivor = &mqttGrantEntry{sids: map[string]mqttSidState{filter: {drain: pd}}}
+			}
+			sess.mu.Lock()
+			applied := sess.applyGrantChangeLocked(mqttGrantChange{filter: filter, ours: ours}, survivor)
+			stillDraining := sess.drains[filter]
+			sess.mu.Unlock()
+			if want := row == "equal"; applied != want {
+				t.Fatalf("row %s over an outstanding release: applied %v, want %v", row, applied, want)
+			}
+			if stillDraining != d {
+				t.Fatalf("row %s moved the drain holding the release: %v", row, stillDraining)
+			}
+			if st := d.seqs[23]; st == nil || !st.claimed || st.rel == nil {
+				t.Fatalf("row %s touched the claim's release request: %+v", row, st)
+			}
+		})
+	}
+}

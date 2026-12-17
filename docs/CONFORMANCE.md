@@ -384,9 +384,10 @@ and 8a-8c name units of
 classes, transitions
 and rules described under "The outbound obligation authority" in `docs/ARCHITECTURE.md`
 are implemented and tested. The ORDINARY in-flight lifecycle now admits through them — an
-ordinary QoS 1/2 delivery is admitted as an authority-carrying obligation
-(`admitInflightPublish`), its SUBSCRIBE claims the source consumer's name through the
-authority (`opProvisionResource`), and all three client-acknowledgement arrows that end a
+ordinary QoS 2 delivery (since format 3 an ordinary QoS 1 one takes the fast path and has
+no register) is admitted as an authority-carrying obligation (`admitInflightPublish`),
+its SUBSCRIBE claims the source consumer's name through the authority
+(`opProvisionResource`), and all three client-acknowledgement arrows that end a
 PUBLISH advance the exchange in the same batch that re-phases its slot
 (`opAdvanceExchangeAck`): a PUBACK to Terminal, a refused PUBREC to Rejected, and a
 successful PUBREC to PUBREC-observed — and PUBCOMP ends the exchange at Terminal (or at
@@ -3580,6 +3581,16 @@ Residuals:
     companion and option changes — can remain unapplied once the accept save lands.
     The client must re-issue the operation. Same residual class as the existing
     `draining -> draining, differing` conflict.
+- **A drain whose claimed delivery's register release is outstanding holds its filter
+  too ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).** A QoS 2
+  delivery claimed by an UNSUBSCRIBE while its send section was open, and then discarded
+  as never sent (Maximum Packet Size, Message Expiry), leaves its register to the drain's
+  finalizer. Until the claim's removal lands, a QoS > 0 re-SUBSCRIBE to the filter is
+  answered with `0x80` and fork repair refuses the two destructive rows, because adopting
+  or dropping the drain would leave the register to no owner. While storage refuses the
+  claim-removal save the refusal lasts as long, and re-offers of the claimed source are
+  withheld rather than sent under a new identifier. The client must re-issue the
+  SUBSCRIBE once the removal lands.
 - **Drain retirement proves disposal before releasing the sid, with one stated
   residual.** Retirement releases the sid and closes the delivery path
   under **one** `sess.mu` hold — `sub.mqtt.closed` is set together with the map drop —

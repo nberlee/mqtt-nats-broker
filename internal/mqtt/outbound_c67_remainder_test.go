@@ -16,7 +16,8 @@ import (
 // These tests deliberately run serially: recovery and save seams may be global.
 // Every cold branch uses a different manager/server, sharing only durable data.
 func TestUnitCSourceAckCrashCuts(t *testing.T) {
-	for _, qos := range []byte{1, 2} {
+	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
+	for _, qos := range []byte{2} {
 		for _, fact := range []bool{false, true} {
 			for _, cut := range []string{"unapplied", "applied-lost", "confirmed"} {
 				for _, cold := range []bool{false, true} {
@@ -222,7 +223,7 @@ func TestUnitCPreIntentProcessLoss(t *testing.T) {
 }
 
 func TestUnitCUnansweredColdSourceConvergence(t *testing.T) {
-	f, w := testUnitCOfferedDisposal(t, 1)
+	f, w := testUnitCOfferedDisposal(t, 2)
 	e := f.e
 	testPersistAcceptedRecord(t, e)
 	e.s.willWorkerWG.Wait()
@@ -409,7 +410,7 @@ func TestUnitCCapturedAcquisitionAndCurrentOutput(t *testing.T) {
 }
 
 func TestUnitCAbandonmentCASAndVettedAcq(t *testing.T) {
-	f := testAbandonAdmitted(t, "c67-cas", 1)
+	f := testAbandonAdmitted(t, "c67-cas", 2)
 	f.e.s.closeWillDispatch()
 	f.e.s.willWorkerWG.Wait()
 	ev := testAbandonEvidence(t, f.e, f.pi, f.subject)
@@ -467,7 +468,7 @@ func TestUnitCDrainProposalExclusion(t *testing.T) {
 	for _, only := range []bool{false, true} {
 		for _, unconfirmed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("drains-only%v/unconfirmed%v", only, unconfirmed), func(t *testing.T) {
-				f := testAbandonAdmitted(t, "c67-drain", 1)
+				f := testAbandonAdmitted(t, "c67-drain", 2)
 				e := f.e
 				e.s.closeWillDispatch()
 				e.s.willWorkerWG.Wait()
@@ -510,7 +511,7 @@ func TestUnitCDrainProposalExclusion(t *testing.T) {
 }
 
 func TestUnitCDisposalSubmissionConcurrency(t *testing.T) {
-	f, w := testUnitCOfferedDisposal(t, 1)
+	f, w := testUnitCOfferedDisposal(t, 2)
 	f.e.s.willWorkerWG.Wait()
 	entered, release := make(chan struct{}, 32), make(chan struct{})
 	var calls, active, peak atomic.Int32
@@ -567,12 +568,10 @@ func TestUnitCDisposalSubmissionConcurrency(t *testing.T) {
 // T-C25b: use the ownership protocol to establish B, not a fixture-only tenure
 // rewrite. The landed fact remains A's even when B's inventory pass fails.
 func TestUnitCLandedSuccessorAfterTenureDisplacement(t *testing.T) {
-	for _, ending := range []string{"puback", "failed-pubrec", "pubrec"} {
+	// No "puback" ending: the offered delivery is ordinary, so QoS 2.
+	for _, ending := range []string{"failed-pubrec", "pubrec"} {
 		t.Run(ending, func(t *testing.T) {
 			qos := byte(2)
-			if ending == "puback" {
-				qos = 1
-			}
 			f, w := testUnitCOfferedDisposal(t, qos)
 			e := f.e
 			testPersistAcceptedRecord(t, e)
@@ -655,7 +654,7 @@ func TestUnitCLandedSuccessorAfterTenureDisplacement(t *testing.T) {
 }
 
 func TestUnitCEntryLossIsNotDiscard(t *testing.T) {
-	f, w := testUnitCOfferedDisposal(t, 1)
+	f, w := testUnitCOfferedDisposal(t, 2)
 	f.e.s.willWorkerWG.Wait()
 	evidence := w.evidence
 	f.e.sess.mu.Lock()

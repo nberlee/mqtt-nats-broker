@@ -58,7 +58,9 @@ func testNewTerminalEnv(t *testing.T, clientID string) *testTerminalEnv {
 	te.sseq = sseq
 	// ADMITTED, as production admits an ordinary obligation: the terminal arrow is then the
 	// atomic exchange-and-slot advance, and an exchange-less register's acknowledgement is refused.
-	te.pi = e.trackAdmitted(t, te.dur, te.sseq, 1, reply)
+	// An ordinary obligation is QoS 2, so the acknowledgement that ends it at its PUBLISH, the
+	// terminal arrow this family drives, is a refused PUBREC (Rejected).
+	te.pi = e.trackAdmitted(t, te.dur, te.sseq, 2, reply)
 	te.subject = mqttInflightSubject(e.sess.idHash, e.sess.gen, te.pi)
 	e.asm.mu.Lock()
 	// A pass-through register store: tests in this family chain their own store faults onto it
@@ -71,7 +73,7 @@ func testNewTerminalEnv(t *testing.T, clientID string) *testTerminalEnv {
 	// fixture's advance hook moves onto the advance's own seam, handed the slot as the batch
 	// would write it.
 	e.asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-		if req.To != mqttExchangeTerminal || req.Register == nil ||
+		if req.To != mqttExchangeRejected || req.Register == nil ||
 			mqttInflightSubject(e.sess.idHash, req.Gen, req.Register.PI) != te.subject || te.advance == nil {
 			return write()
 		}
@@ -129,15 +131,15 @@ func (te *testTerminalEnv) slot() *mqttInflightRecord {
 	return cur
 }
 
-// acknowledge drives the PUBACK through the named path.
+// acknowledge drives the ending acknowledgement (a refused PUBREC) through the named path.
 func (te *testTerminalEnv) acknowledge(t *testing.T, deferred bool) {
 	t.Helper()
 	var tok mqttSendToken
 	if deferred {
 		tok = te.openSection(t, te.pi, te.dur, te.sseq)
 	}
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	if deferred {
 		// The acknowledgement parked on the open section; its end performs the settlement.
@@ -836,8 +838,8 @@ func TestMQTTParkedAcknowledgementBindsWhenTheActionResolves(t *testing.T) {
 	}
 
 	// The client acknowledges while the section is still open, so the settlement is parked.
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	te.sess.endPublishSend(te.c, te.pi, tok, mqttIntentNone, false)
 
@@ -1019,8 +1021,8 @@ func TestMQTTAcknowledgementAfterSectionEndBindsThroughTheCell(t *testing.T) {
 	te.sess.endPublishSend(te.c, te.pi, tok, mqttIntentNone, false)
 
 	// The client acknowledges AFTER the section closed, while the acquisition is unresolved.
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	if slot := te.slot(); slot == nil {
 		t.Fatal("nothing may have deleted the register while the acquisition was unresolved")
@@ -1046,8 +1048,8 @@ func TestMQTTResolutionBeforeRegistrationStillRunsTheCleanup(t *testing.T) {
 	restoreReads()
 	te.s.finishOwedDrains()
 
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	// PROMPTLY, and the bound is what makes this test about the REGISTRANT's claim: the
 	// resolver has already run and published, so if registration does not claim the
@@ -1151,8 +1153,8 @@ func testForeignSuccessorSurvives(t *testing.T, peerDrained bool) {
 	te := testNewTerminalEnv(t, "cell-foreign-succ-"+suffix)
 	tok, restoreReads := testUnresolvedSection(t, te)
 	te.sess.endPublishSend(te.c, te.pi, tok, mqttIntentNone, false)
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 
 	// A PEER acquires the same allocation: same subject and nonce, a higher counter, and a
@@ -1222,6 +1224,12 @@ func testForeignSuccessorSurvives(t *testing.T, peerDrained bool) {
 		t.Fatalf("the peer's transmission was mutated by our acknowledgement: %+v", after)
 	}
 	te.waitSourceOwnerGone(t) // M-C55-foreign: live and drained foreign actions.
+	// Again once the owner has settled: the cleanup is handed off and runs asynchronously, so
+	// a successor terminalized by it is only visible after it ran (M136, drained schedule).
+	if after := te.slot(); after == nil || after.State != mqttInflightPublish || after.Acq != peer.Acq ||
+		after.ActionToken != peer.ActionToken {
+		t.Fatalf("the peer's transmission was deleted or mutated by our settled cleanup: %+v", after)
+	}
 }
 
 // A DRAIN PUBLISHES THE IDENTITY IT OBSERVED, NOT ONLY THE ONE IT WROTE (issue #100, holistic review
@@ -1238,8 +1246,8 @@ func TestMQTTDrainPublishesTheIdentityItObserved(t *testing.T) {
 	te := testNewTerminalEnv(t, "cell-observed")
 	tok, restoreReads := testUnresolvedSection(t, te)
 	te.sess.endPublishSend(te.c, te.pi, tok, mqttIntentNone, false)
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	restoreReads()
 
@@ -1356,8 +1364,8 @@ func TestMQTTAbsentRegisterResolvesTheAcknowledgementCell(t *testing.T) {
 	te.sess.endPublishSend(te.c, te.pi, tok, mqttIntentNone, false)
 
 	// The client acknowledges. Nothing else will run: no delivery, no timer, no shutdown pass.
-	if err := te.c.mqttProcessPublishReceived(te.pi, false, 0); err != nil {
-		t.Fatalf("PUBACK: %v", err)
+	if err := te.c.mqttProcessPublishReceived(te.pi, true, mqttReasonUnspecifiedError); err != nil {
+		t.Fatalf("refused PUBREC: %v", err)
 	}
 	deadline := time.Now().Add(mqttActionReconcileDelay / 2)
 	for {
@@ -1416,7 +1424,7 @@ func TestMQTTTerminalRetryPromptFirstAttempt(t *testing.T) {
 		e := testNewInflightEnv(t, clientID)
 		dur := e.sess.idHash + "_" + nuid.Next()
 		sseq, reply := e.publishOfferedSource(t, dur)
-		pi := e.trackAdmitted(t, dur, sseq, 1, reply)
+		pi := e.trackAdmitted(t, dur, sseq, 2, reply)
 		e.sess.mu.Lock()
 		ref := e.sess.pendingPublish[pi].slot
 		e.sess.mu.Unlock()

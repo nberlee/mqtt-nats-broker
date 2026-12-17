@@ -208,7 +208,7 @@ func TestMQTTRetainedPubRelHandlerArmHoldsTheBackgroundWriters(t *testing.T) {
 // the unit is free. The door's attempts are told apart from the loop's by the evidence seam the
 // door passes and the loop does not.
 func TestMQTTCancellationWithdrawalFreesTheOnlyUnit(t *testing.T) {
-	f := testWithdrawAdmitted(t, "fgloops-cancel", 1)
+	f := testWithdrawAdmitted(t, "fgloops-cancel", 2)
 	sess := f.e.sess
 	sess.mu.Lock()
 	sess.rmax = 1
@@ -292,7 +292,7 @@ type testFgArmCase struct {
 func testFgArms() []testFgArmCase {
 	return []testFgArmCase{
 		{"cancellation withdrawal", func(t *testing.T) *testFgArm {
-			f := testWithdrawAdmitted(t, "fgarm-withdraw", 1)
+			f := testWithdrawAdmitted(t, "fgarm-withdraw", 2)
 			return testFgCancelArm(t, f, "op-withdraw-unsent", func(t *testing.T) *atomic.Int32 {
 				var n atomic.Int32
 				as := f.e.sess.asm
@@ -307,7 +307,7 @@ func testFgArms() []testFgArmCase {
 			})
 		}},
 		{"cancellation tombstone", func(t *testing.T) *testFgArm {
-			f := testWithdrawAdmitted(t, "fgarm-tombstone", 1)
+			f := testWithdrawAdmitted(t, "fgarm-tombstone", 2)
 			// No marker naming the allocation: the withdrawal has no evidence and the loop writes the
 			// standalone tombstone.
 			ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
@@ -599,7 +599,7 @@ func TestMQTTForegroundLoopsLeaveAdmittingCallersUnannounced(t *testing.T) {
 		}
 	}
 	t.Run("cancellation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "fgneg-cancel", 1)
+		f := testWithdrawAdmitted(t, "fgneg-cancel", 2)
 		sess := f.e.sess
 		_, seq := f.register(t)
 		lic := mqttTestLicence(sess, nil).withAdmission(sess.admitBackgroundAuthority)

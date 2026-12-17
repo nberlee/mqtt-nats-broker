@@ -297,13 +297,63 @@ func TestMQTTRestoreQoS0OverLiveConsumerCompletesQoS1Exchange(t *testing.T) {
 	if rpi != pi {
 		t.Fatalf("the retransmission must reuse identifier %d, got %d", pi, rpi)
 	}
+	// The exchange is the QoS 1 checkpoint's, never the drain's: a restored fast owner, no claim,
+	// no register.
+	testRequireCheckpointOwnedQoS1(t, sess, rpi)
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, rpi)
 	testMQTTFlush(t, c, nil, r)
-	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the PUBACK must release the drain's claim, still %d", n)
+	testRequireQoS1CheckpointSettled(t, sess, rpi)
+	// Its last fast owner gone, the drain over the durable is retired.
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.drains[sid] != nil {
+			return fmt.Errorf("the drain over %q outlived its last fast owner", dur)
 		}
 		return nil
+	})
+}
+
+// testRequireCheckpointOwnedQoS1 requires pi to be a QoS 1 exchange the checkpoint owns: a fast
+// entry, no drain claim, and no in-flight register stored under the identifier.
+func testRequireCheckpointOwnedQoS1(t *testing.T, sess *mqttSession, pi uint16) {
+	t.Helper()
+	sess.mu.Lock()
+	ack := sess.pendingPublish[pi]
+	fast := ack != nil && ack.kind == mqttPendingFast
+	claims := testDrainClaimsLocked(sess)
+	subject := mqttInflightSubject(sess.idHash, sess.gen, pi)
+	sess.mu.Unlock()
+	if !fast {
+		t.Fatalf("identifier %d is not a fast (checkpoint-owned) delivery: %+v", pi, ack)
+	}
+	if claims != 0 {
+		t.Fatalf("a drain claims %d sequence(s) while the only exchange is checkpoint-owned", claims)
+	}
+	if rec, _, err := sess.asm.loadInflightRecord(subject); err == nil && rec != nil {
+		t.Fatalf("an in-flight register is stored under %d for a checkpoint-owned delivery: %+v", pi, rec)
+	}
+}
+
+// testRequireQoS1CheckpointSettled waits until pi's fast obligation is settled: no entry and no
+// confirming settlement stand for it, and the landed checkpoint no longer names it.
+func testRequireQoS1CheckpointSettled(t *testing.T, sess *mqttSession, pi uint16) {
+	t.Helper()
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if sess.pendingPublish[pi] != nil || len(sess.fastSettling) != 0 {
+			return fmt.Errorf("the PUBACK of %d is not settled yet (entry %v, %d settling)", pi, sess.pendingPublish[pi] != nil, len(sess.fastSettling))
+		}
+		return nil
+	})
+	testQoS1FastWaitCheckpoint(t, sess, func(ck *mqttQoS1Checkpoint) bool {
+		for _, e := range ck.E {
+			if e.P == pi {
+				return false
+			}
+		}
+		return true
 	})
 }
 
@@ -743,31 +793,79 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 	sess = testMQTTResidentSession(t, s, "q0rmix")
 	testAssertColdRestore(t, sess, prior)
 
-	// Both come back, EACH at its own QoS. Order is JetStream's, so accept either and key
-	// the expected flags off the identifier.
+	// Both come back, EACH at its own QoS and under its original identifier. Order is
+	// JetStream's, so accept either and key the expected flags off the identifier.
+	got := map[uint16]byte{}
 	for range 2 {
 		pi, flags, payload := testMQTTReadAnyPubMsgNoAck(t, r2)
-		switch pi {
-		case pi1:
-			if flags&mqttPubQoS2 == mqttPubQoS2 {
-				t.Fatalf("the QoS 1 exchange %d must retransmit at QoS 1, got flags 0x%x", pi, flags)
-			}
-			testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
-		case pi2:
-			if flags&mqttPubQoS2 != mqttPubQoS2 {
-				t.Fatalf("the QoS 2 exchange %d must retransmit at QoS 2, got flags 0x%x — a drain-wide "+
-					"maximum or a membership-derived QoS is what gets this wrong", pi, flags)
-			}
-			testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi)
-			testMQTTReadPIPacket(mqttPacketPubRel, t, r2, pi)
-			testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
-		default:
+		if pi != pi1 && pi != pi2 {
 			t.Fatalf("unexpected identifier %d (payload %q); want %d or %d", pi, payload, pi1, pi2)
 		}
+		if _, dup := got[pi]; dup {
+			t.Fatalf("identifier %d retransmitted twice", pi)
+		}
+		got[pi] = flags
 	}
+	if f := got[pi1]; f != mqttPubQos1|mqttPubFlagDup {
+		t.Fatalf("the QoS 1 exchange %d must retransmit at QoS 1 with DUP, got flags 0x%x", pi1, f)
+	}
+	if f := got[pi2]; f != mqttPubQoS2|mqttPubFlagDup {
+		t.Fatalf("the QoS 2 exchange %d must retransmit at QoS 2 with DUP, got flags 0x%x — a drain-wide "+
+			"maximum or a membership-derived QoS is what gets this wrong", pi2, f)
+	}
+	// Two owners: the QoS 1 exchange is the checkpoint's, the QoS 2 one the drain's claim over its
+	// register.
+	sess.mu.Lock()
+	fast1 := sess.pendingPublish[pi1] != nil && sess.pendingPublish[pi1].kind == mqttPendingFast
+	q2 := sess.pendingPublish[pi2]
+	claims := testDrainClaimsLocked(sess)
+	subject2 := mqttInflightSubject(sess.idHash, sess.gen, pi2)
+	sess.mu.Unlock()
+	if !fast1 {
+		t.Fatalf("the QoS 1 exchange %d is not checkpoint-owned", pi1)
+	}
+	if q2 == nil || q2.kind == mqttPendingFast || q2.qos != 2 {
+		t.Fatalf("the QoS 2 exchange %d is not register-backed: %+v", pi2, q2)
+	}
+	if claims != 1 {
+		t.Fatalf("the drain must claim exactly the QoS 2 source, got %d claims", claims)
+	}
+	if rec, _, err := sess.asm.loadInflightRecord(subject2); err != nil || rec == nil {
+		t.Fatalf("no in-flight register stands for the QoS 2 exchange %d: %v", pi2, err)
+	}
+
+	// The PUBACK ends the fast obligation while the QoS 2 one stands.
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi1)
+	testRequireQoS1CheckpointSettled(t, sess, pi1)
+	if n := testDrainClaims(sess); n != 1 {
+		t.Fatalf("the QoS 1 PUBACK touched the QoS 2 claim: %d claims", n)
+	}
+
+	// The QoS 2 claim is removed once its PUBREL is confirmed; the identifier stays owned until
+	// PUBCOMP.
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi2)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, pi2)
 	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
 		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("both exchanges completed, so the drain must hold no claim, still %d", n)
+			return fmt.Errorf("the confirmed PUBREL must remove the QoS 2 claim, still %d", n)
+		}
+		return nil
+	})
+	sess.mu.Lock()
+	_, relOwned := sess.pendingPubRel[pi2]
+	sess.mu.Unlock()
+	if !relOwned {
+		t.Fatalf("identifier %d was released before PUBCOMP", pi2)
+	}
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi2)
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if _, still := sess.pendingPubRel[pi2]; still {
+			return fmt.Errorf("PUBCOMP left the PUBREL of %d standing", pi2)
+		}
+		if sess.drains[sid] != nil {
+			return fmt.Errorf("the drain over %q outlived both its owners", dur)
 		}
 		return nil
 	})

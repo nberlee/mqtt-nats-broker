@@ -761,11 +761,9 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// ahead of trackPublish, so it costs no packet identifier and stores no QoS-0
 	// register that the send section would then decline anyway.
 	//
-	// CONFINED to qos == 0, which is the population this conversion creates. A POSITIVE
-	// QoS drain reaching the same state — its finalization released the register and the
-	// save that would have cleared the claim definitely failed — has its own grant to
-	// register at, which is not an invention, and refusing there would strand a claim
-	// nothing can reconstruct.
+	// CONFINED to qos == 0, which is the population this conversion creates. A claimed
+	// re-offer at a positive QoS with no standing entry is withheld below, before
+	// allocation, whatever its QoS (the claim's finalizer owns it).
 	//
 	// It WITHHOLDS: no acknowledgement, no register release, no claim removal. Missing
 	// evidence is not proof that the exchange completed. Two states produce it without
@@ -818,6 +816,25 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
 		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
 	} else {
+		// A CLAIMED RE-OFFER WITH NO STANDING ENTRY IS NEVER ALLOCATED: the exchange the drain claims
+		// is the claim's, and with no entry mapping its source either its completion is under way
+		// (a refused PUBREC's terminal source, a successful PUBREC's PUBREL phase, both stopped
+		// before here) or its disposal is (a proven-unsent discard handed to the drain finalizer,
+		// whose release request survives a failed claim-removal save and a restart). A fresh
+		// identifier would re-register it at the drain's grant, a QoS the exchange may never have
+		// had. Withheld: the finalizer acknowledges the source once the claim's removal lands, so
+		// the latest reply goes on the claim for it.
+		if drainClaimed {
+			if mpi, _ := sess.cpending.lookup(sub.mqtt.jsDur, sseq); mpi == 0 {
+				if d := sess.drainByDur[sub.mqtt.jsDur]; d != nil {
+					if st := d.seqs[sseq]; st != nil {
+						st.ack = reply
+					}
+				}
+				col.unlockAndFlush(sess)
+				return
+			}
+		}
 		pi, isNew = sess.trackPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
 	}
 	var fastEntry bool
@@ -863,13 +880,11 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		if d := sess.drainByDur[sub.mqtt.jsDur]; d != nil {
 			if st := d.seqs[sseq]; st != nil {
 				st.ack = reply
-				// Normally a reconciliation of equal values: the resume barrier restored
-				// the identifier from this delivery's in-flight register before any source
-				// interest existed, so trackPublish returned the very identifier the
-				// record already names. It still assigns, because where the register was
-				// legitimately absent — a claim that never got one, or one dropped as
-				// provably complete — a later PUBREL intent must name the identifier
-				// actually on the wire.
+				// A reconciliation of equal values: a claimed re-offer reaches here only through
+				// its standing mapping (a claimed re-offer with none is withheld above), and the
+				// resume barrier restored that identifier from the delivery's in-flight register
+				// before any source interest existed. A later PUBREL intent must name the
+				// identifier actually on the wire.
 				st.pi = pi
 			}
 		}
@@ -952,18 +967,13 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	}
 	if isNew {
 		// EVERY SUPPORTED DELIVERY IS ADMITTED THROUGH THE OUTBOUND OBLIGATION AUTHORITY (issue #107).
-		// An ordinary QoS 1/2 delivery carries the exchange and the source/PUBREL resource edges
-		// beside the register (admitInflightPublish); a shared-group delivery — QoS 1 only, a QoS 2
-		// one was diverted to the affine move above — carries the exact acquisition its source
-		// depends on instead (admitSharedInflightPublish, 7a). A shared delivery with no held
-		// acquisition is refused there, never admitted without one.
-		var stored bool
-		if sub.mqtt.shared {
-			stored = sess.admitSharedInflightPublish(cc, pi, qos, sub.mqtt.jsDur, sseq, regNonce, sharedDep, col.life)
-		} else {
-			stored = sess.admitInflightPublish(cc, pi, qos, sub.mqtt.jsDur, sseq, regNonce, _EMPTY_, _EMPTY_, col.life)
-		}
-		if !stored {
+		// A fresh allocation reaches here only from a shared group: an ordinary QoS 2 one was
+		// collected for its batch above, an ordinary QoS 1 one is a fast entry, and a claimed
+		// re-offer is never allocated. A shared-group delivery — QoS 1 only, a QoS 2 one was diverted
+		// to the affine move above — carries the exact acquisition its source depends on
+		// (admitSharedInflightPublish, 7a); one with no held acquisition is refused there, never
+		// admitted without one.
+		if !sess.admitSharedInflightPublish(cc, pi, qos, sub.mqtt.jsDur, sseq, regNonce, sharedDep, col.life) {
 			return
 		}
 		if h := mqttTestDeliveryAdmittedPauseV.Load(); h != nil {

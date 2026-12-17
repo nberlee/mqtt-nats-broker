@@ -78,7 +78,7 @@ func testDutyOrdinalOf(t *testing.T, e *testInflightEnv, gen, lin string) uint64
 // Mutation M1: the inventory's exchange reservation omitted -> the identifier is handed out.
 func TestResumeInventoryReservesAnExchangeWithoutARegister(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t1", 1)
+	f := testWithdrawAdmitted(t, "inv-t1", 2)
 	e := f.e
 	testDeleteSubject(t, e, f.subject)
 	testDeleteSubject(t, e, mqttInflightMarkerSubject(e.sess.idHash, f.gen, f.pi))
@@ -121,7 +121,7 @@ func TestResumeInventoryHoleIsUncertainty(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "inv-t3-"+tc.name, 1)
+			f := testWithdrawAdmitted(t, "inv-t3-"+tc.name, 2)
 			e := f.e
 			ord := testDutyOrdinalOf(t, e, f.gen, f.lin)
 			dutySubject := mqttDutySubject(e.sess.idHash, f.gen, ord)
@@ -175,7 +175,7 @@ func TestResumeInventoryHoleIsUncertainty(t *testing.T) {
 // itself is left exactly as the inventory records it.
 func TestResumeInventoryResourceDutyDischargesCustodyOnly(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t3-resource", 1)
+	f := testWithdrawAdmitted(t, "inv-t3-resource", 2)
 	e := f.e
 	led, _, err := e.asm.jsa.loadGenLedger(e.sess.id, e.asm.sessStreamEpoch, f.gen)
 	if err != nil || led == nil {
@@ -245,7 +245,7 @@ func TestResumeInventoryResourceDutyDischargesCustodyOnly(t *testing.T) {
 // Mutation M6: the refusal removed -> the register is restored as a sendable delivery.
 func TestResumeRefusesAnOrdinaryRegisterTheInventoryDidNotReach(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t7", 1)
+	f := testWithdrawAdmitted(t, "inv-t7", 2)
 	e := f.e
 	// A register written ALONE, naming an obligation no admission created: a shape this broker
 	// never writes (the register, its exchange and its duty land in one batch), beside a
@@ -353,7 +353,7 @@ func TestResumeInventoryReadsEveryOrdinal(t *testing.T) {
 	t.Parallel()
 	const hi = 5000
 	const hole = hi - 1
-	f := testWithdrawAdmitted(t, "inv-t8", 1)
+	f := testWithdrawAdmitted(t, "inv-t8", 2)
 	e := f.e
 	led, _, err := e.asm.jsa.loadGenLedger(e.sess.id, e.asm.sessStreamEpoch, f.gen)
 	if err != nil || led == nil || led.Hi >= hi {

@@ -63,7 +63,7 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 	for _, route := range []string{"allow", "deny", "drain"} {
 		for _, result := range []string{"landed", "definite", "ambiguous"} {
 			t.Run(route+"/"+result, func(t *testing.T) {
-				f, old := testUnitCOfferedDisposal(t, 1)
+				f, old := testUnitCOfferedDisposal(t, 2)
 				e, sess := f.e, f.e.sess
 				evidence := old.evidence
 				sess.mu.Lock()
@@ -245,7 +245,7 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 
 // The classifier's own contract: no downstream gate can mask M-C49.
 func TestUnitCRecoveryNonLandingCertificate(t *testing.T) {
-	f := testAbandonAdmitted(t, "c5b-certificate", 1)
+	f := testAbandonAdmitted(t, "c5b-certificate", 2)
 	w := testUnitCInstallDisposal(t, f)
 	r, _ := f.register(t)
 	x := f.exchange(t)
@@ -262,7 +262,7 @@ func TestUnitCRecoveryNonLandingCertificate(t *testing.T) {
 }
 
 func TestUnitCRecoveryRetainsUnresolvedAttempt(t *testing.T) {
-	f, old := testUnitCOfferedDisposal(t, 1)
+	f, old := testUnitCOfferedDisposal(t, 2)
 	e, sess := f.e, f.e.sess
 	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		if tr.Attempt.Kind == mqttTransitionAbandonDelivery {

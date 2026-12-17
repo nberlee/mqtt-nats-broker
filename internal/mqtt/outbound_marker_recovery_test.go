@@ -13,7 +13,9 @@ func TestConsult75UnconfirmedMarkerTerminalHandoff(t *testing.T) {
 		name string
 		qos  byte
 	}{
-		{"landed-qos1", 1},
+		// The "landed-qos1" row is gone with the QoS 1 fast path: an ordinary QoS 1 delivery takes no
+		// register, and the admission refuses one before any write, so no QoS 1 register lands for
+		// the marker read to fail over.
 		{"landed-qos2", 2},
 		// The "occupant-qos2" row is gone with issue #107 7b: its occupant was a register with no
 		// exchange and no duty, which production no longer writes, and a resume now REFUSES its

@@ -232,7 +232,8 @@ snapshot: a stamp edited after a manager initialized is seen at the next initial
 - **Format 3** ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244))
   moved ordinary source-backed QoS 1 delivery to the QoS 1 fast path (see "The QoS 1 fast
   path"): no ordinary QoS 1 delivery has a register, unsent marker, exchange, action or
-  drain claim, and a new
+  drain claim (an ordinary register-backed admission is QoS 2 only, and a pair
+  replacement over a non-shared QoS 1 delivery register is refused), and a new
   record class, the generation's QoS 1 checkpoint on
   `$MQTT.inflight.ob.qos1ck.<idHash>.<gen>`, written by every acceptance. A format-2
   broker would neither honor that identifier ownership nor fence the checkpoint, so
@@ -7667,7 +7668,12 @@ survive a restart and a failover".
 
 Since format 3 these registers serve QoS 2, retained QoS 1 and shared QoS 1; every
 ordinary QoS 1 delivery takes "The QoS 1 fast path" above, so every drain claim is a
-QoS 2 exchange.
+QoS 2 exchange. The ordinary admission enforces it: `admitInflightPublish` refuses any
+QoS but 2 before a write and abandons the allocation, and a pair replacement over a
+non-shared QoS 1 delivery register (a shape format 3 never writes; the sparse cancellation
+fence is classified before it) is refused. A drain-claimed re-offer with no standing
+entry is withheld before allocation and never registered: its claim's completion or
+disposal owns it (see "A LOCAL DISPOSAL OF A PROVEN-UNSENT EXCHANGE HANDS OFF TOO").
 
 [MQTT-4.4.0-1] requires both sides to re-send unacknowledged PUBLISH *and* PUBREL
 packets under their **original** identifiers, for QoS 1 as much as QoS 2, and across a
@@ -8251,6 +8257,20 @@ confirmed absence. The population that arrives holding a register is the RECOVER
 never-transmitted entry, restored as a live source and disposed of on a later delivery —
 which recovery's own exclusions cannot cover, because at recovery time nothing was removed.
 
+**A drain-claimed source's disposal hands the register to the drain.** A QoS 2 delivery
+whose send section is open when an UNSUBSCRIBE stages its drain is claimed although
+nothing was written, so a size refusal or expiry can discard it after the claim. The
+discard (`discardUnsentDelivery`) then untracks the entry and excludes its identifier but
+does NOT delete the register: it marks the claim `disposing` and leaves the release to
+the drain's finalizer, which records the release request (`Rel`) before releasing the
+register and removing the claim. A definite failure of the claim-removal save leaves the
+claim with its request, so the finalizer's retry, or after a crash
+`enrolRecoveredDrainReleases`, finishes it; a crash before the request is recorded leaves
+the register and its marker, from which recovery rebuilds the mapping. While the claim is
+`disposing` or carries a request the drain is held against adoption (see the hold table
+below), and should no drain own the source by the time the finalizer asks, the discard
+deletes the register itself and acknowledges the source, as for an unclaimed one.
+
 **A DEFERRED SETTLEMENT HANDS OFF BEFORE IT UNTRACKS.** When a removal path condemns an
 entry whose send section is still open, `endSendWith` performs the untrack later. For the
 settlements whose durable delete may be refused by a freshness fence, fail, or never have
@@ -8644,14 +8664,16 @@ A drain's past-PUBREC intent carries the same identity on the session record, as
 `OwnerNonce`, and it is validated before the intent is saved. An intent restored WITHOUT
 one names no exchange, so nothing may act on it and nothing may take its place.
 
-**A drain HOLDS its sid while it carries a past-PUBREC intent at all**, and the two reasons
-differ only in how they end. `drainSidHoldLocked` is the one question every path that would
+**A drain HOLDS its sid while it carries a past-PUBREC intent at all**, or while a claimed
+delivery's register release is outstanding, and the reasons differ only in how they end.
+`drainSidHoldLocked` is the one question every path that would
 occupy a sid asks:
 
 | hold | when | released by |
 |---|---|---|
 | unusable identity | a restored intent with no identifier or no owner nonce — a shape this broker cannot write, so it exists for records from elsewhere | an operator removing the record; no resume repairs it |
 | past-PUBREC intent | any `st.intent`, unqualified | the drain's own **retirement** |
+| outstanding register release | a claim `disposing` (a proven-unsent discard handed its register to the finalizer) or carrying a release request (`Rel`) | the claim's removal landing |
 
 The intent hold is [issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96),
 and it is unqualified deliberately. Adoption removes the drain from both maps and drops
@@ -8712,7 +8734,9 @@ refuses every row, unchanged. A past-PUBREC intent refuses only the rows that de
 drain — `live`, where adoption erases it, and `absent`, where the drop does — while the two
 `draining -> draining` rows preserve the survivor's drain either way and are therefore let
 THROUGH the preflight — after which each keeps its existing disposition: the equal row
-succeeds, and the differing row remains the conflict it already was.
+succeeds, and the differing row remains the conflict it already was. An outstanding
+register release refuses the same two rows as a past-PUBREC intent, for the same reason:
+adoption or the drop would take the claim its release is recorded against.
 Refusing every row instead would abandon repairs for a drain nothing was going to touch.
 The refusal is **not retried**: `mergeForkedGrantLocked` counts it as a conflict and the
 merge completes, so once the accept save lands the capsule's anchor no longer authorizes
@@ -11254,7 +11278,8 @@ supported outbound classes - ordinary QoS 1/2, shared-group QoS 1 (7a) and retai
   before CONNACK. One ownership budget anchored at
   [issue #55](https://github.com/nberlee/mqtt-nats-broker/issues/55)'s stop covers every
   request and re-drive; the connection holds one tenure and one closing driver (8b).
-- A QoS 1/2 delivery is ADMITTED (`admitInflightPublish` → `opAdmitPublish`), co-creating
+- A register-backed delivery (QoS 2; shared and retained QoS 1) is ADMITTED
+  (`admitInflightPublish` → `opAdmitPublish`), co-creating
   the register, its unsent marker, the exchange, the resource edges and the obligation's
   duty ordinal in one batch; a same-delivery replacement is composed by the replacement
   composer under the one lineage derivation ("An exchange's LINEAGE is carried").
@@ -12038,8 +12063,8 @@ admission CASes the session's one authority record, so under a backlog an admiss
 bounded by `mqttForegroundAcquireAttempts` alone could lose its whole budget to the
 session's other authority writers and reorder the subscription. An acknowledgement writes
 neither the authority ("A completion writes no authority record") nor the source resource
-(its holds are release-owed, 7c-lc), so an ordinary QoS 1 admission does not lose to the
-previous delivery's answer; the extension below covers every contention that remains.
+(its holds are release-owed, 7c-lc), so an admission does not lose to the previous
+delivery's answer; the extension below covers every contention that remains.
 
 So the delivery entrance (`admitThroughAuthority`, ordinary and shared, and the batched
 admission's attempts, `attemptAdmissionBatch`) extends the shared ladder past its budget

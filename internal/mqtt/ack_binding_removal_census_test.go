@@ -62,7 +62,7 @@ const (
 
 // bindingBacking names the behavioural tests that witness each reason. Each must exist.
 var bindingBacking = map[bindingReason][]string{
-	bindingEndedObserved:      {"TestAckRouteEndsByLineage", "TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange"},
+	bindingEndedObserved:      {"TestAckRouteEndsByLineage", "TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
 	bindingIntentEndedOrOther: {"TestUnitCAbandonedIntentClassification"},
 	bindingTerminalSource: {"TestUnitCSourceCompletionPreservesUnansweredBinding",
 		"TestSharedTerminalOwnerCapturedBeforeTheBindingReleasesTheHandBack"},

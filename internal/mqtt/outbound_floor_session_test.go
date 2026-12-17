@@ -32,7 +32,7 @@ func TestResumeReadsFromTheFloor(t *testing.T) {
 	t.Parallel()
 	const hi = 3000
 	const span = 120
-	f := testWithdrawAdmitted(t, "f112-t1", 1)
+	f := testWithdrawAdmitted(t, "f112-t1", 2)
 	e := f.e
 	led, _, err := e.asm.jsa.loadGenLedger(e.sess.id, e.asm.sessStreamEpoch, f.gen)
 	if err != nil || led == nil || led.Hi >= hi-span {
@@ -87,7 +87,7 @@ func TestResumeReadsFromTheFloor(t *testing.T) {
 // it, and a kept entry still vetoes an AckRoute.
 func TestTheEndedLineageVetoExitsOnlyWhenNothingCanReinstallIt(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t10", 1)
+	f := testWithdrawAdmitted(t, "f112-t10", 2)
 	e := f.e
 	sess := e.sess
 	gen := f.gen
@@ -161,7 +161,7 @@ func TestTheEndedLineageVetoExitsOnlyWhenNothingCanReinstallIt(t *testing.T) {
 // floor is the only owed work.
 func TestTheFloorLatchSurvivesACloseAndReopen(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t16", 1)
+	f := testWithdrawAdmitted(t, "f112-t16", 2)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -243,7 +243,7 @@ func TestTheFloorLatchSurvivesACloseAndReopen(t *testing.T) {
 // discharge it, and the next complete census does.
 func TestARetiredPositionsUncertaintyWaitsForACensus(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t13", 1)
+	f := testWithdrawAdmitted(t, "f112-t13", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -316,7 +316,7 @@ func TestARetiredPositionsUncertaintyWaitsForACensus(t *testing.T) {
 // whose committed lineage is still named inside the floor is retained.
 func TestAdmissionContinuityDoesNotNakAReclaimedAdmission(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t5", 1)
+	f := testWithdrawAdmitted(t, "f112-t5", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -469,7 +469,7 @@ func TestAdmissionContinuityDoesNotNakAReclaimedAdmission(t *testing.T) {
 func TestAFreshProcessResolvesWhatItsPredecessorCompleted(t *testing.T) {
 	t.Parallel()
 	const n = 300
-	f := testWithdrawAdmitted(t, "f112-t14", 1)
+	f := testWithdrawAdmitted(t, "f112-t14", 2)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
