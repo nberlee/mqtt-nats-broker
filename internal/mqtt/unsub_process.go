@@ -196,6 +196,16 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 		}
 	}
 	stagedCancels, closedDeliveries, voidedSent := sess.stageUnsubCancellationsLocked(c, filters, drainedSids)
+	// A RETAINED ADOPTION THIS PACKET TEARS DOWN leaves the record in this packet's own save,
+	// before its disposal. The builder names a retained adoption's durable in Drains for as long
+	// as cons[sid] is the consumer it adopted, so the entry leaves here (after the cancellation
+	// staging closed the sid's delivery) and the save below is forced: the release in commitUnsub
+	// then follows a landed record that omits the durable, rather than a record that never moved
+	// or was built before the teardown (issue #254). The retention object stays for the rollback
+	// and for settlement; a definite failure puts the entry back, an ambiguous write keeps it
+	// gone and the landed continuation disposes of the captured consumer.
+	retainedTeardown := sess.captureRetainedTeardownLocked(filters, drainedSids)
+	forceSave := len(retainedTeardown) > 0 || len(drainedSids) > 0
 	// The MEMBERSHIPS this packet removes, captured while the live map still carries them:
 	// the acquisitions they name are what the release after the record write acts on, and
 	// the removal below erases them from the map.
@@ -250,7 +260,11 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 				// Only the client-facing subscription goes, because the client really did
 				// unsubscribe. Shared filters are handled above, by KEY rather than by sid.
 				if !drainedSids[s] && !f.shared {
-					if cc := sess.plainConsumerForUnsub(s); cc != nil {
+					cc := retainedTeardown[s]
+					if cc == nil {
+						cc = sess.plainConsumerForUnsub(s)
+					}
+					if cc != nil {
 						sess.execDeferredConsumerDelete(c, tok, s, cc, mqttDisposalUnsubscribed)
 					}
 				}
@@ -281,7 +295,10 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 	}
 
 	wasUncertain := sess.isSeqUncertain()
-	if err := sess.update(packetTok, filters, false); err != nil {
+	// A staged drain changes the record's selection even when no membership changed (an
+	// unmembered retained consumer staged into a drain), and so does a captured teardown: either
+	// forces the save, which the membership removals would otherwise decide alone.
+	if _, err := sess.updateWithDetailConverting(packetTok, filters, false, func() bool { return forceSave }); err != nil {
 		// Roll back the in-memory removals ONLY if nothing was stored. An ambiguous
 		// write may already carry them, and the resolver settles it forward by
 		// re-attempting exactly those bytes — restoring here would make the next save
@@ -300,6 +317,7 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 			sess.rapSubs = snap.rap
 			sess.noLocalSubs = snap.noLocal
 			sess.subIDs = snap.subIDs
+			sess.restoreRetainedTeardownLocked(retainedTeardown)
 			sess.rollbackStagedDrains()
 			sess.mu.Unlock()
 		}
@@ -473,6 +491,54 @@ func (sess *mqttSession) plainConsumerForUnsub(sid string) *ConsumerConfig {
 		return nil
 	}
 	return cc
+}
+
+// captureRetainedTeardownLocked removes the consumer entry of every leaving plain sid this
+// UNSUBSCRIBE tears down whose retained adoption still names that consumer, and returns them
+// by sid. Only those: an unretained consumer leaves the record with its membership already, and
+// a drained sid is named in Drains on its own account. Membership is not consulted, because
+// removing a held membership would otherwise move a retained consumer from Cons to Drains.
+//
+// sess.mu must be held, under the packet's record transaction.
+func (sess *mqttSession) captureRetainedTeardownLocked(filters []*mqttFilter, drainedSids map[string]bool) map[string]*ConsumerConfig {
+	var out map[string]*ConsumerConfig
+	for _, f := range filters {
+		if f.shared {
+			continue
+		}
+		for _, sid := range mqttUnsubSids(f.sessionKey()) {
+			if drainedSids[sid] {
+				continue
+			}
+			cc, ok := sess.cons[sid]
+			if !ok || cc == nil || cc.DeliverGroup != _EMPTY_ || sess.adoptedDrainForLocked(sid) == nil {
+				continue
+			}
+			if out == nil {
+				out = make(map[string]*ConsumerConfig, 1)
+			}
+			out[sid] = cc
+			delete(sess.cons, sid)
+		}
+	}
+	return out
+}
+
+// restoreRetainedTeardownLocked is captureRetainedTeardownLocked's inverse on a DEFINITE save
+// failure: nothing was stored, so each consumer entry goes back, and only where the sid is still
+// absent (an entry installed since is not overwritten). The retention was never touched.
+//
+// sess.mu must be held.
+func (sess *mqttSession) restoreRetainedTeardownLocked(captured map[string]*ConsumerConfig) {
+	for sid, cc := range captured {
+		if _, ok := sess.cons[sid]; ok {
+			continue
+		}
+		if sess.cons == nil {
+			sess.cons = make(map[string]*ConsumerConfig, len(captured))
+		}
+		sess.cons[sid] = cc
+	}
 }
 
 // releaseUnsubSharedTargets discharges what an UNSUBSCRIBE's shared filters held, for a
