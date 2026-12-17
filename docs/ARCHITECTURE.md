@@ -13574,7 +13574,10 @@ persist a validated SourceAckReply bound to their source; ACK-first Terminal or
 Rejected successors retain this metadata even when abandonment never landed.
 Their retained terminal register carries suppression and reconstructible source
 cleanup, without inventing abandonment. Cold recovery does not need a source
-re-offer or an in-memory reply. The source owner retains suppression through
+re-offer or an in-memory reply: a successful PUBREC on an entry recovered from
+its register (a takeover, a restart) confirms the source on the recorded reply
+when it names exactly that source, so the source settles at PUBREC rather than
+at JetStream's next re-offer. The source owner retains suppression through
 confirmed settlement; submission or timeout alone is not confirmation.
 
 **An acknowledgement's release never runs on the delivery goroutine.** Suppression only
