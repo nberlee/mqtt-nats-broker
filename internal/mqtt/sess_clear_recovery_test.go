@@ -89,12 +89,37 @@ func testOwnedExpiringEnv(t *testing.T, clientID, filter string) (*testDeferredE
 	if token == 0 {
 		t.Fatal("fixture: the expiry timer entry was not armed before the record was written")
 	}
+	// A drive the expiry kicks writes after the record is gone, so the test's own assertions can
+	// be done while it still runs; it must finish while the rig and its store are still up.
+	// Registered after them, so it runs before they go down.
+	t.Cleanup(func() { testAwaitLifecycleKickDone(t, e.asm, e.sess.id) })
 	// A sweep reading the overdue record now leaves the entry alone.
 	e.asm.sweepSessionExpiries(e.s)
 	if got := e.pendingExpiryToken(); got != token {
 		t.Fatalf("fixture: a sweep of the overdue record replaced the claimed timer entry (token %d, want %d)", got, token)
 	}
 	return e, token
+}
+
+// testAwaitLifecycleKickDone waits until no lifecycle drive for client id is running. A drive
+// is running while id has an entry in lifecycleKicks at all: false only means no further pass
+// is owed after the current one.
+func testAwaitLifecycleKickDone(t testing.TB, as *mqttAccountSessionManager, id string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		as.mu.Lock()
+		_, running := as.lifecycleKicks[id]
+		as.mu.Unlock()
+		if !running {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("the lifecycle drive of %q did not finish within 10s", id)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // testStartupExpirySweeps observes every account manager's startup expiry sweep from here on,
