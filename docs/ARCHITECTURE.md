@@ -8403,8 +8403,9 @@ identifier. The occupancy obligation is therefore carried into the apply phase
 **A LOCAL DISPOSAL OF A PROVEN-UNSENT EXCHANGE HANDS OFF TOO.** Message Expiry may drop a
 PUBLISH proven never transmitted, and a Maximum Packet Size refusal may discard one; both
 exist on the plain delivery path and on the affine one, and all four are the same operation.
-The delete each performs is licensed — the exchange provably never went out — but each
-ignores the delete's return, because the source acknowledgement must not wait on it. So the
+The delete each performs is licensed — the exchange provably never went out — but none
+waits on the delete's return: the plain path's source acknowledgement waits on the
+discard's WITHDRAWAL instead (below), and the affine path completes its copy. So the
 untrack is not the moment the identifier becomes free: the delete can be refused by the
 freshness fence when a peer acquired or rewrote the slot, or it can fail. The four sites
 therefore share ONE removal, `dropProvenUnsentPublishEntry`, which installs the exclusion
@@ -8412,6 +8413,39 @@ under the same lock as the untrack for a register-backed entry and discharges it
 confirmed absence. The population that arrives holding a register is the RECOVERED
 never-transmitted entry, restored as a live source and disposed of on a later delivery —
 which recovery's own exclusions cannot cover, because at recovery time nothing was removed.
+
+**A discard settles its source only by its own landed withdrawal.** On the plain path
+(`discardUnsentDelivery`), a register-backed discard acknowledges its source only once a
+withdrawal of THAT allocation, attempted for the discard under the licence that decided
+it, has landed (`outbound_discard_settlement.go`). The withdrawal is the proof:
+`opWithdrawUnsent` checks the deciding entitlement against the serving authority and
+commits beside it, on a register with no token and the allocation's marker standing. A
+landing therefore proves the deciding tenure still served, no successor had acquired the
+register and none had consumed its marker; a holder displaced between its decision and
+its withdrawal is refused there, acknowledges nothing, and the source re-offers to the
+connection that serves it. The delete is not the proof: a landed withdrawal whose delete
+fails still acknowledges. Nothing else licenses it either — an exchange found already
+ended, an absent register, another allocation on the subject (even one of the same
+source) — because each can be another tenure's or another allocation's state.
+
+Between the untrack and that conclusion the source is SETTLING (`sess.discardSettle`,
+installed in the untrack's critical section): its re-offer is not allocated again, so a
+failing withdrawal holds at most one register per source, and the re-offer's reply is kept
+as the newest. A conclusive answer (unlicensed, a marker positively gone, a successor's
+acquisition, which advances the acquisition counter, another allocation, an ending not
+this attempt's) ends the settlement unacknowledged and the next offer is allocated afresh.
+Anything that concludes nothing (an unreadable read, a moved sequence, the discard's own
+token left by a drain that has not landed, an attempt that never landed or whose landing
+is unknown) hands the settlement to an owed withdrawal, which carries it; see the custody
+dispatcher below. Every acknowledgement is submitted through the locked gate in the
+critical section that removes the settlement, so a re-offer meets either the settlement or
+the recorded acknowledgement (a lost one is re-submitted on the re-offer), never neither.
+Nothing is persisted: after a crash the source is unacknowledged and the serving
+connection's recovery and re-offer decide it again. A REGISTERLESS discard — no admission
+was ever opened (`custody` unset), so no register exists or can land — acknowledges at
+once; an entry whose admission was opened and has not landed is kept, its source
+outstanding. The affine sites complete their copy as before: the affine pair exists only
+under the experimental gate (`docs/ROADMAP.md` section P).
 
 **A drain-claimed source's disposal hands the register to the drain.** A QoS 2 delivery
 whose send section is open when an UNSUBSCRIBE stages its drain is claimed although
@@ -8425,7 +8459,8 @@ claim with its request, so the finalizer's retry, or after a crash
 the register and its marker, from which recovery rebuilds the mapping. While the claim is
 `disposing` or carries a request the drain is held against adoption (see the hold table
 below), and should no drain own the source by the time the finalizer asks, the discard
-deletes the register itself and acknowledges the source, as for an unclaimed one.
+deletes the register itself and settles the source as for an unclaimed one: only by its
+own landed withdrawal. A finalizer that does own it retires the discard's settlement.
 
 **A DEFERRED SETTLEMENT HANDS OFF BEFORE IT UNTRACKS.** When a removal path condemns an
 entry whose send section is still open, `endSendWith` performs the untrack later. For the
@@ -12888,11 +12923,15 @@ as the existing cancellation tombstone — the loaded record with `Cancelled` se
 else changed, custody and the acquisition counter included — and the exchange
 `Publish -> WithdrawnUnsent`. `WithdrawnUnsent` (phase 9) is an absorbing ending of its own,
 the standalone sibling of `SupersededUnsent`: no acknowledgement was observed, so recording
-completion or rejection would fabricate one, and nothing may be acquired at it. Like the
-acknowledgement advance it needs no serving authority — ending work already authorised
-authorises no output — so it lands under a closed authority and for an earlier generation's
-obligation while a later one serves, changing nothing on the authority but its revision
-(`mqttCheckEndingPreservesAuthority`, shared with the advance).
+completion or rejection would fabricate one, and nothing may be acquired at it. Unlike the
+acknowledgement advance it is a DECISION, so it carries a licence: `checkDestroyLicence`
+requires the deciding entitlement to be the serving one (its generation and tenure), read
+in the same attempt whose batch is fenced on that authority, and the serving connection may
+end an earlier generation's obligation. Like the advance it changes nothing on the
+authority but its revision (`mqttCheckEndingPreservesAuthority`, shared with the advance).
+A displaced connection's withdrawal is refused, which is what lets a discard settle its
+source on the landing alone ("A discard settles its source only by its own landed
+withdrawal").
 
 **The write boundary checks the evidence itself.** Under the withdraw-unsent kind the
 register member is recognised first and judged only by the withdrawal rule
@@ -13202,7 +13241,18 @@ unreadable exchange keeps it) or its register no longer names the allocation, an
 continuity record once its exchange owes no further delivery. Both read the one predicate
 (`mqttExchangeDeliveryDutyEnded`), and only the item retires: the identifier, the ACK
 binding, the register and the holds are untouched, so an abandoned delivery's identifier
-stays closed and the destruction door keeps its own ended-only rule. A
+stays closed and the destruction door keeps its own ended-only rule. An owed withdrawal
+may carry a DISCARD'S SOURCE SETTLEMENT ("A discard settles its source only by its own
+landed withdrawal"): its unit first resolves, one per unit, the settlement's stored
+attempts whose landing is unknown (`settleCustodyHandle`), so a landing behind a lost
+response is the discard's own and not read later as somebody else's ending; a landing, of
+a stored attempt or of the unit's fresh one, acknowledges the source in the critical
+section that ends the settlement; Retired, Unlicensed, a marker positively gone and every
+other retirement end it unacknowledged (discharged included: an ending is not
+necessarily this discard's). A running attempt is applied to the settlement it was made
+for by that settlement's identity, so a record replaced meanwhile loses neither the
+landing nor the late handle; a replacement keeps the settlement only under its
+entitlement, and under another one ends it. A
 generation change cancels the retiring generation's tick, drops the queues, the latch, the
 owed items and the continuity records with the ledger, and makes every captured identity
 fail, so the loop exits. The dispatcher never reads or writes `piSpaceIncomplete`: it
@@ -16234,9 +16284,9 @@ clearance did not land (a crash, a lost or refused write): the licence lives onl
 memory, and token beside no marker is the shape a holder past intent leaves, so nothing
 later reads it as clearable. Each is a stated residual in `docs/CONFORMANCE.md`. A
 displaced holder's discard decided before the takeover (Message Expiry, a Maximum Packet
-Size refusal) still acknowledges its source without waiting for its register delete ("A
-local disposal of a proven-unsent exchange hands off too"), so it can acknowledge a source
-the successor now serves; that is stated there too.
+Size refusal) acknowledges nothing: its withdrawal is refused once the successor serves,
+or finds the token or the consumed marker, and only its own landed withdrawal settles its
+source ("A discard settles its source only by its own landed withdrawal").
 
 ### A serving generation settles its displaced tenures (issue #107 7f)
 

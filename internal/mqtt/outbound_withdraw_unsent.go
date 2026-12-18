@@ -279,15 +279,27 @@ func (sess *mqttSession) withdrawUnsent(gen, subject, nonce, lin string, lic mqt
 // Session lock NOT held on entry.
 func (sess *mqttSession) withdrawUnsentHandled(gen, subject, nonce, lin string, lic mqttDestroyLicence,
 	afterEvidence func()) (r mqttWithdrawResult, handled bool) {
+	r, handled, _ = sess.withdrawUnsentAttempt(gen, subject, nonce, lin, lic, afterEvidence)
+	return r, handled
+}
+
+// withdrawUnsentAttempt is withdrawUnsentHandled, also returning the attempt's handle when its
+// landing is unknown (mqttWithdrawUnresolved), so a holder that must later know whether THIS attempt
+// committed can resolve it again rather than read a later state as its own (a discard's settlement,
+// outbound_discard_settlement.go).
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) withdrawUnsentAttempt(gen, subject, nonce, lin string, lic mqttDestroyLicence,
+	afterEvidence func()) (r mqttWithdrawResult, handled bool, unresolved *mqttTransitionHandle) {
 	// A withdrawal that landed ended the exchange; one whose landing is unknown may have. The
 	// custody charge is released only by the exchange's own WithdrawnUnsent phase.
 	defer sess.hintCustody(gen, lin)
 	as := sess.asm
 	if as == nil || sess.jsa == nil {
-		return mqttWithdrawUnresolved, false
+		return mqttWithdrawUnresolved, false, nil
 	}
 	if lic.admit != nil && !lic.admit() {
-		return mqttWithdrawNeverLanded, false // shutdown: no attempt was made
+		return mqttWithdrawNeverLanded, false, nil // shutdown: no attempt was made
 	}
 	req := &mqttWithdrawUnsentRequest{
 		ID: sess.id, Epoch: as.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-withdraw-unsent",
@@ -306,37 +318,33 @@ func (sess *mqttSession) withdrawUnsentHandled(gen, subject, nonce, lin string, 
 	}
 	handled = out.Handle != nil
 	if err == nil {
-		return mqttWithdrawLanded, handled
+		return mqttWithdrawLanded, handled, nil
 	}
 	if errors.Is(err, errMQTTWithdrawNoMarker) {
-		return mqttWithdrawNoMarker, handled
+		return mqttWithdrawNoMarker, handled, nil
 	}
 	if errors.Is(err, errMQTTWithdrawNoEvidence) {
-		return mqttWithdrawNoEvidence, handled
+		return mqttWithdrawNoEvidence, handled, nil
 	}
 	if errors.Is(err, errMQTTEntitlementEnded) || errors.Is(err, errMQTTNoDestroyLicence) {
-		return mqttWithdrawUnlicensed, handled
+		return mqttWithdrawUnlicensed, handled, nil
 	}
 	if out.Handle == nil {
 		// Refused before a batch was composed and sent: nothing landed.
-		return mqttWithdrawNeverLanded, false
+		return mqttWithdrawNeverLanded, false, nil
 	}
-	jsa := sess.jsa
-	v := jsa.resolveTransitionHandle(out.Handle)
-	if v == mqttTransitionUnresolved {
-		_ = jsa.abortTransition(&out.Handle.attempt, lic.admit)
-		v = jsa.resolveTransitionHandle(out.Handle)
-	}
+	// Resolve, abort, resolve: the custody settlement every issue #107 attempt uses.
+	v := sess.settleCustodyHandle(out.Handle, lic.admit)
 	switch v {
 	case mqttTransitionLanded, mqttTransitionSuperseded:
-		return mqttWithdrawLanded, true
+		return mqttWithdrawLanded, true, nil
 	case mqttTransitionNeverLanded:
-		return mqttWithdrawNeverLanded, true
+		return mqttWithdrawNeverLanded, true, nil
 	case mqttTransitionRetired:
 		// RETIRED is no deletion licence: the door refuses as for an unresolved attempt.
-		return mqttWithdrawUnresolved, true
+		return mqttWithdrawUnresolved, true, out.Handle
 	}
-	return mqttWithdrawUnresolved, true
+	return mqttWithdrawUnresolved, true, out.Handle
 }
 
 // endUnsentBeforeDestroy is the withdrawal step of the gated destructive door, run by BOTH of its
@@ -368,9 +376,13 @@ func (sess *mqttSession) withdrawUnsentHandled(gen, subject, nonce, lin string, 
 //   - a withdrawal whose landing is unknown, or evidence that moved twice: refuse. A register
 //     whose ending may or may not have landed is never deleted.
 //
+// sink, when set (a discard settling its source, outbound_discard_settlement.go), receives what each
+// exit established for that source: only this call's own landed withdrawal licenses acknowledging
+// it, and the landing stands whatever the steps after it find.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur *mqttInflightRecord,
-	d mqttInflightDisposition, lic mqttDestroyLicence) (uint64, *mqttInflightRecord, bool) {
+	d mqttInflightDisposition, lic mqttDestroyLicence, sink *mqttWithdrawSink) (uint64, *mqttInflightRecord, bool) {
 
 	// Not an unsent obligation, so no ending is owed and the destruction is owner-independent:
 	// a RETIRED register is past PUBREC (the client's own answer). A pure cancellation tombstone
@@ -379,16 +391,19 @@ func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur 
 	if cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ || cur.Retired ||
 		(d != mqttSlotDeleteNeverTransmitted && d != mqttSlotDeleteComplete) ||
 		mqttDurIsSlotOnlyClass(cur.Dur) {
+		sink.note(mqttDiscardConclusive) // no unsent obligation of this allocation to end
 		return seq, cur, true
 	}
 	as := sess.asm
 	if as == nil || sess.jsa == nil {
 		// No store to read the exchange from: exactly the "missing or unreadable" row — the
 		// destruction proceeds as it always did and nothing is manufactured.
+		sink.note(mqttDiscardConclusive)
 		return seq, cur, true
 	}
 	name, perr := mqttParseInflightSubject(subject)
 	if perr != nil {
+		sink.note(mqttDiscardConclusive)
 		return seq, cur, true
 	}
 	jsa := sess.jsa
@@ -399,21 +414,28 @@ func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur 
 			// obligation is still owed, and the destruction would skip the only step that
 			// fences it by the deciding connection's entitlement. Refused: a void falls to its
 			// entitlement-fenced tombstone rung, recovery keeps the pair for its next pass.
+			sink.note(mqttDiscardRetry)
 			return 0, nil, false
 		}
 		if xerr != nil || x == nil {
 			// MISSING: an ordinary register without its exchange is a shape admission never
 			// writes. Refused, never interpreted: no ending can be recorded for it and nothing
 			// proves its PUBLISH was never sent.
+			sink.note(mqttDiscardConclusive)
 			return 0, nil, false
 		}
 		if mqttExchangePhaseEnded(x.Phase) {
+			// Ended, but not by this call: another tenure's or allocation's ending is no licence
+			// to settle this discard's source.
+			sink.note(mqttDiscardConclusive)
 			return seq, cur, true
 		}
 		if mqttCheckSharedAcqPair(cur, x) != nil {
+			sink.note(mqttDiscardConclusive)
 			return 0, nil, false // a contradictory pair: refuse, never destroy over it
 		}
 		if x.Phase != mqttExchangePublish || x.PI != cur.PI || x.QoS != cur.QoS {
+			sink.note(mqttDiscardConclusive)
 			return seq, cur, true // not an unsent PUBLISH obligation of this register: left as it is
 		}
 		as.mu.RLock()
@@ -422,17 +444,33 @@ func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur 
 		// THE MARKER EVIDENCE IS THE OP'S TO READ (and the write boundary's to re-check), never a
 		// precheck here: one reading of it, so the door cannot disagree with the op about what
 		// counts.
-		switch sess.withdrawUnsent(name.gen, subject, cur.Nonce, cur.Lin, lic, seam) {
+		r, _, unresolved := sess.withdrawUnsentAttempt(name.gen, subject, cur.Nonce, cur.Lin, lic, seam)
+		sink.noteWithdrawal(r, unresolved)
+		switch r {
 		case mqttWithdrawUnresolved:
 			// Landing unknown: the door refuses, and the withdrawal is OWED to the custody
-			// dispatcher under the deciding licence (issue #90, WP3 "withdrawOwed lifecycle").
-			sess.recordWithdrawOwed(name.gen, subject, cur.Nonce, cur.Lin, seq, lic)
+			// dispatcher under the deciding licence (issue #90, WP3 "withdrawOwed lifecycle"). A
+			// discard's record carries its settlement from the start, so no unit runs without it.
+			var settle *mqttDiscardSettlement
+			if sink != nil {
+				settle = sink.settle
+				if settle != nil && unresolved != nil {
+					sess.mu.Lock()
+					if sess.discardSettlementCurrentLocked(settle) {
+						settle.attempts = append(settle.attempts, unresolved)
+					}
+					sess.mu.Unlock()
+					sink.handle = nil // carried by the settlement now
+				}
+			}
+			sess.putWithdrawOwed(name.gen, subject, cur.Nonce, cur.Lin, seq, lic, true, settle)
 			return 0, nil, false
 		case mqttWithdrawNoMarker:
 			// The marker the door admitted on is gone (issue #90): the PUBLISH may now be on the wire,
 			// so this register is possibly-attempted and is the only durable carrier of what a
 			// late acknowledgement completes. Refused; the exchange stays at Publish and its owner
 			// (the acquiring section, or the client's acknowledgement) settles it.
+			sess.noteMarkerGone(sink, subject, cur.Nonce)
 			return 0, nil, false
 		case mqttWithdrawLanded:
 			// OUR tombstone, by identity. A successor on the subject is not ours to delete.

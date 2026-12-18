@@ -1162,7 +1162,8 @@ func (sess *mqttSession) transmitAcquired(sec *mqttPublishSection) {
 		}
 		// PROVEN-UNSENT: no PUBLISH was ever attempted under this identifier, so discard
 		// it and complete the delivery so JetStream does not redeliver it forever: release
-		// the identifier and ack the JS message. The disposal runs BEFORE the deferred
+		// the identifier, and acknowledge the source once the discard's own withdrawal
+		// landed (outbound_discard_settlement.go). The disposal runs BEFORE the deferred
 		// endPublishSend: the pair's cleanup is terminal cleanup's.
 		//
 		// THE DURABLE ACTION IS DRAINED FIRST. This destructive work cannot proceed under

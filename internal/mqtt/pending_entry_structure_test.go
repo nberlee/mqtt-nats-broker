@@ -1019,7 +1019,6 @@ var pendingStructureEscapes = map[string]int{
 	"drainClaimEligibleLocked|RETURN":                                    1,
 	"dropProvenUnsentEntry|RETURN":                                       1, // the wrapper of dropProvenUnsentEntryFor
 	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterFor":             1,
-	"dropProvenUnsentEntryFor|RETURN":                                    3,
 	"durableRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"endSendCore|ARG handOffAcknowledgedPublish":                         2,
 	"endSendCore|ARG deleteInflightRegisterFor":                          1,
@@ -1057,7 +1056,6 @@ var pendingStructureEscapes = map[string]int{
 	"mqttAckSnapshot|RETURN":                                            1,
 	"mqttDeliverQoS12Offer|ARG provenUnsentReleasableLocked":            1,
 	"discardUnsentDelivery|ARG finalizeDrainSource":                     1, // a proven-unsent delivery's discard (expiry, at delivery or flush; oversize)
-	"discardUnsentDelivery|ARG deleteInflightRegisterFor":               1, // a handed-off register whose drain no longer owns the source
 	"mqttDeliverQ2AffineCb|ARG provenUnsentReleasableLocked":            1,
 	"mqttExpectCaptured|ARG mqttExpectExactly":                          1,
 	"mqttExpectExactly|INLIT":                                           1,
@@ -1250,6 +1248,17 @@ var pendingStructureEscapes = map[string]int{
 	"takeRestoredHintsLocked|ARG claimRestoredHintLocked":               1,
 	"takeRestoredHintsLocked|ARG make":                                  1, // the replay set's capacity
 	"takeRestoredHintsLocked|ARG replayAllowanceLocked":                 1, // the allowance of exactly the selected set
+
+	// A discard settling its source (outbound_discard_settlement.go): the removal's result is
+	// returned in a struct, the settlement reads the removed entry under the untrack's lock and
+	// copies its identity, and the register disposal reports to the settlement's sink.
+	"dropProvenUnsentEntryFor|STORE res.removed":                  3,
+	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterWith":     1,
+	"dropProvenUnsentEntryFor|ARG installDiscardSettlementLocked": 2,
+	"dropProvenUnsentEntryFor|ARG mqttDiscardUndecidable":         1, // a predicate read
+	"installDiscardSettlementLocked|ARG mqttDiscardRegisterless":  1, // a predicate read
+	"deleteInflightRegisterFor|ARG deleteInflightRegisterWith":    1, // the wrapper
+	"discardUnsentDelivery|ARG deleteInflightRegisterWith":        1, // a handed-off register whose drain no longer owns the source
 }
 var pendingStructureOtherMapWrites = map[string]int{
 	"resendPendingRedelivery|replay": 1,

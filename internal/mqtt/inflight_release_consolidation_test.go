@@ -1066,8 +1066,8 @@ func TestReassertingAnExclusionInvalidatesAStaleAbsenceProof(t *testing.T) {
 // Message Expiry may drop a PUBLISH proven never transmitted, and that drop is licensed. What
 // is not licensed is treating the untrack as the moment the identifier becomes free: the
 // register delete can be refused by the freshness fence — a peer acquired or rewrote the slot
-// — or can simply fail, and the expiry path ignores its return by design, because the source
-// acknowledgement must not wait on it.
+// — or can simply fail, and the expiry path does not wait on its return: the source
+// acknowledgement waits on the withdrawal, never on the delete.
 //
 // The population is narrow and is exactly the one recovery's own exclusions cannot reach: a
 // RECOVERED never-transmitted entry, restored as a live source and expired on a later

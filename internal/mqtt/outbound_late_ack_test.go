@@ -1458,7 +1458,7 @@ func TestEveryDestructiveRouteEndsOrPreserves(t *testing.T) {
 	callers := testProductionCallers(t, map[string]bool{"reapLoadedRegister": true, "reapRegisterGatedOutcome": true})
 	for callee, want := range map[string][]string{
 		"reapLoadedRegister":       {"reapObservedRegister", "reclaimPendingFenceStep", "releaseBoundInflightRegister"},
-		"reapRegisterGatedOutcome": {"reapRegisterWithVerdictGated", "recoverPublishTerminalSlot", "withdrawRetainedOnce"},
+		"reapRegisterGatedOutcome": {"deleteInflightRegisterWith", "reapRegisterWithVerdictGated", "recoverPublishTerminalSlot", "withdrawRetainedOnce"},
 	} {
 		if strings.Join(callers[callee], ",") != strings.Join(want, ",") {
 			t.Errorf("the door entrance %s is reached from %v, frozen %v: a new route into the door must join "+
@@ -1489,7 +1489,7 @@ func TestEveryDestructiveRouteEndsOrPreserves(t *testing.T) {
 		}},
 		{"reapRegisterGatedOutcome", func(f *testWithdrawFix, cur *mqttInflightRecord, seq uint64, d mqttInflightDisposition) string {
 			ref := mqttSlotRefFromRecord(f.subject, seq, cur)
-			return itoa(int(f.e.sess.reapRegisterGatedOutcome(seq, true, ref, d, mqttLicenceOf(f.e.c))))
+			return itoa(int(f.e.sess.reapRegisterGatedOutcome(seq, true, ref, d, mqttLicenceOf(f.e.c), nil)))
 		}},
 	}
 	dispositions := []struct {

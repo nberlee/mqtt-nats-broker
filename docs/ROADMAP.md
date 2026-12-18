@@ -1909,13 +1909,10 @@ them in order where a later lint change depends on an earlier cleanup.
   performed consumption (format 4). Done 2026-12-18
   ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
-- [ ] Acknowledge a Message Expiry or Maximum Packet Size discard's source only when its
-  register's withdrawal landed (or it had no register), with the custody dispatcher's owed
-  withdrawal carrying the source settlement and no reallocation while it is pending: a
-  displaced holder's earlier discard can otherwise acknowledge a source its successor
-  serves (`docs/CONFORMANCE.md`, "A displaced holder's earlier discard can still
-  acknowledge its successor's source";
-  [issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
+- [x] A Message Expiry or Maximum Packet Size discard acknowledges its source only on its
+  own landed withdrawal (at once when it had no register), with an owed withdrawal
+  carrying the settlement and no reallocation while it is pending. Done 2026-12-18
+  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
   at a time (about 22 reads beside three durable commits); the reads that do not depend

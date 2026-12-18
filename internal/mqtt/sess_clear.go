@@ -295,6 +295,8 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// across every abandonment and clean start (checkpoint review WIP-2).
 	sess.abandonedAcks = nil
 	sess.withdrawOwed = nil // the discarded generation's owed withdrawals (issue #90)
+	// And the settlements of its discards.
+	sess.discardSettle = nil
 	sess.dropAcquireSettleOwedLocked()
 	sess.admissionContinuity = nil
 	sess.discardDisposalsLocked()

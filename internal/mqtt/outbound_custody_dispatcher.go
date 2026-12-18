@@ -735,6 +735,14 @@ func (sess *mqttSession) runCustodyUnit(gen, epoch string, ledger *mqttCustodyLe
 // nothing: the current record has its own unit, and only a current record with no unsettled
 // attempt may withdraw.
 //
+// A RECORD CARRYING A DISCARD'S SOURCE SETTLEMENT (outbound_discard_settlement.go) concludes it: the
+// settlement's own unresolved attempts are resolved by their handles before any fresh attempt (a
+// landing behind a lost response is this discard's, not somebody else's ending); a landing, of a
+// stored attempt or of this unit's, acknowledges the source; Retired, Unlicensed, a marker
+// positively gone and every other retirement end it unacknowledged. A running attempt's landing or
+// late handle is applied to the settlement it was made for, by the settlement's identity, even if
+// the record was replaced meanwhile.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	if w == nil || w.gen != gen {
@@ -743,7 +751,13 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	if sess.settleWithdrawOwedAttempt(gen, w) {
 		return
 	}
-	r := sess.withdrawUnsent(w.gen, w.subject, w.nonce, w.lin, w.lic, nil)
+	if w.settle != nil && sess.resolveDiscardAttempts(w) {
+		return
+	}
+	r, _, unresolved := sess.withdrawUnsentAttempt(w.gen, w.subject, w.nonce, w.lin, w.lic, nil)
+	if w.settle != nil && sess.applyDiscardAttempt(w, r, unresolved) {
+		return
+	}
 	var moved uint64
 	stands, discharged := false, false
 	markerGone := true
@@ -793,14 +807,18 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	case mqttWithdrawNoMarker:
 		if markerGone {
 			sess.retireWithdrawOwedLocked(w)
+			sess.endDiscardSettlementLocked(w.settle)
 			return
 		}
 	case mqttWithdrawLanded, mqttWithdrawUnlicensed:
 		sess.retireWithdrawOwedLocked(w)
+		sess.endDiscardSettlementLocked(w.settle) // a landing of the settlement's own already settled it
 		return
 	case mqttWithdrawNoEvidence:
 		if discharged || !stands {
+			// Discharged is an ending, not necessarily this discard's: it settles nothing.
 			sess.retireWithdrawOwedLocked(w)
+			sess.endDiscardSettlementLocked(w.settle)
 			return
 		}
 		if moved != 0 {
@@ -810,6 +828,95 @@ func (sess *mqttSession) runWithdrawOwedUnit(gen string, w *mqttWithdrawOwed) {
 	base, capd := sess.custodyDelaysLocked()
 	w.delay = mqttCustodyNextDelay(w.delay, base, capd)
 	w.nextEligibleAt = time.Now().Add(mqttCustodyJitter(w.delay))
+}
+
+// resolveDiscardAttempts resolves, one per unit, the stored unresolved attempts of the discard
+// settlement w carries, and reports whether the unit is spent: a landing settles (acknowledges) it,
+// Retired ends it unacknowledged (the scope is terminal, and that verdict is final), an unresolved
+// one backs the record off, and a never-landed one is dropped. False only when no attempt is
+// stored, or the last one was dropped: then the unit may make a fresh attempt.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) resolveDiscardAttempts(w *mqttWithdrawOwed) bool {
+	s := w.settle
+	sess.mu.Lock()
+	if !sess.discardSettlementCurrentLocked(s) {
+		// Ended or settled elsewhere: this record owes no settlement, only its withdrawal.
+		sess.mu.Unlock()
+		return false
+	}
+	if len(s.attempts) == 0 {
+		sess.mu.Unlock()
+		return false
+	}
+	h := s.attempts[0]
+	sess.mu.Unlock()
+	v := sess.settleCustodyHandle(h, nil)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if !sess.discardSettlementCurrentLocked(s) {
+		return sess.withdrawOwed[w.lin] != w
+	}
+	switch v {
+	case mqttTransitionLanded, mqttTransitionSuperseded:
+		if sess.withdrawOwed[w.lin] == w {
+			sess.retireWithdrawOwedLocked(w)
+		}
+		sess.settleDiscardLandedLocked(s)
+		return true
+	case mqttTransitionRetired:
+		if sess.withdrawOwed[w.lin] == w {
+			sess.retireWithdrawOwedLocked(w)
+		}
+		sess.endDiscardSettlementLocked(s)
+		return true
+	case mqttTransitionNeverLanded:
+		for i, a := range s.attempts {
+			if a == h {
+				s.attempts = append(s.attempts[:i:i], s.attempts[i+1:]...)
+				break
+			}
+		}
+		if len(s.attempts) == 0 {
+			return false
+		}
+		w.nextEligibleAt, w.delay = time.Time{}, 0
+		return true
+	}
+	if sess.withdrawOwed[w.lin] == w {
+		base, capd := sess.custodyDelaysLocked()
+		w.delay = mqttCustodyNextDelay(w.delay, base, capd)
+		w.nextEligibleAt = time.Now().Add(mqttCustodyJitter(w.delay))
+	}
+	return true
+}
+
+// applyDiscardAttempt applies this unit's own fresh attempt to the discard settlement it was made
+// for, by that settlement's identity rather than the record's: a landing settles it (and retires the
+// record if it is still current), and an unresolved attempt's handle is stored on it for the next
+// unit to resolve. Reports whether the unit is spent.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) applyDiscardAttempt(w *mqttWithdrawOwed, r mqttWithdrawResult, h *mqttTransitionHandle) bool {
+	s := w.settle
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if !sess.discardSettlementCurrentLocked(s) || w.lic.ent != s.ent {
+		return false
+	}
+	switch r {
+	case mqttWithdrawLanded:
+		if sess.withdrawOwed[w.lin] == w {
+			sess.retireWithdrawOwedLocked(w)
+		}
+		sess.settleDiscardLandedLocked(s)
+		return true
+	case mqttWithdrawUnresolved:
+		if h != nil {
+			s.attempts = append(s.attempts, h)
+		}
+	}
+	return false
 }
 
 // settleWithdrawOwedAttempt is runWithdrawOwedUnit's settle-first step. It reports whether the
