@@ -1258,6 +1258,72 @@ func (jsa *mqttJSA) deleteMsg(stream string, seq uint64, wait bool) error {
 	return dm.ToError()
 }
 
+// mqttDeletePerformance is what one message-delete request established about ITS OWN effect.
+type mqttDeletePerformance uint8
+
+const (
+	// mqttDeleteAmbiguous: no answer says what this request did (a transport error, a timeout,
+	// a delete failure the store can report after recording the deletion, or a reply that
+	// carries neither success nor an error).
+	mqttDeleteAmbiguous mqttDeletePerformance = iota
+	// mqttDeletePerformed: the server answered that THIS request removed the message.
+	mqttDeletePerformed
+	// mqttDeleteGone: the server answered that the message was not there to remove.
+	mqttDeleteGone
+	// mqttDeleteRefused: the server refused before touching the store.
+	mqttDeleteRefused
+)
+
+// deleteMsgPerformed issues one message delete and classifies what the answer proves about this
+// request. Unlike deleteInflightMarker's cleanup reading it never takes "already gone" for success,
+// and unlike deleteMsg, which returns the reply's error, it classifies the reply and requires its
+// explicit Success: nats-server answers Success only to the request whose application removed the
+// message (standalone and clustered alike), so two requests racing over one sequence cannot both
+// be answered Performed. That is the arbitration a marker's consumption rests on.
+func (jsa *mqttJSA) deleteMsgPerformed(stream string, seq uint64) mqttDeletePerformance {
+	if h := mqttTestDeleteMsgHookV.Load(); h != nil {
+		if err := (*h)(stream, seq); err != nil {
+			return mqttClassifyDeleteError(err)
+		}
+	}
+	dreq := JSApiMsgDeleteRequest{Seq: seq, NoErase: true}
+	req, _ := json.Marshal(dreq)
+	subj := jsa.prefixDomain(fmt.Sprintf(JSApiMsgDeleteT, stream))
+	dmi, err := jsa.newRequest(mqttJSAMsgDelete, subj, 0, req)
+	if err != nil {
+		return mqttClassifyDeleteError(err)
+	}
+	return mqttClassifyDeleteResponse(dmi.(*JSApiMsgDeleteResponse))
+}
+
+// mqttClassifyDeleteResponse reads one message-delete reply: an API error by its kind, and
+// otherwise Performed only on the reply's explicit Success. A reply carrying neither proves
+// nothing about this request.
+func mqttClassifyDeleteResponse(dm *JSApiMsgDeleteResponse) mqttDeletePerformance {
+	if dm == nil {
+		return mqttDeleteAmbiguous
+	}
+	if err := dm.ToError(); err != nil {
+		return mqttClassifyDeleteError(err)
+	}
+	if !dm.Success {
+		return mqttDeleteAmbiguous
+	}
+	return mqttDeletePerformed
+}
+
+// mqttClassifyDeleteError classifies a message-delete failure: already gone in either shape the
+// server reports it, refused before mutation, or ambiguous.
+func mqttClassifyDeleteError(err error) mqttDeletePerformance {
+	switch {
+	case !isErrorOtherThan(err, JSSequenceNotFoundErrF) || isJSErrCausedBy(err, JSStreamMsgDeleteFailedF, ErrStoreMsgNotFound):
+		return mqttDeleteGone
+	case mqttDeleteRefusedBeforeMutation(err):
+		return mqttDeleteRefused
+	}
+	return mqttDeleteAmbiguous
+}
+
 // Returns true if `err` is not nil and does not match the api error with ErrorIdentifier id
 func isErrorOtherThan(err error, id ErrorIdentifier) bool {
 	return err != nil && !IsNatsErr(err, id)

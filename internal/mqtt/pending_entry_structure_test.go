@@ -969,6 +969,11 @@ var pendingStructureFieldWrites = map[string]int{
 	"maybeCompleteFastRecoveryLocked|fast.hintExcluded|DETACHED": 1, // copied from its record before the install
 	"maybeCompleteFastRecoveryLocked|fast.hintReply|DETACHED":    1,
 	"rearmRefusedRestoredHintLocked|fast.hintReply|RESIDENT":     1, // the refused re-offer's own reply
+	// A marker-proven clearance (outbound_marker_clearance.go), under sess.mu: the marker a successor
+	// consumed is no longer the resident entry's deletion debt, a send outcome on the same allocation.
+	"advanceResidentAfterMarkerClearanceLocked|intentUnresolved|RESIDENT": 1,
+	"advanceResidentAfterMarkerClearanceLocked|markerSeq|RESIDENT":        1,
+	"advanceResidentAfterMarkerClearanceLocked|transmitted|RESIDENT":      1,
 }
 var pendingStructureEscapes = map[string]int{
 	"abandonInflightRegister|ARG delete":                            1,

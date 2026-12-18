@@ -37,7 +37,10 @@ import (
 // intent (the marker's confirmed delete) and write. These tests put that schedule on two real
 // Servers sharing one JetStream — the supported multi-frontend topology — with real clients and
 // real CONNECTs, and force exactly one interleaving: broker A's section parked at RESERVED by the
-// send-window hook. Everything else is production.
+// send-window hook. The B-first orderings also inject one fault: B's marker-proven clearance
+// (issue #247) has its marker consumption go unanswered, the residual state in which A's token is
+// still live at B's recovery; with that consumption answered, B ends A's token and resends the
+// delivery itself (outbound_marker_clearance_test.go). Everything else is production.
 //
 // AckWait is 30 s on both brokers. A JetStream redelivery of message 1 to B inside the witness
 // would let B acquire and transmit it itself, ending the proven-unsent premise; the window is
@@ -536,6 +539,21 @@ func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWor
 	}
 	mqttTestWriterPreLockHookV.Store(&pre)
 	t.Cleanup(func() { mqttTestWriterPreLockHookV.Store(nil) })
+	if order.bFirst() {
+		// B-FIRST NEEDS B TO READ A'S TOKEN. Since issue #247 a serving B ends a displaced holder's
+		// token by consuming its still-standing marker; these orderings witness the state where
+		// that consumption went unanswered (nothing deleted, nothing licensed), which leaves A's
+		// token live at B's recovery exactly as before. The marker-proven clearance itself is
+		// witnessed in outbound_marker_clearance_test.go.
+		unanswered := func(caller, _ string, _ uint64) error {
+			if caller == mqttMarkerCallerClearance {
+				return errors.New("mqtt test: the clearance's consumption went unanswered")
+			}
+			return nil
+		}
+		prevHook := mqttTestMarkerDeleteHookV.Swap(&unanswered)
+		t.Cleanup(func() { mqttTestMarkerDeleteHookV.Store(prevHook) })
+	}
 	switch order {
 	case testBFirstEvictHeld:
 		// The hold on A's eviction worker, for this client only. Registered after the servers so
@@ -2076,7 +2094,7 @@ func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
 //
 // The displaced connection's closure-certificate persist is HELD through the reconnect: a persisted
 // certificate lets the resume clear the token before its walk (W6a observed exactly that), which
-// would hide the token this witness is about. The verdict is SEEDED PERSISTED STATE on the session's
+// would hide the token this witness is about. The marker-proven clearance is held likewise. The verdict is SEEDED PERSISTED STATE on the session's
 // own record (testSeedPersistedVerdict).
 //
 // Mutations: M-F7 (Site 4 (ii) removed: the resident stays unsent-classified), M-F3b (the resident
@@ -2085,6 +2103,119 @@ func TestResidentRecoveryReclassifiesTheLiveSection(t *testing.T) {
 	// Not parallel: the send-window and certificate hooks are process-wide.
 	t.Run("intent", func(t *testing.T) { testResidentRun(t, "f088-resid-intent", false) })
 	t.Run("abort", func(t *testing.T) { testResidentRun(t, "f088-resid-abort", true) })
+}
+
+// W-RESID, CLEARED. The same resident reconnect with the marker-proven clearance answered (issue
+// #247): the resume's walk consumes the open section's still-standing marker and clears its token,
+// and the resident entry follows it, possibly attempted with no marker debt, its section still
+// open. The section then ends either way without writing (its intent finds the marker gone:
+// Taken), and the new connection receives the delivery under its identifier with DUP=1.
+func TestResidentRecoveryClearsTheLiveSectionsToken(t *testing.T) {
+	// Not parallel: the send-window and certificate hooks are process-wide.
+	t.Run("intent", func(t *testing.T) { testResidentClearedRun(t, "mpc-resid-intent", false) })
+	t.Run("abort", func(t *testing.T) { testResidentClearedRun(t, "mpc-resid-abort", true) })
+}
+
+func testResidentClearedRun(t *testing.T, cid string, abort bool) {
+	o := testMQTTDefaultOptions()
+	o.MQTT.AckWait = testXAckWait
+	s := testMQTTRunServer(t, o)
+	t.Cleanup(func() { testMQTTShutdownServer(s) })
+	cOld, _ := testInflightSubscriber(t, o, cid, 2)
+	t.Cleanup(func() { cOld.Close() })
+	asm, sess := testResidentSession(t, s, cid)
+	sess.mu.Lock()
+	ccOld, gen, idHash := sess.c, sess.gen, sess.idHash
+	sess.mu.Unlock()
+	sec := testInstallSections(t, asm, nil)
+	// The certificate is held as in W-RESID, so the token the walk meets is ended by its marker.
+	certHold := make(chan struct{})
+	var holdOnce sync.Once
+	releaseCert := func() { holdOnce.Do(func() { close(certHold) }) }
+	run, conn := ccOld.outBind.run, ccOld.outBind.conn
+	hold := func(c *mqttDurableCloseCert) bool {
+		if c.Run == run && c.Conn == conn {
+			<-certHold
+		}
+		return true
+	}
+	prev := mqttTestCloseCertPersistV.Swap(&hold)
+	t.Cleanup(func() {
+		releaseCert()
+		mqttTestCloseCertPersistV.Store(prev)
+	})
+
+	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { pub.Close() })
+	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
+	var pi uint16
+	select {
+	case pi = <-sec.parked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fixture: the send section never opened")
+	}
+	regSubj := mqttInflightSubject(idHash, gen, pi)
+	markSubj := regSubj + "." + mqttInflightMarkerSuffix
+	reg, _, err := asm.jsa.loadInflightRecord(regSubj)
+	if err != nil || reg == nil || reg.ActionToken == _EMPTY_ {
+		t.Fatalf("fixture: the parked section must hold the ACQUIRED action token: %+v (%v)", reg, err)
+	}
+	nonce := reg.Nonce
+	sess.mu.Lock()
+	resident := sess.pendingPublish[pi]
+	sess.mu.Unlock()
+	if resident == nil || resident.transmitted || resident.markerSeq == 0 || resident.sendNonce == _EMPTY_ {
+		t.Fatalf("fixture: the resident must be this object's unsent-classified entry with its section open, got %+v", resident)
+	}
+
+	cNew, rNew := testInflightReconnect(t, o, cid)
+	t.Cleanup(func() { cNew.Close() })
+	if cur, _, err := asm.jsa.loadInflightRecord(regSubj); err != nil || cur == nil || cur.Nonce != nonce || cur.ActionToken != _EMPTY_ {
+		t.Fatalf("CONTRACT: the resume's walk must clear the open section's token by its marker, register %+v (%v)", cur, err)
+	}
+	if m, _ := asm.jsa.loadLastMsgFor(mqttSessStreamName, markSubj); m != nil {
+		t.Fatalf("CONTRACT: the clearance consumed the marker, yet it stands at %d", m.Sequence)
+	}
+	sess.mu.Lock()
+	ack := sess.pendingPublish[pi]
+	same := ack == resident
+	advanced := ack != nil && ack.transmitted && ack.markerSeq == 0 && !ack.intentUnresolved && ack.sendNonce != _EMPTY_
+	sess.mu.Unlock()
+	if !same {
+		t.Fatalf("fixture: the resident entry must stay in place (in-memory wins), got %+v", ack)
+	}
+	if !advanced {
+		t.Errorf("CONTRACT: the resident must follow the clearance (possibly attempted, no marker debt, section open), got %+v", ack)
+	}
+
+	releaseCert()
+	if abort {
+		sec.abortReserved.Store(true)
+	}
+	sec.releaseReserved()
+	select {
+	case <-sec.ended:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("fixture: the section never reached its end; windows %v", sec.windowsA())
+	}
+	if sec.sawA(mqttMarkerSendIntent) || sec.sawA(mqttMarkerSendWrote) {
+		t.Errorf("CONTRACT: the displaced section wrote after its marker was consumed; windows %v", sec.windowsA())
+	}
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		a := sess.pendingPublish[pi]
+		if a == nil || a.regNonce != nonce || a.sendNonce != _EMPTY_ || !a.transmitted || a.markerSeq != 0 {
+			return fmt.Errorf("the section must settle with the entry kept, possibly attempted and marker-free, got %+v", a)
+		}
+		return nil
+	})
+	first := testReadDeliveries(t, cNew, rNew, "foo", 1, 2*testXAckWait)
+	if flags, ok := first[pi]; !ok || flags&mqttPubFlagDup == 0 {
+		t.Errorf("CONTRACT: the new connection must receive identifier %d with DUP=1, first frames %v", pi, first)
+	}
+	t.Logf("W-RESID cleared (abort=%v): windows %v, first frames %v", abort, sec.windowsA(), first)
 }
 
 func testResidentRun(t *testing.T, cid string, abort bool) {
@@ -2114,6 +2245,18 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 		releaseCert()
 		mqttTestCloseCertPersistV.Store(prev)
 	})
+	// The marker-proven clearance is held for the same reason: since issue #247 the resume's walk
+	// consumes the displaced section's still-standing marker and clears its token, which would end
+	// the live section this witness reclassifies. Its consumption goes unanswered here (nothing
+	// deleted, nothing licensed); the clearance is witnessed in outbound_marker_clearance_test.go.
+	unanswered := func(caller, _ string, _ uint64) error {
+		if caller == mqttMarkerCallerClearance {
+			return errors.New("mqtt test: the clearance's consumption went unanswered")
+		}
+		return nil
+	}
+	prevMarkerHook := mqttTestMarkerDeleteHookV.Swap(&unanswered)
+	t.Cleanup(func() { mqttTestMarkerDeleteHookV.Store(prevMarkerHook) })
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })

@@ -93,7 +93,7 @@ func startPartialBundleServer(t *testing.T) *server.Server {
 	}
 	js, _ := jetstream.New(nc)
 	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "$MQTT_out",
-		Subjects: []string{"partial.bundle.>"}, Metadata: map[string]string{"mqtt_nats_broker_format": "3"}}); err != nil {
+		Subjects: []string{"partial.bundle.>"}, Metadata: map[string]string{"mqtt_nats_broker_format": "4"}}); err != nil {
 		nc.Close()
 		t.Fatal(err)
 	}

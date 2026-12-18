@@ -1178,8 +1178,8 @@ func (sess *mqttSession) transmitAcquired(sec *mqttPublishSection) {
 		return
 	}
 	sec.intent = sess.recordSendIntent(cc, pi, sec.tok)
-	if sec.intent == mqttIntentDefiniteFailure || sec.intent == mqttIntentAmbiguous {
-		return // nothing written; the entry keeps (or holds unresolved) its marker; AckWait re-offers
+	if !sec.intent.licensesWrite() {
+		return // nothing written; the entry keeps (or holds unresolved, or lost) its marker; AckWait re-offers
 	}
 	if !sess.markerSendWindowHook(pi, mqttMarkerSendIntent) {
 		return // a test-staged crash AFTER intent and before the write: possibly-attempted

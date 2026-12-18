@@ -3506,7 +3506,7 @@ func mqttDeliverQ2AffineCb(sub *subscription, pc *client, _ *Account, subject, r
 		return
 	}
 	intent = sess.recordSendIntent(cc, pi, sendTok)
-	if intent == mqttIntentDefiniteFailure || intent == mqttIntentAmbiguous {
+	if !intent.licensesWrite() {
 		return // nothing written; AckWait re-offers
 	}
 	if !sess.markerSendWindowHook(pi, mqttMarkerSendIntent) {

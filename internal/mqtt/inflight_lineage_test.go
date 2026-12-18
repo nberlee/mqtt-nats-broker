@@ -729,6 +729,11 @@ var mqttLineageSiteCounts = map[mqttLineageSite]int{
 	// casInflightSlot, whose reload loop would rebase the licence onto a later state. The
 	// body is the loaded record copied forward, so its lineage rides along unchanged.
 	{fn: "clearCertifiedActionToken", sink: "storeInflightCAS"}: 1,
+	// issue #247's marker-proven clearance: the same clearance body (mqttCertifiedClearanceOf) of
+	// the register as read, one exact-sequence CAS per attempt: after an unreadable reload the same
+	// CAS is resubmitted unchanged, otherwise it is rebased only onto a freshly read body still
+	// naming the same allocation, lineage, acquisition counter and token.
+	{fn: "clearConsumedHolderToken", sink: "storeInflightCAS"}: 1,
 
 	// THE BOUNDARIES, and the BYPASS family they are the only legitimate users of.
 	{fn: "storeInflightCAS", sink: "storeInflightCAS"}:       1,
@@ -802,6 +807,7 @@ var mqttLineageWriterManifest = map[string]string{
 	"intendPubRelSlotOnly":             "preserves: the pubrel_intended phase arrow through casInflightSlot (shared/affine)",
 	"drainPublishAction":               "preserves: PUBLISH action drain through casInflightSlot",
 	"clearCertifiedActionToken":        "preserves: the loaded record copied forward with only its live custody fields cleared, one exact-sequence CAS",
+	"clearConsumedHolderToken":         "preserves: the loaded record copied forward with only its live custody fields cleared, exact-sequence CAS on the same allocation, lineage, counter and token",
 	"transferCustodyForAdmission":      "preserves: whole-record rebuild, mutates only custody",
 
 	// THE WRITE BOUNDARIES themselves. They decide no lineage -- they VALIDATE the body

@@ -4036,18 +4036,18 @@ Residuals:
   retires the holder. What does NOT recover is process termination, a permanently leaked
   goroutine or blocked socket write, and indefinitely unavailable storage.
 
-  **A batched acquisition raises the population per crash.** A subscription's flush
+  **A batched acquisition no longer strands its unwritten sections** ([issue
+  #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)). A subscription's flush
   acquires every admitted delivery's PUBLISH action in one transition before it writes the
   first (`docs/ARCHITECTURE.md`, "A subscription's fresh deliveries are admitted in
-  batches"), so a process terminated between that transition and the writes leaves up to
-  16 acquired, unwritten sections per subscription holding their tokens, where the one-at-
-  a-time send left at most one. Each is the state described above (token, action record and
-  standing unsent marker, normally no persisted certificate) and ends the same ways; no
-  recovery specific to it exists. A connection that closes instead (a certified close,
-  graceful shutdown) ends every section, or its certificate clears them. A two-broker
-  failover test that kills the serving broker reaches this state in about one run of three
-  to ten, and the stranded deliveries are then never sent to the resumed session
-  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
+  batches": non-shared QoS 2 and shared-group QoS 1), so a process stopped between that
+  transition and the writes leaves up to 16 acquired, unwritten sections per subscription
+  holding their tokens beside their still-standing unsent markers, normally with no
+  certificate. A successor serving the session ends each by consuming its marker (below),
+  and resends it with DUP=1 under its own identifier at the resume. A two-broker failover
+  test that killed the serving broker reached that state in about one run of three to ten
+  before this change, and the stranded deliveries were then never sent to the resumed
+  session.
 
   **The single acquisition still decides a lost response by reading the register.** A
   retransmission's, a retained delivery's or a lone delivery's acquisition whose response
@@ -4064,7 +4064,11 @@ Residuals:
   cannot validate a fencing token, so the external effect is not fenceable downstream. An
   abandoned action therefore ends only through its own holder confirming the drain, a
   persisted closure certificate of the connection that acquired it
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 8c), an explicit
+  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 8c), a serving
+  successor's consumption of the unsent marker of a PUBLISH action whose holder never recorded
+  intent ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247);
+  `docs/ARCHITECTURE.md`, "A consumed unsent marker ends a displaced holder's PUBLISH
+  action"), an explicit
   whole-generation discard (clean start or session expiry), or destructive operator recovery
   under the existing whole-bundle reset boundary. Since 8c the residual is NARROWED to an
   ordinary action with no confirmed holder drain and no USABLE matching certificate: a crash
@@ -4072,6 +4076,43 @@ Residuals:
   is unreadable or names another connection, or a clearance write the store cannot take. A
   slot-only (experimental affine) acquisition writes no action record, so no certificate can
   end it (chapter P).
+
+  The marker consumption is not a steal: it needs no clock and no guess that the holder is
+  dead. The holder writes only after its own consumption of that marker is answered as
+  performed, and JetStream answers at most one request so, so a successor whose
+  consumption is the performed one has made the holder's write impossible rather than
+  predicted its absence. Since issue #247 the residual is therefore narrowed again, for a
+  PUBLISH action, to:
+
+  - **a holder that recorded intent first**: the marker is gone by the holder's own
+    consumption, it may have written, and its token stands;
+  - **a successor whose consumption was answered but whose clearance did not land** (a
+    crash between the two, a lost or refused write, or a consumption whose performed
+    answer was lost): token beside no marker, the shape a holder past intent leaves, so no
+    later reader can clear it. Repeated failures can leave several such registers; no
+    per-session or per-resume bound is claimed;
+  - **a PUBLISH token past PUBREC and every PUBREL token** (no marker stands beside them),
+    a slot-only acquisition, unreadable evidence, and unavailable storage, as before.
+
+  **A send intent whose marker someone else consumed writes nothing.** Since issue #247 a
+  section writes only after a marker delete the server answered as performed by its own
+  request; an already-gone answer, also after an ambiguous attempt of its own whose delete
+  may have landed, writes nothing and leaves the delivery possibly attempted. The cost is
+  on the lost-response path only: a delivery that would have gone out once as a first
+  transmission goes out on its next offer as a DUP=1 retransmission under the same
+  identifier.
+
+  **A displaced holder's earlier discard can still acknowledge its successor's source.** A
+  Message Expiry or Maximum Packet Size discard acknowledges its source without waiting
+  for its register delete (`docs/ARCHITECTURE.md`, "A local disposal of a proven-unsent
+  exchange hands off too"). A holder that decided such a discard before a takeover and
+  completes it after can therefore acknowledge a source its successor now serves. A
+  token-free takeover (the holder's drain landed and the successor acquired normally) and
+  the certificate clearance already allowed this; the marker consumption adds a route. For
+  Message Expiry no unexpired delivery is lost, but the successor's register can wait for
+  a re-offer that never comes; for a Maximum Packet Size refusal, the old connection's
+  smaller limit can suppress a message the successor's connection would have carried
+  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
   **The bound.** Per session it is the actions admitted under whatever limits were in force
   when each was acquired — ultimately the 65,535 per-session identifier space, and NOT the
