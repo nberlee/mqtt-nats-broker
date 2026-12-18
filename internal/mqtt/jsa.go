@@ -236,6 +236,56 @@ type mqttJSPubMsg struct {
 	reply string
 	hdr   int
 	msg   []byte
+	// trace, when set, follows this publication through the send loop (an atomic batch's
+	// commit), so its waiter's timeout can say where the wait was spent.
+	trace *mqttJSSendTrace
+}
+
+// mqttJSSendTrace is one publication's progress through the send loop. A timed-out request
+// stays ambiguous whatever it says: this only splits the wait at the progress the loop recorded
+// (publication not begun, begun, result recorded). It observes publication only, never a reply,
+// and the moment the result is recorded bounds nothing on the store's side.
+type mqttJSSendTrace struct {
+	queued  time.Time
+	mu      sync.Mutex
+	started time.Time
+	handed  time.Time
+	pubErr  error
+}
+
+func (tr *mqttJSSendTrace) start() {
+	tr.mu.Lock()
+	tr.started = time.Now()
+	tr.mu.Unlock()
+}
+
+func (tr *mqttJSSendTrace) hand(pubErr error) {
+	tr.mu.Lock()
+	tr.handed, tr.pubErr = time.Now(), pubErr
+	tr.mu.Unlock()
+}
+
+// describe names the last stage the publication had reached at cutoff, the wait's expiry: a
+// stage the loop recorded after it is not the one the wait ended in.
+func (tr *mqttJSSendTrace) describe(cutoff time.Time) string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	started := !tr.started.IsZero() && !tr.started.After(cutoff)
+	handed := started && !tr.handed.IsZero() && !tr.handed.After(cutoff)
+	switch {
+	case !started:
+		return fmt.Sprintf("the send loop had not begun publishing the commit %v after the broker began queueing it",
+			cutoff.Sub(tr.queued))
+	case !handed:
+		return fmt.Sprintf("the send loop began publishing the commit %v after the broker began queueing it and had "+
+			"recorded no result %v later", tr.started.Sub(tr.queued), cutoff.Sub(tr.started))
+	case tr.pubErr != nil:
+		return fmt.Sprintf("the send loop recorded an error publishing the commit %v after the broker began queueing it, "+
+			"%v before the wait ended: %v", tr.handed.Sub(tr.queued), cutoff.Sub(tr.handed), tr.pubErr)
+	default:
+		return fmt.Sprintf("the send loop recorded the commit handed to the NATS connection %v after the "+
+			"broker began queueing it, and the reply wait ended %v later", tr.handed.Sub(tr.queued), cutoff.Sub(tr.handed))
+	}
 }
 
 func (jsa *mqttJSA) newRequest(kind, subject string, hdr int, msg []byte) (any, error) {
@@ -422,6 +472,7 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 	responseCh := make(chan *mqttJSAResponse, 1)
 	jsa.replies.Store(reply, responseCh)
 
+	var commit *mqttJSSendTrace
 	for i, m := range msgs {
 		r := _EMPTY_
 		if i == len(msgs)-1 {
@@ -430,11 +481,17 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 		if jsa.testDropped(m.subj, m.msg) {
 			continue
 		}
+		var tr *mqttJSSendTrace
+		if r != _EMPTY_ {
+			tr = &mqttJSSendTrace{queued: time.Now()}
+		}
+		commit = tr
 		jsa.sendq.push(&mqttJSPubMsg{
 			subj:  jsa.prefixDomain(m.subj),
 			reply: r,
 			hdr:   m.hdr,
 			msg:   m.msg,
+			trace: tr,
 		})
 	}
 
@@ -452,10 +509,14 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 	case <-jsa.startupAbandonCh():
 		jsa.replies.Delete(reply)
 		return nil, ErrStartupCancelled
-	case <-t.C:
+	case expired := <-t.C:
 		jsa.replies.Delete(reply)
-		return nil, jsa.requestTimeout(fmt.Errorf("timeout after %v: atomic batch request type %q on %q (reply=%q)",
-			time.Since(start), kind, msgs[len(msgs)-1].subj, reply))
+		stage := _EMPTY_
+		if commit != nil {
+			stage = ": " + commit.describe(expired)
+		}
+		return nil, jsa.requestTimeout(fmt.Errorf("timeout after %v: atomic batch request type %q on %q (reply=%q)%s",
+			time.Since(start), kind, msgs[len(msgs)-1].subj, reply, stage))
 	}
 }
 
@@ -1648,6 +1709,9 @@ func (as *mqttAccountSessionManager) sendJSAPIrequests(s *Server, c *client, acc
 				c.pa.size = nsize
 				c.pa.szb = []byte(strconv.Itoa(nsize))
 				c.pa.mapped = nil
+				if r.trace != nil {
+					r.trace.start()
+				}
 
 				if acc.hasMappings() {
 					if changed := c.selectMappedSubject(); changed {
@@ -1661,6 +1725,9 @@ func (as *mqttAccountSessionManager) sendJSAPIrequests(s *Server, c *client, acc
 				// JetStream and never will. Inside Start's window that ends startup
 				// directly, whether or not its waiter is still waiting. See init_retry.go.
 				refused := c.takePublishRefusal()
+				if r.trace != nil {
+					r.trace.hand(refused)
+				}
 				if refused != nil && mqttDefiniteLocalRefusal(refused) && jsa.startupAbandonCh() != nil {
 					s.failStartup(fmt.Errorf("the NATS service connection refused to publish %q: %w", r.subj, refused))
 				}
