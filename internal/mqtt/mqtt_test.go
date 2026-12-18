@@ -833,6 +833,26 @@ func testMQTTGetClient(t testing.TB, s *Server, clientID string) *client {
 	return mc
 }
 
+// testMQTTClientOfConn returns the server-side client of one dialed connection. A client ID
+// does not name one client while a closed connection's teardown overlaps a same-ID reconnect:
+// both are registered, and testMQTTGetClient returns whichever the map yields. The accepted
+// socket does name one, matched on both endpoints as wsHolds does; rawConn is set at
+// construction and never replaced, so it is read without c.mu.
+func testMQTTClientOfConn(t testing.TB, s *Server, conn net.Conn) *client {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.clients {
+		if c.rawConn != nil &&
+			c.rawConn.RemoteAddr().String() == conn.LocalAddr().String() &&
+			c.rawConn.LocalAddr().String() == conn.RemoteAddr().String() {
+			return c
+		}
+	}
+	t.Fatalf("no client holds the connection %v -> %v", conn.LocalAddr(), conn.RemoteAddr())
+	return nil
+}
+
 func testMQTTGetAccountSessionManager(t *testing.T, s *Server, cid string) *mqttAccountSessionManager {
 	t.Helper()
 	c := testMQTTGetClient(t, s, cid)
