@@ -1894,6 +1894,11 @@ them in order where a later lint change depends on an earlier cleanup.
   2026-12-17; what remains is the owner's external benchmark run against it. QoS 2 is
   unchanged.
 
+- [ ] `TestMQTTMaxAckPending` fails since stage 1 of the QoS 1 fast path: after a restart
+  the resumed subscriber restores an already acknowledged delivery as possibly
+  transmitted and receives nothing more; red without `-race`, intermittent under it
+  ([issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260)).
+
 - [x] An UNSUBSCRIBE that tears down a retained adoption saves the record omitting its durable
   before the release. Done 2026-12-17
   ([issue #254](https://github.com/nberlee/mqtt-nats-broker/issues/254)).
