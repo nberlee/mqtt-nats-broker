@@ -425,6 +425,9 @@ Paho failures respectively. That is consistent with this issue depending on the 
 storage, not proof of it: a batch request's time (`docs/ARCHITECTURE.md`, "A slow CONNECT
 names its steps") runs from enqueue to reply, so it also covers the broker's send queue,
 the transport and the reply's delivery.
+A batch that times out says how far the broker's send loop had recorded its commit's
+publication at expiry, with the time on each side: a wait that expired before publication
+began was the broker's, while the recorded handoff bounds nothing on the store's side.
 
 **Upstream.** To be reported by the owner; no matching issue was found in a search on
 2026-11-17 (#8810, group commit for `sync_interval: always`, is adjacent). The same

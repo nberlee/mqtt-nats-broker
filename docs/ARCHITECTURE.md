@@ -17117,6 +17117,15 @@ queued it. Only those views count: the tenure step's installation and reconcilia
 long tenure step with short counted waits may still have spent its time on JetStream,
 and no background writer of the session is attributed to the CONNECT.
 
+An atomic batch that times out says how far the send loop had recorded its commit's
+publication when the wait expired, with the time on each side: not yet begun, begun with
+no result recorded, an error recorded, or handed to the NATS connection. A wait that
+expired before the loop began publishing was spent in this broker. The moment the loop
+records the handoff is not a boundary of the store's work, which may already have begun on
+the commit or on an earlier message of the batch. The record observes publication only,
+never a reply, so it does not say that no reply arrived. The commit carries the batch's
+only reply subject, so its record is the batch's.
+
 The line is diagnostic text, not part of the operational interface: its wording and
 fields may change until §1 "Operational interface" freezes what operators alert on.
 The threshold is provisional — below the Paho suite's 0.3 s CONNACK window and above
