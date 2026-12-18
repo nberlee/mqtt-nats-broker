@@ -15,6 +15,7 @@ package mqtt
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -66,6 +67,45 @@ func testShortExpiryFireRetry(t *testing.T) {
 	t.Cleanup(func() { mqttExpiryFireRetry.Set(prev) })
 }
 
+// testJoinExpiryFires counts the expiry fires for hash in flight from here on, and makes the
+// test's cleanup wait for them before the rig and its store go down. A retried fire runs on
+// its own timer goroutine and writes the generation's release after the record is gone, so a
+// test that is done once the record is absent would otherwise tear the store down under that
+// write. A deadline still armed when the test ends is cancelled first, so none fires later.
+// Serial: the fire hooks are process-global.
+func testJoinExpiryFires(t *testing.T, as *mqttAccountSessionManager, idHash string) {
+	t.Helper()
+	var inflight atomic.Int64
+	entry := func(h string, _ uint64) {
+		if h == idHash {
+			inflight.Add(1)
+		}
+	}
+	exit := func(h string, _ uint64) {
+		if h == idHash {
+			inflight.Add(-1)
+		}
+	}
+	prevEntry := mqttTestExpiryFireEntryHookV.Swap(&entry)
+	prevExit := mqttTestExpiryFireExitHookV.Swap(&exit)
+	t.Cleanup(func() {
+		mqttTestExpiryFireEntryHookV.Store(prevEntry)
+		mqttTestExpiryFireExitHookV.Store(prevExit)
+	})
+	// Registered after the hooks' restore, so it runs before it.
+	t.Cleanup(func() {
+		as.cancelSessionExpiry(idHash)
+		deadline := time.Now().Add(10 * time.Second)
+		for inflight.Load() != 0 {
+			if time.Now().After(deadline) {
+				t.Errorf("an expiry fire for the test's session did not return within 10s")
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+}
+
 // A fire that meets a held gate keeps its deadline: the same entry, under the same token, is
 // re-armed for a retry, and once the gate is released the retry expires the due session. The
 // close holds the gate across its Will handling right after it arms the timer, so dropping the
@@ -77,6 +117,7 @@ func TestMQTTExpiryFireMeetingAHeldGateKeepsItsDeadline(t *testing.T) {
 	testShortExpiryFireRetry(t)
 	e, token := testOwnedExpiringEnv(t, "client-expiry-held-gate", "expiry.heldgate")
 	hash := e.sess.idHash
+	testJoinExpiryFires(t, e.asm, hash)
 	before, _, _ := testExpiryEntry(e.asm, hash)
 	if err := e.asm.lockSession(e.sess, nil); err != nil {
 		t.Fatalf("fixture: take the gate as the closing teardown holds it: %v", err)
