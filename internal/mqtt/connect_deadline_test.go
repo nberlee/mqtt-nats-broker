@@ -245,24 +245,30 @@ func TestMQTTConnectDeadlineSparesConnectedClient(t *testing.T) {
 	expectPacket(t, c, mqttPacketPubAck)
 }
 
-// awaitClients waits until the server has registered n connections and returns
-// them. A pre-CONNECT connection has no client id, so s.clients is the only
-// handle a test has on one.
-func awaitClients(t testing.TB, s *Server, n int) []*client {
+// awaitOwnClient waits for the connection s accepted from conn, matched by its socket's peer
+// address, and returns it. A Port: -1 listener's port may have been another test's a moment
+// ago, so a stranger redialing it can register beside this test's own connection; counting
+// every registered connection would pick, or wait on, that stranger. A pre-CONNECT connection
+// has no client id, so s.clients is the only handle a test has on one.
+func awaitOwnClient(t testing.TB, s *Server, conn net.Conn) *client {
 	t.Helper()
+	want := conn.LocalAddr().String()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		s.mu.Lock()
-		out := make([]*client, 0, len(s.clients))
+		var own *client
 		for _, c := range s.clients {
-			out = append(out, c)
+			// rawConn is assigned once at construction, so it is read without c.mu.
+			if c.rawConn != nil && c.rawConn.RemoteAddr().String() == want {
+				own = c
+			}
 		}
 		s.mu.Unlock()
-		if len(out) >= n {
-			return out
+		if own != nil {
+			return own
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("only %d of %d connections registered", len(out), n)
+			t.Fatalf("the connection from %s did not register", want)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -290,7 +296,7 @@ func TestMQTTConnectDeadlineRacesShutdown(t *testing.T) {
 	s, addr := startConnectDeadlineBroker(t, func(o *Options) { o.MQTT.AuthTimeout = 5 })
 
 	held := dialSilent(t, addr)
-	hc := awaitClients(t, s, 1)[0]
+	hc := awaitOwnClient(t, s, held)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -319,15 +325,7 @@ func TestMQTTConnectDeadlineRacesShutdown(t *testing.T) {
 	// A second connection whose deadline is still armed: its window is 5s and it
 	// was dialed just now, so nothing has fired for it.
 	armed := dialSilent(t, addr)
-	var ac *client
-	for _, c := range awaitClients(t, s, 2) {
-		if c.cid != hc.cid {
-			ac = c
-		}
-	}
-	if ac == nil {
-		t.Fatal("the second connection did not register")
-	}
+	ac := awaitOwnClient(t, s, armed)
 	ac.mu.Lock()
 	stillArmed := ac.connectAdmission == mqttConnectPending && ac.connectTimer != nil
 	ac.mu.Unlock()
@@ -545,12 +543,33 @@ func parkDeadlineCallbacks(t *testing.T, s *Server) (entered <-chan *client, rel
 	release = func() { once.Do(func() { close(gate) }) }
 	t.Cleanup(release)
 	hook := func(c *client) {
-		ch <- c
+		select {
+		case ch <- c:
+		case <-gate: // a stranger's callback nobody receives must not outlive the release
+		}
 		<-gate
 	}
 	s.testConnectDeadlineBeforeLock.Store(&hook)
 	t.Cleanup(func() { s.testConnectDeadlineBeforeLock.Store(nil) })
 	return ch, release
+}
+
+// awaitParked waits until own's deadline callback is parked. Every callback on the server
+// parks, a stranger's included, so the ones that are not own's are skipped and stay parked
+// until the test releases them.
+func awaitParked(t *testing.T, entered <-chan *client, own *client, never string) {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case c := <-entered:
+			if c == own {
+				return
+			}
+		case <-timeout:
+			t.Fatal(never)
+		}
+	}
 }
 
 // expectClosedWithoutBytes requires the broker to close c without sending anything: EOF
@@ -572,19 +591,21 @@ func expectClosedWithoutBytes(t testing.TB, c net.Conn, what string) {
 	}
 }
 
-// awaitNoClients waits until s has no registered connection: the ordered teardown ran.
-func awaitNoClients(t testing.TB, s *Server) {
+// awaitClientGone waits until s no longer registers c: its ordered teardown ran. Only c is
+// asked about, for the reason awaitOwnClient gives; a stranger's deadline callback parked by
+// parkDeadlineCallbacks keeps the stranger registered until the test releases it.
+func awaitClientGone(t testing.TB, s *Server, c *client) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		s.mu.Lock()
-		n := len(s.clients)
+		registered := s.clients[c.cid] == c
 		s.mu.Unlock()
-		if n == 0 {
+		if !registered {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d connection(s) still registered: the refused connection was not torn down", n)
+			t.Fatal("the refused connection is still registered: it was not torn down")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -625,12 +646,8 @@ func TestMQTTConnectRefusedOnceTheWindowElapsedBeforeTheCallbackRan(t *testing.T
 			entered, release := parkDeadlineCallbacks(t, s)
 
 			conn := dialSilent(t, addr)
-			var parked *client
-			select {
-			case parked = <-entered:
-			case <-time.After(30 * time.Second):
-				t.Fatal("the deadline callback never fired")
-			}
+			parked := awaitOwnClient(t, s, conn)
+			awaitParked(t, entered, parked, "the deadline callback never fired")
 			parked.mu.Lock()
 			deadline := parked.connectDeadline
 			parked.mu.Unlock()
@@ -646,7 +663,7 @@ func TestMQTTConnectRefusedOnceTheWindowElapsedBeforeTheCallbackRan(t *testing.T
 				t.Fatalf("writing CONNECT: %v", err)
 			}
 			expectClosedWithoutBytes(t, conn, "a CONNECT after the window, with the callback late")
-			awaitNoClients(t, s)
+			awaitClientGone(t, s, parked)
 			parked.mu.Lock()
 			adm := parked.connectAdmission
 			parked.mu.Unlock()
@@ -666,15 +683,11 @@ func TestMQTTConnectRefusedOnceTheWindowElapsedBeforeTheCallbackRan(t *testing.T
 		entered, release := parkDeadlineCallbacks(t, s)
 
 		conn := dialSilent(t, addr)
-		hc := awaitClients(t, s, 1)[0]
+		hc := awaitOwnClient(t, s, conn)
 		hc.mu.Lock()
 		hc.connectTimer.Reset(time.Millisecond)
 		hc.mu.Unlock()
-		select {
-		case <-entered:
-		case <-time.After(30 * time.Second):
-			t.Fatal("the deadline callback never reached the hook")
-		}
+		awaitParked(t, entered, hc, "the deadline callback never reached the hook")
 		if _, err := conn.Write(testConnectPacketWithCredentials("early", "alice", "pw")); err != nil {
 			t.Fatalf("writing CONNECT: %v", err)
 		}
