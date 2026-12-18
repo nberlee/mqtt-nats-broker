@@ -48,6 +48,10 @@ type mqttWithdrawOwed struct {
 	// settleTurn rotates the settle-first step over the admission's unsettled attempts, one per
 	// unit, so no handle is starved by another that keeps failing to resolve.
 	settleTurn int
+	// settle is the discard's source settlement this withdrawal concludes (outbound_discard_settlement.go),
+	// nil for every other producer. Fixed per record; a replacement under the same entitlement
+	// carries it over.
+	settle *mqttDiscardSettlement
 }
 
 // recordWithdrawOwed records an owed withdrawal at a failure exit whose landing is unknown. One
@@ -57,7 +61,7 @@ type mqttWithdrawOwed struct {
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) recordWithdrawOwed(gen, subject, nonce, lin string, regSeq uint64, lic mqttDestroyLicence) {
-	sess.putWithdrawOwed(gen, subject, nonce, lin, regSeq, lic, true)
+	sess.putWithdrawOwed(gen, subject, nonce, lin, regSeq, lic, true, nil)
 }
 
 // recordWithdrawOwedUnlessPending records an owed withdrawal only where none is recorded for the
@@ -68,24 +72,35 @@ func (sess *mqttSession) recordWithdrawOwed(gen, subject, nonce, lin string, reg
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) recordWithdrawOwedUnlessPending(gen, subject, nonce, lin string, lic mqttDestroyLicence) {
-	sess.putWithdrawOwed(gen, subject, nonce, lin, 0, lic, false)
+	sess.putWithdrawOwed(gen, subject, nonce, lin, 0, lic, false, nil)
 }
 
 // putWithdrawOwed is the one recorder behind both: replace says whether a record already standing
-// for the obligation is replaced.
+// for the obligation is replaced. settle is the discard settlement the record concludes, or nil. A
+// replacement keeps the settlement of the record it replaces only under that settlement's own
+// entitlement: under another one the withdrawal it retries is no longer the discard's decision, so
+// the settlement ends there, unacknowledged, and stops withholding its source.
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) putWithdrawOwed(gen, subject, nonce, lin string, regSeq uint64, lic mqttDestroyLicence, replace bool) {
+func (sess *mqttSession) putWithdrawOwed(gen, subject, nonce, lin string, regSeq uint64, lic mqttDestroyLicence,
+	replace bool, settle *mqttDiscardSettlement) {
 	if sess == nil || sess.asm == nil || !lic.entOK || lic.ent.isZero() || gen == _EMPTY_ ||
 		subject == _EMPTY_ || nonce == _EMPTY_ || lin == _EMPTY_ {
 		return
 	}
 	w := &mqttWithdrawOwed{
 		gen: gen, epoch: sess.asm.sessStreamEpoch, subject: subject, nonce: nonce, lin: lin,
-		regSeq: regSeq, lic: lic.withAdmission(nil),
+		regSeq: regSeq, lic: lic.withAdmission(nil), settle: settle,
 	}
 	sess.mu.Lock()
 	if sess.gen == gen && (replace || sess.withdrawOwed[lin] == nil) {
+		if old := sess.withdrawOwed[lin]; old != nil && old.settle != nil && old.settle != settle {
+			if settle == nil && old.settle.ent == lic.ent {
+				w.settle = old.settle
+			} else {
+				sess.endDiscardSettlementLocked(old.settle)
+			}
+		}
 		if sess.withdrawOwed == nil {
 			sess.withdrawOwed = make(map[string]*mqttWithdrawOwed)
 		}

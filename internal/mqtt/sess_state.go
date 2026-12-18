@@ -74,6 +74,9 @@ type mqttSession struct {
 	// outbound_withdraw_owed.go). Owned by the custody dispatcher; protected by mu; replaced
 	// with the generation.
 	withdrawOwed map[string]*mqttWithdrawOwed
+	// discardSettle is the CURRENT generation's discards whose source is still settling, keyed by
+	// source (outbound_discard_settlement.go). Protected by mu; replaced with the generation.
+	discardSettle map[mqttDeferredKey]*mqttDiscardSettlement
 	// acquireSettleOwed is the CURRENT generation's batched acquisition attempts whose landing is
 	// unknown, each carried by the custody dispatcher until its receipt decides
 	// (outbound_acquisition_batch.go).
@@ -1102,6 +1105,7 @@ func (sess *mqttSession) deriveGenerationLocked(gen string) {
 	// Owed withdrawals name the retiring generation's obligations; its successor's recovery
 	// reconstructs any it still owes (issue #90).
 	sess.withdrawOwed = nil
+	sess.discardSettle = nil           // their discards' settlements go with them
 	sess.dropAcquireSettleOwedLocked() // the retiring generation's owed acquisition settlements
 	sess.admissionContinuity = nil     // the retiring generation's admissions (issue #99 WP5)
 	subject, deliver, _ := mqttPubRelNames(sess.idHash, gen)

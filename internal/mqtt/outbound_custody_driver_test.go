@@ -1495,7 +1495,7 @@ func testOwedWithdrawalLandedUnresolved(t *testing.T, clientID string, deleteReg
 	testDriverP1(t, sess)
 	cur, seq := f.register(t)
 	if _, _, ok := sess.endUnsentBeforeDestroy(f.subject, seq, cur, mqttSlotDeleteNeverTransmitted,
-		mqttTestLicence(sess, nil)); ok {
+		mqttTestLicence(sess, nil), nil); ok {
 		t.Fatal("fixture: the door must refuse a destruction whose withdrawal is unresolved")
 	}
 	sess.mu.Lock()

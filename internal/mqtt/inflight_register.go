@@ -2539,7 +2539,7 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 		}
 	}
 	// No licence: a terminal register is completion evidence and never an unsent obligation.
-	switch sess.reapRegisterGatedOutcome(seq, true, ref, mqttSlotDeletePublishTerminal, mqttDestroyLicence{}) {
+	switch sess.reapRegisterGatedOutcome(seq, true, ref, mqttSlotDeletePublishTerminal, mqttDestroyLicence{}, nil) {
 	case mqttReapDeleted:
 		// Deleted at the sequence this caller named. The subject is confirmed below, because
 		// an exact-sequence delete reads an ALREADY-ABSENT sequence as success, and a
@@ -2972,9 +2972,12 @@ func mqttSlotAdmitsDisposition(cur *mqttInflightRecord, ref *mqttInflightSlotRef
 // that moved since ref observed it reports mqttReapPreservedMoved. An indeterminate read fails
 // closed with mqttReapRefused: it is not an absence and not a licence to delete.
 //
+// sink, when set, is a discard settling its source (outbound_discard_settlement.go): each exit
+// records what it established for that source, and the withdrawal step records its own landing.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
-	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence) mqttReapOutcome {
+	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence, sink *mqttWithdrawSink) mqttReapOutcome {
 
 	if sess == nil || seq == 0 {
 		return mqttReapRefused
@@ -2991,12 +2994,19 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	cur, smsg, lerr := as.loadInflightRecord(ref.name.subject)
 	switch {
 	case lerr != nil:
+		sink.note(mqttDiscardRetry)
 		return mqttReapRefused
 	case smsg == nil:
+		// Gone, by nobody this call can name: settles no discard.
+		sink.note(mqttDiscardConclusive)
 		return mqttReapAbsent // already gone
 	case cur == nil:
+		// An undecodable record is the store's to answer for, not a reason to hold the source.
+		sink.note(mqttDiscardConclusive)
 		return mqttReapRefused // present but unattributable: fail closed
 	case !ref.matchesRecord(cur):
+		// Another allocation's, even one of the same source: never this discard's to settle.
+		sink.note(mqttDiscardConclusive)
 		return mqttReapPreservedOther // another exchange's, preserved
 	}
 	// A never-transmitted delete that finds this allocation's PENDING FENCE disposes of it under
@@ -3005,6 +3015,7 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	if !mqttInflightTransitionAllowed(d, cur.State) {
 		// The phase half of mqttSlotDestructionAdmitted, checked FIRST here only so a
 		// forbidden phase never reaches the freshness fence's "preserved" answer below.
+		sink.note(mqttDiscardConclusive)
 		return mqttReapRefused
 	}
 	// C-I AT THE DESTRUCTIVE EDGE, and it has to be here as well as in casInflightSlot
@@ -3018,6 +3029,7 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	// transmitted and drained k+1, and nothing moved between B's read and its write, so
 	// the freshness fence below cannot catch it either. A sequence is not an identity.
 	if mqttSlotDestructiveDisposition(d) && ref.acq != cur.Acq {
+		sink.note(mqttDiscardConclusive) // acquired again since: not this discard's to end
 		return mqttReapRefused
 	}
 	// THE FRESHNESS FENCE, and it is a third requirement distinct from the two above.
@@ -3054,8 +3066,10 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 			//
 			// The wrapper maps this to refusal for a never-transmitted delete; the
 			// classified value is the same either way: nothing was deleted.
+			sink.note(mqttDiscardRetry)
 			return mqttReapPreservedMoved
 		}
+		sink.note(mqttDiscardRetry)   // the owed withdrawal re-reads a same-allocation move
 		return mqttReapPreservedMoved // moved on: preserved, and nothing was deleted
 	}
 	// C-IV ARM 2 AT THE ONE DESTRUCTIVE DOOR: ANY LIVE ACTION WITHHOLDS, OUR OWN INCLUDED.
@@ -3076,15 +3090,26 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	// no window between the evidence and the act. A caller's own stale token is never
 	// accepted here — it would be evidence about a different observation.
 	if sess.disposalHoldsSource(cur.Dur, cur.Seq) {
+		sink.note(mqttDiscardRetry) // this session's own disposal holds it for now
 		return mqttReapRefused
 	}
 	rel := sess.mintSlotRelease(ref.name.subject, cur, smsg.Sequence)
 	if !mqttSlotDestructionAdmitted(cur, ref, d, ref.name.subject, smsg.Sequence, rel) {
+		if cur.ActionToken != _EMPTY_ {
+			// The acquisition counter still matches the entry's (checked above), and every other
+			// acquisition advances it: this token is the discard's own, left by a drain that has not
+			// landed yet. Its reconciliation clears it, and the owed withdrawal retries after it.
+			sink.note(mqttDiscardRetry)
+		} else if sink != nil {
+			// A marker positively gone was consumed by somebody else (a discard never consumes
+			// its own); anything else concludes nothing.
+			sess.noteMarkerGone(sink, ref.name.subject, cur.Nonce)
+		}
 		return mqttReapRefused
 	}
 	// The same ending step as reapLoadedRegister: an unsent obligation is ended before its
 	// register is destroyed, and the delete acts on the tombstone.
-	seq, cur, ok := sess.endUnsentBeforeDestroy(ref.name.subject, smsg.Sequence, cur, d, lic)
+	seq, cur, ok := sess.endUnsentBeforeDestroy(ref.name.subject, smsg.Sequence, cur, d, lic, sink)
 	if !ok {
 		return mqttReapRefused
 	}
@@ -3250,7 +3275,7 @@ func (sess *mqttSession) reapLoadedRegister(subject string, seq uint64, cur *mqt
 	}
 	// AN UNSENT OBLIGATION IS ENDED BEFORE ITS REGISTER IS DESTROYED, at both entrances of this
 	// door: the delete then acts on the tombstone the ending wrote.
-	seq, cur, ok := sess.endUnsentBeforeDestroy(subject, seq, cur, d, lic)
+	seq, cur, ok := sess.endUnsentBeforeDestroy(subject, seq, cur, d, lic, nil)
 	if !ok {
 		return mqttReapRefused
 	}
@@ -3312,7 +3337,13 @@ const (
 func (sess *mqttSession) reapRegisterWithVerdictGated(seq uint64, mustConfirm bool,
 	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence) bool {
 
-	switch sess.reapRegisterGatedOutcome(seq, mustConfirm, ref, d, lic) {
+	return mqttReapLetsCallerProceed(sess.reapRegisterGatedOutcome(seq, mustConfirm, ref, d, lic, nil), d)
+}
+
+// mqttReapLetsCallerProceed is reapRegisterWithVerdictGated's boolean reading of a classified
+// outcome under disposition d.
+func mqttReapLetsCallerProceed(out mqttReapOutcome, d mqttInflightDisposition) bool {
+	switch out {
 	case mqttReapRefused:
 		return false
 	case mqttReapPreservedMoved:
@@ -3758,6 +3789,15 @@ var mqttTestVoidHandoffPreAttemptHookV atomic.Pointer[func(sess *mqttSession)]
 //
 // Reports whether the register half was proven; a false return issued no marker delete.
 func (sess *mqttSession) deleteInflightRegisterFor(ack *mqttPending, d mqttInflightDisposition, lic mqttDestroyLicence) bool {
+	return sess.deleteInflightRegisterWith(ack, d, lic, nil)
+}
+
+// deleteInflightRegisterWith is deleteInflightRegisterFor for a discard settling its source: sink
+// receives what the door established for that source (outbound_discard_settlement.go).
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) deleteInflightRegisterWith(ack *mqttPending, d mqttInflightDisposition, lic mqttDestroyLicence,
+	sink *mqttWithdrawSink) bool {
 	if ack == nil || ack.regSeq == 0 || ack.regForeign || ack.markerOpaque || sess.asm == nil {
 		return false
 	}
@@ -3790,7 +3830,7 @@ func (sess *mqttSession) deleteInflightRegisterFor(ack *mqttPending, d mqttInfli
 	// precondition is that the register half is already GONE, so it has to be proven gone
 	// here. A delete that cannot be confirmed reaps no marker: both halves are left to the
 	// sweep rather than acted on without proof.
-	if !sess.reapRegisterWithVerdictGated(ack.regSeq, true, slot, d, lic) {
+	if !mqttReapLetsCallerProceed(sess.reapRegisterGatedOutcome(ack.regSeq, true, slot, d, lic, sink), d) {
 		return false
 	}
 	var c *client
@@ -8687,8 +8727,8 @@ func (sess *mqttSession) inflightSubjectLocked(pi uint16) string {
 // is resent, not dropped ([MQTT-4.4.0-1]) — so the DELETE is licensed. What is not licensed
 // is treating the untrack as the moment the identifier becomes free: the delete can be refused
 // by the freshness fence when a peer acquired or rewrote the slot, or it can simply fail,
-// and this path deliberately ignores its return because the source acknowledgement must not
-// wait on it. `bumpPI` consults the send registry rather than the durable record, so without
+// and nothing here waits on its return: a discard's source acknowledgement waits on its
+// withdrawal instead (outbound_discard_settlement.go), never on the delete. `bumpPI` consults the send registry rather than the durable record, so without
 // the exclusion a surviving register would sit under a reusable identifier.
 //
 // REGISTER-BACKED ONLY, which is the whole population at risk. Expiry is decided BEFORE the
@@ -8724,8 +8764,26 @@ type mqttEntryIdentity struct {
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence) (removed *mqttPending, kept bool) {
-	removed, kept, _ = sess.dropProvenUnsentEntryFor(pi, want, lic, false)
-	return removed, kept
+	r := sess.dropProvenUnsentEntryFor(pi, want, lic, false, nil)
+	return r.removed, r.kept
+}
+
+// mqttDropResult is what dropProvenUnsentEntryFor did: the entry it removed (nil if none), whether
+// it KEPT the entry instead, whether it handed the register to a claiming drain, and, for a discard
+// settling its source, the settlement installed with the untrack and what the register's disposal
+// established for it.
+type mqttDropResult struct {
+	removed   *mqttPending
+	kept      bool
+	handedOff bool
+	settle    *mqttDiscardSettlement
+	sink      mqttWithdrawSink
+}
+
+// mqttDiscardSource is a discard's source settlement request: the reply its source was offered
+// under, settled by the discard's own landed withdrawal (outbound_discard_settlement.go).
+type mqttDiscardSource struct {
+	reply string
 }
 
 // dropProvenUnsentEntryFor is dropProvenUnsentEntry for a caller that settles a claimed source
@@ -8735,20 +8793,25 @@ func (sess *mqttSession) dropProvenUnsentEntry(pi uint16, want *mqttEntryIdentit
 // survives a failed claim-removal save and a restart; deleting the register here first would
 // leave a claim with no entry, no register and no request to finish it. handedOff reports that.
 //
+// src, when set, is a discard settling its source: an entry whose admission was opened and has not
+// landed is KEPT (whether a register exists is not known yet), and a register-backed one gets its
+// settlement in the untrack's own critical section, on both exits (outbound_discard_settlement.go).
+//
 // Session lock NOT held on entry.
-func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, handOff bool) (removed *mqttPending, kept, handedOff bool) {
+func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, handOff bool,
+	src *mqttDiscardSource) (res mqttDropResult) {
 	sess.mu.Lock()
 	if want != nil {
 		if ack := sess.pendingPublish[pi]; ack == nil || ack.jsDur != want.jsDur || ack.sseq != want.sseq || ack.regNonce != want.nonce {
 			sess.mu.Unlock()
-			return nil, true, false
+			return mqttDropResult{kept: true}
 		}
 	}
 	if ack := sess.pendingPublish[pi]; ack != nil && ack.fastHold {
 		// A FAST HOLD stands for a frame a binding consumed: it is never proven unsent, and only its
 		// PUBACK or the binding's discard removes it (qos1_fast.go).
 		sess.mu.Unlock()
-		return nil, true, false
+		return mqttDropResult{kept: true}
 	}
 	if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast {
 		// A fast allocation has nothing durable to exclude or delete (qos1_fast.go). Proven unsent is
@@ -8756,11 +8819,15 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 		// lock, and a frame consumed since must stay with I1.
 		if !sess.provenUnsentReleasableLocked(ack) {
 			sess.mu.Unlock()
-			return nil, true, false
+			return mqttDropResult{kept: true}
 		}
-		removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+		res.removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 		sess.mu.Unlock()
-		return removed, false, false
+		return res
+	}
+	if src != nil && mqttDiscardUndecidable(sess.pendingPublish[pi]) {
+		sess.mu.Unlock()
+		return mqttDropResult{kept: true}
 	}
 	if subject := sess.inflightSubjectLocked(pi); subject != _EMPTY_ {
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ &&
@@ -8772,18 +8839,31 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ {
 			if st := sess.drainSeqLocked(ack.jsDur, ack.sseq); st != nil && st.claimed && st.pi == pi {
 				st.disposing = true
-				removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				res.removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+				res.handedOff = true
+				if src != nil {
+					res.settle = sess.installDiscardSettlementLocked(res.removed, lic, src.reply)
+				}
 				sess.mu.Unlock()
-				return removed, false, true
+				return res
 			}
 		}
 	}
-	removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+	removed := sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+	res.removed = removed
+	if src != nil {
+		res.settle = sess.installDiscardSettlementLocked(removed, lic, src.reply)
+		res.sink.settle = res.settle
+	}
 	sess.mu.Unlock()
 	// The identifier is released, so its register must go with it (R5), and its marker with
 	// the register. Ordered before the source ack, so a crash in between leaves a pair over
 	// a source that is still live rather than one over a completed delivery.
-	sess.deleteInflightRegisterFor(removed, mqttSlotDeleteComplete, lic)
+	if res.settle != nil {
+		sess.deleteInflightRegisterWith(removed, mqttSlotDeleteComplete, lic, &res.sink)
+	} else {
+		sess.deleteInflightRegisterFor(removed, mqttSlotDeleteComplete, lic)
+	}
 	// ...and the exclusion is discharged only by a CONFIRMED ABSENCE of the subject, on the
 	// same terms as every other lift: an exact-sequence delete reads an already-absent
 	// sequence as success, so its return cannot tell a removal from a same-identity rewrite
@@ -8792,37 +8872,52 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 		slot := removed.slot // a copy: no pointer into a pending entry escapes
 		sess.settleRecoveryDropExclusion(&slot, removed.regNonce, removed.jsDur, removed.sseq)
 	}
-	return removed, false, false
+	return res
 }
 
 // discardUnsentDelivery is a source delivery's discard of its proven-unsent entry (Message
 // Expiry, a Maximum Packet Size refusal): the entry goes, then its source is settled, by the drain
-// that claims it or by an acknowledgement on its own reply. An entry the removal KEPT (a frame
-// consumed since the caller decided) is still a delivery owed to the client, so its source is left
-// outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
+// that claims it or by this discard. An entry the removal KEPT (a frame consumed since the caller
+// decided, or an admission not yet landed) is still a delivery owed to the client, so its source is
+// left outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
+//
+// A registerless entry's source is acknowledged at once. A register-backed one's is acknowledged
+// only by the discard's own landed withdrawal of that allocation, never by the delete
+// (outbound_discard_settlement.go): a holder displaced since its decision acknowledges nothing, and
+// the source re-offers to the connection that serves it.
 //
 // A CLAIMED source's register is the drain finalizer's to release (dropProvenUnsentEntryFor's
 // hand-off), and the adoption of that drain waits for it (drainSidHoldLocked). Where the
 // finalizer nevertheless finds no drain owning the source, the register it was handed is deleted
-// here, through the same gated delete an unclaimed discard uses, before the source is settled.
+// here, through the same gated delete an unclaimed discard uses, and the source is settled by the
+// same rule.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) discardUnsentDelivery(cc *client, pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, reply string) {
-	removed, kept, handedOff := sess.dropProvenUnsentEntryFor(pi, want, lic, true)
-	if kept {
+	if h := mqttTestDiscardDecidedHook.Get(); h != nil {
+		h(sess, pi)
+	}
+	r := sess.dropProvenUnsentEntryFor(pi, want, lic, true, &mqttDiscardSource{reply: reply})
+	if r.kept || r.removed == nil {
 		return
 	}
-	if sess.finalizeDrainSource(cc, removed) {
+	if sess.finalizeDrainSource(cc, r.removed) {
+		sess.endDiscardSettlement(r.settle) // the drain settles the source
 		return
 	}
-	if handedOff {
-		sess.deleteInflightRegisterFor(removed, mqttSlotDeleteComplete, lic)
-		if removed != nil && removed.slot.slotOK() {
-			slot := removed.slot
-			sess.settleRecoveryDropExclusion(&slot, removed.regNonce, removed.jsDur, removed.sseq)
+	if r.settle == nil {
+		_, _ = sess.submitSourceAck(reply, false, nil) // registerless: nothing can serve it elsewhere
+		return
+	}
+	if r.handedOff {
+		r.sink.settle = r.settle
+		sess.deleteInflightRegisterWith(r.removed, mqttSlotDeleteComplete, lic, &r.sink)
+		if r.removed.slot.slotOK() {
+			slot := r.removed.slot
+			sess.settleRecoveryDropExclusion(&slot, r.removed.regNonce, r.removed.jsDur, r.removed.sseq)
 		}
 	}
-	_, _ = sess.submitSourceAck(reply, false, nil)
+	sess.concludeDiscard(r.settle, lic, &r.sink)
 }
 
 // settleRecoveryDropExclusion lifts the exclusion a RECOVERY DROP installed, and only

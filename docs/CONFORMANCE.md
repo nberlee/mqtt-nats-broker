@@ -4102,18 +4102,6 @@ Residuals:
   transmission goes out on its next offer as a DUP=1 retransmission under the same
   identifier.
 
-  **A displaced holder's earlier discard can still acknowledge its successor's source.** A
-  Message Expiry or Maximum Packet Size discard acknowledges its source without waiting
-  for its register delete (`docs/ARCHITECTURE.md`, "A local disposal of a proven-unsent
-  exchange hands off too"). A holder that decided such a discard before a takeover and
-  completes it after can therefore acknowledge a source its successor now serves. A
-  token-free takeover (the holder's drain landed and the successor acquired normally) and
-  the certificate clearance already allowed this; the marker consumption adds a route. For
-  Message Expiry no unexpired delivery is lost, but the successor's register can wait for
-  a re-offer that never comes; for a Maximum Packet Size refusal, the old connection's
-  smaller limit can suppress a message the successor's connection would have carried
-  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
-
   **The bound.** Per session it is the actions admitted under whatever limits were in force
   when each was acquired — ultimately the 65,535 per-session identifier space, and NOT the
   session's *current* effective capacity, because Receive Maximum is re-evaluated on every

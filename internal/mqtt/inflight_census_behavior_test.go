@@ -100,7 +100,7 @@ func TestGatedReapUsesSlotPhaseNotRetiredSourceFact(t *testing.T) {
 	// client holds is the catastrophic direction.
 	testPlantUnsentMarkers(sess.asm, map[string]string{subject: rec.Nonce})
 	ref := mqttSlotRefFromRecord(subject, 91, rec)
-	if got := sess.reapRegisterGatedOutcome(91, false, ref, mqttSlotDeleteComplete, mqttTestLicence(sess, nil)); got != mqttReapRefused {
+	if got := sess.reapRegisterGatedOutcome(91, false, ref, mqttSlotDeleteComplete, mqttTestLicence(sess, nil), nil); got != mqttReapRefused {
 		t.Fatalf("a retired PUBLISH slot was released on non-transmission evidence, outcome %d: "+
 			"the client's own PUBREC backs the retirement, so the identifier may still be held", got)
 	}

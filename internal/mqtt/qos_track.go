@@ -514,6 +514,13 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		if sess.sourcePendingPubRelLocked(jsDur, sseq) {
 			return 0, false
 		}
+		// A SOURCE WHOSE DISCARD IS STILL SETTLING IS NOT ALLOCATED AGAIN (outbound_discard_settlement.go):
+		// its earlier allocation's withdrawal decides whether it is acknowledged, so a second one
+		// would stack a register per offer while that is unknown. The offer's reply is kept as the
+		// newest; nothing is acknowledged here.
+		if sess.discardSettlementWithholdsLocked(jsDur, sseq, jsAckSubject) {
+			return 0, false
+		}
 		// Gate new deliveries at the effective cap: MaxAckPending capped by the
 		// client's MQTT 5.0 Receive Maximum. QoS 2 messages awaiting PUBCOMP are
 		// counted too when a Receive Maximum applies (Spec5 [4.9]).
