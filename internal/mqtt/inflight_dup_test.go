@@ -1737,6 +1737,7 @@ func TestMQTTMarkerDecisionsGoThroughOneBoundary(t *testing.T) {
 		"mqttSession.runInflightAdmission":                           true,
 		"mqttSession.recordSendIntent":                               true,
 		"mqttSession.recoverInflightRegistersOnce":                   true,
+		"mqttSession.clearMarkerProvenActionToken":                   true,
 		"mqttAccountSessionManager.executeReap":                      true,
 		"mqttAccountSessionManager.cleanMarkerAfterEvidence":         true,
 		"mqttAccountSessionManager.cleanMarkerAfterEvidenceReloaded": true,
@@ -1745,6 +1746,7 @@ func TestMQTTMarkerDecisionsGoThroughOneBoundary(t *testing.T) {
 	// same body, so no delete is decided anywhere else.
 	deleters := map[string]bool{
 		"mqttSession.recordSendIntent":                               true,
+		"mqttSession.clearMarkerProvenActionToken":                   true,
 		"mqttAccountSessionManager.executeReap":                      true,
 		"mqttAccountSessionManager.cleanMarkerAfterEvidence":         true,
 		"mqttAccountSessionManager.cleanMarkerAfterEvidenceReloaded": true,
@@ -1776,9 +1778,10 @@ func TestMQTTMarkerDecisionsGoThroughOneBoundary(t *testing.T) {
 					if !consumers[name] && name != "mqttDecideMarker" {
 						t.Errorf("%s: %s consults the marker boundary but is not an enumerated consumer (N-5.1)", fset.Position(call.Pos()), name)
 					}
-				case "deleteInflightMarker":
+				case "deleteInflightMarker", "consumeInflightMarker":
+					// A consumption is a marker delete too, the arbitrating kind (issue #247).
 					deleted[name]++
-					if !deleters[name] && name != "deleteInflightMarker" {
+					if !deleters[name] && name != "deleteInflightMarker" && name != "consumeInflightMarker" {
 						t.Errorf("%s: %s issues a marker delete without a disposition from the boundary (M53)", fset.Position(call.Pos()), name)
 					}
 				}

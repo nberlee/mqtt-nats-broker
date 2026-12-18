@@ -1903,13 +1903,19 @@ them in order where a later lint change depends on an earlier cleanup.
   before the release. Done 2026-12-17
   ([issue #254](https://github.com/nberlee/mqtt-nats-broker/issues/254)).
 
-- [ ] Decide what ends a PUBLISH action whose broker was killed between a flush's batched
-  acquisition and its writes: up to 16 QoS 1/2 deliveries per subscription are then never
-  sent to the resumed session (`docs/CONFORMANCE.md`, "A batched acquisition raises the
-  population per crash"). The adoption above would remove the QoS 1 half, since a fast-path
-  delivery holds no durable action token; decide whether to keep the QoS 2 residual or change
-  its acquisition
+- [x] A broker stopped between a flush's batched acquisition and its writes no longer
+  strands its unwritten deliveries: a serving successor consumes each still-standing
+  unsent marker and ends the holder's PUBLISH token, and a holder writes only on its own
+  performed consumption (format 4). Done 2026-12-18
   ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
+
+- [ ] Acknowledge a Message Expiry or Maximum Packet Size discard's source only when its
+  register's withdrawal landed (or it had no register), with the custody dispatcher's owed
+  withdrawal carrying the source settlement and no reallocation while it is pending: a
+  displaced holder's earlier discard can otherwise acknowledge a source its successor
+  serves (`docs/CONFORMANCE.md`, "A displaced holder's earlier discard can still
+  acknowledge its successor's source";
+  [issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
 - [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
   at a time (about 22 reads beside three durable commits); the reads that do not depend

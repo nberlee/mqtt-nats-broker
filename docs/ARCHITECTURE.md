@@ -153,7 +153,7 @@ covered by the conformance suites.
 
 Every broker-owned stream carries, in its stream metadata, the **persisted format** it was
 written in: `mqtt_nats_broker_format`, beside the recovery epoch. This build writes and
-reads format `3` and nothing else (`mqttStoreFormat`, `internal/mqtt/mqtt.go`). The value
+reads format `4` and nothing else (`mqttStoreFormat`, `internal/mqtt/mqtt.go`). The value
 is compared by string equality and never parsed or ordered: a broker cannot know whether a
 format it does not implement is compatible with its own, and an ordering invites a "higher
 is compatible" shortcut. The same value versions the broker-to-broker protocol (see "The
@@ -169,7 +169,7 @@ two keys, on the same carrier: both are set on the create configuration, by the
 writes stream metadata after the create, so a stream without the stamp is refused, never
 stamped.
 
-**What the format is.** Format 2 is, as a whole:
+**What the format is.** A format is, as a whole:
 
 - the seven stream names and the configurations the provisioning table creates (subjects,
   retention, flags, metadata keys);
@@ -239,6 +239,14 @@ snapshot: a stamp edited after a manager initialized is seen at the next initial
   broker would neither honor that identifier ownership nor fence the checkpoint, so
   alpha's decision is a refusal with the recreate guidance, and format 2's fixture outcome
   is `refuse`.
+- **Format 4** ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247))
+  changed no persisted shape but a decision every peer makes on one: a section records
+  send intent only on a marker delete the server answered as performed by its own request,
+  and an already-gone marker is no longer its intent (see "A consumed unsent marker ends a
+  displaced holder's PUBLISH action"). A format-3 holder would write after a format-4
+  successor consumed its marker, so the change bumps the broker-to-broker protocol; format
+  3 reached no release, and alpha's decision is a refusal with the recreate guidance
+  (format 3's fixture outcome is `refuse`).
 
 **The golden fixtures.** `internal/mqtt/testdata/storeformat/<format>/` holds a
 nats-server store directory that a broker of that format's build wrote while running a
@@ -1139,6 +1147,20 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   sequence differs from the expectation. So a member on a subject other clients write can
   refuse a batch with either code, and only a re-read of that subject says whether the
   frozen batch can still land (see "A frozen batch against a moved shared shard").
+- **A message delete answers success to exactly the request that removed the message.**
+  `STREAM.MSG.DELETE` replies `Success: true` only when its own application removed the
+  message: standalone through `stream.deleteMsg` and the file store's `removeMsg`, which
+  reports an already-removed sequence as not removed; clustered at the apply of the
+  `deleteMsgOp` entry (`server/jetstream_cluster.go`, the `deleteMsgOp` case of
+  `applyStreamEntries`), which answers `JSSequenceNotFound` or a delete-failed error for a
+  sequence an earlier entry removed, and sends no reply while recovering. So of any number
+  of requests racing over one sequence at most one is answered as having removed it,
+  across leader changes and replays; one whose answer is lost is answered to nobody. An
+  unsent marker's consumption is the arbitration that rests on it
+  (`consumeInflightMarker`; "A consumed unsent marker ends a displaced holder's PUBLISH
+  action"), witnessed on the pinned server by `TestMarkerConsumptionHasOneWinner` and,
+  across stream-leader stepdowns and a follower's restart,
+  `TestMarkerConsumptionHasOneWinnerReplicated`.
 - **A stream purge takes a subject filter and a sequence CUTOFF together**
   (`JSApiStreamPurgeRequest`). `Sequence` means "purge up to but **not including** this
   sequence" and combines with `Subject`, so one request can remove a subject's records at
@@ -7854,42 +7876,49 @@ while DUP=0 on a genuine retransmission is the wire-visible error the pair preve
 binding acceptance seam (a crash after the pair confirms and before the send, T2) sits
 BEFORE intent and still yields DUP=0.
 
-Three consequences follow. **Admission precedes intent**: the sender frames and size-checks
-the PUBLISH first (`mqttPreparePublishMsgTo`), after the Sparkplug and Subscription
-Identifier rewrites and against the Topic Alias table — an established alias can make a
-packet fit where the full-topic frame would not — and only an admitted frame records
-intent, so a Maximum Packet Size refusal never leaves a transmitted-looking register for a
-PUBLISH that never left. The verdict is monotone (a binding is never reassigned, a fresh
-binding frame is always larger than plain), which is what lets the alias commit and the
-`queueOutbound` stay atomic under `cc.mu` at transmission (`mqttEnqueuePreparedPublishMsgTo`)
-without holding that lock across the JetStream round-trip between them. **An intent delete
-is classified, never read back**: confirmed (including already-gone) proceeds; a definite
-refusal writes nothing and leaves the entry proven-unsent; an ambiguous result writes
-nothing, releases nothing, and holds the entry **unresolved** with its captured sequence
-until the next offer re-attempts the same exact delete (`intentUnresolved`). The
-classification is of the WHOLE confirmed operation, and ambiguity dominates within it: an
-attempt that got no answer may have landed, and no later attempt's definite refusal proves
-it did not, so "lost, refused, refused" is ambiguous, never definite. And "definite" is
-narrow by construction (`mqttDeleteRefusedBeforeMutation`): only an explicit refusal the
-server makes before touching the store — no JetStream, no such stream, a malformed request
-— proves the delete changed nothing. A generic delete failure does not, because the file
-store can record the deletion and then fail (a compaction error persists as its write error
-and is reported on every later attempt too), so `JSStreamMsgDeleteFailedF` is ambiguous.
-**Six routes release an outbound identifier as never transmitted, and all six ask the
-same `provenUnsentReleasableLocked`**: Message Expiry on the plain callback, Message Expiry
-on the shared-QoS 2 affine callback, an UNSUBSCRIBE drain's withdrawal, the **resume reap**
-([issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)), and —
-since [issue #103](https://github.com/nberlee/mqtt-nats-broker/issues/103) — a
-consumer teardown's **purge** and the **void staging** that
-runs before it. A teardown establishes what the TEARDOWN owes; it never establishes that
-the client completed, so `purgeConsumerPendingLocked` RESERVES a possibly-attempted entry
-rather than deleting it: identifier and Receive Maximum slot held, its register left
-uncollected so the ladder cannot destroy the owner slot the exchange still needs, and no
-settle parked, because every parked continuation frees the identifier. Only the source
-mapping goes, with the consumer being destroyed — the `regForeign` arm's shape, and
-deliberately unlike the resume reap, which keeps its mapping because a live callback may
-still hold the payload. `voidRegistrationsLocked` records its never-transmitted verdict
-only for a register that is actually proven unsent.
+Three consequences follow. **Admission precedes intent**: the sender frames and
+size-checks the PUBLISH first (`mqttPreparePublishMsgTo`), after the Sparkplug and
+Subscription Identifier rewrites and against the Topic Alias table — an established alias
+can make a packet fit where the full-topic frame would not — and only an admitted frame
+records intent, so a Maximum Packet Size refusal never leaves a transmitted-looking
+register for a PUBLISH that never left. The verdict is monotone (a binding is never
+reassigned, a fresh binding frame is always larger than plain), which is what lets the
+alias commit and the `queueOutbound` stay atomic under `cc.mu` at transmission
+(`mqttEnqueuePreparedPublishMsgTo`) without holding that lock across the JetStream
+round-trip between them. **An intent delete is classified, never read back**: only a
+delete the server answered as performed by this request proceeds
+(`consumeInflightMarker`); an already-gone answer, first or after an ambiguous attempt
+of our own that may have landed, is **Taken**: nothing is written, and the entry drops
+its marker and is possibly attempted, so its next send is a DUP=1 retransmission
+(issue #247: a successor may have consumed the marker to end this section's token); a definite
+refusal writes nothing and proves only that this attempt removed nothing, so the entry
+keeps its prior classification and marker debt (unresolved stays unresolved); an
+ambiguous result writes nothing, releases nothing, and holds the entry **unresolved**
+with its captured sequence until the next offer re-attempts the same exact delete
+(`intentUnresolved`). The classification is of the WHOLE confirmed operation, and
+ambiguity dominates within it: an attempt that got no answer may have landed, and no
+later attempt's definite refusal proves it did not, so "lost, refused, refused" is
+ambiguous, never definite. And "definite" is narrow by construction
+(`mqttDeleteRefusedBeforeMutation`): only an explicit refusal the server makes before
+touching the store — no JetStream, no such stream, a malformed request — proves the
+delete changed nothing. A generic delete failure does not, because the file store can
+record the deletion and then fail (a compaction error persists as its write error and is
+reported on every later attempt too), so `JSStreamMsgDeleteFailedF` is
+ambiguous. **Six routes release an outbound identifier as never transmitted, and all six
+ask the same `provenUnsentReleasableLocked`**: Message Expiry on the plain callback,
+Message Expiry on the shared-QoS 2 affine callback, an UNSUBSCRIBE drain's withdrawal, the
+**resume reap** ([issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)),
+and — since [issue #103](https://github.com/nberlee/mqtt-nats-broker/issues/103) — a
+consumer teardown's **purge** and the **void staging** that runs before it. A teardown
+establishes what the TEARDOWN owes; it never establishes that the client completed, so
+`purgeConsumerPendingLocked` RESERVES a possibly-attempted entry rather than deleting it:
+identifier and Receive Maximum slot held, its register left uncollected so the ladder
+cannot destroy the owner slot the exchange still needs, and no settle parked, because
+every parked continuation frees the identifier. Only the source mapping goes, with the
+consumer being destroyed — the `regForeign` arm's shape, and deliberately unlike the
+resume reap, which keeps its mapping because a live callback may still hold the payload.
+`voidRegistrationsLocked` records its never-transmitted verdict only for a register that
+is actually proven unsent.
 
 **A staged verdict FENCES its own register**, which is what makes it true rather than
 merely recorded first. `beginSendLocked` refuses a send under a register whose nonce carries
@@ -12278,27 +12307,29 @@ begins retiring ("A retiring incarnation stops its delivery callback's work", be
 takeover waits for the step in progress, not for the rest of the flush.
 
 **Only fresh ordinary deliveries are collected.** Each offer runs the whole delivery body
-(`mqttDeliverQoS12Offer`), every guard at processing time. A fresh, non-shared, not
-drain-claimed delivery is allocated and joins the collector; its Message Expiry is judged
-once, at the flush, against the original properties, and an expired one is disposed of at
-its own position, after the live deliveries collected ahead of it are admitted and sent.
-Every other offer ends the batch: the body's locked decision region has exactly one exit
-that releases the session lock without flushing the collector (the collect exit;
-`TestDeliveryOfferHasOneUnflushedExit` pins it), every other exit releases it through
-`unlockAndFlush`, the acknowledgement of a declined re-offer is submitted after that
-flush, and the transmission gate flushes at the point it decides to wait and on every
-non-Open verdict. So before a later offer's callback
-submits client output, a source acknowledgement or NAK, performs a synchronous JetStream
-request or enters a wait, the deliveries collected ahead of it are admitted and sent.
-Locked bookkeeping may still schedule the existing workers (the disposal worker from
-`offerDisposalLocked`, the custody dispatcher from `trackPublish`), whose execution is not
-ordered after the flush, exactly as they already run beside a delivery's admission between
-two callbacks. They cannot invalidate a collected delivery unnoticed, because its safety
-rests on re-validation and durable arbitration rather than on the schedule: it keeps its
-scheduling-projection charge while collected, `openAdmissionCustodyLocked` checks its
-allocation nonce, readiness and the resource CAS arbitrate it against disposal,
-`stillOurs` and the entitlement comparison fence its write, and `beginSendLocked`, the
-acquisition and the authorized frame fence its send.
+(`mqttDeliverQoS12Offer`), every guard at processing time. A fresh, not drain-claimed
+delivery, at QoS 2 on a non-shared subscription or at QoS 1 on a shared one that carries
+its exact acquisition (issue #244 stage 2), is allocated and joins the collector (a
+non-shared QoS 1 delivery takes the token-free fast path, `sendFastPublish`, and is never
+collected); its Message Expiry is judged once, at the flush, against the original
+properties, and an expired one is disposed of at its own position, after the live
+deliveries collected ahead of it are admitted and sent. Every other offer ends the batch:
+the body's locked decision region has exactly one exit that releases the session lock
+without flushing the collector (the collect exit; `TestDeliveryOfferHasOneUnflushedExit`
+pins it), every other exit releases it through `unlockAndFlush`, the acknowledgement of a
+declined re-offer is submitted after that flush, and the transmission gate flushes at the
+point it decides to wait and on every non-Open verdict. So before a later offer's
+callback submits client output, a source acknowledgement or NAK, performs a synchronous
+JetStream request or enters a wait, the deliveries collected ahead of it are admitted and
+sent. Locked bookkeeping may still schedule the existing workers (the disposal worker
+from `offerDisposalLocked`, the custody dispatcher from `trackPublish`), whose execution
+is not ordered after the flush, exactly as they already run beside a delivery's admission
+between two callbacks. They cannot invalidate a collected delivery unnoticed, because its
+safety rests on re-validation and durable arbitration rather than on the schedule: it
+keeps its scheduling-projection charge while collected, `openAdmissionCustodyLocked`
+checks its allocation nonce, readiness and the resource CAS arbitrate it against
+disposal, `stillOurs` and the entitlement comparison fence its write, and
+`beginSendLocked`, the acquisition and the authorized frame fence its send.
 
 **The batch.** A flush holding one live delivery admits it through the single route
 (`admitInflightPublish`, or `admitSharedInflightPublish` for a shared one), unchanged. A
@@ -12407,6 +12438,12 @@ the record relies on: once the attempt landed the record drains each exact token
 The server's shutdown makes one final settlement attempt after the publish-send barrier
 closed and before the owed drains.
 
+A broker stopped after the batch landed and before its writes (killed, paused,
+partitioned) leaves every unwritten participant's token standing beside its still-standing
+unsent marker, with no certificate. Its successor ends them by consuming those markers,
+and resends each with DUP under its own identifier ("A consumed unsent marker ends a
+displaced holder's PUBLISH action").
+
 **Then each is written and ended in offer order**: section k is written (its admission,
 intent and write, `transmitAcquired`) and ended (its token drained, its reservation and
 barrier released) before section k+1 writes, and the later sections hold their
@@ -12425,12 +12462,12 @@ created-exchange rule and the identifier walk at the ledger's own CAS sequence i
 ownership, the resource CAS dependency ownership against disposal, and the per-delivery action
 acquisition emission. It makes no source exclusive to one broker; that is unchanged.
 
-**What it does not batch**: shared subscriptions (an acquisition dependency per delivery,
-the QoS 2 move), drain-claimed deliveries, retained replay, retransmissions, every
-replacement (decided by the single ladder after a failed create), and the acquisition of a
-retransmission, a retained delivery or a PUBREL, which stays one authority transition
-each. A capacity withholding keeps its disposal and its stated ordering residual
-(`docs/CONFORMANCE.md`).
+**What it does not batch**: a shared subscription's experimental affine QoS 2 move, a
+shared QoS 1 delivery without its exact acquisition, drain-claimed deliveries, retained
+replay, retransmissions, every replacement (decided by the single ladder after a failed
+create), and the acquisition of a retransmission, a retained delivery or a PUBREL, which
+stays one authority transition each. A capacity withholding keeps its disposal and its
+stated ordering residual (`docs/CONFORMANCE.md`).
 
 Batching back-to-back acknowledgement advances was evaluated and deferred. The
 measurements behind the batched admission, the batched acquisition, that evaluation and
@@ -16125,6 +16162,81 @@ drain write-back does; an entry another writer moved keeps its fact. A PUBLISH o
 acquisition that meets a standing token runs the same clearance once before it refuses,
 and re-proves everything from a fresh read if it lands; a token nothing meets in between
 stands until the next resume. Every other gate that refuses on a token is unchanged.
+
+### A consumed unsent marker ends a displaced holder's PUBLISH action (issue #247)
+
+Tracked in [issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247).
+
+A broker stopped between a flush's batched acquisition and its writes leaves up to a whole
+batch of registers with its PUBLISH token standing and no certificate; every successor
+acquisition refuses a standing token, so those deliveries were never sent to the resumed
+session. A lease, TTL or plain steal cannot end them: the holder may be paused rather than
+dead, wake, and put its acquired PUBLISH on a connection the client still reads, and for
+QoS 2 that is a second delivery once the client has freed the identifier. What can end
+them is a fact the holder itself depends on.
+
+**The arbitration.** A fresh delivery's holder writes only after recording send intent,
+which consumes its unsent marker at the marker's exact sequence, and since format 4 only a
+delete answered as performed by the holder's own request licenses the write
+(`recordSendIntent`, `consumeInflightMarker`; an already-gone answer is `mqttIntentTaken`,
+and every intent caller asks `licensesWrite`). A message delete is answered performed to
+at most one request ("JetStream behaviors this design depends on"). So whoever is answered
+performed for a marker is the only party that may act on it: if the holder, it may have
+written, and its token is not anybody's to end; if a successor, the holder can never
+record intent for that token, so it can never write it, dead, paused or running, and
+ending the token frees nothing it could still use. No clock and no liveness guess is
+involved.
+
+**The clearance** (`clearMarkerProvenActionToken`, `outbound_marker_clearance.go`), proven
+from durable state read now:
+
+1. the register is ordinary, readable, at `publish`, and carries a token;
+2. the action record at the register's (lineage, acquisition counter) is this client's
+   PUBLISH action for the register's identifier, acquired under a tenure other than the
+   caller's accepted one;
+3. the caller's accepted entitlement is the one the authority serves, in the register's
+   generation (`resumeEntitlementServes`), so the holder's tenure is displaced; a
+   same-tenure section of a live incarnation is never cleared;
+4. the marker read now names the register's exchange (the marker boundary's
+   `mqttMarkerOpConsumeForClearance`), and the caller's consumption of it is answered
+   performed.
+
+The write is the certified clearance's body (`mqttCertifiedClearanceOf`: token, claim and
+claim sequence cleared, nothing else), CAS at the sequence read. It is bound to the
+consumed token, not to a sequence: a CAS lost to a write keeping the same allocation,
+lineage, acquisition counter and token (a custody move) is re-attempted on the fresh body;
+a register naming anything else is never touched; a token already gone from the same
+allocation and counter is the clearance landed, whoever wrote it (our lost answer, or the
+holder's exact-token drain, which writes the same fields). The register keeps its
+identifier, phase, transmission counter and obligations, and with its marker gone it is
+possibly attempted: the next send is a DUP=1 retransmission under the same identifier.
+
+**Where it runs.** The resume walk runs it on the registers it has just read, before it
+classifies any of them (`clearMarkerProvenLoaded`, in `recoverInflightRegistersOnce`): a
+register at `publish` carrying a token is proven whole and cleared, SERIALLY, one
+register's consumption and clearance before the next is tried, and a cleared one is
+classified from its fresh body, token-free and marker-less, so it is installed possibly
+attempted and resent at once. A resident entry of the cleared allocation (a same-object
+reconnect) follows it instead (`advanceResidentAfterMarkerClearanceLocked`): its marker
+debt is dropped and it is possibly attempted; a section it still has open finds its
+marker gone at intent (Taken) and writes nothing, and the delivery is resent with DUP=1
+at its next offer (`TestResidentRecoveryClearsTheLiveSectionsToken`). An ordinary resume,
+where no register carries a token, issues no request for it. An acquisition that meets a
+standing token tries it once after the certified clearance
+(`clearMarkerProvenBeforeAcquire`), for a register the resume could not clear; on a
+clearance the section's captured facts are refreshed with the resident entry: its marker
+is gone by our own consumption, so it records no intent and carries DUP.
+
+**What it does not end.** A token whose holder recorded intent first (the holder may have
+written); a PUBLISH token past PUBREC or a PUBREL token (no marker stands beside them); a
+slot-only affine token; and a register whose marker the caller consumed but whose
+clearance did not land (a crash, a lost or refused write): the licence lives only in
+memory, and token beside no marker is the shape a holder past intent leaves, so nothing
+later reads it as clearable. Each is a stated residual in `docs/CONFORMANCE.md`. A
+displaced holder's discard decided before the takeover (Message Expiry, a Maximum Packet
+Size refusal) still acknowledges its source without waiting for its register delete ("A
+local disposal of a proven-unsent exchange hands off too"), so it can acknowledge a source
+the successor now serves; that is stated there too.
 
 ### A serving generation settles its displaced tenures (issue #107 7f)
 

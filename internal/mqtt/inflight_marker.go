@@ -259,6 +259,11 @@ const (
 	// commit a storage write and a socket write atomically. The marker's absence therefore
 	// means POSSIBLY ATTEMPTED, never "written".
 	mqttMarkerOpRecordIntent
+	// mqttMarkerOpConsumeForClearance: a successor serving the session consuming a displaced
+	// holder's still-standing marker so that the holder can never record intent, which is what
+	// licenses ending the holder's PUBLISH token (outbound_marker_clearance.go, issue #247). The
+	// register it read names the marker's exchange and carries the holder's token.
+	mqttMarkerOpConsumeForClearance
 	// mqttMarkerOpCleanAfterEvidence: a consumer holding client protocol evidence that the
 	// PUBLISH was received (PUBACK, PUBREC, a rollback, an adopted Retired occupant, a
 	// post-PUBREC drain owner, a register superseded by a PUBREL record).
@@ -409,7 +414,7 @@ func mqttDecideMarkerRows(ctx mqttMarkerContext, reg mqttRegisterObservation, mk
 			// Row 18 precedes row 17: a refused gate refuses whatever the marker says.
 			return verdict(mqttMarkerRefuse, "18")
 		}
-	case mqttMarkerOpRecordIntent, mqttMarkerOpCleanAfterEvidence, mqttMarkerOpReap:
+	case mqttMarkerOpRecordIntent, mqttMarkerOpCleanAfterEvidence, mqttMarkerOpReap, mqttMarkerOpConsumeForClearance:
 	default:
 		return none, mqttMarkerIll("unknown operation %d", ctx.op)
 	}
@@ -511,6 +516,18 @@ func mqttDecideMarkerRows(ctx mqttMarkerContext, reg mqttRegisterObservation, mk
 		default:
 			return none, mqttMarkerIll("record intent takes a captured or none-held marker, not a %s", mk.prov)
 		}
+
+	case mqttMarkerOpConsumeForClearance:
+		// Only a marker READ NOW naming the register's own exchange, beside that register read
+		// now, may be consumed to end the holder's token: anything else proves nothing about
+		// whether the holder can still record intent.
+		if reg.kind != mqttRegisterSameExchange {
+			return verdict(mqttMarkerPreserveMarker, "C2")
+		}
+		if mk.prov == mqttMarkerReloaded && mk.outcome == mqttMarkerMatch {
+			return verdict(mqttMarkerDeleteMarker, "C1")
+		}
+		return verdict(mqttMarkerPreserveMarker, "C3")
 
 	case mqttMarkerOpCleanAfterEvidence:
 		if reg.kind != mqttRegisterUnobserved {
@@ -886,8 +903,9 @@ func (as *mqttAccountSessionManager) deleteInflightMarker(caller, regSubject str
 	// attempt's definite refusal can prove it did not — the marker it would have deleted is
 	// exactly what a refusal leaves unexamined. So ambiguity, once seen, dominates: only a
 	// success, or an authoritative already-gone, settles it. Returning the LAST error would
-	// let "lost response, then refused, then refused" read as a definite refusal and leave a
-	// proven-unsent entry over a marker that is gone (holistic round 2, finding 2).
+	// let "lost response, then refused, then refused" report a marker that stands when it may
+	// be gone. Every confirmed caller (a reap) refuses on any error either way; a holder's send
+	// intent is not classified here but by consumeInflightMarker, under the same dominance.
 	//
 	// The test seam sits INSIDE the loop, as deleteInflightRegisterConfirmed's does, so a
 	// fixture can stage exactly that mixed sequence rather than short-circuit the retry.
@@ -918,6 +936,91 @@ func (as *mqttAccountSessionManager) deleteInflightMarker(caller, regSubject str
 		return ambiguous
 	}
 	return last
+}
+
+// mqttMarkerConsumption is what consuming an unsent marker established about who consumed it.
+type mqttMarkerConsumption uint8
+
+const (
+	// mqttMarkerConsumeAmbiguous: the attempts ran out with at least one whose outcome is
+	// uncertain (no answer, or an answered failure that may have mutated) and none Performed or
+	// Gone, refusals in between included; the marker may be gone, by us or not.
+	mqttMarkerConsumeAmbiguous mqttMarkerConsumption = iota
+	// mqttMarkerConsumePerformed: one of OUR requests was answered as having removed it. Nobody
+	// else can have been answered so; this is the licence an intent or a clearance acts on.
+	mqttMarkerConsumePerformed
+	// mqttMarkerConsumeGone: an attempt found it absent. Whoever removed it, nothing licenses this
+	// caller: after an earlier ambiguous attempt of ours it may even have been us.
+	mqttMarkerConsumeGone
+	// mqttMarkerConsumeRefused: every attempt of this invocation was refused before mutation: it
+	// removed nothing. Whether the marker stands is not proven (an earlier invocation's lost
+	// answer may have removed it).
+	mqttMarkerConsumeRefused
+)
+
+// consumeInflightMarker removes a marker at its EXACT sequence as an ARBITRATION, not a cleanup:
+// at most one party is answered Performed for one marker, and only Performed lets that party act
+// on "I consumed it" (a holder's intent before its write, a successor's clearance of the holder's
+// token). deleteInflightMarker's idempotent reading — already gone is success — stays for every
+// cleanup caller; here it would let a woken holder write after a successor took its marker.
+//
+// Retried like the confirmed delete. A Gone answer ends it, after an ambiguous attempt too: a
+// landed earlier attempt of ours cannot be told from somebody else's delete, and neither licenses.
+func (as *mqttAccountSessionManager) consumeInflightMarker(caller, regSubject string, seq uint64) mqttMarkerConsumption {
+	if seq == 0 {
+		return mqttMarkerConsumeRefused
+	}
+	subject := regSubject + "." + mqttInflightMarkerSuffix
+	hook := mqttTestMarkerDeleteHookV.Load()
+	if seq == mqttTestGhostMarkerSeq {
+		if hook != nil {
+			if err := (*hook)(caller, subject, seq); err != nil {
+				return mqttMarkerConsumptionOf(mqttClassifyDeleteError(err))
+			}
+		}
+		as.mu.Lock()
+		delete(as.testMarkerGhosts, regSubject)
+		as.mu.Unlock()
+		return mqttMarkerConsumePerformed
+	}
+	refusedOnly := true
+	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
+		var perf mqttDeletePerformance
+		if hook != nil {
+			if err := (*hook)(caller, subject, seq); err != nil {
+				perf = mqttClassifyDeleteError(err)
+			} else {
+				perf = as.jsa.deleteMsgPerformed(mqttSessStreamName, seq)
+			}
+		} else {
+			perf = as.jsa.deleteMsgPerformed(mqttSessStreamName, seq)
+		}
+		switch perf {
+		case mqttDeletePerformed:
+			return mqttMarkerConsumePerformed
+		case mqttDeleteGone:
+			return mqttMarkerConsumeGone
+		case mqttDeleteAmbiguous:
+			refusedOnly = false
+		}
+	}
+	if refusedOnly {
+		return mqttMarkerConsumeRefused
+	}
+	return mqttMarkerConsumeAmbiguous
+}
+
+// mqttMarkerConsumptionOf is one request's answer read as a whole consumption.
+func mqttMarkerConsumptionOf(p mqttDeletePerformance) mqttMarkerConsumption {
+	switch p {
+	case mqttDeletePerformed:
+		return mqttMarkerConsumePerformed
+	case mqttDeleteGone:
+		return mqttMarkerConsumeGone
+	case mqttDeleteRefused:
+		return mqttMarkerConsumeRefused
+	}
+	return mqttMarkerConsumeAmbiguous
 }
 
 // mqttDeleteRefusedBeforeMutation reports whether a message-delete error PROVES the delete

@@ -517,7 +517,7 @@ func (sess *mqttSession) transmitRetained(c *client, r *mqttRetainedReplay, f mq
 		return false // judged before the section, so unreachable; nothing written, still owed
 	}
 	intent = sess.recordSendIntent(c, f.pi, sendTok)
-	if intent == mqttIntentDefiniteFailure || intent == mqttIntentAmbiguous {
+	if !intent.licensesWrite() {
 		return false
 	}
 	prep.bindSection(sendTok)

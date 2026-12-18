@@ -7635,7 +7635,12 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 		// before its predecessor certified meets the token here, on every redelivery; this is its
 		// next chance, under the same licence the resume's pre-pass checks. The register is then
 		// read again and every premise above re-proven: nothing from the pre-clearance read is used.
-		if !sess.clearCertifiedBeforeAcquire(c, tok.slot.name.subject) {
+		//
+		// OR WHEN THE HOLDER IS DISPLACED AND ITS MARKER STILL STANDS (issue #247): this connection,
+		// serving, consumes that marker and the holder can never record intent; the section's
+		// captured marker and DUP are refreshed with it (outbound_marker_clearance.go).
+		if !sess.clearCertifiedBeforeAcquire(c, tok.slot.name.subject) &&
+			!sess.clearMarkerProvenBeforeAcquire(c, tok.slot.name.subject, tok) {
 			return false
 		}
 		cur, smsg, lerr = as.loadInflightRecord(tok.slot.name.subject)
@@ -8266,17 +8271,34 @@ const (
 	// mqttIntentNone: the entry held no marker, so no intent was owed (already
 	// possibly-attempted or transmitted).
 	mqttIntentNone mqttIntentOutcome = iota
-	// mqttIntentConfirmed: the marker is durably gone — including "already gone", a
-	// re-attempt whose earlier issue landed. The write may proceed.
+	// mqttIntentConfirmed: OUR request was answered as having removed the marker
+	// (consumeInflightMarker Performed). The write may proceed. "Already gone" is never this
+	// outcome: it is mqttIntentTaken.
 	mqttIntentConfirmed
-	// mqttIntentDefiniteFailure: the server answered and refused. Nothing changed durably;
-	// the entry stays proven-unsent, nothing is written, AckWait re-offers.
+	// mqttIntentDefiniteFailure: the server refused every attempt of THIS invocation before
+	// touching the store. That proves only that this invocation removed nothing, not that the
+	// marker stands (an earlier section's lost answer may have removed it). Nothing is written;
+	// the entry keeps its prior send classification and marker debt, and the caller's own retry
+	// re-attempts (a source re-offer, or the retained driver).
 	mqttIntentDefiniteFailure
 	// mqttIntentAmbiguous: no authoritative answer (timeout, no responders, connection
 	// loss). The marker MAY be gone. Nothing is written, nothing is released, and the entry
 	// is held unresolved until a re-attempt of the same delete settles it.
 	mqttIntentAmbiguous
+	// mqttIntentTaken: the marker is gone and no request of ours was answered as removing it —
+	// a successor consumed it to end this section's token (outbound_marker_clearance.go), or an
+	// earlier ambiguous attempt of ours landed, which cannot be told apart. Nothing is written:
+	// writing would let a displaced holder and its successor both put this PUBLISH on the wire.
+	// The exchange is durably possibly-attempted, so its next send is a DUP=1 retransmission.
+	mqttIntentTaken
 )
+
+// licensesWrite reports whether a section may put its PUBLISH on the wire after this outcome:
+// only with no marker to consume, or with OUR performed consumption of it. Every intent caller
+// asks this rather than naming the refusals, so an outcome added later writes nothing by default.
+func (o mqttIntentOutcome) licensesWrite() bool {
+	return o == mqttIntentNone || o == mqttIntentConfirmed
+}
 
 // recordSendIntent makes the exchange durably POSSIBLY-ATTEMPTED before the socket write,
 // by deleting its unsent marker WITH CONFIRMATION. It is the linearization point of the
@@ -8303,18 +8325,23 @@ func (sess *mqttSession) recordSendIntent(c *client, pi uint16, tok mqttSendToke
 	if v.disposition != mqttMarkerDeleteMarker || sess.asm == nil {
 		return mqttIntentDefiniteFailure
 	}
-	derr := sess.asm.deleteInflightMarker(mqttMarkerCallerSender, tok.regSubject, tok.markerSeq, true)
-	switch {
-	case derr == nil:
+	// THE CONSUMPTION IS AN ARBITRATION (issue #247): only a removal answered to THIS request
+	// licenses the write. A successor may consume this marker to end a displaced holder's token,
+	// and then this section must not write; an already-gone answer is therefore Taken, never
+	// Confirmed, even after an ambiguous attempt of our own that may have landed.
+	switch sess.asm.consumeInflightMarker(mqttMarkerCallerSender, tok.regSubject, tok.markerSeq) {
+	case mqttMarkerConsumePerformed:
 		return mqttIntentConfirmed
-	case mqttDeleteRefusedBeforeMutation(derr):
-		// The server REFUSED before touching the store: nothing landed. (Already-gone is
-		// a success inside deleteInflightMarker, so it never reaches here; a generic
-		// delete failure is NOT definite — see mqttDeleteRefusedBeforeMutation.)
-		mqttWarnf(c, "MQTT: send intent for packet identifier %d of client %q refused, nothing transmitted: %v", pi, sess.id, derr)
+	case mqttMarkerConsumeGone:
+		mqttWarnf(c, "MQTT: the unsent marker of packet identifier %d of client %q was already gone, nothing transmitted; "+
+			"its next send is a retransmission", pi, sess.id)
+		return mqttIntentTaken
+	case mqttMarkerConsumeRefused:
+		// The server REFUSED before touching the store: nothing landed.
+		mqttWarnf(c, "MQTT: send intent for packet identifier %d of client %q refused, nothing transmitted", pi, sess.id)
 		return mqttIntentDefiniteFailure
 	default:
-		mqttWarnf(c, "MQTT: send intent for packet identifier %d of client %q is unresolved, nothing transmitted until it is re-attempted: %v", pi, sess.id, derr)
+		mqttWarnf(c, "MQTT: send intent for packet identifier %d of client %q is unresolved, nothing transmitted until it is re-attempted", pi, sess.id)
 		return mqttIntentAmbiguous
 	}
 }
@@ -9119,11 +9146,14 @@ func (sess *mqttSession) holdOwnerLiveLocked(ownerCID uint64) bool {
 //     transmitted: its next send carries DUP=1, which is the conservative answer the
 //     durable state already gives recovery. A live abort after intent could honestly say
 //     DUP=0, but that would be a second state for the same durable fact.
+//   - intent Taken: the marker is gone but not by this section's answered request; nothing
+//     was written, and the entry is marker-less and transmitted exactly as after Confirmed.
 //   - intent Ambiguous: the entry keeps its marker sequence and is held UNRESOLVED (no
 //     write happened; nothing may release it) until a section re-attempts the delete.
 //   - intent None or DefiniteFailure: only a write that possibly happened marks the entry
 //     transmitted (None is the already-transmitted case, where this is a no-op); a definite
-//     refusal leaves a proven-unsent entry exactly as it was.
+//     refusal leaves the entry exactly as it was, its classification and marker debt
+//     included (an entry already unresolved stays unresolved).
 func (sess *mqttSession) endPublishSend(c *client, pi uint16, tok mqttSendToken, intent mqttIntentOutcome, wrote bool) {
 	if pi == 0 || tok.token == _EMPTY_ {
 		return
@@ -9158,7 +9188,9 @@ func (sess *mqttSession) endPublishSend(c *client, pi uint16, tok mqttSendToken,
 			ack.transmittedOn = c.cid
 		}
 		switch intent {
-		case mqttIntentConfirmed:
+		case mqttIntentConfirmed, mqttIntentTaken:
+			// Taken wrote nothing here, but the marker is gone all the same: the exchange is
+			// durably possibly-attempted, and this entry's next send is its DUP=1 retransmission.
 			ack.markerSeq, ack.intentUnresolved, ack.transmitted = 0, false, true
 		case mqttIntentAmbiguous:
 			ack.intentUnresolved = true
@@ -10324,6 +10356,16 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 					fmt.Sprintf("the in-flight register on %q could not be read", batch[i]))
 				return nil, nil
 			}
+		}
+	}
+	// A DISPLACED HOLDER'S TOKENS WHOSE MARKERS STILL STAND END HERE (issue #247), before anything
+	// is classified: the holder left no certificate (killed, paused, partitioned) but never
+	// recorded intent, and this connection consuming each marker means it never can
+	// (outbound_marker_clearance.go). One register at a time; a cleared one is classified from its
+	// fresh body, token-free and marker-less, so it is possibly attempted and resent at once.
+	for i, msg := range loaded {
+		if fresh := sess.clearMarkerProvenLoaded(c, msg); fresh != nil {
+			loaded[i] = fresh
 		}
 	}
 

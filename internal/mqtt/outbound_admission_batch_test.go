@@ -1783,6 +1783,20 @@ func newTestBatchPeers(t *testing.T, cid string, n int) *testBatchPeers {
 	testSetStoreDir(p.oB, testStoreDir(p.oA))
 	p.sB = testMQTTRunServer(t, p.oB)
 	t.Cleanup(func() { p.sB.Shutdown() })
+	return p.seed(t, n)
+}
+
+// newTestBatchPeersOn is newTestBatchPeers over two brokers the caller already runs (a cluster's).
+func newTestBatchPeersOn(t *testing.T, cid string, n int, oA *Options, sA *Server, oB *Options, sB *Server) *testBatchPeers {
+	t.Helper()
+	p := &testBatchPeers{cid: cid, oA: oA, sA: sA, oB: oB, sB: sB}
+	return p.seed(t, n)
+}
+
+// seed subscribes the persistent subscriber on A at QoS 2, detaches it and publishes n messages.
+func (p *testBatchPeers) seed(t *testing.T, n int) *testBatchPeers {
+	t.Helper()
+	cid := p.cid
 	sc, sr := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
 	testMQTTCheckConnAck(t, sr, mqttConnAckRCConnectionAccepted, false)
 	// QoS 2: batched admission and acquisition are the durable path's (QoS 1 takes the fast path).
