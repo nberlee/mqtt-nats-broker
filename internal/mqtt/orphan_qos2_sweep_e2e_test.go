@@ -377,13 +377,19 @@ func TestOrphanSweepAdoptsATeardownWhileItsOwnerResumes(t *testing.T) {
 
 	// Further sweeps on B must not touch the live incarnation.
 	testOrphanSettle(asmB, bB.s)
-	fresh := testMQTTGetClient(t, bA.s, clientID).mqtt.sess
+	// The incarnation is read off cp2's own socket, not off the client ID: cp's client can
+	// still be registered on A under the same ID while its teardown runs, and its session is
+	// the torn-down generation, under which this exchange never held anything.
+	freshClient := testMQTTClientOfConn(t, bA.s, cp2)
+	freshClient.mu.Lock()
+	fresh := freshClient.mqtt.sess
+	freshClient.mu.Unlock()
 	fresh.mu.Lock()
 	freshGen := fresh.gen
 	fresh.mu.Unlock()
 	holdSubject := mqttQoS2HoldSubject(idHash, freshGen, pi)
 	if !testOrphanHoldPresent(t, asmA, holdSubject) {
-		t.Fatalf("the sweep destroyed the resumed session's live inbound QoS 2 state\n%s", c.describe())
+		t.Fatalf("the sweep destroyed the resumed session's live inbound QoS 2 state on %q\n%s", holdSubject, c.describe())
 	}
 	testQoS2SendPubRel(t, cp2, pi)
 	if reason, _ := testMQTTReadPubCompV5(t, rp2, pi); reason != 0 {

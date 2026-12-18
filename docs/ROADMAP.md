@@ -912,12 +912,10 @@ there below are recorded in it.
   stream per tick; they now list the session subjects and load each by subject. Done
   2026-11-08 ([issue #179](https://github.com/nberlee/mqtt-nats-broker/issues/179)).
 
-- [ ] Determine whether the orphan sweep can remove a live incarnation's inbound QoS 2
-  hold. `TestOrphanSweepAdoptsATeardownWhileItsOwnerResumes` loses the resumed session's
-  hold about once in 30 runs under load, on `main` as on the #244 branch, with both sweep
-  graces at 0; alone it has not failed. Capture which sweep step deleted the hold in a
-  failing run, then fix the sweep, or close it as a test-only interleaving the production
-  grace excludes
+- [x] In the reproduced adoption/resume failure the orphan sweep preserved the fresh
+  incarnation's inbound QoS 2 hold: the test read the previous connection's generation from
+  a same-ID client still tearing down. It now checks the hold for the reconnected socket and
+  verifies a successful PUBCOMP. Closed 2026-12-18
   ([issue #256](https://github.com/nberlee/mqtt-nats-broker/issues/256)).
 
 - [ ] Determine where two QoS 1 deliveries stayed for five minutes after a cross-broker
