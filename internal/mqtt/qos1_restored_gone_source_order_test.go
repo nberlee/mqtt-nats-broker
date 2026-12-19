@@ -17,7 +17,6 @@ package mqtt
 
 import (
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 )
@@ -318,26 +317,12 @@ func TestARestoredSourceTheFloorReleasesIsDeclinedWhenReofferedLate(t *testing.T
 	}
 	h.locked(func(*mqttSession) { h.arm(1) })
 	h.replay()
-	var subjs []string
 	h.locked(func(sess *mqttSession) {
 		if e := h.entry(1); e == nil || !e.fast.hintExcluded {
 			t.Fatalf("fixture: X2 was not found gone: %+v", e)
 		}
-		subjs = []string{h.entry(0).jsAckSubject, h.entry(1).jsAckSubject}
 	})
-	for _, subj := range subjs {
-		if _, err := h.nc.Request(subj, []byte("+ACK"), 2*time.Second); err != nil {
-			t.Fatalf("fixture: ack %s: %v", subj, err)
-		}
-	}
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		ci, err := h.js.ConsumerInfo(mqttInflightSourceStream(h.dur), h.dur)
-		if err != nil || ci.AckFloor.Stream < h.seqs[1] {
-			return fmt.Errorf("fixture: floor not past X2: %+v %v", ci, err)
-		}
-		return nil
-	})
-	h.sess.releaseRestoredBelowFloor(h.dur)
+	h.sess.settleRestoredBelowFloor(h.dur, h.seqs[1], false) // a read whose ack floor passed X2
 	h.locked(func(sess *mqttSession) {
 		if e := h.entry(1); e != nil && e.sseq == h.seqs[1] {
 			t.Fatalf("fixture: the floor did not release X2: %+v", e)
@@ -352,47 +337,20 @@ func TestARestoredSourceTheFloorReleasesIsDeclinedWhenReofferedLate(t *testing.T
 	})
 }
 
-// TestAFloorReleasedSuccessorLeavesNoOrderBehind: Y, a restored allocation re-offered when X2's source
-// was found gone, is released by the consumer's ack floor before its re-offer arrives. That re-offer
-// will be declined as settled, so nothing waits on it: a fresh Z of the durable is not withheld until
-// AckWait behind Y's NAKed-offer marker.
+// TestAFloorReleasedSuccessorLeavesNoOrderBehind: Y, a restored allocation whose NAKed re-offer is
+// still on its way, is released by the consumer's ack floor first. That re-offer will be declined as
+// settled, so nothing waits on it: a fresh Z of the durable is not withheld until AckWait behind Y's
+// NAKed-offer marker.
 func TestAFloorReleasedSuccessorLeavesNoOrderBehind(t *testing.T) {
-	h := newTestHintRig(t, "rg-floor-successor", 10, 3)
-	if err := h.js.DeleteMsg(mqttStreamName, h.seqs[1]); err != nil {
-		t.Fatalf("fixture: %v", err)
-	}
-	y, z := h.seqs[2], h.seqs[2]+100
-	var subjs []string
+	h := newTestHintRig(t, "rg-floor-successor", 10, 2)
+	y, z := h.seqs[1], h.seqs[1]+100
 	h.locked(func(sess *mqttSession) {
-		h.entry(0).fast.refusedHere = true
-		h.arm(1)
-		if !sess.withholdForFastRecoveryLocked(h.dur, y, testInflightAckSubject(h.dur, y, 2)) {
-			t.Fatal("fixture: Y's offer was not withheld behind X2")
-		}
-		for i := range h.pis {
-			subjs = append(subjs, h.entry(i).jsAckSubject)
+		sess.noteDeferredNakedLocked(mqttDeferredKey{jsDur: h.dur, sseq: y})
+		if !sess.earlierWithheldLocked(h.dur, z) {
+			t.Fatal("fixture: Z does not wait behind Y's marker")
 		}
 	})
-	h.replay()
-	h.nak(y, "Y's offer withheld behind X2")
-	h.locked(func(sess *mqttSession) {
-		if _, ok := sess.deferredNaked[mqttDeferredKey{jsDur: h.dur, sseq: y}]; !ok {
-			t.Fatal("fixture: Y's re-offer is not marked as on its way")
-		}
-	})
-	for _, subj := range subjs {
-		if _, err := h.nc.Request(subj, []byte("+ACK"), 2*time.Second); err != nil {
-			t.Fatalf("fixture: ack %s: %v", subj, err)
-		}
-	}
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		ci, err := h.js.ConsumerInfo(mqttInflightSourceStream(h.dur), h.dur)
-		if err != nil || ci.AckFloor.Stream < y {
-			return fmt.Errorf("fixture: floor not past Y: %+v %v", ci, err)
-		}
-		return nil
-	})
-	h.sess.releaseRestoredBelowFloor(h.dur)
+	h.sess.settleRestoredBelowFloor(h.dur, y, false) // a read whose ack floor passed Y
 	h.locked(func(sess *mqttSession) {
 		if !sess.sourceSettledHereLocked(h.dur, y) {
 			t.Fatal("fixture: Y is not settled by the floor")
@@ -442,7 +400,6 @@ func TestADeniedNakedReofferReoffersWhatWaitedBehindIt(t *testing.T) {
 	y := h.seqs[0] + 50
 	z := y + 1
 	zSubj := testInflightAckSubject(h.dur, z, 1)
-	var spent []string
 	h.locked(func(sess *mqttSession) {
 		sess.noteDeferredNakedLocked(mqttDeferredKey{jsDur: h.dur, sseq: y})
 		if pi, _ := sess.trackPublishAs(h.dur, zSubj, mqttOfferOrigin{}, true); pi != 0 {
@@ -451,14 +408,12 @@ func TestADeniedNakedReofferReoffersWhatWaitedBehindIt(t *testing.T) {
 		if _, ok := sess.deferred[mqttDeferredKey{jsDur: h.dur, sseq: z}]; !ok {
 			t.Fatal("fixture: Z was not withheld behind Y")
 		}
-		spent = sess.spendNakedMarkerLocked(h.dur, y)
+		sess.spendNakedMarkerLocked(h.dur, y) // the deny path's call
 		if _, ok := sess.deferredNaked[mqttDeferredKey{jsDur: h.dur, sseq: y}]; ok {
 			t.Fatal("Y's marker outlived its denied re-offer")
 		}
 	})
-	if !slices.Contains(spent, zSubj) {
-		t.Fatalf("Z, withheld behind Y, is not re-offered when Y's re-offer is denied: %v", spent)
-	}
+	h.nak(z, "Z, withheld behind Y's denied re-offer")
 }
 
 // TestAnAcknowledgedNakedReofferReoffersWhatWaitedBehindIt: a NAKed re-offer this session

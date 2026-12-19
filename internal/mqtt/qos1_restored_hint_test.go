@@ -449,6 +449,10 @@ func newTestHintRig(t *testing.T, id string, rm uint16, n int) *testHintRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	// The subscription reaches the server before the rig is used, so its first NAK is not missed.
+	if err := h.nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	return h
 }
 

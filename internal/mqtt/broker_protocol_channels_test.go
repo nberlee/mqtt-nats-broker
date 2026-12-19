@@ -259,6 +259,7 @@ var frozenJSASendCallers = map[jsaSendCaller]struct {
 	{"sendMsg", "mqttSession.releaseFastFence"}:            {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseFastWithheld"}:         {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.wakeRecoveryRepliesLocked"}:   {1, jsaSendBackendAck},
+	{"sendMsg", "mqttSession.sendDeferredNaks"}:            {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseTerminalReservation"}:  {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.resendPendingRedelivery"}:     {3, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.runAdmissionContinuityUnit"}:  {1, jsaSendBackendAck},

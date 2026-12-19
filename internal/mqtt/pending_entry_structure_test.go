@@ -1156,7 +1156,7 @@ var pendingStructureEscapes = map[string]int{
 	"replayAllowanceLocked|ARG len":                                     2,
 	"resendPendingRedelivery|ARG len":                                   3,
 	"resendPendingRedelivery|ARG make":                                  1,
-	"resendPendingRedelivery|ARG mqttPendingRedeliverable":              2, // a resume-captured entry, and a restored allocation's armed hint
+	"resendPendingRedelivery|ARG mqttPendingRedeliverable":              3, // a resume-captured entry, a restored allocation's armed hint, and whether the scan NAKs it or only reads it
 	"resendPendingRedelivery|ARG provenUnsentReleasableLocked":          1,
 	"resendPendingRedelivery|ARG replayAllowanceLocked":                 1,
 	"resolveAckAttempt|ARG handOffAcknowledgedPublish":                  1,
@@ -1223,7 +1223,7 @@ var pendingStructureEscapes = map[string]int{
 	"purgeFastEntryLocked|ARG delete":                                   2,
 	"purgeFastEntryLocked|ARG provenUnsentReleasableLocked":             2,
 	"reclassifyReactivatedDrainsLocked|ARG drainFastEntryLocked":        1,
-	"releaseRestoredBelowFloor|ARG mqttRestoredUntransmitted":           1,
+	"settleRestoredBelowFloor|ARG mqttRestoredUntransmitted":            1,
 	"restoreFastCheckpoint|ARG delete":                                  1,
 	"runFastRestoreRelease|ARG mqttRestoredUntransmitted":               1,
 	"stageDrain|ARG drainFastEntryLocked":                               1,
@@ -1235,7 +1235,7 @@ var pendingStructureEscapes = map[string]int{
 	"settleUnsentRestoredLocked|ARG mqttExpectExactly":                  1, // a destructive purge turns a possibly-sent restored allocation into a Fast Hold, exact-replacing it under sess.mu
 	"settleUnsentRestoredLocked|ARG mqttNewFastHold":                    1, // the same replacement: the hold copies the allocation identity and its source durable
 	"settleUnsentRestoredLocked|ARG setPendingLocked":                   1, // the same replacement, through the writer
-	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             2, // predicate reads: only a restored, never-sent-here allocation is a hint candidate, at the scan and at the final validation
+	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             3, // predicate reads: only a restored, never-sent-here allocation is a hint candidate, at the scan and at the final validation, and every other one is read for its source
 	"resendPendingRedelivery|ARG mqttRestoredHintSubject":               1, // a read: the subject its hint NAKs
 	"resendPendingRedelivery|ARG claimRestoredHintLocked":               1, // claims a surviving hint under the lock its allowance was computed in
 	"armedRestoredHintsLocked|ARG mqttRestoredUntransmitted":            1, // a predicate read
