@@ -155,9 +155,7 @@ func (sess *mqttSession) handBackRefusesLocked(reply string) bool {
 // Session lock held on entry.
 func (sess *mqttSession) recordAckedSourceLocked(dur string, seq uint64) {
 	sess.ackedSources.record(dur, seq)
-	if naks := sess.spendNakedMarkerLocked(dur, seq); len(naks) != 0 {
-		go sess.sendDeferredNaks(naks)
-	}
+	sess.spendNakedMarkerLocked(dur, seq)
 }
 
 // submitSourceAckLocked is the gated FIRE-AND-FORGET positive acknowledgement, for a caller that

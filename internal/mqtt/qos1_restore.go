@@ -212,6 +212,14 @@ func (sess *mqttSession) releaseRestoredBelowFloor(dur string) {
 	if ci != nil {
 		floor = ci.AckFloor.Stream
 	}
+	sess.settleRestoredBelowFloor(dur, floor, deleted)
+}
+
+// settleRestoredBelowFloor is releaseRestoredBelowFloor's decision on what one read of dur's consumer
+// proved: its ack floor, or the consumer deleted.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settleRestoredBelowFloor(dur string, floor uint64, deleted bool) {
 	sess.mu.Lock()
 	for pi, ack := range sess.pendingPublish {
 		if !mqttRestoredUntransmitted(ack) || ack.jsDur != dur || ack.sendNonce != _EMPTY_ {

@@ -7684,9 +7684,9 @@ reconsiders it; one whose source was found gone is never sent on this binding, i
 withheld offer and NAKed-offer marker leave the order, and the read re-offers the
 deliveries withheld behind it; a NAKed re-offer's marker is spent once it reaches the
 exchange mapping its source, or is denied or acknowledged instead of delivered on any
-path (re-offering what waited behind it), and the ack floor a restored release reads is kept per
-durable, so a re-offer at or below it queued before the floor moved is declined, not
-allocated, and the ordering markers at or below it go with the release,
+path (re-offering what waited behind it), and the ack floor a restored release reads is
+kept per durable, so a re-offer at or below it queued before the floor moved is declined,
+not allocated, and the ordering markers at or below it go with the release,
 [issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260));
 coverage carries the records like resident deliveries; a consumer teardown turns the
 durable's Blocked records Held. Installation asks ONE source-owner question shared with
