@@ -503,6 +503,9 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			// it acts for nothing, whatever its other fields say.
 			return 0, false
 		}
+		// A NAKed re-offer has reached the exchange that owns its source: from here that exchange
+		// orders later offers of its durable (as at mapping, mapSourceLocked), not the marker.
+		delete(sess.deferredNaked, mqttDeferredKey{jsDur, sseq})
 	} else {
 		// A SOURCE WHOSE EXCHANGE IS PAST PUBREC IS NOT ADMITTED AGAIN (issue #117). The PUBREC handoff
 		// removed this source's link above and installed its PUBREL-phase entry in the same
@@ -1143,6 +1146,9 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	sess.mu.Lock()
 	jsa := sess.jsa
 	pubNaks := make([]pendingNak, 0, len(sess.pendingPublish))
+	// readOnly: sources read with the rest and never NAKed from here (pi 0), so a source gone
+	// excludes them (excludeRestoredHintLocked) whatever their hint eligibility.
+	var readOnly []pendingNak
 	for pi, ack := range sess.pendingPublish {
 		if mqttRestoredUntransmitted(ack) && ack.fast.hintArmed && mqttPendingRedeliverable(ack) {
 			// A RESTORED allocation is a candidate by its armed hint, captured at resume or not: a cold
@@ -1152,7 +1158,15 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			}
 			continue
 		}
-		if _, atResume := resumePubs[mqttPendingRef{pi, ack.sseq, ack.jsDur}]; !atResume {
+		_, atResume := resumePubs[mqttPendingRef{pi, ack.sseq, ack.jsDur}]
+		naked := atResume && mqttPendingRedeliverable(ack) && ack.jsAckSubject != _EMPTY_
+		if mqttRestoredUntransmitted(ack) && !ack.fast.hintExcluded && !naked {
+			// Every other restored allocation is read too: one installed from a Blocked record whose
+			// re-offer's reply the install NAKed is unarmed and, on a cold resume, has no reply of
+			// its own, and a later delivery still waits behind it (recEarlierWaitsLocked).
+			readOnly = append(readOnly, pendingNak{0, ack.sseq, _EMPTY_, ack.jsDur, true})
+		}
+		if !atResume {
 			continue
 		}
 		if !mqttPendingRedeliverable(ack) {
@@ -1164,10 +1178,9 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	}
 	// And every Blocked record: its source is read with the rest, so a source gone excludes it before
 	// its install or a refused re-offer could ever arm it.
-	var blockedHinted []pendingNak
 	sess.recEach(func(rec *mqttRecEntry) {
 		if rec.state == mqttRecBlocked && rec.e.P != 0 && !rec.hintExcluded {
-			blockedHinted = append(blockedHinted, pendingNak{0, rec.e.Q, _EMPTY_, rec.e.U, true})
+			readOnly = append(readOnly, pendingNak{0, rec.e.Q, _EMPTY_, rec.e.U, true})
 		}
 	})
 	relNaks := make([]pendingNak, 0, len(sess.pendingPubRel))
@@ -1241,7 +1254,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		firstSeq := si.State.FirstSeq
 		kept := make([]pendingNak, 0, len(pubNaks))
 		var gone []pendingNak
-		for _, n := range append(pubNaks[:len(pubNaks):len(pubNaks)], blockedHinted...) {
+		for _, n := range append(pubNaks[:len(pubNaks):len(pubNaks)], readOnly...) {
 			if n.jsDur == q2AffDur && q2AffDur != _EMPTY_ {
 				// A session-affine QoS 2 copy: its sequence is a $MQTT_out sequence,
 				// so the $MQTT_msgs checks below say nothing about it. NAK it directly
@@ -1318,6 +1331,8 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 				sess.excludeIdentifierLocked(n.pi, sess.inflightSubjectLocked(n.pi), exNonce)
 				sess.untrackPublish(n.pi, mqttUntrackUnanswered) // proven unsent: no binding
 			}
+			// Nothing later waits behind a restored source found gone (recEarlierWaitsLocked).
+			sess.wakeRecoveryRepliesLocked()
 			sess.mu.Unlock()
 		}
 		pubNaks = kept

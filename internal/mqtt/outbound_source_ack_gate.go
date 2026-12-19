@@ -147,6 +147,19 @@ func (sess *mqttSession) handBackRefusesLocked(reply string) bool {
 	return false
 }
 
+// recordAckedSourceLocked records a submitted acknowledgement of (dur, seq), and with it the end of
+// any NAKed-offer marker it held: a source this session acknowledged is never delivered here, on
+// whichever path its re-offer ended (No Local, a first-delivery filter, a drain's decline), so the
+// offers withheld behind it are re-offered now, not at AckWait (spendNakedMarkerLocked).
+//
+// Session lock held on entry.
+func (sess *mqttSession) recordAckedSourceLocked(dur string, seq uint64) {
+	sess.ackedSources.record(dur, seq)
+	if naks := sess.spendNakedMarkerLocked(dur, seq); len(naks) != 0 {
+		go sess.sendDeferredNaks(naks)
+	}
+}
+
 // submitSourceAckLocked is the gated FIRE-AND-FORGET positive acknowledgement, for a caller that
 // already holds sess.mu.
 //
@@ -168,7 +181,7 @@ func (sess *mqttSession) submitSourceAckLocked(reply string, owner mqttSourceAck
 	mqttObserveSourceAck(reply, true)
 	// RECORDED AT THE SUBMISSION, before the send: the decision about this source's fate is what
 	// the record states, and a lost acknowledgement is what a declined re-offer re-submits.
-	sess.ackedSources.record(dur, seq)
+	sess.recordAckedSourceLocked(dur, seq)
 	if h := mqttTestSourceAckDropHook.Get(); h != nil && h(reply) {
 		return mqttSourceAckSubmitted
 	}
@@ -214,7 +227,7 @@ func (sess *mqttSession) submitSourceAck(reply string, confirm bool, owner mqttS
 	mqttObserveSourceAck(reply, true)
 	// Recorded at the enqueue, and KEPT whatever the wait below reports: a failed confirmation
 	// leaves the acknowledgement possibly lost, which a declined re-offer re-submits.
-	sess.ackedSources.record(dur, seq)
+	sess.recordAckedSourceLocked(dur, seq)
 	if h := mqttTestSourceAckDropHook.Get(); h == nil || !h(reply) {
 		p.enqueue()
 	}

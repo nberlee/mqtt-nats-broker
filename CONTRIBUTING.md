@@ -113,6 +113,12 @@ nats-server provides NATS and JetStream, and upstream's assertion helpers and
 inherited cases were adapted where this broker deliberately differs; the
 adaptations and their reasons are in [docs/PROVENANCE.md](docs/PROVENANCE.md).
 
+A restart in that suite (`s.Shutdown()`, then `testMQTTRunServer` on the same store)
+cycles the broker only: the harness keeps one embedded nats-server per store, keyed by
+the store's clean path, so the restarted broker resumes against the running JetStream
+state, as a broker restart in production does. Such a test is a broker-recovery test, not
+a JetStream disk-recovery one.
+
 ```sh
 make full-suite   # go test -tags mqtt_fulltests ./internal/mqtt/
 ```

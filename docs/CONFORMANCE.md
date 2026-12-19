@@ -3911,7 +3911,15 @@ Residuals:
   client's PUBACK to its resend on this connection, its consumer's ack floor passing the
   sequence or the consumer's deletion (only if this connection never sent a frame under
   it), or the session's end; a pinned floor can keep a Receive Maximum unit for as long as
-  it stays pinned. A PUBACK the client sends on the resumed connection BEFORE the resend
+  it stays pinned. A restored delivery whose message is gone when the session resumes (a
+  Message Expiry removed it) is not sent again and keeps its identifier and unit on those
+  terms, but later deliveries of its subscription do not wait behind it
+  ([issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260)). A failed store
+  read that the server answers as "no message" (`docs/known-upstream-issues.md`,
+  [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)) is taken the same
+  way: that delivery is not sent again on that connection, AckWait re-offers included, and
+  later ones may arrive before it; the next resume reads its message again. A PUBACK the
+  client sends on the resumed connection BEFORE the resend
   is ignored, since that identifier may have named another delivery on the connection
   that is gone: the resend follows, with DUP set, and the client answers it again. The window
   is one dispatch callback's sends plus what was in flight, and it does not grow while a

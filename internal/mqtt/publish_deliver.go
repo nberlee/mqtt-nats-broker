@@ -529,11 +529,15 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// it.
 	switch cc.checkSubDeliveryVerdict(strippedSubj, string(sub.queue)) {
 	case mqttSubDeliverDenied:
+		// A denied offer is never delivered here: if a NAK asked for it, nothing waits on it now.
+		spent := sess.spendNakedMarkerLocked(sub.mqtt.jsDur, rsseq)
 		// The whole release, acknowledgement or hand-back continuation below is this offer's own
 		// work; stopped, the standing exchange and the source stay as they are.
 		if !col.unlockAndFlush(sess) {
+			sess.sendDeferredNaks(spent)
 			return
 		}
+		sess.sendDeferredNaks(spent)
 		// TERMINAL only for a subscription nobody else can serve. On a SHARED
 		// subscription the group consumer picked this member without consulting its
 		// ACL, so acknowledging here would consume the group's message on behalf of
@@ -795,12 +799,15 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// acknowledgement is re-submitted on this offer's reply through the same gate (idempotent at
 	// the server), so a lost one cannot leave the sequence re-offered forever. Only a re-offer
 	// (delivered count above 1), and never a drain-managed durable: the drain owns its re-offers.
-	// The record is this session's own SUBMISSION: a sequence it never acknowledged — one whose
-	// message expired under an unfinished exchange, one another session acknowledged — is not in
-	// it and is admitted exactly as before.
-	if sess.drainByDur[sub.mqtt.jsDur] == nil && sess.ackedSources.has(sub.mqtt.jsDur, sseq) {
+	// The record is this session's own SUBMISSION, or the ack floor a restored release read: a
+	// sequence it never acknowledged — one whose message expired under an unfinished exchange, one
+	// another session acknowledged — is not in it and is admitted exactly as before.
+	if sess.drainByDur[sub.mqtt.jsDur] == nil && sess.sourceSettledHereLocked(sub.mqtt.jsDur, sseq) {
 		if _, _, delivered, _, _ := ackReplyInfo(reply); delivered > 1 {
+			// Its re-offer has arrived: whatever awaited it orders nothing now.
+			spent := sess.spendNakedMarkerLocked(sub.mqtt.jsDur, sseq)
 			col.unlockAndFlush(sess)
+			sess.sendDeferredNaks(spent)
 			_, _ = sess.submitSourceAck(reply, false, nil)
 			if h := mqttTestAckedReofferDeclinedHook.Get(); h != nil {
 				h(sub.mqtt.jsDur, sseq)

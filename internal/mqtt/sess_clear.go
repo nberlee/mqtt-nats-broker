@@ -287,6 +287,7 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// So are its redelivery hints, source verdicts and NAKed-in-flight sources.
 	sess.fastHintPIs, sess.fastHintsReady = nil, false
 	sess.fastSources, sess.deferredNaked, sess.deferredAt, sess.deferredFast = nil, nil, nil, nil
+	sess.floorSettled = nil
 	sess.terminalSources = nil
 	sess.terminalRetries = nil
 	// The discarded generation's ACK-only bindings are unreachable from the fresh one (ACK

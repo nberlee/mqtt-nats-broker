@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
@@ -411,7 +412,13 @@ var testEmbedded = &testEmbeddedRegistry{
 // many callers arrive together, and taking a reference for the pairing that must
 // follow. A caller that finds the directory mid-shutdown waits for that to finish
 // rather than racing a second server onto the same store.
+//
+// The key is the store's lexically clean path, so spellings of one directory share
+// one server: the restart idiom re-points the store at
+// strings.TrimSuffix(s.JetStreamConfig().StoreDir, JetStreamStoreDir), which keeps
+// a trailing separator the first run's t.TempDir() did not have.
 func (r *testEmbeddedRegistry) acquire(dir string, start func() (*natsserver.Server, error)) (*embeddedServer, error) {
+	dir = filepath.Clean(dir)
 	for {
 		r.mu.Lock()
 		e, ok := r.byDir[dir]
@@ -521,6 +528,34 @@ func TestEmbeddedRegistryReclaimsARestartedShim(t *testing.T) {
 	for shim, e := range testEmbedded.byServer {
 		if e.dir == testStoreDir(o) {
 			t.Fatalf("shim %p is still paired with %q after shutdown", shim, testStoreDir(o))
+		}
+	}
+}
+
+// TestTheTrimmedStoreDirOfARestartPairsWithItsRunningServer pins the key of the
+// restart idiom as the upstream suite writes it: the store re-pointed at the
+// trimmed JetStream directory, which ends in a separator, must reach the embedded
+// nats-server already running on that store, never start a second one on it.
+func TestTheTrimmedStoreDirOfARestartPairsWithItsRunningServer(t *testing.T) {
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	first := testEmbedded.paired(s)
+	dir := strings.TrimSuffix(s.JetStreamConfig().StoreDir, JetStreamStoreDir)
+	if dir == testStoreDir(o) {
+		t.Fatalf("fixture: the trimmed store dir %q is spelled like the first run's", dir)
+	}
+	s.Shutdown()
+	testSetStoreDir(o, dir)
+	s2 := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s2)
+	if got := testEmbedded.paired(s2); got != first {
+		t.Fatalf("the restart onto %q paired with embedded server %p, want the running %p", dir, got, first)
+	}
+	testEmbedded.mu.Lock()
+	defer testEmbedded.mu.Unlock()
+	for k, e := range testEmbedded.byDir {
+		if filepath.Clean(k) == filepath.Clean(dir) && e.ns != first {
+			t.Fatalf("store %q is registered again under %q with its own server %p", dir, k, e.ns)
 		}
 	}
 }

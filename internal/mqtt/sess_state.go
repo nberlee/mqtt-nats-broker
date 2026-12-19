@@ -475,7 +475,11 @@ type mqttSession struct {
 	terminalSources map[mqttTerminalSourceKey]*mqttTerminalSource
 	// ackedSources is every source this session submitted a positive acknowledgement for,
 	// bounded (outbound_acked_sources.go): a re-offer of one is declined at the allocation point.
-	ackedSources    mqttAckedSources
+	ackedSources mqttAckedSources
+	// floorSettled is, per source durable, the highest ack floor a restored release read
+	// (releaseRestoredBelowFloor): a re-offer at or below it is declined like an acknowledged one.
+	// One entry per durable, never evicted; dropped when a read finds the durable deleted.
+	floorSettled    map[string]uint64
 	terminalRetries map[mqttTerminalRetryKey]*mqttTerminalRetry
 	// retainedCleanups owns every retained terminal slot's cleanup until it completes
 	// (retained_terminal_cleanup.go).
