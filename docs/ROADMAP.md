@@ -933,10 +933,12 @@ there below are recorded in it.
   residual. Done 2026-12-19
   ([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)).
 
-- [ ] Find why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once
-  observed a Receive Maximum occupancy of 1 after recovery returned, even though
-  `pendingPublish[pi]` was absent ([issue
-  #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
+- [x] Found why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once read
+  a Receive Maximum occupancy of 1 after recovery: the custody dispatcher releases the
+  charge after recovery returns, and the test read it first. The test now holds the
+  dispatcher across recovery's sample and waits for custody to let go of the identifier.
+  Fixed 2026-12-11, closed 2026-12-12
+  ([issue #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
 - [ ] Explain why QoS 2 delivery measured slower on `main` (20825a2) than before the QoS 1
   fast path: about 35 against 54-59 msg/s in an external measurement, every run below the
