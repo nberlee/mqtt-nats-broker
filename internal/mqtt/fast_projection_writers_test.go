@@ -60,6 +60,7 @@ var mqttFastProjectionWriters = map[string]int{
 	"withholdForFastRecoveryLocked|orderReplies=":       1,
 	"withholdForFastRecoveryLocked|orderReplies[]=":     1, // a later first delivery waits behind a record
 	"wakeRecoveryRepliesLocked|delete orderReplies":     1,
+	"excludeRestoredHintLocked|delete orderReplies":     1, // a source found gone gives up its place in the order
 	"mqttClassifyQoS2Record|rec.state=":                 4, // unrelated: a QoS 2 record's phase (a variable also named rec)
 }
 

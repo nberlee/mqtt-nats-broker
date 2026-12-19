@@ -7370,6 +7370,12 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 		if ack.fast.denied {
 			return none, false // denied here: its settlement owns it (qos1_fast.go)
 		}
+		if ack.fast.hintExcluded {
+			// Its source was found gone by this binding's read: nothing is sent for it here, so a
+			// later delivery of its durable that no longer waits behind it is not overtaken by it
+			// (recEarlierWaitsLocked). Its identifier and unit stay (qos_track.go, the reap scan).
+			return none, false
+		}
 		if !ack.fast.attempted() && sess.fastFence[ack.jsDur] > 0 {
 			// A durable a packet is covering before it drains (coverFastBeforeDrain): no FIRST frame
 			// may be consumed on it until the packet ends, so the checkpoint the packet lands covers

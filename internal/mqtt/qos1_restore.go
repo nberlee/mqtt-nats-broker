@@ -20,6 +20,7 @@ package mqtt
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -232,8 +233,46 @@ func (sess *mqttSession) releaseRestoredBelowFloor(dur string) {
 	for _, q := range proven {
 		sess.fastRecoveryProveSourceLocked(dur, q, 0, _EMPTY_)
 	}
+	// What the read proves settled stays settled after its allocations and records are gone: a
+	// re-offer JetStream dispatched before the floor moved (queued in a callback) is declined, never
+	// allocated afresh (sourceSettledHereLocked). Nothing else would remember that this binding found
+	// such a source gone, and a delivery already let past it would be overtaken.
+	if deleted {
+		delete(sess.floorSettled, dur)
+	} else if floor > sess.floorSettled[dur] {
+		if sess.floorSettled == nil {
+			sess.floorSettled = make(map[string]uint64)
+		}
+		sess.floorSettled[dur] = floor
+	}
+	// Nor does a settled source keep a place in its durable's order: no re-offer of it is awaited.
+	sess.dropSettledOrderLocked(dur, floor, deleted)
+	naks := sess.deferredNaksLocked() // what waited behind them, re-offered now
 	sess.mu.Unlock()
+	sess.sendDeferredNaks(naks)
 	sess.wakeFastHeldDrains()
+}
+
+// dropSettledOrderLocked removes the ordering markers of dur's sources at or below floor (all of
+// them when the consumer is deleted): a withheld order reply, a NAKed-offer marker and a fast
+// withheld marker, so no later delivery waits on a re-offer the decline will take.
+//
+// Session lock held on entry.
+func (sess *mqttSession) dropSettledOrderLocked(dur string, floor uint64, deleted bool) {
+	settled := func(k mqttDeferredKey) bool { return k.jsDur == dur && (deleted || k.sseq <= floor) }
+	if r := sess.fastRec; r != nil {
+		maps.DeleteFunc(r.orderReplies, func(k mqttDeferredKey, _ string) bool { return settled(k) })
+	}
+	maps.DeleteFunc(sess.deferredNaked, func(k mqttDeferredKey, _ time.Time) bool { return settled(k) })
+	maps.DeleteFunc(sess.deferredFast, func(k mqttDeferredKey, _ struct{}) bool { return settled(k) })
+}
+
+// sourceSettledHereLocked reports a re-offer of a source this session settled: one it acknowledged,
+// or one at or below the ack floor a restored release read on its durable.
+//
+// Session lock held on entry.
+func (sess *mqttSession) sourceSettledHereLocked(dur string, sseq uint64) bool {
+	return sess.ackedSources.has(dur, sseq) || sseq <= sess.floorSettled[dur]
 }
 
 // mqttTestFastFinalFlushHook sees a same-process resume's final flush begin. Nil in production.
@@ -434,14 +473,22 @@ func (sess *mqttSession) takeRestoredHintsLocked() []string {
 }
 
 // excludeRestoredHintLocked is THE EXCLUSION TRANSITION: this binding's source read found (dur, sseq)
-// gone, so neither its record nor any allocation installed for it may ever be armed here, and an armed
-// one is disarmed, whatever state either had when the read was taken. Its identifier and charge stay.
+// gone, so neither its record nor any allocation installed for it may ever be armed or sent here, and
+// an armed one is disarmed, whatever state either had when the read was taken. Its identifier and
+// charge stay. Its own place in its durable's order goes: no re-offer of it is awaited, so neither its
+// withheld order reply nor a NAKed-offer marker may hold a later delivery (earlierWithheldLocked).
 //
 // Session lock held on entry.
 func (sess *mqttSession) excludeRestoredHintLocked(dur string, sseq uint64) {
+	k := mqttDeferredKey{jsDur: dur, sseq: sseq}
 	if rec := sess.recLocked(dur, sseq); rec != nil {
 		rec.hintExcluded = true
 	}
+	if r := sess.fastRec; r != nil {
+		delete(r.orderReplies, k)
+	}
+	delete(sess.deferredNaked, k)
+	delete(sess.deferredFast, k)
 	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast && ack.jsDur == dur && ack.sseq == sseq {
 			ack.fast.hintExcluded = true

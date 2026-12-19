@@ -7676,8 +7676,18 @@ Blocked record's offer is withheld with its reply kept unless an acting exchange
 same source (its retransmission is how the conflict ends, a standing resend that no
 first-delivery filter or unclaimed acknowledgement takes); a later first delivery of a
 durable waits behind an earlier record still Blocked or Installed and not yet resent here
-(not behind one whose resend this binding's Maximum Packet Size refused: that record keeps
-its identifier, unit and checkpoint entry, and the next binding reconsiders it);
+(not behind one whose resend this binding's Maximum Packet Size refused, nor behind one whose
+source this binding's read found gone, a read that covers every restored allocation and
+Blocked record whether or not it is armed, once no section it opened before that read is
+still open: either keeps its identifier, unit and checkpoint entry, and the next binding
+reconsiders it; one whose source was found gone is never sent on this binding, its own
+withheld offer and NAKed-offer marker leave the order, and the read re-offers the
+deliveries withheld behind it; a NAKed re-offer's marker is spent once it reaches the
+exchange mapping its source, or is denied or acknowledged instead of delivered on any
+path (re-offering what waited behind it), and the ack floor a restored release reads is kept per
+durable, so a re-offer at or below it queued before the floor moved is declined, not
+allocated, and the ordering markers at or below it go with the release,
+[issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260));
 coverage carries the records like resident deliveries; a consumer teardown turns the
 durable's Blocked records Held. Installation asks ONE source-owner question shared with
 the offer (an unconfirmed settlement, a mapping, an exchange past PUBREC, a terminal owner,

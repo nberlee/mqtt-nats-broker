@@ -295,7 +295,11 @@ func (sess *mqttSession) wakeRecoveryRepliesLocked(hints ...string) {
 }
 
 // recEarlierWaitsLocked reports a record of durable, earlier than sseq, whose delivery here has not
-// happened yet: Blocked, or Installed with its projection not yet consumed here.
+// happened yet and still can: Blocked, or Installed with its projection not yet consumed here. A
+// record no frame can carry on this binding keeps its identifier, its unit and its checkpoint entry,
+// but nothing later waits behind it here: its Maximum Packet Size refused the resend, or this
+// binding's read found its source gone (hintExcluded), which beginSendLocked then refuses to send,
+// once no section it opened before the read is still open (that section's end wakes the waiters).
 //
 // Session lock held on entry.
 func (sess *mqttSession) recEarlierWaitsLocked(durable string, sseq uint64) bool {
@@ -306,12 +310,11 @@ func (sess *mqttSession) recEarlierWaitsLocked(durable string, sseq uint64) bool
 		}
 		switch rec.state {
 		case mqttRecBlocked:
-			waits = true
+			waits = !rec.hintExcluded
 		case mqttRecInstalled:
-			// One no frame can carry on this binding (its Maximum Packet Size refused it) keeps its
-			// identifier, its unit and its checkpoint entry, but nothing later waits behind it here.
 			if cur := sess.pendingPublish[rec.e.P]; cur != nil && cur.kind == mqttPendingFast && cur.regNonce == rec.e.N &&
-				!cur.fast.consumedHere() && !cur.fast.denied && !cur.fast.refusedHere {
+				!cur.fast.consumedHere() && !cur.fast.denied && !cur.fast.refusedHere &&
+				(!cur.fast.hintExcluded || cur.sendNonce != _EMPTY_) {
 				waits = true
 			}
 		}
@@ -338,6 +341,9 @@ func (sess *mqttSession) withholdForFastRecoveryLocked(durable string, sseq uint
 		}
 		rec.reply = reply
 		return true
+	}
+	if rec := sess.recLocked(durable, sseq); rec != nil && rec.hintExcluded {
+		return false // its source was found gone: its allocation refuses the send, nothing to order
 	}
 	if !sess.recEarlierWaitsLocked(durable, sseq) {
 		return false

@@ -723,6 +723,28 @@ func (sess *mqttSession) ackWaitForDurableLocked(durable string) time.Duration {
 	return sess.ackWaitLocked()
 }
 
+// spendNakedMarkerLocked ends source k's NAKed-offer marker when its re-offer arrived and will never
+// be delivered on this binding (denied, or acknowledged on any path: recordAckedSourceLocked): the
+// offers withheld behind it are re-offered now, not at AckWait. It returns their NAK subjects, sent
+// after the lock (sendDeferredNaks).
+//
+// Session lock held on entry.
+func (sess *mqttSession) spendNakedMarkerLocked(dur string, sseq uint64) []string {
+	k := mqttDeferredKey{jsDur: dur, sseq: sseq}
+	if _, ok := sess.deferredNaked[k]; !ok {
+		return nil
+	}
+	delete(sess.deferredNaked, k)
+	return sess.deferredNaksLocked()
+}
+
+// sendDeferredNaks NAKs subjects deferredNaksLocked returned. Session lock NOT held.
+func (sess *mqttSession) sendDeferredNaks(subjects []string) {
+	for _, subj := range subjects {
+		sess.jsa.sendMsg(subj, AckNak)
+	}
+}
+
 // noteDeferredNakedLocked records that withheld source k was NAKed and its marker removed: until its
 // re-offer reaches a callback, a later source of its durable waits behind it (earlierWithheldLocked).
 //

@@ -783,10 +783,12 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
   re-arm's displacement of a newer deadline stays at baseline as a `docs/CONFORMANCE.md`
   residual, [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
 
-- [ ] `TestMQTTMaxAckPending` fails since stage 1 of the QoS 1 fast path: after a restart
-  the resumed subscriber restores an already acknowledged delivery as possibly
-  transmitted and receives nothing more; red without `-race`, intermittent under it
-  ([issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260)).
+- [x] `TestMQTTMaxAckPending`'s red after a restart: the harness keyed embedded servers by
+  the raw store path, so the restart idiom's trimmed path (trailing separator) started a
+  second nats-server on the same store, which recovered a stale consumer floor; keyed by
+  the clean path now. A later delivery no longer waits behind a restored allocation whose
+  source is gone. Done 2026-12-19;
+  [issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260).
 
 ### 0.4 Release-verification investigations
 
