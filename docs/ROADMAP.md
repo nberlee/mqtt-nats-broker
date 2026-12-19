@@ -783,6 +783,11 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
   re-arm's displacement of a newer deadline stays at baseline as a `docs/CONFORMANCE.md`
   residual, [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
 
+- [ ] `TestMQTTMaxAckPending` fails since stage 1 of the QoS 1 fast path: after a restart
+  the resumed subscriber restores an already acknowledged delivery as possibly
+  transmitted and receives nothing more; red without `-race`, intermittent under it
+  ([issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260)).
+
 ### 0.4 Release-verification investigations
 
 These entries preserve observations without pretending the implementation scope is
@@ -918,16 +923,24 @@ there below are recorded in it.
   verifies a successful PUBCOMP. Closed 2026-12-18
   ([issue #256](https://github.com/nberlee/mqtt-nats-broker/issues/256)).
 
-- [ ] Determine where two QoS 1 deliveries stayed for five minutes after a cross-broker
-  takeover. In one of eight active-takeover measurements on `main` at 7797874, before
-  ordinary QoS 1 moved to the fast path, B delivered all but two of 1,936 messages; the
-  consumer and B still tracked both at the 5-minute bound, and B's first PUBLISH came only
-  after 27.8 s. Not reproduced since, and no permanent loss is proven. The register route
-  it ran on still serves shared and retained QoS 1. Reproduce it on that commit with the
-  active-takeover workload of `TestMQTTOutboundTakeoverCost`, then name where they were
-  held (B's registers, the consumer's redelivery, the takeover replay's budget) and
-  whether they would have been redelivered
+- [x] Determined where deliveries stayed after a cross-broker takeover: on the serving
+  broker, as its own pending entries, refused at every send by a stale terminal
+  worker's exclusion of their re-minted identifier (instrumented reproductions; the
+  historical run is consistent with them); the exclusion now records the allocation it
+  read and lets only that one send; one custody-rooted order is a stated
+  residual. Done 2026-12-19
   ([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)).
+
+- [ ] Find why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once
+  observed a Receive Maximum occupancy of 1 after recovery returned, even though
+  `pendingPublish[pi]` was absent ([issue
+  #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
+
+- [ ] Explain why QoS 2 delivery measured slower on `main` (20825a2) than before the QoS 1
+  fast path: about 35 against 54-59 msg/s in an external measurement, every run below the
+  single baseline run. Pair `make bench-outbound`'s QoS 2 cases between the two trees,
+  interleaved, then bisect over the fast path's commits if the gap holds
+  ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
 ### 0.5 Small pre-alpha fixes
 
@@ -1021,6 +1034,10 @@ and issue #234 found outside those changes.
 - [x] Every removal of a resident accounts for a parked disconnect's Will: a resume
   re-drives it through its owner, both expiry branches and shutdown discharge it. Done 2026-12-12
   ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
+
+- [ ] Establish whether an MQTT client's user-JWT `max_payload` and `max_subscriptions` hold
+  on the traffic that rides the service connection, which the broker's MQTT layer does not
+  limit by them ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
 
 ### 0.6 Findings from the first production deployment
 
@@ -1868,34 +1885,12 @@ them in order where a later lint change depends on an earlier cleanup.
   87-178x pipelined). Done 2026-12-14
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
-- [ ] Adopt the QoS 1 fast path in three stages ([issue
-  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). Stage 1, ordinary
-  non-shared QoS 1: packet identifiers and in-flight state in memory, a per-generation QoS
-  1 checkpoint written under an expected-sequence fence and restored on resume, confirmed
-  source settlement, no per-delivery register or authority advance, format 3 refusing
-  format 2, and the crash and cross-broker takeover windows stated as an [MQTT-4.4.0-1]
-  residual in `docs/CONFORMANCE.md` with no clean-takeover identifier promise; done
-  2026-12-14. Stage 2 keeps shared QoS 1 on its registers and cuts their requests (batched
-  admission, about 27 to 55 deliveries per second), done 2026-12-16. Stage 3 closes every
-  route that still reached a register-backed ordinary QoS 1 delivery (a coverage fence, a
-  tentative SUBSCRIBE consumer, an active or tentatively adopted drain, a pending restore,
-  a source verdict that read a consumer inactivity limit) by withholding the offer, and
-  then deletes the durable QoS 1 arms: an ordinary register-backed admission is QoS 2
-  only, and a drain-claimed delivery discarded as never sent hands its register to the
-  drain's finalizer instead of being registered again; all of it is format 3 as this
-  change ships it.
-  A takeover or restart re-offers each restored fast-path delivery at once: its checkpoint
-  entry records the consumer delivery sequence of its first frame, and the resuming broker
-  NAKs it under the Receive Maximum instead of waiting for AckWait.
-  Retained and shared QoS 1 stay on the registers. The as-built design and the takeover of
-  an active owner with confirmations outstanding were measured on this machine, done
-  2026-12-17; what remains is the owner's external benchmark run against it. QoS 2 is
-  unchanged.
-
-- [ ] `TestMQTTMaxAckPending` fails since stage 1 of the QoS 1 fast path: after a restart
-  the resumed subscriber restores an already acknowledged delivery as possibly
-  transmitted and receives nothing more; red without `-race`, intermittent under it
-  ([issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260)).
+- [x] Adopted the QoS 1 fast path for ordinary non-shared QoS 1 (in-memory identifiers, a
+  fenced per-generation checkpoint, confirmed source settlement, an immediate re-offer on
+  takeover), with shared QoS 1 cut to batched admission on its registers and retained
+  QoS 1 and QoS 2 unchanged; the owner's external benchmark measured QoS 1 35-110x
+  faster on `main` at 20825a2. Done 2026-12-18
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
 - [x] An UNSUBSCRIBE that tears down a retained adoption saves the record omitting its durable
   before the release. Done 2026-12-17
@@ -1921,6 +1916,13 @@ them in order where a later lint change depends on an earlier cleanup.
   #192, `deleteReclaimedActions` lists, reads, deletes and lists again per reclaimed
   exchange, and the confirming listing proves nothing once a complete first listing was
   handled ([issue #208](https://github.com/nberlee/mqtt-nats-broker/issues/208)).
+
+- [ ] A cross-broker takeover's first PUBLISH can wait a whole AckWait: the displaced
+  broker records its queued offers as withheld without NAKing them after the new broker's
+  resume NAK pass, and the restored deliveries fill the Receive Maximum. No loss; seen on
+  the register route before the QoS 1 fast path, and not yet witnessed on the routes that
+  still use registers (QoS 2, shared and retained QoS 1)
+  ([issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263)).
 
 ### Connection close
 
@@ -2002,10 +2004,6 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Pin the revived-filter restage test's late admission across the packet's save; the
   red was a fixture defect. Done 2026-12-05
   ([issue #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
-- [ ] Find why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once
-  observed a Receive Maximum occupancy of 1 after recovery returned, even though
-  `pendingPublish[pi]` was absent ([issue
-  #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
 ### NATS platform follow-ups
 
@@ -2021,10 +2019,6 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Move the pin and the floor to nats-server 2.15.4, which carries
   [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894); the chart's
   optional NATS and the shared-pod example run `nats:2.15.4-alpine`. Done 2026-12-16.
-
-- [ ] Establish whether an MQTT client's user-JWT `max_payload` and `max_subscriptions` hold
-  on the traffic that rides the service connection, which the broker's MQTT layer does not
-  limit by them ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
 
 - [x] Enable `js_ack_fc_v2` in clustered CI (`TestMQTTAckReplyLayoutV2Replicated`); a
   service grant positional on the v1 layout silently denies every v2 acknowledgement

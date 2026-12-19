@@ -957,15 +957,17 @@ func TestMQTTInflightSendHoldsAreReadThroughOneAPI(t *testing.T) {
 		"mqttSession.releaseTerminalCleanupHoldLocked": {}, // the terminal hold's owner (the unlocked wrapper only locks)
 		// The IDENTIFIER EXCLUSION a removal site hands off (issue #100, C-IV's consolidation):
 		// an install, a lift bound to the instance it observed, an adoption for a recovered
-		// exchange's own exclusion, and the instance read that pairs an out-of-lock absence
-		// observation with the reservation it may clear. All four MUTATE or address a hold
+		// exchange's own exclusion, the restore's discharge of an abandoned admission's own named
+		// restriction beside an observation of it (issue #257), and the instance read that pairs an
+		// out-of-lock absence observation with the reservation it may clear. All five MUTATE or address a hold
 		// by identifier; none of them answers "is this identifier reserved", which stays
 		// sendReservedLocked's — the sixth liveness term reads a HOLD it was handed, exactly
 		// as actionHeldLocked does, and is deliberately absent from this list.
-		"mqttSession.excludeIdentifierLocked":        {},
-		"mqttSession.liftIdentifierExclusionLocked":  {},
-		"mqttSession.adoptIdentifierExclusionLocked": {},
-		"mqttSession.slotExclusionInstLocked":        {},
+		"mqttSession.excludeIdentifierObservedLocked":                  {},
+		"mqttSession.liftIdentifierExclusionLocked":                    {},
+		"mqttSession.adoptIdentifierExclusionLocked":                   {},
+		"mqttSession.dischargeAbandonedAdmissionOverObservationLocked": {},
+		"mqttSession.slotExclusionInstLocked":                          {},
 		// The RECLAMATION pass, which ENUMERATES exclusions rather than asking about any
 		// one identifier. "Is this identifier reserved" is still sendReservedLocked's and
 		// is a different question from "which restrictions are left to re-test" — the pass

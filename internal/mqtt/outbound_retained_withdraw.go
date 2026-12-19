@@ -94,10 +94,10 @@ func (sess *mqttSession) withdrawRetainedOnce(c *client, snap *mqttPending, back
 	}
 	var out mqttReapOutcome
 	if background {
-		out = sess.reapRegisterGatedOutcome(seq, true, &slot, mqttSlotDeleteComplete,
+		out, _ = sess.reapRegisterGatedOutcome(seq, true, &slot, mqttSlotDeleteComplete,
 			mqttLicenceOf(c).withAdmission(sess.admitBackgroundAuthority), nil)
 	} else {
-		out = sess.reapRegisterGatedOutcome(seq, true, &slot, mqttSlotDeleteComplete, mqttLicenceOf(c), nil)
+		out, _ = sess.reapRegisterGatedOutcome(seq, true, &slot, mqttSlotDeleteComplete, mqttLicenceOf(c), nil)
 	}
 	switch out {
 	case mqttReapRefused:

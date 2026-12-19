@@ -4604,6 +4604,24 @@ Residuals:
   reach them, and a surviving disconnect leaves them reserved. Fail-closed by design:
   the identifier stays out of use rather than being handed to a second message, at the
   cost of one reserved identifier and one Receive Maximum slot each.
+- **A stale survivor observation beside an earlier-abandoned allocation can refuse that
+  allocation for the session object's life.** Custody can release an identifier while a
+  peer-ended predecessor's register still stands, and the allocator can then mint the
+  identifier again. If that new allocation's admission is already abandoned (its named
+  exclusion stands and it has no pending entry) when a stale terminal worker snapshots
+  the identifier and reads the predecessor, the worker installs its observation of the
+  predecessor beside the named exclusion: nothing it checks moved between its snapshot
+  and its install. If the abandoned admission then lands and recovery restores the
+  allocation on the same session object before admission continuity withdraws it, the
+  two binds can be neither adopted nor discharged, and the allocation cannot send until
+  the session object is replaced; its standing register keeps reclamation from lifting
+  the exclusion. The order needs a predecessor register outliving its custody, a wrap of
+  the allocator back to the same identifier, an abandoned admission and a stale worker on
+  that slot inside one window. The same order fails on `main`, where the worker's bind
+  refused every allocation; the survivor-install fence narrows the failure to this
+  custody-rooted case and does not remove it. Accepted: closing it means changing when
+  custody frees an identifier, a separate lifetime contract
+  ([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)).
 - **Scope.** As with the affine protocol: identifier continuity is enforced by the
   brokers that read and sweep `$MQTT.inflight.`, which is every broker serving the
   account — they all run this tree (see the Compatibility boundary). A broker that did

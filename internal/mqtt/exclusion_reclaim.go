@@ -196,7 +196,7 @@ func (sess *mqttSession) reclaimPendingFenceStep(subject string, seq uint64, cur
 	if !gate.open() {
 		return mqttReclaimFenceShutdown
 	}
-	if sess.confirmSlotReleased(subject, cur) != mqttReleaseEstablishedAbsent {
+	if verdict, _ := sess.confirmSlotReleased(subject, cur); verdict != mqttReleaseEstablishedAbsent {
 		return mqttReclaimFenceKept
 	}
 	return mqttReclaimFenceAbsent
