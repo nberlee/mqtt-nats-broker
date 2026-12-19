@@ -1131,26 +1131,30 @@ func (sess *mqttSession) mqttSlotEvidenceFromRecord(subject string, cur *mqttInf
 // It OBSERVES; it does not lock the subject against a later creation. A caller lifting a
 // local reservation on this answer must still re-check identity under sess.mu.
 //
+// With EstablishedOther it also returns the successor it read (nil otherwise), so a caller
+// handing the identifier's exclusion off over that successor can record which allocation it
+// was (mqttSurvivorObservation).
+//
 // Session lock NOT held on entry.
-func (sess *mqttSession) confirmSlotReleased(subject string, rec *mqttInflightRecord) mqttReleaseConfirmed {
+func (sess *mqttSession) confirmSlotReleased(subject string, rec *mqttInflightRecord) (mqttReleaseConfirmed, *mqttInflightRecord) {
 	if sess.asm == nil || rec == nil || subject == _EMPTY_ {
-		return mqttReleaseUnresolved
+		return mqttReleaseUnresolved, nil
 	}
 	cur, smsg, lerr := sess.asm.loadInflightRecord(subject)
 	switch {
 	case lerr != nil:
-		return mqttReleaseUnresolved // indeterminate: not a confirmed release
+		return mqttReleaseUnresolved, nil // indeterminate: not a confirmed release
 	case smsg == nil:
-		return mqttReleaseEstablishedAbsent // the subject holds nothing
+		return mqttReleaseEstablishedAbsent, nil // the subject holds nothing
 	case cur == nil:
 		// PRESENT BUT UNREADABLE, which the loader reports as a record it cannot interpret.
 		// It is not an absence, and reading it as one released an identifier hold over a
 		// record a rewrite may have left racing this delete.
-		return mqttReleaseUnresolved
+		return mqttReleaseUnresolved, nil
 	case cur.Nonce == rec.Nonce && cur.Dur == rec.Dur && cur.Seq == rec.Seq:
-		return mqttReleaseRefuted // our own record, rewritten: the release is unconfirmed
+		return mqttReleaseRefuted, nil // our own record, rewritten: the release is unconfirmed
 	}
-	return mqttReleaseEstablishedOther // a successor holds the subject; ours is gone
+	return mqttReleaseEstablishedOther, cur // a successor holds the subject; ours is gone
 }
 
 // mqttRecoveredPending builds the in-memory entry for a recovered register, and it is the
@@ -2446,9 +2450,10 @@ func (sess *mqttSession) reapRegisterWithVerdict(seq uint64, nonce string, mustC
 		// anything short of a proven absence keeps it. An observation-less caller cannot
 		// confirm, and therefore cannot retire.
 		// A closed gate issues no confirmation, so the verdict is kept: retained is re-derivable.
-		if observed != nil && subject != _EMPTY_ && gate.open() &&
-			sess.confirmSlotReleased(subject, observed) == mqttReleaseEstablishedAbsent {
-			sess.forgetVoidedReg(nonce)
+		if observed != nil && subject != _EMPTY_ && gate.open() {
+			if verdict, _ := sess.confirmSlotReleased(subject, observed); verdict == mqttReleaseEstablishedAbsent {
+				sess.forgetVoidedReg(nonce)
+			}
 		}
 	}
 	return true
@@ -2538,8 +2543,14 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 			return false
 		}
 	}
+	sess.mu.Lock()
+	watch := sess.watchMintsLocked(rec.PI)
+	reapSnap := sess.survivorSnapshotLocked(rec.PI, watch)
+	sess.mu.Unlock()
+	defer sess.releaseMintWatch(rec.PI, watch)
 	// No licence: a terminal register is completion evidence and never an unsent obligation.
-	switch sess.reapRegisterGatedOutcome(seq, true, ref, mqttSlotDeletePublishTerminal, mqttDestroyLicence{}, nil) {
+	reaped, other := sess.reapRegisterGatedOutcome(seq, true, ref, mqttSlotDeletePublishTerminal, mqttDestroyLicence{}, nil)
+	switch reaped {
 	case mqttReapDeleted:
 		// Deleted at the sequence this caller named. The subject is confirmed below, because
 		// an exact-sequence delete reads an ALREADY-ABSENT sequence as success, and a
@@ -2550,11 +2561,13 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 		// Another exchange holds the subject: OURS is gone, so this obligation owes nothing
 		// and the answer stays true. But the caller releases the identifier hold on true,
 		// and a successor's identifier is not ours to free — so the exclusion is handed off
-		// first, nonce-less because the occupant is not ours to name (issue #100).
+		// first, nonce-less because the occupant is not ours to name (issue #100), recording which
+		// allocation it read (issue #257).
+		mqttTestBeforeSurvivorInstall(rec.PI, subject)
 		sess.mu.Lock()
-		sess.excludeIdentifierLocked(rec.PI, subject, _EMPTY_)
+		installed := sess.installSurvivorExclusionLocked(rec.PI, subject, ref.name.gen, rec.Nonce, other, reapSnap)
 		sess.mu.Unlock()
-		return true
+		return installed
 	default:
 		// Refused, or PRESERVED-MOVED: a same-identity rewrite landed between the caller's
 		// observation and the gate, so the terminal record is still there (holistic review
@@ -2569,12 +2582,14 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 	// instance would clear a restriction the old absence never observed.
 	sess.mu.Lock()
 	inst := sess.slotExclusionInstLocked(rec.PI)
+	confirmSnap := sess.survivorSnapshotLocked(rec.PI, watch)
 	sess.mu.Unlock()
 	// THROUGH THE ONE DEFINITION of the post-delete subject confirmation, which this
 	// function used to carry inline. Behaviour is unchanged: Unresolved and Refuted still
 	// report false, and both established forms still discharge this obligation — the
 	// difference between them matters to the identifier's exclusion, not to this answer.
-	switch sess.confirmSlotReleased(subject, rec) {
+	confirmed, successor := sess.confirmSlotReleased(subject, rec)
+	switch confirmed {
 	case mqttReleaseEstablishedAbsent:
 		// PROVEN CLEAR: the subject holds nothing — which is the ONE fact that releases an
 		// identifier's exclusion, so the exclusion OBSERVED BEFORE THE READ is lifted here.
@@ -2586,10 +2601,11 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 	case mqttReleaseEstablishedOther:
 		// A successor took the subject. Ours is gone, so the obligation is discharged —
 		// and its identifier stays excluded, for the reason the PreservedOther arm gives.
+		mqttTestBeforeSurvivorInstall(rec.PI, subject)
 		sess.mu.Lock()
-		sess.excludeIdentifierLocked(rec.PI, subject, _EMPTY_)
+		installed := sess.installSurvivorExclusionLocked(rec.PI, subject, ref.name.gen, rec.Nonce, successor, confirmSnap)
 		sess.mu.Unlock()
-		return true
+		return installed
 	default:
 		// Refuted (our own record, rewritten) or Unresolved (indeterminate, or present but
 		// unreadable, which is not an absence). Reporting success released the identifier
@@ -2796,12 +2812,28 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 	// record and not the allocator: `bumpPI` and `trackPublishRetained` consult the send
 	// registry, so without a handoff the identifier goes back into circulation while a peer
 	// may be transmitting under it.
-	doneOverSurvivor := func() bool {
+	//
+	// THE BIND RECORDS WHICH ALLOCATION WAS READ (issue #257). This worker's own identifier hold may
+	// already be released by a sibling that discharged the same obligation, and the session may have
+	// re-minted the identifier for its next delivery: the survivor read here can be this session's own
+	// successor. A plain nonce-less bind would then refuse that successor's every send, and only the
+	// successor's completion could remove the register that keeps the bind from lifting. The bind
+	// stays nonce-less and restricts the allocator exactly as before; `observed` lets that one
+	// allocation, and nothing else, open a send section through it (observedExclusionAdmitsLocked).
+	// The install is fenced against the identifier's reuse since the read
+	// (installSurvivorExclusionLocked), against snap, taken before the read; a refused install is
+	// not-done, and the retry reads again.
+	var snap mqttSurvivorSnapshot
+	doneOverSurvivor := func(obs *mqttInflightRecord) bool {
+		mqttTestBeforeSurvivorInstall(pi, ref.name.subject)
 		sess.mu.Lock()
 		// Nonce-less: the occupant is NOT ours to name, which is the same shape the
 		// post-delete confirmation's EstablishedOther arm installs.
-		sess.excludeIdentifierLocked(pi, ref.name.subject, _EMPTY_)
+		installed := sess.installSurvivorExclusionLocked(pi, ref.name.subject, ref.name.gen, ref.nonce, obs, snap)
 		sess.mu.Unlock()
+		if !installed {
+			return false
+		}
 		return done(true)
 	}
 	if sess.asm == nil || ref.name.subject == _EMPTY_ {
@@ -2816,6 +2848,8 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 		return done(false)
 	}
 	sess.mu.Lock()
+	watch := sess.watchMintsLocked(pi)
+	snap = sess.survivorSnapshotLocked(pi, watch)
 	w := sess.terminalSources[mqttTerminalSourceKeyOf(ref)]
 	wrongEpoch := (ref.terminalEpoch != _EMPTY_ && ref.terminalEpoch != sess.asm.sessStreamEpoch) ||
 		(w != nil && w.epoch != sess.asm.sessStreamEpoch)
@@ -2824,6 +2858,7 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 	awaitingACK := !acknowledged && w != nil && ref.state != mqttInflightPublishTerminal &&
 		w.record.State != mqttInflightPublishTerminal
 	sess.mu.Unlock()
+	defer sess.releaseMintWatch(pi, watch)
 	if wrongEpoch || awaitingACK {
 		return false // Keep the captured epoch and the live ACK owner's authority.
 	}
@@ -2841,7 +2876,7 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 		// obligation's identifier to free either, so the exclusion is handed off with it.
 		// The Acq mismatch is included deliberately: a same-allocation RETRANSMISSION is a
 		// different transmission under C-I, and the one that is live is not ours.
-		return doneOverSurvivor()
+		return doneOverSurvivor(cur)
 	case cur.ActionToken != _EMPTY_:
 		return false // a holder may still act; its drain clears the token
 	}
@@ -2885,7 +2920,7 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 				return false
 			}
 			if !ref.matchesRecord(cur2) || cur2.Acq != ref.acq {
-				return doneOverSurvivor()
+				return doneOverSurvivor(cur2)
 			}
 			if !sess.recoverPublishTerminalSlot(c, ref.name.subject, smsg2.Sequence, cur2) {
 				return false
@@ -2975,39 +3010,42 @@ func mqttSlotAdmitsDisposition(cur *mqttInflightRecord, ref *mqttInflightSlotRef
 // sink, when set, is a discard settling its source (outbound_discard_settlement.go): each exit
 // records what it established for that source, and the withdrawal step records its own landing.
 //
+// With PreservedOther it also returns the other allocation's record it read (nil otherwise),
+// so a caller handing the identifier's exclusion off over it can record which allocation it was.
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
-	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence, sink *mqttWithdrawSink) mqttReapOutcome {
+	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence, sink *mqttWithdrawSink) (mqttReapOutcome, *mqttInflightRecord) {
 
 	if sess == nil || seq == 0 {
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	as := sess.asm
 	if as == nil {
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	if ref == nil || ref.name.subject == _EMPTY_ {
 		// No identity to gate on. Fail closed rather than fall back to an ungated delete:
 		// a caller that cannot name the slot cannot prove the delete is safe.
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	cur, smsg, lerr := as.loadInflightRecord(ref.name.subject)
 	switch {
 	case lerr != nil:
 		sink.note(mqttDiscardRetry)
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	case smsg == nil:
 		// Gone, by nobody this call can name: settles no discard.
 		sink.note(mqttDiscardConclusive)
-		return mqttReapAbsent // already gone
+		return mqttReapAbsent, nil // already gone
 	case cur == nil:
 		// An undecodable record is the store's to answer for, not a reason to hold the source.
 		sink.note(mqttDiscardConclusive)
-		return mqttReapRefused // present but unattributable: fail closed
+		return mqttReapRefused, nil // present but unattributable: fail closed
 	case !ref.matchesRecord(cur):
 		// Another allocation's, even one of the same source: never this discard's to settle.
 		sink.note(mqttDiscardConclusive)
-		return mqttReapPreservedOther // another exchange's, preserved
+		return mqttReapPreservedOther, cur // another exchange's, preserved
 	}
 	// A never-transmitted delete that finds this allocation's PENDING FENCE disposes of it under
 	// the fence's own rule (issue #90, consult C4 item 3).
@@ -3016,7 +3054,7 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 		// The phase half of mqttSlotDestructionAdmitted, checked FIRST here only so a
 		// forbidden phase never reaches the freshness fence's "preserved" answer below.
 		sink.note(mqttDiscardConclusive)
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	// C-I AT THE DESTRUCTIVE EDGE, and it has to be here as well as in casInflightSlot
 	// because this helper does not go through that door: it deletes the MESSAGE rather
@@ -3030,7 +3068,7 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	// the freshness fence below cannot catch it either. A sequence is not an identity.
 	if mqttSlotDestructiveDisposition(d) && ref.acq != cur.Acq {
 		sink.note(mqttDiscardConclusive) // acquired again since: not this discard's to end
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	// THE FRESHNESS FENCE, and it is a third requirement distinct from the two above.
 	// Addressing is by subject; authorization is by exchange identity and legal phase; and
@@ -3067,10 +3105,10 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 			// The wrapper maps this to refusal for a never-transmitted delete; the
 			// classified value is the same either way: nothing was deleted.
 			sink.note(mqttDiscardRetry)
-			return mqttReapPreservedMoved
+			return mqttReapPreservedMoved, nil
 		}
-		sink.note(mqttDiscardRetry)   // the owed withdrawal re-reads a same-allocation move
-		return mqttReapPreservedMoved // moved on: preserved, and nothing was deleted
+		sink.note(mqttDiscardRetry)        // the owed withdrawal re-reads a same-allocation move
+		return mqttReapPreservedMoved, nil // moved on: preserved, and nothing was deleted
 	}
 	// C-IV ARM 2 AT THE ONE DESTRUCTIVE DOOR: ANY LIVE ACTION WITHHOLDS, OUR OWN INCLUDED.
 	//
@@ -3091,7 +3129,7 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 	// accepted here — it would be evidence about a different observation.
 	if sess.disposalHoldsSource(cur.Dur, cur.Seq) {
 		sink.note(mqttDiscardRetry) // this session's own disposal holds it for now
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	rel := sess.mintSlotRelease(ref.name.subject, cur, smsg.Sequence)
 	if !mqttSlotDestructionAdmitted(cur, ref, d, ref.name.subject, smsg.Sequence, rel) {
@@ -3105,13 +3143,13 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 			// its own); anything else concludes nothing.
 			sess.noteMarkerGone(sink, ref.name.subject, cur.Nonce)
 		}
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	// The same ending step as reapLoadedRegister: an unsent obligation is ended before its
 	// register is destroyed, and the delete acts on the tombstone.
 	seq, cur, ok := sess.endUnsentBeforeDestroy(ref.name.subject, smsg.Sequence, cur, d, lic, sink)
 	if !ok {
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
 	if d == mqttSlotDeletePendingFence {
 		// A fence's disposal is always CONFIRMED (issue #90, consult C4 item 3): an unproven delete
@@ -3119,13 +3157,13 @@ func (sess *mqttSession) reapRegisterGatedOutcome(seq uint64, mustConfirm bool,
 		mustConfirm = true
 		// And it happens only behind a confirmed authority advance, or not at all (issue #121).
 		if !sess.fenceBeforePendingFenceDisposal(ref.name.subject, cur, lic, nil) {
-			return mqttReapRefused
+			return mqttReapRefused, nil
 		}
 	}
 	if !sess.reapRegisterWithVerdict(seq, cur.Nonce, mustConfirm, cur, ref.name.subject, nil) {
-		return mqttReapRefused
+		return mqttReapRefused, nil
 	}
-	return mqttReapDeleted
+	return mqttReapDeleted, nil
 }
 
 // mqttSlotAcquisitionBaseHolds is the acquisition's premise on the base it is about to CAS: the
@@ -3337,7 +3375,8 @@ const (
 func (sess *mqttSession) reapRegisterWithVerdictGated(seq uint64, mustConfirm bool,
 	ref *mqttInflightSlotRef, d mqttInflightDisposition, lic mqttDestroyLicence) bool {
 
-	return mqttReapLetsCallerProceed(sess.reapRegisterGatedOutcome(seq, mustConfirm, ref, d, lic, nil), d)
+	out, _ := sess.reapRegisterGatedOutcome(seq, mustConfirm, ref, d, lic, nil)
+	return mqttReapLetsCallerProceed(out, d)
 }
 
 // mqttReapLetsCallerProceed is reapRegisterWithVerdictGated's boolean reading of a classified
@@ -3830,7 +3869,7 @@ func (sess *mqttSession) deleteInflightRegisterWith(ack *mqttPending, d mqttInfl
 	// precondition is that the register half is already GONE, so it has to be proven gone
 	// here. A delete that cannot be confirmed reaps no marker: both halves are left to the
 	// sweep rather than acted on without proof.
-	if !mqttReapLetsCallerProceed(sess.reapRegisterGatedOutcome(ack.regSeq, true, slot, d, lic, sink), d) {
+	if out, _ := sess.reapRegisterGatedOutcome(ack.regSeq, true, slot, d, lic, sink); !mqttReapLetsCallerProceed(out, d) {
 		return false
 	}
 	var c *client
@@ -6633,7 +6672,7 @@ func (sess *mqttSession) confirmInflightRegister(c *client, l mqttLandedRegister
 				// be: a successor on this subject differs in at least one of the three.
 				if slot != nil {
 					observed := &mqttInflightRecord{Nonce: nonce, Dur: jsDur, Seq: sseq}
-					if sess.confirmSlotReleased(slot.name.subject, observed) == mqttReleaseEstablishedAbsent {
+					if verdict, _ := sess.confirmSlotReleased(slot.name.subject, observed); verdict == mqttReleaseEstablishedAbsent {
 						sess.forgetVoidedReg(nonce)
 					}
 				}
@@ -7381,8 +7420,16 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	// its register and a Receive Maximum slot get stranded for the session's life:
 	// nothing ever transmits, so nothing ever removes the hold, and every redelivery
 	// meets the same refusal (issue #91). An inert hold is TAKEN OVER instead.
-	if sess.sendReservedLocked(pi) {
-		return none, false
+	//
+	// ONE EXCLUSION PASSES ONE ALLOCATION (issue #257): a hold whose only live term is an exclusion
+	// every bind of which observed THIS allocation on its own slot lets this section open, and the
+	// section carries the exclusion so it still reserves the identifier when the section ends.
+	var carried *mqttSlotExclusion
+	if prev := sess.sendsInFlight[pi]; sess.sendHoldLiveLocked(prev) {
+		if !sess.observedExclusionAdmitsLocked(prev, ack) {
+			return none, false
+		}
+		carried = prev.slotOwed
 	}
 	// A per-send token, not a counter: recovery can REPLACE the entry, and a
 	// per-entry counter would restart with it and let a stale endSend match.
@@ -7433,7 +7480,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	// what PUBREL admission needs and what it had been reading from a field nothing ever
 	// assigned (issue #100): the check was inert from the commit that introduced it, and a wire
 	// probe in the post-drain window is what proved it.
-	sess.sendsInFlight[pi] = &mqttSendHold{token: token, pubIdent: token, pubOut: tok.out}
+	sess.sendsInFlight[pi] = &mqttSendHold{token: token, pubIdent: token, pubOut: tok.out, slotOwed: carried}
 	return tok, true
 }
 
@@ -8951,8 +8998,8 @@ func (sess *mqttSession) settleRecoveryDropExclusion(ref *mqttInflightSlotRef, n
 	}
 	// The comparison record carries the identity the confirmation partitions on, and
 	// nothing else: this is the exchange this drop was classified against.
-	if sess.confirmSlotReleased(ref.name.subject,
-		&mqttInflightRecord{Nonce: nonce, Dur: dur, Seq: sseq}) != mqttReleaseEstablishedAbsent {
+	if verdict, _ := sess.confirmSlotReleased(ref.name.subject,
+		&mqttInflightRecord{Nonce: nonce, Dur: dur, Seq: sseq}); verdict != mqttReleaseEstablishedAbsent {
 		return
 	}
 	sess.mu.Lock()
@@ -8972,6 +9019,17 @@ func (sess *mqttSession) settleRecoveryDropExclusion(ref *mqttInflightSlotRef, n
 //
 // Session lock held on entry.
 func (sess *mqttSession) excludeIdentifierLocked(pi uint16, subject, nonce string) {
+	sess.excludeIdentifierObservedLocked(pi, subject, nonce, _EMPTY_)
+}
+
+// excludeIdentifierObservedLocked is excludeIdentifierLocked carrying what the installing site
+// observed on the subject (mqttSlotExclusionBind.observed). Equivalence is still (subject,
+// nonce): an equivalent reassertion keeps the observation only when it carries the same one, and
+// otherwise leaves the bind strict for good, so a strict restriction never relaxes and two
+// observations never pass either allocation.
+//
+// Session lock held on entry.
+func (sess *mqttSession) excludeIdentifierObservedLocked(pi uint16, subject, nonce, observed string) {
 	if pi == 0 || subject == _EMPTY_ {
 		return
 	}
@@ -9011,14 +9069,18 @@ func (sess *mqttSession) excludeIdentifierLocked(pi uint16, subject, nonce strin
 	// unguarded and could wrap. Storing the bind once and advancing once, under one guard,
 	// is what makes both facts true everywhere rather than per branch.
 	found := false
-	for _, b := range h.slotOwed.binds {
-		if b.subject == subject && b.nonce == nonce {
+	for i := range h.slotOwed.binds {
+		if b := &h.slotOwed.binds[i]; b.subject == subject && b.nonce == nonce {
+			if b.observed != observed {
+				b.observed = _EMPTY_
+			}
 			found = true
 			break
 		}
 	}
 	if !found {
-		h.slotOwed.binds = append(h.slotOwed.binds, mqttSlotExclusionBind{subject: subject, nonce: nonce})
+		h.slotOwed.binds = append(h.slotOwed.binds,
+			mqttSlotExclusionBind{subject: subject, nonce: nonce, observed: observed})
 	}
 	// SATURATION REFUSES rather than wraps, as it does in the lift. At the limit no lift
 	// can succeed anyway, so leaving the instance is safe in that direction — and the bind
@@ -12271,6 +12333,10 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		}
 		sess.adoptIdentifierExclusionLocked(rv.rec.PI,
 			mqttInflightSubject(sess.idHash, sess.gen, rv.rec.PI), rv.rec.Nonce)
+		if restored.kind == mqttPendingOrdinary {
+			sess.dischargeAbandonedAdmissionOverObservationLocked(rv.rec.PI,
+				mqttInflightSubject(sess.idHash, sess.gen, rv.rec.PI), rv.rec.Nonce)
+		}
 		if rv.srcRouted != mqttSourceRoutedComplete {
 			// Keyed on COMPLETE alone, deliberately, and not on the same "cannot be
 			// re-offered" test the consume arm uses. The two answer different questions.

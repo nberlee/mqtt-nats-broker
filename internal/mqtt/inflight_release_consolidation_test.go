@@ -771,7 +771,7 @@ func TestConfirmSlotReleasedNeverReadsAFailedReadAsAnAbsence(t *testing.T) {
 			as.testInflightLoad = tc.load
 			as.mu.Unlock()
 			sess := &mqttSession{asm: as}
-			if got := sess.confirmSlotReleased(subject, ours); got != tc.want {
+			if got, _ := sess.confirmSlotReleased(subject, ours); got != tc.want {
 				t.Fatalf("confirmSlotReleased = %d, want %d: %s", got, tc.want, tc.why)
 			}
 		})

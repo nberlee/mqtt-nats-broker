@@ -448,6 +448,13 @@ type mqttSlotExclusionBind struct {
 	// a refusal, and never
 	// silently promoted to a name.
 	nonce string
+	// observed is the allocation a stale terminal worker READ on this subject when it installed
+	// this nonce-less bind over a survivor (doneOverSurvivor): evidence of the occupant, not a name
+	// for adoption. It lets exactly that allocation, once it is this session's acting resident, open
+	// a send section through the bind (observedExclusionAdmitsLocked); the bind still restricts the
+	// allocator and every other sender. Empty is strict. A reassertion that does not carry the same
+	// observation makes the bind strict for good (excludeIdentifierObservedLocked).
+	observed string
 }
 
 // mqttSendAction is one acquired PUBREL action, from before its durable CAS is issued

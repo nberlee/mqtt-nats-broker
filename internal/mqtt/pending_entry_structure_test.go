@@ -1241,6 +1241,7 @@ var pendingStructureEscapes = map[string]int{
 	"armedRestoredHintsLocked|ARG mqttRestoredUntransmitted":            1, // a predicate read
 	"armedRestoredHintsLocked|INLIT":                                    1, // a selector candidate, never stored beyond the call
 	"beginSendLocked|ARG rearmRefusedRestoredHintLocked":                1, // an admission-refused restored re-offer re-arms its hint
+	"beginSendLocked|ARG observedExclusionAdmitsLocked":                 1, // a predicate read: is this the allocation the survivor exclusion observed
 	"claimRestoredHintLocked|ARG mqttRestoredHintSubject":               1, // a read
 	"maybeCompleteFastRecoveryLocked|ARG armRestoredHintLocked":         1, // arms what it installs
 	"rearmRefusedRestoredHintLocked|ARG armRestoredHintLocked":          1,

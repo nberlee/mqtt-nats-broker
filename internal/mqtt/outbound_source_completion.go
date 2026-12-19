@@ -477,6 +477,11 @@ func (sess *mqttSession) armTerminalRetryWithLocked(c *client, ref mqttInflightS
 	return w
 }
 
+// mqttTestTerminalRetryAttemptHook runs in a terminal retry worker's callback after its membership
+// check and lock release, immediately before (returned false) and after (returned true) its
+// attempt. It may block. Nil in production.
+var mqttTestTerminalRetryAttemptHook = new(mqttKnob[func(ref mqttInflightSlotRef, acknowledged, returned bool)])
+
 // Called only under sess.mu. A deferred token stays in terminalRetries; the
 // outermost recovery scope owns dispatch on both successful and failed exits.
 func (sess *mqttSession) dispatchTerminalRetryLocked(w *mqttTerminalRetry) {
@@ -507,7 +512,13 @@ func (sess *mqttSession) dispatchTerminalRetryLocked(w *mqttTerminalRetry) {
 		}
 		w.prompt = false // Committed: every later attempt is a retry, paced as one.
 		sess.mu.Unlock()
+		if h := mqttTestTerminalRetryAttemptHook.Get(); h != nil {
+			h(w.ref, w.key.acknowledged, false)
+		}
 		done := sess.attemptTerminalRegisterRelease(w.c, w.ref.name.pi, w.ref, w.key.acknowledged)
+		if h := mqttTestTerminalRetryAttemptHook.Get(); h != nil {
+			h(w.ref, w.key.acknowledged, true)
+		}
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
 		if sess.terminalRetries[w.key] != w {

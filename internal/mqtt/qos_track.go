@@ -81,6 +81,7 @@ func (sess *mqttSession) bumpPI() uint16 {
 		if !usedInPublish && !usedInPubRel && !usedInSend && !usedInCustody && !sess.disposalPILocked(next) &&
 			!sess.fastRecoveryHoldsPILocked(next) {
 			sess.last_pi = next
+			sess.countMintLocked(next)
 			avail = true
 			break
 		}

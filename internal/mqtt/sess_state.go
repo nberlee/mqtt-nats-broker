@@ -807,6 +807,11 @@ type mqttSession struct {
 
 	// "Last used" publish packet identifier (PI). starting point searching for the next available.
 	last_pi uint16
+	// mintWatches counts the allocations of the identifiers survivor exits are watching across
+	// their unlocked reads (mqttMintWatch, mqttSurvivorSnapshot); an entry lives exactly as long as
+	// an exit holds it, so the map is bounded by the exits in flight. Not reset with last_pi: a
+	// held watch keeps counting across a reused object's allocator restart. Guarded by mu.
+	mintWatches map[uint16]*mqttMintWatch
 
 	// Maximum number of pending acks for this session.
 	maxp uint16

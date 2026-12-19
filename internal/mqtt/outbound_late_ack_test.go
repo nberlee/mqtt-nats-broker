@@ -1489,7 +1489,8 @@ func TestEveryDestructiveRouteEndsOrPreserves(t *testing.T) {
 		}},
 		{"reapRegisterGatedOutcome", func(f *testWithdrawFix, cur *mqttInflightRecord, seq uint64, d mqttInflightDisposition) string {
 			ref := mqttSlotRefFromRecord(f.subject, seq, cur)
-			return itoa(int(f.e.sess.reapRegisterGatedOutcome(seq, true, ref, d, mqttLicenceOf(f.e.c), nil)))
+			out, _ := f.e.sess.reapRegisterGatedOutcome(seq, true, ref, d, mqttLicenceOf(f.e.c), nil)
+			return itoa(int(out))
 		}},
 	}
 	dispositions := []struct {

@@ -8309,7 +8309,9 @@ The exclusion is a **conjunction of binds**, each naming an exact subject — wh
 the generation, so an absence in the current generation cannot discharge one retained for
 an older — and an exchange, or EMPTY where the site cannot name the occupant (a staged
 recovery release, `commitRecoveryReleaseLocked`, is exactly that shape). A merge ADDS a
-bind and never rewrites one, in both directions: adoption requires a unanimous,
+bind and never rewrites its subject or nonce, in both directions (the one field a merge may
+change is a survivor bind's observation, which it can only clear; see below): adoption
+requires a unanimous,
 non-empty, matching identity, so
 any empty bind or two differing nonces makes the exclusion permanently un-adoptable, and a
 lift requires a proven absence for EVERY bound subject at the instance the observation was
@@ -8317,6 +8319,52 @@ taken. Binds are a set, so an equivalent restriction is not duplicated; distinct
 restrictions still accumulate, and that residual is disclosed rather than bounded away.
 A recovered exchange ADOPTS its own exclusion atomically with its entry install, or it
 would be refused its own transmission by a reservation it owns.
+
+**A SURVIVOR BIND RECORDS WHICH ALLOCATION IT READ**
+([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)). One acknowledgement
+arms
+two terminal workers for one slot: its own attempt and the source continuation, whose first
+attempt comes a reconcile delay later. The first can delete the register and release the
+identifier hold. A session object fresh from a resume (a takeover or a restart) starts its
+allocator again at 1, so it re-mints exactly that identifier for its next register-route
+delivery. When a worker then reads the slot it finds the session's own successor, and its
+survivor exit installs the nonce-less bind: `doneOverSurvivor` at the first read and at the
+reread after its own advance, and the terminal reap's two exits (a gated reap that finds
+another allocation in place of its register, and the post-delete confirmation that finds a
+successor where its register was). That bind used to refuse the successor's every send,
+and only the successor's completion could remove the register that kept it from lifting.
+The bind is still installed, still nonce-less, and still restricts the allocator and the
+fast path exactly as before. It records `observed`, the nonce of the record the worker read,
+when that record names a different allocation on the same identifier. At section open
+(`observedExclusionAdmitsLocked`), a hold whose only live term is an exclusion lets an acting
+ordinary or retained PUBLISH through if every bind observed that allocation on its own slot
+and its allocation and slot nonces agree. Any named bind, strict or conflicting bind, other
+subject or other live term refuses. The section carries the exclusion object, so the
+identifier stays reserved through the section's end and a refused acquisition, and the
+durable acquisition remains the fence on output. A reassertion that does not carry the same
+observation leaves the bind strict for good. The install is fenced against the
+identifier's reuse since the read (`installSurvivorExclusionLocked`): between the worker's
+unlocked read and its install, the survivor can complete and the session can allocate the
+identifier again, and a bind observing the gone allocation would refuse the new one's
+every send. Each survivor exit therefore takes, under the session lock before its read, a
+watch on the identifier (`mqttMintWatch`, which `bumpPI` counts while any exit holds it
+and which each exit releases on every return, so the session keeps nothing per allocation
+and a held count cannot restart), the watch's count, and the identifier's exclusion instance
+(session-monotone; an abandoned admission names its allocation there). In the same
+critical section as the install, a moved count or instance, a moved generation, a subject
+that is not this session's slot for the identifier, or a PUBLISH or PUBREL entry of the
+session's own on the identifier whose allocation nonce is neither the one read nor the
+worker's own installs nothing; the last check stays because an identifier can be freed,
+and allocated again before the snapshot, while a peer-ended predecessor's register still
+stands. A refused exit reports not-done and its retry reads the slot again. The fence is
+not complete: an allocation minted while a predecessor's register still stands, and abandoned
+before the worker's snapshot, is not seen by any of these checks, and that order is a stated
+residual (`docs/CONFORMANCE.md`, "Outbound in-flight identifiers survive a restart and a
+failover"). When recovery
+restores, on the same session
+object, an ordinary allocation whose abandoned admission left its own named bind beside an
+observation of it, and those two binds are the identifier's whole exclusion, it removes only
+that named constituent, and the restored allocation then opens through the observation.
 
 **WHAT LIFTS ONE, exhaustively.** Four routes, and only four. Terminal cleanup lifts an
 exclusion whose subject it has proven EMPTY — the PUBLISH side in
