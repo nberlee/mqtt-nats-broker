@@ -941,9 +941,22 @@ there below are recorded in it.
   ([issue #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
 - [ ] Explain why QoS 2 delivery measured slower on `main` (20825a2) than before the QoS 1
-  fast path: about 35 against 54-59 msg/s in an external measurement, every run below the
-  single baseline run. Pair `make bench-outbound`'s QoS 2 cases between the two trees,
-  interleaved, then bisect over the fast path's commits if the gap holds
+  fast path: about 35 against 54-59 msg/s in an external measurement of an unidentified
+  baseline build. Not reproduced so far, and inconclusive by the rule fixed before
+  measuring (2026-12-20, one machine: 8 CPUs, 4.5 GiB). `make bench-outbound`'s QoS 2
+  burst, paired between d1bd73e (the fast path's parent) and 20825a2 over 10 interleaved
+  pairs, gave similar medians (standalone 17.9 against 18.9 msg/s, three brokers 33.9
+  against 33.1), though 20825a2's three-broker runs fell below 28.5 msg/s in 4 pairs
+  against 1. An external harness (native nats-server v2.15.2, 600 MiB GOMEMLIMIT per
+  process; 16 MQTT 5 publishers with one QoS 2 exchange in flight each, 2,000 messages of
+  128 bytes, one subscriber with Receive Maximum 65535; live and backlog cases; 10 rotated
+  rounds) found no comparison of v0.1.0-alpha.1, d1bd73e and 20825a2 slower; the 95%
+  intervals of 20825a2's paired rate ratios exclude 0.6 in both cases (lower bounds
+  0.838-0.939) but do not establish equivalence. That harness runs at about 10 msg/s, with
+  receipt gaps of about 20 s (up to 176 s) on every build, and only with keepalive off,
+  because a PINGRESP waits behind the read loop's queued acknowledgements; a stall shared
+  by all builds may mask a difference. Next: the baseline build's identity and the
+  measuring tool's settings
   ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
 ### 0.5 Small pre-alpha fixes
