@@ -3268,6 +3268,16 @@ func (sess *mqttSession) scanPubRelRecords(pubRelSubject string) (records []mqtt
 	return sess.scanPubRelRecordsCharged(pubRelSubject, nil)
 }
 
+// pubRelScanHooked reports whether a fixture stages the PUBREL scan's answer.
+func (sess *mqttSession) pubRelScanHooked() bool {
+	if sess.asm == nil {
+		return false
+	}
+	sess.asm.mu.RLock()
+	defer sess.asm.mu.RUnlock()
+	return sess.asm.testInflightPubRelScan != nil
+}
+
 // scanPubRelRecordsCharged is scanPubRelRecords with a per-record CHARGE, for the one caller that
 // runs under a bounded budget: the recovery pass.
 //

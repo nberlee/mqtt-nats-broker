@@ -345,7 +345,10 @@ var (
 	// reading an unreadable scan as "no PUBREL owed".
 	mqttTestLoadNextMsgHookV atomic.Pointer[func(stream, subject string, seq uint64) error]
 	mqttTestDeleteMsgHookV   atomic.Pointer[func(stream string, seq uint64) error]
-	mqttTestStoreMsgHookV    atomic.Pointer[func(subject string, hdrLen int, msg []byte) error]
+	// mqttTestLoadMsgHookV fails a point read by sequence, so a test can make a candidate's
+	// existence unprovable and assert terminal disposal retains the slot.
+	mqttTestLoadMsgHookV  atomic.Pointer[func(stream string, seq uint64) error]
+	mqttTestStoreMsgHookV atomic.Pointer[func(subject string, hdrLen int, msg []byte) error]
 	// mqttTestCloseCertPersistV observes every durable closure certificate a binding persists
 	// (issue #107 8c), before the write; returning false suppresses the write. Process-wide because
 	// the persister runs in its own goroutine with no account in reach.

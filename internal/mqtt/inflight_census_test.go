@@ -135,6 +135,7 @@ var mqttProtectedSinks = map[string][]string{
 		"loadInflightRecord",
 		"loadInflightRecordsMulti",
 		"scanPubRelRecords",
+		"walkSuffixLocked",
 	},
 	"durable-write": {
 		"storeInflightCAS",
@@ -717,15 +718,24 @@ var mqttCensusManifest = []mqttCensusRow{
 			"matching in-memory suppression only after the slot deletion is confirmed",
 	},
 	{
-		id: "C35ds", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
+		id: "C35ds", kind: censusEdge, fn: "disposeTerminalPubRelRecordsWalked",
 		sink: "scanPubRelRecords", status: censusLive,
-		test:     "TestIncompleteTerminalDuplicateScanRetainsTheSlot",
-		mutation: "N21-C35ds", oracle: "terminal slot presence",
-		why: "terminal deletion is licensed only by a complete scan of every PUBREL record " +
-			"on the incarnation subject; partial enumeration is never evidence of absence",
+		test:     "TestPubRelIndexReplacementAndOverflow",
+		mutation: "N21-C35ds", oracle: "the disposing exchange's record and terminal slot presence",
+		why: "past the index's cap terminal deletion is licensed only by a complete fresh scan " +
+			"of every PUBREL record on the incarnation subject; partial enumeration is never " +
+			"evidence of absence",
 	},
 	{
-		id: "C35dp", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
+		id: "C35di", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
+		sink: "walkSuffixLocked", status: censusLive,
+		test:     "TestPubRelIndexIncompleteWalkResumesAtTheFirstUnreadRecord",
+		mutation: "N21-C35di", oracle: "terminal slot and unread record presence",
+		why: "terminal deletion is licensed only by an index whose walk reached the end of the " +
+			"incarnation subject in this call; a failed suffix read retains the slot",
+	},
+	{
+		id: "C35dp", kind: censusEdge, fn: "disposeTerminalPubRelRecord",
 		sink: "deleteMsg", status: censusLive,
 		test:     "TestTerminalDuplicateDisposalPrecedesSlotDeletion",
 		mutation: "N21-C35dp", oracle: "duplicate record and terminal slot presence",

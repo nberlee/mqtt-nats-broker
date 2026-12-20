@@ -392,7 +392,10 @@ type mqttSession struct {
 	pubRelDeliverySubject  string
 	pubRelDeliverySubjectB []byte
 	pubRelSubject          string
-	seq                    uint64
+	// pubRelIndex is the incarnation's enumerated PUBREL records terminal disposal reads
+	// (pubrel_index.go); dropped with the generation.
+	pubRelIndex *mqttPubRelIndex
+	seq         uint64
 
 	// Session-affine delivery of started shared-subscription QoS 2 messages.
 	// q2AffGen is this session incarnation's durable generation: it namespaces the
@@ -1119,6 +1122,7 @@ func (sess *mqttSession) deriveGenerationLocked(gen string) {
 	sess.admissionContinuity = nil     // the retiring generation's admissions (issue #99 WP5)
 	subject, deliver, _ := mqttPubRelNames(sess.idHash, gen)
 	sess.pubRelSubject = subject
+	sess.pubRelIndex = nil // it names the retiring generation's subject
 	sess.pubRelDeliverySubject = deliver
 	sess.pubRelDeliverySubjectB = []byte(deliver)
 }

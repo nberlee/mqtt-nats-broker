@@ -1293,11 +1293,17 @@ storage block, and no universal revival is claimed.
 enumeration exhaustion; a failed read reads as the suffix's end). The
 SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported path runs:
 
-- `scanPubRelRecordsCharged` (`unsub_drain.go:3227`, on `$MQTT_out`), reached by a resume's
-  register recovery (`recoverInflightRegistersOnce`, `inflight_register.go:9356`), the
-  owed-PUBREL lookup (`findOwedPubRelRecord`, `pubrel_action.go:1596`), terminal PUBREL
-  disposal (`disposeTerminalPubRelRecords`, `pubrel_action.go:2310`) and the drain PUBREL
-  recovery (`recoverDrainPubRels`, `unsub_drain.go:3311`);
+- `scanPubRelRecordsCharged` (`unsub_drain.go:3227`, on `$MQTT_out`), reached by a
+  resume's register recovery (`recoverInflightRegistersOnce`,
+  `inflight_register.go:9356`), the owed-PUBREL lookup (`findOwedPubRelRecord`,
+  `pubrel_action.go:1596`), the overflow walk of terminal PUBREL disposal
+  (`disposeTerminalPubRelRecordsWalked`) and the drain PUBREL recovery
+  (`recoverDrainPubRels`, `unsub_drain.go:3311`);
+- the PUBREL record index terminal disposal reads (`pubrel_index.go`, on `$MQTT_out`): its
+  suffix walk is the same enumeration and can leave a silently skipped record behind its
+  cursor, and its point read of each candidate prunes a record a failed read answered as "no
+  message". Either persists until the index is rebuilt (past its cap) or its generation ends;
+  neither event is guaranteed, and neither restores a slot already deleted;
 - the account sweeps over `$MQTT_sess` (`sweepSessionExpiries`,
   `sweepOrphanedConsumersBefore`, `buildSessionRefs`, `adoptAbandonedTeardowns` and
   `sweepAcqReleaseVerdicts`), through `walkSessionRecords` (`sess_record_walk.go`): its
@@ -2696,6 +2702,22 @@ section). A subscription whose admissions or acquisitions keep losing therefore 
 delivering until they win or the connection closes, and the session's background authority
 writers stay yielded meanwhile; a stalled acquisition also keeps its flush's sections open
 and their identifiers reserved. No such stall was observed in the measured runs.
+
+### A PUBREL record stored after its exchange's terminal cleanup is left behind
+
+The writers of an outbound QoS 2 exchange's PUBREL record check the owner slot's phase and
+then store: the PUBREC handler records the slot's intent and stores (`publish_ack.go`),
+and the owed-record materialization checks `pubrel_intended`, enumerates and stores
+(`attemptOwedMaterialization`, `pubrel_action.go`). No fence joins the check to the store,
+so a writer that pauses after its check while another broker completes the exchange,
+disposes its records and deletes its terminal slot can then store a same-exchange record
+no later terminal disposal finds, because the slot it would dispose for is gone. The
+freshness fence before the slot delete does not see it: the record is on `$MQTT_out`, not
+on the slot. Terminal disposal is as complete as the store at the moment it reads; it does
+not close record creation, and neither did the fresh walk it replaced
+(docs/ARCHITECTURE.md, the terminal-cleanup paragraph). What becomes of such a record, and
+whether closing the window needs a coordination rule a same-version predecessor would not
+follow, is unresolved.
 
 ### Per-(Topic, QoS) delivery order: an intended implementation property
 
