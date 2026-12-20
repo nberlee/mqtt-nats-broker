@@ -8718,19 +8718,30 @@ fenceable downstream. An abandoned action therefore holds its identifier until i
 holder drains it, the generation is discarded, or an operator intervenes — stated as a
 real availability cost in `docs/CONFORMANCE.md` rather than disguised as bounded failover.
 
-The slot is the one authoritative owner; the PUBREL record is evidence and payload, not
-a second identifier claimant. At terminal, cleanup performs a complete scan of the
+The slot is the one authoritative owner; the PUBREL record is evidence and payload, not a
+second identifier claimant. At terminal, cleanup performs a complete scan of the
 incarnation's PUBREL subject, discharges affine proof before disposing every valid
 same-nonce canonical or duplicate record, rereads the slot's freshness fence, and only
-then exact-deletes it. It also requires the named source to be non-reofferable for every
-terminal slot, not only one whose `Retired` bit is already set. The phase itself is durable
-evidence that the payload is past PUBREC; a crash may have landed that phase but not the
-later retirement mark, and deleting the slot in that window would let a live source be
-sent again. `Complete` and `Lost` are distinct—the latter never licenses reaping a
-POSSIBLY-ATTEMPTED PUBLISH-phase exchange, though a PROVEN-UNSENT one it does, on the
-marker's evidence rather than the source's—but after PUBCOMP both mean no source can be
-re-offered. A live or
-unknown source, incomplete scan or failed disposal keeps `pubrel_terminal`.
+then exact-deletes it. The scan reads the session's PUBREL record index
+(`pubrel_index.go`): each disposal walks only the records stored since the previous one,
+and point-reads each record of its own exchange before interpreting it, so it yields what
+a fresh walk would at that moment, at requests proportional to the new and matching
+records rather than to every outstanding exchange's canonical record. A fresh walk per
+PUBCOMP made a burst of N QoS 2 deliveries cost O(N²) store requests on the subscriber's
+read loop, where a PINGREQ waits behind them. The index belongs to one generation, records
+and cursor drop together when it passes its cap (that disposal walks afresh), and only a
+confirmed delete or a point read answering "no message" forgets a record. The terminal
+phase does not close record creation: the writers check the slot's phase and then store,
+so a writer paused across another broker's terminal cleanup can store a same-exchange
+record no later disposal finds (`docs/CONFORMANCE.md`). It also requires the named source
+to be non-reofferable for every terminal slot, not only one whose `Retired` bit is already
+set. The phase itself is durable evidence that the payload is past PUBREC; a crash may
+have landed that phase but not the later retirement mark, and deleting the slot in that
+window would let a live source be sent again. `Complete` and `Lost` are distinct—the
+latter never licenses reaping a POSSIBLY-ATTEMPTED PUBLISH-phase exchange, though a
+PROVEN-UNSENT one it does, on the marker's evidence rather than the source's—but after
+PUBCOMP both mean no source can be re-offered. A live or unknown source, incomplete scan
+or failed disposal keeps `pubrel_terminal`.
 
 **Every mutation of a slot goes through one gated path.** `casInflightSlot` loads the
 record, proves the occupant is still this exchange, applies the phase gate, mutates
@@ -16611,30 +16622,32 @@ prerequisite and adds no compensation.
   same way, and so is every record a generation's or a lifecycle's retirement purges after
   it was rewritten, the session record included; the restore deletes a revived session
   record of a noncurrent generation (see "Where a generation stands").
-- **[issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)** (a
-  failed store read answers as the end of a suffix enumeration). The
-  supported suffix enumerations are the next-message walks through
-  `loadNextMsgFromSeq`: `scanPubRelRecordsCharged` (`unsub_drain.go:3227`), which every
-  PUBREL scan reaches - resume recovery (`recoverInflightRegistersOnce`), drain recovery
-  (`recoverDrainPubRels`), `findOwedPubRelRecord`, `disposeTerminalPubRelRecords`, and
-  the teardown's proof walk (`secureQ2AffPubRelProofsCharged`, run on every teardown
-  that holds a PUBREL durable); the orphan sweep (`collectInboundQoS2Candidates`,
-  `collectInflightCandidates`, `orphan_qos2_sweep.go`); `walkSessionRecords`
-  (`sess_record_walk.go`),
-  the session-record walk of `sweepSessionExpiries`, `sweepOrphanedConsumersBefore`,
-  `adoptAbandonedTeardowns`, `buildSessionRefs` and `sweepAcqReleaseVerdicts`, in its
-  tail above the subject listing's watermark and its whole-stream walk past one page (its
-  loads of the listed subjects are point reads: a failed one skips that record);
-  and `scanWillOutbox` (`will_outbox.go`). `sweepSharedGroupRetirements` left
-  this list on 2026-11-09: it lists the group records (`streamSubjectsComplete`), defers
-  the whole pass on an incomplete listing, and loads each record by subject, so a failed
-  point read skips that group until the next pass. The two affine
-  claim walks (`qos2_shared_affine.go:3820`, `:4008`) are chapter P's. The custody duty
-  traversal (`traverseGenerationInventory`) is NOT a suffix enumeration: it reads named
-  ordinals at exact subjects through `loadLastMsgForMulti`, bounded by the ledger, and
-  an unreadable ordinal is uncertain by its subject. The `STREAM.INFO` subject listings
-  (`streamSubjectsComplete`, `enumerateInflightSubjects`) are a different API and are
-  not counted here.
+- **[issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)** (a failed store
+  read answers as the end of a suffix enumeration). The supported suffix enumerations are
+  the next-message walks through `loadNextMsgFromSeq`: `scanPubRelRecordsCharged`
+  (`unsub_drain.go:3227`), which every PUBREL scan reaches - resume recovery
+  (`recoverInflightRegistersOnce`), drain recovery (`recoverDrainPubRels`),
+  `findOwedPubRelRecord`, and the teardown's proof walk (`secureQ2AffPubRelProofsCharged`,
+  run on every teardown that holds a PUBREL durable); the PUBREL record index terminal
+  disposal reads (`pubrel_index.go`), whose suffix walk can leave a silently skipped
+  record behind its cursor and whose candidate point read can prune a record a failed read
+  answered as absent, until the index is rebuilt past its cap or its generation ends; the
+  orphan sweep (`collectInboundQoS2Candidates`, `collectInflightCandidates`,
+  `orphan_qos2_sweep.go`); `walkSessionRecords` (`sess_record_walk.go`), the
+  session-record walk of `sweepSessionExpiries`, `sweepOrphanedConsumersBefore`,
+  `adoptAbandonedTeardowns`, `buildSessionRefs` and `sweepAcqReleaseVerdicts`, in its tail
+  above the subject listing's watermark and its whole-stream walk past one page (its loads
+  of the listed subjects are point reads: a failed one skips that record); and
+  `scanWillOutbox` (`will_outbox.go`). `sweepSharedGroupRetirements` left this list on
+  2026-11-09: it lists the group records (`streamSubjectsComplete`), defers the whole pass
+  on an incomplete listing, and loads each record by subject, so a failed point read skips
+  that group until the next pass. The two affine claim walks
+  (`qos2_shared_affine.go:3820`, `:4008`) are chapter P's. The custody duty traversal
+  (`traverseGenerationInventory`) is NOT a suffix enumeration: it reads named ordinals at
+  exact subjects through `loadLastMsgForMulti`, bounded by the ledger, and an unreadable
+  ordinal is uncertain by its subject. The `STREAM.INFO` subject listings
+  (`streamSubjectsComplete`, `enumerateInflightSubjects`) are a different API and are not
+  counted here.
 - **[issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)** (a
   point-read failure answers as absence). The CONNECT ownership reads
   (`loadOutboundAuthority` in the acceptance, the bind and their resolution, and the

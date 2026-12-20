@@ -507,6 +507,16 @@ func setMQTTTestLoadNextMsgHook(h func(stream, subject string, seq uint64) error
 	return mqttTestRestoreOnce(func() { mqttTestLoadNextMsgHookV.Store(prev) })
 }
 
+func setMQTTTestLoadMsgHook(h func(stream string, seq uint64) error) func() {
+	prev := mqttTestLoadMsgHookV.Load()
+	if h == nil {
+		mqttTestLoadMsgHookV.Store(nil)
+	} else {
+		mqttTestLoadMsgHookV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestLoadMsgHookV.Store(prev) })
+}
+
 func setMQTTTestDeleteMsgHook(h func(stream string, seq uint64) error) func() {
 	prev := mqttTestDeleteMsgHookV.Load()
 	if h == nil {

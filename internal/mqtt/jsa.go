@@ -1141,6 +1141,11 @@ func (jsa *mqttJSA) loadNextMsgFromSeq(streamName, subject string, seq uint64) (
 }
 
 func (jsa *mqttJSA) loadMsg(streamName string, seq uint64) (*StoredMsg, error) {
+	if h := mqttTestLoadMsgHookV.Load(); h != nil {
+		if err := (*h)(streamName, seq); err != nil {
+			return nil, err
+		}
+	}
 	mreq := &JSApiMsgGetRequest{Seq: seq}
 	req, err := json.Marshal(mreq)
 	if err != nil {

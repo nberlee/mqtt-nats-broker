@@ -2280,7 +2280,9 @@ func (sess *mqttSession) finalizeTerminalSlotObserved(c *client, ref mqttInfligh
 		return mqttTerminalRetainedReoffer, _EMPTY_
 	}
 	// COMPLETE THE RECORD SIDE BEFORE THE SLOT SIDE. A peer may have stored more than one
-	// same-exchange PUBREL before the phase gate closed record creation. Every such record
+	// same-exchange PUBREL: the writers check the slot's phase and then store, so the terminal
+	// phase does not close record creation, and a record stored after this slot is gone is found
+	// by no later disposal of it (docs/CONFORMANCE.md). Every record present now
 	// must have its affine proof discharged first and then be removed with a confirmed JS
 	// operation. A partial enumeration, an uninterpretable same-exchange record, a failed
 	// proof discharge or a failed removal keeps the terminal slot: deleting it first would
@@ -2352,6 +2354,10 @@ func (sess *mqttSession) finalizeTerminalSlotObserved(c *client, ref mqttInfligh
 
 // disposeTerminalPubRelRecords performs §8's complete terminal scan.
 //
+// The enumeration is the session's PUBREL record index (pubrel_index.go): each call reads only
+// the records stored since the last, and point-reads each of this exchange's records before
+// interpreting it, which yields what a fresh walk now would at O(new + matching) requests.
+//
 // The scan is scoped to this session incarnation's PUBREL subject and considers only
 // records that positively match the terminal slot's exchange identity. Unrelated and
 // different-nonce records are never destroyed on this slot's behalf. A matching record
@@ -2383,37 +2389,99 @@ func (sess *mqttSession) disposeTerminalPubRelRecords(c *client, slot *mqttInfli
 	if pubRelSubject == _EMPTY_ || pubRelDurable == _EMPTY_ || pubRelDurable != slot.PubRelDurable {
 		return false
 	}
+	if sess.pubRelScanHooked() {
+		// A fixture staging the scan's answer: enumerate through it, as before the index.
+		return sess.disposeTerminalPubRelRecordsWalked(c, slot, pubRelSubject, pubRelDurable)
+	}
+	idx := sess.pubRelIndexFor(pubRelSubject)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	switch idx.walkSuffixLocked(sess.jsa) {
+	case mqttPubRelIndexIncomplete:
+		return false
+	case mqttPubRelIndexOverflow:
+		sess.detachPubRelIndex(idx)
+		return sess.disposeTerminalPubRelRecordsWalked(c, slot, pubRelSubject, pubRelDurable)
+	}
+	for _, seq := range idx.candidatesLocked(slot.PI, slot.Nonce) {
+		// EXISTENCE FIRST: the index may hold a record removed since it was read, and only a
+		// present record is interpreted.
+		smsg, err := sess.jsa.loadMsg(mqttOutStreamName, seq)
+		if err != nil {
+			if isErrorOtherThan(err, JSNoMessageFoundErr) {
+				return false
+			}
+			idx.pruneLocked(seq)
+			continue
+		}
+		if smsg == nil {
+			return false
+		}
+		if smsg.Subject != pubRelSubject {
+			idx.pruneLocked(seq)
+			continue
+		}
+		rec := mqttStoredPubRelOf(smsg)
+		if !mqttTerminalRecordIsOurs(slot, rec) {
+			continue
+		}
+		if rec.shapeErr != nil || !sess.disposeTerminalPubRelRecord(c, slot, rec, pubRelDurable) {
+			return false
+		}
+		idx.pruneLocked(seq)
+	}
+	return true
+}
+
+// disposeTerminalPubRelRecordsWalked is disposal over a complete fresh walk: the index's overflow
+// fallback, and the enumeration a fixture stages through testInflightPubRelScan.
+func (sess *mqttSession) disposeTerminalPubRelRecordsWalked(c *client, slot *mqttInflightRecord,
+	pubRelSubject, pubRelDurable string) bool {
+
 	records, _, complete := sess.scanPubRelRecords(pubRelSubject)
 	if !complete {
 		return false
 	}
 	for _, rec := range records {
-		if rec.pi != slot.PI || rec.owner.State != mqttPubRelOwnerValid ||
-			rec.owner.Nonce != slot.Nonce {
+		if !mqttTerminalRecordIsOurs(slot, rec) {
 			continue
 		}
-		if rec.shapeErr != nil || rec.srcDur != slot.Dur || rec.srcSeq != slot.Seq {
-			return false
-		}
-		if slot.Q2AffClaim == _EMPTY_ {
-			if rec.affRef.State != mqttPubRelAffineRefAbsent {
-				return false
-			}
-		} else {
-			if !rec.affRef.valid() || rec.affRef.Claim != slot.Q2AffClaim ||
-				rec.affRef.Copy != slot.Q2AffCopy {
-				return false
-			}
-		}
-		if !sess.dischargeQ2AffPubRelProof(c, slot.PI,
-			mqttDeferredKey{pubRelDurable, rec.seq}, rec.affRef) {
-			return false
-		}
-		if err := sess.jsa.deleteMsg(mqttOutStreamName, rec.seq, true); err != nil {
+		if rec.shapeErr != nil || !sess.disposeTerminalPubRelRecord(c, slot, rec, pubRelDurable) {
 			return false
 		}
 	}
 	return true
+}
+
+// mqttTerminalRecordIsOurs reports whether rec names the terminal slot's exchange: its
+// identifier and a valid owner nonce equal to the slot's. Only such a record is disposed on the
+// slot's behalf; any other is another exchange's and is never touched.
+func mqttTerminalRecordIsOurs(slot *mqttInflightRecord, rec mqttStoredPubRel) bool {
+	return rec.pi == slot.PI && rec.owner.State == mqttPubRelOwnerValid && rec.owner.Nonce == slot.Nonce
+}
+
+// disposeTerminalPubRelRecord disposes one interpretable record of the terminal slot's
+// exchange: it must carry the slot's exact source and affine identity, have its affine proof
+// discharged, and be removed by a confirmed exact delete. False retains the slot. The caller has
+// matched the exchange and refused a record whose shape this broker does not write.
+func (sess *mqttSession) disposeTerminalPubRelRecord(c *client, slot *mqttInflightRecord,
+	rec mqttStoredPubRel, pubRelDurable string) bool {
+
+	if rec.srcDur != slot.Dur || rec.srcSeq != slot.Seq {
+		return false
+	}
+	if slot.Q2AffClaim == _EMPTY_ {
+		if rec.affRef.State != mqttPubRelAffineRefAbsent {
+			return false
+		}
+	} else if !rec.affRef.valid() || rec.affRef.Claim != slot.Q2AffClaim ||
+		rec.affRef.Copy != slot.Q2AffCopy {
+		return false
+	}
+	if !sess.dischargeQ2AffPubRelProof(c, slot.PI, mqttDeferredKey{pubRelDurable, rec.seq}, rec.affRef) {
+		return false
+	}
+	return sess.jsa.deleteMsg(mqttOutStreamName, rec.seq, true) == nil
 }
 
 // mqttSlotAdvanceOutcome is what a required terminal advance concluded, and it is

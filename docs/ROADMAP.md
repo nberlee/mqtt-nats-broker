@@ -952,10 +952,15 @@ there below are recorded in it.
   128 bytes, one subscriber with Receive Maximum 65535; live and backlog cases; 10 rotated
   rounds) found no comparison of v0.1.0-alpha.1, d1bd73e and 20825a2 slower; the 95%
   intervals of 20825a2's paired rate ratios exclude 0.6 in both cases (lower bounds
-  0.838-0.939) but do not establish equivalence. That harness runs at about 10 msg/s, with
-  receipt gaps of about 20 s (up to 176 s) on every build, and only with keepalive off,
-  because a PINGRESP waits behind the read loop's queued acknowledgements; a stall shared
-  by all builds may mask a difference. Next: the baseline build's identity and the
+  0.838-0.939) but do not establish equivalence. That harness ran at about 10 msg/s, with
+  receipt gaps of about 20 s (up to 176 s) on every build, and only with keepalive off:
+  each PUBCOMP's terminal cleanup walked every stored PUBREL record of the session, one
+  store request each, on the read loop a PINGREQ waits behind, so that cost and the stall
+  grew with the outstanding exchanges. Terminal cleanup now reads an incremental
+  per-incarnation record index (2026-12-20): on 2,000 messages it settles in under 1 s
+  against 170-214 s, runs at about 17 msg/s against 7-8 and completes at keepalive 60
+  (single interleaved runs). The comparison above was measured with that stall on every
+  build, which may mask a difference. Next: the baseline build's identity and the
   measuring tool's settings
   ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
