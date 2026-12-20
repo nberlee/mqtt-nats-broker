@@ -16,6 +16,8 @@ package mqtt
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -211,9 +213,10 @@ func TestPubRelIndexIncompleteWalkResumesAtTheFirstUnreadRecord(t *testing.T) {
 	}
 }
 
-// A candidate removed since the index read it is skipped and forgotten; a candidate whose
-// existence cannot be read retains the slot.
-func TestPubRelIndexPointReadsEveryCandidate(t *testing.T) {
+// An ordinary candidate removed since the index read it: its one delete attempt fails, the read
+// that follows proves it gone, and it is forgotten without retaining the slot. When neither the
+// delete nor the read succeeds, the slot is retained.
+func TestPubRelIndexProvesAFailedDeleteAbsentBeforeForgetting(t *testing.T) {
 	e := testNewPubRelIndexEnv(t, "pubrel-index-presence")
 	slot := e.terminal(7, 70)
 	gone := e.store(t, slot, 70, _EMPTY_)
@@ -225,10 +228,16 @@ func TestPubRelIndexPointReadsEveryCandidate(t *testing.T) {
 	if err := e.asm.jsa.deleteMsg(mqttOutStreamName, gone, true); err != nil {
 		t.Fatalf("removing the record behind the index: %v", err)
 	}
-	var discharged atomic.Int32
+	var deletes, reads atomic.Int32
 	restoreDel := setMQTTTestDeleteMsgHook(func(stream string, seq uint64) error {
 		if seq == gone {
-			discharged.Add(1)
+			deletes.Add(1)
+		}
+		return nil
+	})
+	restoreRead := setMQTTTestLoadMsgHook(func(stream string, seq uint64) error {
+		if seq == gone {
+			reads.Add(1)
 		}
 		return nil
 	})
@@ -236,8 +245,10 @@ func TestPubRelIndexPointReadsEveryCandidate(t *testing.T) {
 		t.Fatal("a removed candidate must not retain the slot")
 	}
 	restoreDel()
-	if discharged.Load() != 0 {
-		t.Fatal("disposal acted on a record the index held but the store no longer does")
+	restoreRead()
+	if deletes.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("a removed ordinary candidate costs one failed delete and one read, got %d and %d",
+			deletes.Load(), reads.Load())
 	}
 	if idx.holds(gone) {
 		t.Fatal("a candidate proven absent must be pruned")
@@ -245,19 +256,160 @@ func TestPubRelIndexPointReadsEveryCandidate(t *testing.T) {
 
 	held := e.terminal(9, 90)
 	kept := e.store(t, held, 90, _EMPTY_)
-	restore := setMQTTTestLoadMsgHook(func(stream string, seq uint64) error {
+	restoreDel = setMQTTTestDeleteMsgHook(func(stream string, seq uint64) error {
+		if seq == kept {
+			return errors.New("test: the delete failed")
+		}
+		return nil
+	})
+	defer restoreDel()
+	restoreRead = setMQTTTestLoadMsgHook(func(stream string, seq uint64) error {
 		if stream == mqttOutStreamName && seq == kept {
 			return errors.New("test: the point read failed")
 		}
 		return nil
 	})
-	defer restore()
+	defer restoreRead()
 	if e.dispose(held) {
-		t.Fatal("an unreadable candidate must retain the slot")
+		t.Fatal("a candidate neither deleted nor read must retain the slot")
 	}
-	restore()
+	restoreDel()
+	restoreRead()
 	if !e.present(t, kept) || !idx.holds(kept) {
-		t.Fatal("an unreadable candidate must stay in the store and the index")
+		t.Fatal("a candidate neither deleted nor read must stay in the store and the index")
+	}
+}
+
+// An ordinary candidate still stored whose delete fails retains the slot and stays indexed: the
+// read after the failure finds it standing.
+func TestPubRelIndexKeepsAStandingRecordWhoseDeleteFailed(t *testing.T) {
+	e := testNewPubRelIndexEnv(t, "pubrel-index-standing")
+	slot := e.terminal(13, 130)
+	seq := e.store(t, slot, 130, _EMPTY_)
+	restore := setMQTTTestDeleteMsgHook(func(stream string, s uint64) error {
+		if s == seq {
+			return errors.New("test: the delete failed")
+		}
+		return nil
+	})
+	defer restore()
+	if e.dispose(slot) {
+		t.Fatal("a standing record whose delete failed must retain the slot")
+	}
+	if !e.present(t, seq) || !e.index(t).holds(seq) {
+		t.Fatal("a standing record whose delete failed must stay stored and indexed")
+	}
+}
+
+// One exchange outstanding: a disposal costs what a fresh walk does, two suffix reads and one
+// delete, with no point read.
+func TestPubRelIndexDisposalAtOneOutstandingMatchesAFreshWalk(t *testing.T) {
+	e := testNewPubRelIndexEnv(t, "pubrel-index-one")
+	var next, reads, deletes atomic.Int32
+	r1 := setMQTTTestLoadNextMsgHook(func(stream, subject string, _ uint64) error {
+		if subject == e.subject {
+			next.Add(1)
+		}
+		return nil
+	})
+	defer r1()
+	r2 := setMQTTTestLoadMsgHook(func(string, uint64) error { reads.Add(1); return nil })
+	defer r2()
+	r3 := setMQTTTestDeleteMsgHook(func(string, uint64) error { deletes.Add(1); return nil })
+	defer r3()
+	for i := 0; i < 5; i++ {
+		s := e.terminal(uint16(60+i), uint64(600+i))
+		e.store(t, s, s.Seq, _EMPTY_)
+		next.Store(0)
+		reads.Store(0)
+		deletes.Store(0)
+		if !e.dispose(s) {
+			t.Fatalf("disposal %d refused", i)
+		}
+		if next.Load() != 2 || reads.Load() != 0 || deletes.Load() != 1 {
+			t.Fatalf("disposal %d: %d suffix reads, %d point reads, %d deletes; want 2, 0, 1",
+				i, next.Load(), reads.Load(), deletes.Load())
+		}
+	}
+}
+
+// An affine candidate is proven present before its proof is discharged and before it is deleted:
+// a stored one goes read, discharge, delete, in that order; an unreadable one, and one the read
+// finds gone, is neither discharged nor deleted.
+func TestPubRelIndexReadsAnAffineCandidateFirst(t *testing.T) {
+	claim := mqttQ2AffClaimSubject(mqttSharedConsumerDurablePrefix+"0123456789abcdef_"+mqttSharedIncToken(1), 42)
+	copySubj := mqttQ2AffCopySubject("abcd1234", testQ2AffFixtureNonce,
+		strings.Repeat("a", mqttQ2AffClaimHashLen), testQ2AffFixtureNonce)
+	for _, tc := range []struct {
+		name string
+		read func(seq uint64) error // the point read's injected outcome
+		gone bool                   // remove the record behind the index first
+		want []string
+		ok   bool
+	}{
+		{"stored", func(uint64) error { return nil }, false, []string{"read", "discharge", "delete"}, true},
+		{"unreadable", func(uint64) error { return errors.New("test: the point read failed") }, false,
+			[]string{"read"}, false},
+		{"gone", func(uint64) error { return nil }, true, []string{"read"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := testNewPubRelIndexEnv(t, "pubrel-index-affine")
+			slot := e.terminal(14, 140)
+			slot.Q2AffClaim, slot.Q2AffCopy = claim, copySubj
+			msg, hdr := mqttNewCorrelatedPubRel(slot.PI, slot.Nonce, testPubRelIndexSrcDur, 140, _EMPTY_,
+				claim, copySubj)
+			if ref := mqttParsePubRelAffineRef(msg[:hdr]); !ref.valid() {
+				t.Fatalf("fixture: the affine reference must decode valid: %+v", ref)
+			}
+			seq := e.storeRaw(t, hdr, msg)
+			e.dispose(e.terminal(15, 150)) // index the record
+			if tc.gone {
+				if err := e.asm.jsa.deleteMsg(mqttOutStreamName, seq, true); err != nil {
+					t.Fatalf("removing the record behind the index: %v", err)
+				}
+			}
+			var order []string
+			var mu sync.Mutex
+			note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+			e.asm.mu.Lock()
+			e.asm.testQ2AffClaimLoad = func(subject string) (*mqttQ2AffClaim, uint64, error) {
+				if subject == claim {
+					note("discharge")
+				}
+				return nil, 0, nil // no assignment stands: nothing is owed
+			}
+			e.asm.mu.Unlock()
+			defer func() { e.asm.mu.Lock(); e.asm.testQ2AffClaimLoad = nil; e.asm.mu.Unlock() }()
+			r1 := setMQTTTestLoadMsgHook(func(_ string, s uint64) error {
+				if s == seq {
+					note("read")
+					return tc.read(s)
+				}
+				return nil
+			})
+			defer r1()
+			r2 := setMQTTTestDeleteMsgHook(func(_ string, s uint64) error {
+				if s == seq {
+					note("delete")
+				}
+				return nil
+			})
+			defer r2()
+			if got := e.dispose(slot); got != tc.ok {
+				t.Fatalf("disposal returned %v, want %v", got, tc.ok)
+			}
+			r1()
+			r2()
+			mu.Lock()
+			got := strings.Join(order, ",")
+			mu.Unlock()
+			if got != strings.Join(tc.want, ",") {
+				t.Fatalf("affine candidate order %q, want %q", got, strings.Join(tc.want, ","))
+			}
+			if !tc.ok && (!e.present(t, seq) || !e.index(t).holds(seq)) {
+				t.Fatal("a retained affine candidate must stay stored and indexed")
+			}
+		})
 	}
 }
 
@@ -411,5 +563,31 @@ func TestPubRelIndexDisposalCostIsLinear(t *testing.T) {
 	// One walk of n records plus one end-of-suffix read per disposal.
 	if got, limit := reads.Load(), int64(2*n+2); got > limit {
 		t.Fatalf("%d disposals made %d suffix reads, want at most %d", n, got, limit)
+	}
+}
+
+// Past the cap the disposal walks afresh, and there too a record whose delete fails retains the
+// slot.
+func TestPubRelIndexOverflowWalkKeepsARecordWhoseDeleteFailed(t *testing.T) {
+	e := testNewPubRelIndexEnv(t, "pubrel-index-overflow-delete")
+	prev := mqttPubRelIndexCap
+	mqttPubRelIndexCap = 1
+	defer func() { mqttPubRelIndexCap = prev }()
+	e.store(t, e.terminal(70, 700), 700, _EMPTY_)
+	slot := e.terminal(71, 710)
+	seq := e.store(t, slot, 710, _EMPTY_)
+	restore := setMQTTTestDeleteMsgHook(func(_ string, s uint64) error {
+		if s == seq {
+			return errors.New("test: the delete failed")
+		}
+		return nil
+	})
+	defer restore()
+	if e.dispose(slot) {
+		t.Fatal("a record whose delete failed past the cap must retain the slot")
+	}
+	restore()
+	if !e.present(t, seq) {
+		t.Fatal("the record whose delete failed must stay stored")
 	}
 }

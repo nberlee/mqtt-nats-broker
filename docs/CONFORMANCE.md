@@ -1301,9 +1301,10 @@ SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported p
   (`recoverDrainPubRels`, `unsub_drain.go:3311`);
 - the PUBREL record index terminal disposal reads (`pubrel_index.go`, on `$MQTT_out`): its
   suffix walk is the same enumeration and can leave a silently skipped record behind its
-  cursor, and its point read of each candidate prunes a record a failed read answered as "no
-  message". Either persists until the index is rebuilt (past its cap) or its generation ends;
-  neither event is guaranteed, and neither restores a slot already deleted;
+  cursor, and its point read of a candidate (first for an affine or refused record, after
+  a failed delete for an ordinary one) prunes a record a failed read answered as "no
+  message". Either persists until the index is rebuilt (past its cap) or its generation
+  ends; neither event is guaranteed, and neither restores a slot already deleted;
 - the account sweeps over `$MQTT_sess` (`sweepSessionExpiries`,
   `sweepOrphanedConsumersBefore`, `buildSessionRefs`, `adoptAbandonedTeardowns` and
   `sweepAcqReleaseVerdicts`), through `walkSessionRecords` (`sess_record_walk.go`): its

@@ -33,8 +33,9 @@ import (
 // Stream sequences only grow and a stored record never changes, so a record below the cursor
 // was read by an earlier walk and a record at or above it is read by this call's walk: the
 // records it yields are those a fresh walk started now would yield, except that some may have
-// been removed since. Existence is the only stale fact, so every candidate is point-read before
-// anything interprets it. That holds under JetStream's contract; a store that answers a failed
+// been removed since. Existence is the only stale fact, so presence is proven before anything acts
+// on a candidate: an ordinary record's confirmed delete proves it (a failed one is read to tell a
+// record gone from one standing), and an affine or refused record is point-read first. That holds under JetStream's contract; a store that answers a failed
 // read with "no message" (issue #110) can leave a record behind the cursor or prune a live
 // candidate until the index is rebuilt or the incarnation ends — stated in docs/CONFORMANCE.md,
 // not worked around.
