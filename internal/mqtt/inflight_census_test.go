@@ -735,6 +735,15 @@ var mqttCensusManifest = []mqttCensusRow{
 			"incarnation subject in this call; a failed suffix read retains the slot",
 	},
 	{
+		id: "C35dd", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
+		sink: "deleteMsg", status: censusLive,
+		test:     "TestPubRelIndexKeepsAStandingRecordWhoseDeleteFailed",
+		mutation: "N21-C35dd", oracle: "standing record and terminal slot presence",
+		why: "an ordinary record of the slot's exchange is removed by a confirmed delete whose " +
+			"Success is its presence proof; a failed delete is read before the record is forgotten, " +
+			"and a standing one retains the slot",
+	},
+	{
 		id: "C35dp", kind: censusEdge, fn: "disposeTerminalPubRelRecord",
 		sink: "deleteMsg", status: censusLive,
 		test:     "TestTerminalDuplicateDisposalPrecedesSlotDeletion",

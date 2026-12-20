@@ -8724,12 +8724,14 @@ incarnation's PUBREL subject, discharges affine proof before disposing every val
 same-nonce canonical or duplicate record, rereads the slot's freshness fence, and only
 then exact-deletes it. The scan reads the session's PUBREL record index
 (`pubrel_index.go`): each disposal walks only the records stored since the previous one,
-and point-reads each record of its own exchange before interpreting it, so it yields what
-a fresh walk would at that moment, at requests proportional to the new and matching
-records rather than to every outstanding exchange's canonical record. A fresh walk per
-PUBCOMP made a burst of N QoS 2 deliveries cost O(N²) store requests on the subscriber's
-read loop, where a PINGREQ waits behind them. The index belongs to one generation, records
-and cursor drop together when it passes its cap (that disposal walks afresh), and only a
+and proves each record of its own exchange present before acting on it (an ordinary
+record's confirmed delete is that proof, a failed delete is read to tell a record gone
+from one standing, and an affine or refused record is read first), so it yields what a
+fresh walk would at that moment, at requests proportional to the new and matching records
+rather than to every outstanding exchange's canonical record. A fresh walk per PUBCOMP
+made a burst of N QoS 2 deliveries cost O(N²) store requests on the subscriber's read
+loop, where a PINGREQ waits behind them. The index belongs to one generation, records and
+cursor drop together when it passes its cap (that disposal walks afresh), and only a
 confirmed delete or a point read answering "no message" forgets a record. The terminal
 phase does not close record creation: the writers check the slot's phase and then store,
 so a writer paused across another broker's terminal cleanup can store a same-exchange

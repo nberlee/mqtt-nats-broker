@@ -2355,8 +2355,8 @@ func (sess *mqttSession) finalizeTerminalSlotObserved(c *client, ref mqttInfligh
 // disposeTerminalPubRelRecords performs §8's complete terminal scan.
 //
 // The enumeration is the session's PUBREL record index (pubrel_index.go): each call reads only
-// the records stored since the last, and point-reads each of this exchange's records before
-// interpreting it, which yields what a fresh walk now would at O(new + matching) requests.
+// the records stored since the last and proves each of this exchange's records present before
+// acting on it, which yields what a fresh walk now would at O(new + matching) requests.
 //
 // The scan is scoped to this session incarnation's PUBREL subject and considers only
 // records that positively match the terminal slot's exchange identity. Unrelated and
@@ -2404,8 +2404,28 @@ func (sess *mqttSession) disposeTerminalPubRelRecords(c *client, slot *mqttInfli
 		return sess.disposeTerminalPubRelRecordsWalked(c, slot, pubRelSubject, pubRelDurable)
 	}
 	for _, seq := range idx.candidatesLocked(slot.PI, slot.Nonce) {
-		// EXISTENCE FIRST: the index may hold a record removed since it was read, and only a
-		// present record is interpreted.
+		// AN ORDINARY RECORD'S CONFIRMED DELETE IS ITS PRESENCE PROOF. Its affine discharge is a
+		// no-op, so nothing is owed before the delete, and only a removal that happened answers
+		// Success; the cached decode equals a fresh one because stored records never change. A
+		// failed delete is read once to tell a record already gone from one still standing.
+		// Saving the read keeps a disposal at the fresh walk's three requests when one exchange is
+		// outstanding.
+		if cached, ok := idx.recs[seq]; ok && mqttTerminalRecordIsOrdinary(slot, cached) {
+			if sess.jsa.deleteMsg(mqttOutStreamName, seq, true) == nil {
+				idx.pruneLocked(seq)
+				continue
+			}
+			switch sess.pubRelCandidatePresent(pubRelSubject, seq) {
+			case mqttPubRelCandidateAbsent:
+				idx.pruneLocked(seq)
+				continue
+			default:
+				return false
+			}
+		}
+		// EXISTENCE FIRST for every other candidate (an affine record, or one disposal refuses):
+		// a record removed since it was indexed is not interpreted, and its proof is not
+		// discharged.
 		smsg, err := sess.jsa.loadMsg(mqttOutStreamName, seq)
 		if err != nil {
 			if isErrorOtherThan(err, JSNoMessageFoundErr) {
@@ -2458,6 +2478,40 @@ func (sess *mqttSession) disposeTerminalPubRelRecordsWalked(c *client, slot *mqt
 // slot's behalf; any other is another exchange's and is never touched.
 func mqttTerminalRecordIsOurs(slot *mqttInflightRecord, rec mqttStoredPubRel) bool {
 	return rec.pi == slot.PI && rec.owner.State == mqttPubRelOwnerValid && rec.owner.Nonce == slot.Nonce
+}
+
+// mqttTerminalRecordIsOrdinary reports whether rec is a record of the slot's exchange that
+// disposal accepts without an affine proof: an interpretable shape naming the slot's source, with
+// neither the slot nor the record carrying an affine assignment.
+func mqttTerminalRecordIsOrdinary(slot *mqttInflightRecord, rec mqttStoredPubRel) bool {
+	return mqttTerminalRecordIsOurs(slot, rec) && rec.shapeErr == nil &&
+		rec.srcDur == slot.Dur && rec.srcSeq == slot.Seq &&
+		slot.Q2AffClaim == _EMPTY_ && rec.affRef.State == mqttPubRelAffineRefAbsent
+}
+
+// mqttPubRelCandidatePresence is what a point read established about an indexed record.
+type mqttPubRelCandidatePresence int
+
+const (
+	mqttPubRelCandidateUnknown  mqttPubRelCandidatePresence = iota // the read failed
+	mqttPubRelCandidateAbsent                                      // "no message", or another subject
+	mqttPubRelCandidateStanding                                    // still stored
+)
+
+// pubRelCandidatePresent point-reads the indexed record at seq.
+func (sess *mqttSession) pubRelCandidatePresent(pubRelSubject string, seq uint64) mqttPubRelCandidatePresence {
+	smsg, err := sess.jsa.loadMsg(mqttOutStreamName, seq)
+	switch {
+	case err != nil && isErrorOtherThan(err, JSNoMessageFoundErr):
+		return mqttPubRelCandidateUnknown
+	case err != nil:
+		return mqttPubRelCandidateAbsent
+	case smsg == nil:
+		return mqttPubRelCandidateUnknown
+	case smsg.Subject != pubRelSubject:
+		return mqttPubRelCandidateAbsent
+	}
+	return mqttPubRelCandidateStanding
 }
 
 // disposeTerminalPubRelRecord disposes one interpretable record of the terminal slot's
