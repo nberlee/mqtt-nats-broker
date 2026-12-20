@@ -960,8 +960,14 @@ there below are recorded in it.
   per-incarnation record index (2026-12-20): on 2,000 messages it settles in under 1 s
   against 170-214 s, runs at about 17 msg/s against 7-8 and completes at keepalive 60
   (single interleaved runs). The comparison above was measured with that stall on every
-  build, which may mask a difference. Next: the baseline build's identity and the
-  measuring tool's settings
+  build. Repeated with only that walk stubbed out on all three builds (a diagnostic, never
+  a release build; 10 rotated rounds), the valid runs' rates measured the same in every
+  comparison: each 95% interval inside 0.90-1.10, about 22 msg/s on each build, so the
+  rule fixed before measuring finds no rate difference between those builds once the stall
+  is gone. Two stubbed runs (20825a2 live and d1bd73e backlog, one round) delivered a
+  publisher's message after later ones and were excluded from their pairs; the stub skips
+  the cleanup's correctness work, and their cause is not established. Next: the baseline
+  build's identity and the measuring tool's settings
   ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
 ### 0.5 Small pre-alpha fixes
