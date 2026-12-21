@@ -801,6 +801,16 @@ func TestColdStoreCopyServesTheBundle(t *testing.T) {
 	testBackupCopyDir(t, dir, copyDir)
 	time.Sleep(time.Until(st.willAt.Add(testBackupWillDelay*time.Second + time.Second)))
 
-	ns2, _, _ := testBackupNATS(t, copyDir)
+	// The expiring source's TTL elapsed while the server was stopped; the server removes it only once
+	// it runs again. The captured state is "its payload is gone", so the broker starts after that.
+	ns2, nc2, _ := testBackupNATS(t, copyDir)
+	js2, _ := nc2.JetStream()
+	_, expSeq := testBackupInflightRegister(t, js2, st.expPI)
+	checkFor(t, 3*testBackupExpiry*time.Second, 100*time.Millisecond, func() error {
+		if testBackupSourcePresent(js2, expSeq) {
+			return fmt.Errorf("source %d not removed yet", expSeq)
+		}
+		return nil
+	})
 	testBackupServesTheCapturedState(t, testBackupBroker(t, ns2, "cold-b"), st)
 }

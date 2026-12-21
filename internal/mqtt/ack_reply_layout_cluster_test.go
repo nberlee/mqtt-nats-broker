@@ -500,6 +500,9 @@ func ackLayoutQoS1(t *testing.T, a *testClusterBroker, js jetstream.JetStream, o
 // B recovered carries no reply of its own.
 func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver,
 	id, topic string, reason byte) {
+	// The recorded reply settles the source only while B's entry has no reply of its own: its replay
+	// hint, which would bring a redelivery at once (replay_hint.go), is held, as a lost NAK leaves it.
+	testHoldRestoredHints(t)
 	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r, _ := ackLayoutConnect(t, a, ci)
 	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
@@ -638,6 +641,9 @@ func ackLayoutQoS2PubRel(t *testing.T, cb, db *testClusterBroker, js jetstream.J
 // resume, is held — handed back on its real v2 reply with the paced NAK, and refused by the
 // positive-acknowledgement gate — until another member takes it.
 func ackLayoutSharedHandBack(t *testing.T, cb, db *testClusterBroker, js jetstream.JetStream, obs *ackObserver) {
+	// The first negative acknowledgement of the source must be the deny's hand-back: D's replay hint
+	// (an unpaced NAK on the recorded reply, replay_hint.go) is held.
+	testHoldRestoredHints(t)
 	const filter, topic = "$share/g/t/+", "t/deny"
 	bob := &mqttV5ConnInfo{clientID: "ack-bob", user: "bob", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r, _ := ackLayoutConnect(t, cb, bob)
