@@ -303,7 +303,16 @@ func (s *Server) runShutdown() {
 	s.discardOwedImmediateWills()
 	s.discardOwedDelayedWills()
 
+	// Every atomic batch request already admitted finishes while the request path still
+	// answers, and no new one starts: a requester abandoned here leaves the server holding a
+	// batch it may still process after its own shutdown (batch_join.go). The background
+	// writers still run, so the join comes before quitCh, not after grWG.
+	s.joinAtomicBatches()
+
 	// Phase 4: stop JSA/account infrastructure and remaining background goroutines.
+	if h := mqttTestShutdownBeforeQuitV.Load(); h != nil {
+		(*h)(s)
+	}
 	s.mu.Lock()
 	quitCh := s.quitCh
 	s.mu.Unlock()
@@ -323,6 +332,29 @@ func (s *Server) runShutdown() {
 	// goroutine uses them.
 	s.releaseServiceSubscriptions()
 	s.restoreServiceIdentityHandlers()
+}
+
+// joinAtomicBatches closes atomic batch admission on every account manager's request path and
+// waits for the batch requests each has admitted (batch_join.go).
+func (s *Server) joinAtomicBatches() {
+	s.mqtt.sessmgr.mu.RLock()
+	managers := make([]*mqttAccountSessionManager, 0, len(s.mqtt.sessmgr.sessions))
+	for _, as := range s.mqtt.sessmgr.sessions {
+		managers = append(managers, as)
+	}
+	s.mqtt.sessmgr.mu.RUnlock()
+	hook := mqttTestShutdownBatchJoinV.Load()
+	for _, as := range managers {
+		if as.jsa.mqttJSACore == nil {
+			continue
+		}
+		b := &as.jsa.batches
+		var observe func(int)
+		if hook != nil {
+			observe = func(n int) { (*hook)(b, n) }
+		}
+		b.closeAndJoin(observe)
+	}
 }
 
 // releaseServiceSubscriptions unsubscribes every subscription the account managers' internal

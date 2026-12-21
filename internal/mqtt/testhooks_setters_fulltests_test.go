@@ -295,3 +295,23 @@ func setMQTTTestQoS0GateDecided(h func(sessID string, blocked bool)) func() {
 	}
 	return mqttTestRestoreOnce(func() { mqttTestQoS0GateDecidedV.Store(prev) })
 }
+
+func setMQTTTestShutdownBatchJoinHook(h func(b *mqttBatchJoin, inflight int)) func() {
+	prev := mqttTestShutdownBatchJoinV.Load()
+	if h == nil {
+		mqttTestShutdownBatchJoinV.Store(nil)
+	} else {
+		mqttTestShutdownBatchJoinV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestShutdownBatchJoinV.Store(prev) })
+}
+
+func setMQTTTestShutdownBeforeQuitHook(h func(s *Server)) func() {
+	prev := mqttTestShutdownBeforeQuitV.Load()
+	if h == nil {
+		mqttTestShutdownBeforeQuitV.Store(nil)
+	} else {
+		mqttTestShutdownBeforeQuitV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestShutdownBeforeQuitV.Store(prev) })
+}

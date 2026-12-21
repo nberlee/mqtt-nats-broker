@@ -18595,15 +18595,20 @@ removals as `delete:cpending` sinks.
 **Shutdown hands the service connection back (Phase 5).** The phases are: Phase 1 drains
 clients while JetStream answers; Phase 2 closes Will dispatch; Phase 3 waits for publisher
 workers; Phase 3b closes the PUBLISH send barrier, makes the last attempts at owed drains,
-actions, intents, disposals, terminals and retained cleanups, and joins the closure-certificate
-writes; Phase 4 closes `quitCh` and
-waits for the background goroutines. Phase 5 then unsubscribes every subscription the account
-managers' internal clients hold on the service connection (JSA replies, retained observer,
-session-record watch) and restores the disconnect and reconnect handlers the service
-identity replaced. The connection is the caller's and may outlive the server; left as they
-were, both kept the stopped server reachable from it and kept interest alive on the per-run
-ephemeral consumers. A `Start` that fails after arming the handlers (identity discovery, the
-listener, the eager account-manager init) restores them on its way out too.
+actions, intents, disposals, terminals and retained cleanups, and joins the
+closure-certificate writes; before Phase 4 every account manager's request path refuses
+new atomic batches and waits, unbounded, until each admitted batch request has finished
+(`batch_join.go`), since a requester abandoned at `quitCh` leaves the server holding a
+batch it may still process after its own shutdown; Phase 4 closes `quitCh` and waits for
+the background goroutines. Finished is not answered: a request that timed out stopped
+waiting without cancelling what it queued (`docs/CONFORMANCE.md`). Phase 5 then
+unsubscribes every subscription the account managers' internal clients hold on the service
+connection (JSA replies, retained observer, session-record watch) and restores the
+disconnect and reconnect handlers the service identity replaced. The connection is the
+caller's and may outlive the server; left as they were, both kept the stopped server
+reachable from it and kept interest alive on the per-run ephemeral consumers. A `Start`
+that fails after arming the handlers (identity discovery, the listener, the eager
+account-manager init) restores them on its way out too.
 
 **The backend's close waits for its drain.** `backend.Close` drains the service connection
 and waits for the closed callback, bounded at the drain timeout (10 s) plus the client

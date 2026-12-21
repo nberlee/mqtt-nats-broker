@@ -345,6 +345,14 @@ var (
 	// reading an unreadable scan as "no PUBREL owed".
 	mqttTestLoadNextMsgHookV atomic.Pointer[func(stream, subject string, seq uint64) error]
 	mqttTestDeleteMsgHookV   atomic.Pointer[func(stream string, seq uint64) error]
+	// mqttTestShutdownBatchJoinV sees each account manager's count of atomic batch requests
+	// still running when shutdown closes their admission; mqttTestShutdownBeforeQuitV runs
+	// just before Phase 4 closes quitCh.
+	mqttTestShutdownBatchJoinV  atomic.Pointer[func(b *mqttBatchJoin, inflight int)]
+	mqttTestShutdownBeforeQuitV atomic.Pointer[func(s *Server)]
+	// mqttTestAtomicBatchBeforeCommitV runs in an admitted atomic batch request just before its
+	// COMMIT is queued, so a test can hold one batch in flight without stalling other requests.
+	mqttTestAtomicBatchBeforeCommitV atomic.Pointer[func(subj string)]
 	// mqttTestLoadMsgHookV fails a point read by sequence, so a test can make a candidate's
 	// existence unprovable and assert terminal disposal retains the slot.
 	mqttTestLoadMsgHookV  atomic.Pointer[func(stream string, seq uint64) error]

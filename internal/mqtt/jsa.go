@@ -83,6 +83,10 @@ type mqttJSACore struct {
 	domain  string
 	timeout time.Duration
 
+	// batches counts the atomic batch requests still running, and refuses new ones once
+	// shutdown closed it; see mqttBatchJoin.
+	batches mqttBatchJoin
+
 	// startupAbandon is Start's startup cancellation while this assistant belongs to an
 	// initialization attempt inside Start's retry window; nil otherwise. Every reply wait
 	// observes it beside quitCh. See init_retry.go.
@@ -459,6 +463,10 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 	if gerr := jsa.admitRequests(1); gerr != nil { // one atomic batch is one request
 		return nil, gerr
 	}
+	if !jsa.batches.admit() {
+		return nil, fmt.Errorf("%w: shutdown has closed atomic batch admission", errMQTTRequestNotSent)
+	}
+	defer jsa.batches.retire()
 	var sb strings.Builder
 	jsa.mu.Lock()
 	uid := jsa.nuid.Next()
@@ -483,6 +491,9 @@ func (jsa *mqttJSA) newAtomicBatchRequest(kind string, msgs []mqttBatchMsg) (any
 		}
 		var tr *mqttJSSendTrace
 		if r != _EMPTY_ {
+			if h := mqttTestAtomicBatchBeforeCommitV.Load(); h != nil {
+				(*h)(m.subj)
+			}
 			tr = &mqttJSSendTrace{queued: time.Now()}
 		}
 		commit = tr
