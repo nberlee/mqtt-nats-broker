@@ -2719,7 +2719,12 @@ abandoned, because an abandoned offer's re-offer arrives behind later messages (
 section). A subscription whose admissions or acquisitions keep losing therefore stops
 delivering until they win or the connection closes, and the session's background authority
 writers stay yielded meanwhile; a stalled acquisition also keeps its flush's sections open
-and their identifiers reserved. No such stall was observed in the measured runs.
+and their identifiers reserved. A QoS 2 burst stalls delivery this way temporarily: in
+the measured workload
+([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270)) the subscription's
+admissions and acquisitions lost to the session's own PUBREL acquisitions, leaving 1-6 s
+pauses between bursts of receipts on `main` (docs/ARCHITECTURE.md, "A QoS 2 burst is where
+it shows").
 
 ### An atomic batch whose request timed out can outlive the broker's shutdown
 

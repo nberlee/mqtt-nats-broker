@@ -12326,7 +12326,9 @@ bounded by `mqttForegroundAcquireAttempts` alone could lose its whole budget to 
 session's other authority writers and reorder the subscription. An acknowledgement writes
 neither the authority ("A completion writes no authority record") nor the source resource
 (its holds are release-owed, 7c-lc), so an admission does not lose to the previous
-delivery's answer; the extension below covers every contention that remains.
+delivery's answer itself. For QoS 2 it can lose to what follows that answer: the PUBREL
+acquisition after a recorded PUBREC moves the authority (below, "A QoS 2 burst"). The
+extension below covers every contention that remains.
 
 So the delivery entrance (`admitThroughAuthority`, ordinary and shared, and the batched
 admission's attempts, `attemptAdmissionBatch`) extends the shared ladder past its budget
@@ -12377,6 +12379,21 @@ connection lives would reorder exactly as before. A subscription can therefore s
 as long as its admissions keep losing, and the session's background authority writers
 stay yielded meanwhile (`docs/CONFORMANCE.md`). Making the losses rarer is the
 delivery-protocol redesign's business, not this extension's.
+
+**A QoS 2 burst is where it shows**
+([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270)). Each recorded
+PUBREC is followed by its PUBREL acquisition (`admitStoredPubRel` to
+`acquirePubRelThroughAuthority`), which writes the next authority revision. A delivery
+admission, single or batched, or a flush's batched acquisition, whose authority snapshot
+one of those acquisitions overtakes loses on the authority predecessor check, and under
+this extension it can keep losing for as long as they keep landing; nothing bounds that.
+A single acquisition (`acquirePublishAction`) has no extension and stops at its foreground
+budget. In the measured workload (16 publishers, one subscriber, 2,000 QoS 2 messages, one
+run per arm), the subscriber received in bursts separated by 1-6 s pauses on `main`. Each
+pause held 11-81 losing delivery commits while the previous burst's PUBREL acquisitions
+landed. Serializing the session's authority-moving writers in-process removed the pauses,
+but that experiment observed no end-to-end improvement: the work moved from the receipt
+interval into settlement.
 
 ### A subscription's fresh deliveries are admitted in batches
 
