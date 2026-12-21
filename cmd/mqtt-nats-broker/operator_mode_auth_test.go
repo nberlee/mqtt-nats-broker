@@ -36,6 +36,8 @@ type calloutUser struct {
 	account  string // "APP" or "OTHER": its key signs the issued user JWT, placing it there
 	pubDeny  []string
 	subDeny  []string
+	payload  *int64 // the issued user JWT's max_payload; nil leaves it unlimited, and 0 is a limit
+	subs     *int64 // the issued user JWT's max_subscriptions; nil leaves it unlimited
 }
 
 // calloutRequest is what the responder saw for one authorization request.
@@ -231,6 +233,12 @@ default_sentinel: %s
 		uc.Pub.Deny.Add(u.pubDeny...)
 		uc.Sub.Deny.Add(mqttIdentityDenies()...)
 		uc.Sub.Deny.Add(u.subDeny...)
+		if u.payload != nil {
+			uc.Limits.Payload = *u.payload // Limits named: UserClaims.Payload is the claims method
+		}
+		if u.subs != nil {
+			uc.Subs = *u.subs
+		}
 		ujwt, err := uc.Encode(signers[u.account])
 		if err != nil {
 			t.Errorf("encode issued user: %v", err)

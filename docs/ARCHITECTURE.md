@@ -17707,6 +17707,50 @@ Both are legal. Matching it here would preserve exactly the misleading outcome
 [issue #81](https://github.com/nberlee/mqtt-nats-broker/issues/81) was about -
 the publisher told its denied message was accepted.
 
+### The identity's publishing limit
+
+NATS holds a connection to its `max_payload`: the least of the user JWT's, the account
+JWT's and the server's. Under auth passthrough only a publication's live send rides the
+identity's own connection; its `$MQTT_msgs`, retained and QoS 2 hold stores and every Will
+ride the service connection, which the limit does not reach. So the broker holds every new
+publication to the identity's limit itself
+([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
+
+**Learning it.** No identity answer carries the limit (`$SYS.REQ.USER.INFO` reports account,
+permissions and expiry; a connection's server INFO before CONNECT carries the server's
+value). nats-server writes the connection's own value in the INFO it sends after the PONG
+to the connection's first PING, and nats.go applies an INFO before it reads any later PONG,
+so `authorizeClient` flushes the per-client connection once before adopting it and then
+reads `MaxPayload()`. A connection that cannot be flushed is refused as server-unavailable,
+never adopted on the server-wide value. Zero is a limit (every non-empty message is over
+it); only a negative value is no limit (`mqttPublishingLimit`). With
+`-auth-passthrough=false` there is no identity connection and no such limit: the broker's
+own `max_payload` is the bound.
+
+**What is measured.** The message the live send puts on the identity's connection, as
+nats.go measures it (header plus data): the delivered form, whose header nats.go re-encodes
+as `Key: value`, one byte per line longer than the broker's framing, plus for QoS 2 the
+release's `Nats-Msg-Id` (`mqttFanOutFormSize`, held to nats.go's own encoding by
+`TestFanOutFormSizeIsTheSentMessage`). It is a second bound beside the broker's
+`max_payload`, which still governs every stored form; neither replaces the other, and the
+identity's limit never lowers the advertised Maximum Packet Size or bounds what the identity
+receives (NATS's `max_payload` is publish-side).
+
+**Where it is applied.** QoS 0 and 1 in `mqttProcessPub`, beside the `max_payload` check
+and before any effect. QoS 2 only where a new hold would be written, through the same
+new-hold refusal the No Local stamp's budget uses (`mqttStoreQoS2MsgOnce` reads the
+identifier's hold first): a retransmission of an exchange the broker already holds is
+answered from its hold whatever the limit of the connection resending it, as a denied
+subject is. A Will is judged once, at CONNECT, beside its authorization: one over the
+limit is recorded not authorized and is never enqueued or published, by any discharge
+path. The answer is the one an encoding over `max_payload` gets ("What the publisher is
+told", 0x97 rather than 0x87): an MQTT 5 QoS 1/2 PUBLISH gets 0x97 and no hold, an MQTT 5
+QoS 0 one is discarded, and MQTT 3.1.1 closes the connection.
+
+The limit is read once, at CONNECT, like the permission snapshot: a JWT update that changes
+it while the client is connected reaches only the identity's own connection
+(`docs/CONFORMANCE.md`).
+
 ### A retained update the store did not confirm (issue #64)
 
 Tracked in [issue #64](https://github.com/nberlee/mqtt-nats-broker/issues/64).

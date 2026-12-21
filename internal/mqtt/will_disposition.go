@@ -19,6 +19,7 @@ package mqtt
 import (
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nuid"
 )
 
@@ -537,6 +538,20 @@ func (s *Server) mqttPublishOwedWill(c *client, asm *mqttAccountSessionManager) 
 // prefix + body, the pp.props format) to attach to the Will PUBLISH. Will Delay
 // Interval is consumed by the server and has no encode case, so it is never
 // forwarded. Spec5 [3.1.3.2].
+// mqttWillExceedsPublishingLimit reports whether the Will's live send, the message a Will
+// publication fans out (no No Local stamp, no release identifier), exceeds the identity's
+// publishing limit, with that size and limit.
+func (c *client) mqttWillExceedsPublishingLimit(will *mqttWill) (int, int32, bool) {
+	limit := c.mqttPublishingLimit()
+	if limit == jwt.NoLimit {
+		return 0, limit, false
+	}
+	pp := &mqttPublish{topic: will.topic, subject: will.subject, mapped: will.mapped,
+		msg: will.message, sz: len(will.message), props: mqttWillForwardProps(will.props)}
+	sent := mqttFanOutFormSize(pp, mqttMessageExpiryTTL(pp.props), _EMPTY_, will.retain, false)
+	return sent, limit, sent > int(limit)
+}
+
 func mqttWillForwardProps(p *mqttProperties) []byte {
 	if p == nil {
 		return nil

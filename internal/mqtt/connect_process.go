@@ -447,6 +447,12 @@ func (s *Server) mqttProcessConnect(c *client, cp *mqttConnectProto, trace bool)
 		})
 		if !c.willAuthorized {
 			c.Warnf("Will on %q is not authorized for this identity; it will not be published", cp.will.topic)
+		} else if sent, limit, over := c.mqttWillExceedsPublishingLimit(cp.will); over {
+			// The identity may not publish a message this large on its own connection, and
+			// the Will is stored and published through the service connection, so its size
+			// is part of the same decision, taken once, here (issue #255).
+			c.willAuthorized = false
+			c.Warnf("Will on %q is %d bytes once encoded, over this identity's publishing limit of %d; it will not be published", cp.will.topic, sent, limit)
 		}
 	}
 	c.mu.Unlock()

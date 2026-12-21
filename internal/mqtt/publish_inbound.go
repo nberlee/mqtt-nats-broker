@@ -407,6 +407,27 @@ func mqttNoLocalSuppress(noLocal bool, originHash, subHash string) bool {
 	return noLocal && originHash != _EMPTY_ && originHash == subHash
 }
 
+// mqttFanOutFormSize is the size nats.go measures (header plus data) for the live send of a
+// publication on the publisher's own NATS connection: the identity's publishing limit is a
+// bound on exactly that message (issue #255). It is the delivered form, plus the release
+// Nats-Msg-Id at its maximum for a QoS 2 release, plus one byte per header line: mqttFanOut
+// parses the framed "Key:value" header into a nats.Header, and nats.go writes each line back
+// as "Key: value".
+func mqttFanOutFormSize(pp *mqttPublish, ttl uint32, noLocal string, retained, release bool) int {
+	size := mqttComputeNatsMsgSize(pp, false, ttl, noLocal, retained, _EMPTY_, _EMPTY_)
+	lines := 1 // the QoS header
+	for _, present := range []bool{len(noLocal) > 0, retained, len(pp.props) > 0, ttl > 0} {
+		if present {
+			lines++
+		}
+	}
+	if release {
+		size += mqttQoS2MsgIdHeaderMax
+		lines++
+	}
+	return size + lines
+}
+
 // mqttComputeNatsMsgSize computes the size the NATS message to be delivered
 // based on a MQTT PUBLISH packet.
 // encodePP: whether to encode complete MQTT PUBLISH packet header information
@@ -736,29 +757,49 @@ func (s *Server) mqttProcessPub(c *client, pp *mqttPublish, trace, more bool) er
 	// than refused for a stamp it will never carry. So the forms are budgeted here
 	// without it, and mqttStoreQoS2MsgOnce applies the stamped budget on the new-hold
 	// path only — the placement issue #81 chose for QoS 2 authorization, for the same reason.
-	var q2Stamped int
+	//
+	// The identity's own publishing limit (issue #255) is a second, separate bound, on the
+	// message the live fan-out sends on the identity's connection rather than on the stored
+	// forms: QoS 0 and 1 are held to it here; QoS 2 only where a new hold is written, so an
+	// exchange the broker already owns is answered from its hold whatever the connection's
+	// limit now is.
+	var q2NewHold mqttOversizedRefusal
 	maxPayload := atomic.LoadInt32(&c.mpay)
+	retained := c.mqttOriginRetained(pp)
+	ttl := c.mqttStoredMsgTTL(pp)
 	if maxPayload != jwt.NoLimit {
 		// Both forms carry the Nmqtt-Ret marker for a retained publish (the hold copy so
 		// it survives to PUBREL).
-		retained := c.mqttOriginRetained(pp)
-		ttl := c.mqttStoredMsgTTL(pp)
 		var total int
 		if qos == 2 {
 			total = mqttMaxQoS2FormSize(pp, mqttComputeNatsMsgSize(pp, false, ttl, _EMPTY_, retained, _EMPTY_, _EMPTY_), retained, _EMPTY_)
 			if stamped := mqttMaxQoS2FormSize(pp, mqttComputeNatsMsgSize(pp, false, ttl, noLocal, retained, _EMPTY_, _EMPTY_), retained, noLocal); stamped > int(maxPayload) {
-				q2Stamped = stamped
+				q2NewHold = mqttOversizedRefusal{size: stamped, limit: maxPayload, bound: mqttServerMaximumBound}
 			}
 		} else {
 			total = mqttComputeNatsMsgSize(pp, false, ttl, noLocal, retained, _EMPTY_, _EMPTY_)
 		}
 		if total > int(maxPayload) {
-			r, err := c.mqttOversizedPublishAnswer(pp, qos, total, maxPayload)
+			r, err := c.mqttOversizedPublishAnswer(pp, qos, mqttOversizedRefusal{size: total, limit: maxPayload, bound: mqttServerMaximumBound})
 			if err != nil {
 				// 3.1.1: the connection closes, through the readLoop's error exit, which first
 				// completes the packets accepted before this one. Not maxPayloadViolation, whose
 				// immediate close would abort them.
 				c.Warnf("MQTT maximum payload exceeded: %d > %d", total, maxPayload)
+				return err
+			}
+			return answer(r)
+		}
+	}
+	if pubLimit := c.mqttPublishingLimit(); pubLimit != jwt.NoLimit {
+		if qos == 2 {
+			if sent := mqttFanOutFormSize(pp, ttl, noLocal, retained, true); sent > int(pubLimit) && q2NewHold.size == 0 {
+				q2NewHold = mqttOversizedRefusal{size: sent, limit: pubLimit, bound: mqttIdentityLimitBound}
+			}
+		} else if sent := mqttFanOutFormSize(pp, ttl, noLocal, retained, false); sent > int(pubLimit) {
+			r, err := c.mqttOversizedPublishAnswer(pp, qos, mqttOversizedRefusal{size: sent, limit: pubLimit, bound: mqttIdentityLimitBound})
+			if err != nil {
+				c.Warnf("MQTT publication exceeds this identity's publishing limit: %d > %d", sent, pubLimit)
 				return err
 			}
 			return answer(r)
@@ -821,14 +862,13 @@ func (s *Server) mqttProcessPub(c *client, pp *mqttPublish, trace, more bool) er
 	// required to complete delivery before sending the PUBREC or PUBCOMP; when its original
 	// sender receives the PUBREC, ownership is transferred to the receiver.
 	j := &mqttInboundJob{
-		pi:           pp.pi,
-		trace:        trace,
-		pp:           pp,
-		noLocal:      noLocal,
-		origin:       origin,
-		receiptNano:  mqttExpiryNow().UnixNano(),
-		q2Stamped:    q2Stamped,
-		q2MaxPayload: maxPayload,
+		pi:          pp.pi,
+		trace:       trace,
+		pp:          pp,
+		noLocal:     noLocal,
+		origin:      origin,
+		receiptNano: mqttExpiryNow().UnixNano(),
+		q2NewHold:   q2NewHold,
 	}
 	switch qos {
 	case 0:
@@ -886,13 +926,13 @@ func (j *mqttInboundJob) completeStep() {
 // holdStep is a QoS 2 PUBLISH's whole effect: the hold, created or found.
 func (j *mqttInboundJob) holdStep() (mqttInboundResp, error) {
 	c := j.p.c
-	var stampRefusal func() (mqttInboundResp, error)
-	if j.q2Stamped > 0 {
-		stampRefusal = func() (mqttInboundResp, error) {
-			return c.mqttOversizedPublishAnswer(j.pp, 2, j.q2Stamped, j.q2MaxPayload)
+	var newHoldRefusal func() (mqttInboundResp, error)
+	if j.q2NewHold.size > 0 {
+		newHoldRefusal = func() (mqttInboundResp, error) {
+			return c.mqttOversizedPublishAnswer(j.pp, 2, j.q2NewHold)
 		}
 	}
-	return j.p.s.mqttStoreQoS2MsgOnce(c, j.pp, j.noLocal, stampRefusal, j.receiptNano)
+	return j.p.s.mqttStoreQoS2MsgOnce(c, j.pp, j.noLocal, newHoldRefusal, j.receiptNano)
 }
 
 // mqttExpiryNow is the wall clock Message Expiry is measured on (with its test seam).
@@ -921,18 +961,41 @@ func (c *client) mqttStoredMsgTTL(pp *mqttPublish) uint32 {
 	return mqttMessageExpiryTTL(pp.props)
 }
 
+// mqttOversizedRefusal is one exceeded size bound: the encoded size, the limit, and which
+// bound it is (the broker's max_payload over a stored form, or the identity's publishing
+// limit over the form sent on its connection). The zero value refuses nothing.
+type mqttOversizedRefusal struct {
+	size  int
+	limit int32
+	bound string
+}
+
+const (
+	mqttServerMaximumBound = "server maximum"
+	mqttIdentityLimitBound = "this identity's publishing limit"
+)
+
+// mqttPublishingLimit is the identity's publishing limit, or jwt.NoLimit when the client has
+// no connection of its own (auth passthrough off, or an internal client).
+func (c *client) mqttPublishingLimit() int32 {
+	if !c.ownNRC {
+		return jwt.NoLimit
+	}
+	return atomic.LoadInt32(&c.pubLimit)
+}
+
 // mqttOversizedPublishAnswer is the answer to a PUBLISH whose NATS encoding (total bytes)
-// exceeds the account max payload. A v5 PUBLISH within the advertised Maximum Packet Size can
+// exceeds a size bound (mqttOversizedRefusal). A v5 PUBLISH within the advertised Maximum Packet Size can
 // still exceed it once re-encoded as a NATS message (header overhead). Rather than close the
 // connection, discard the message and report a non-fatal Quota Exceeded so the advertised
 // packet-size limit stays truthful; QoS0 has no ack, so drop silently. A 3.1.1 client has no
 // reason code, so the violation closes the connection: ErrMaxPayload.
 // Spec5 [3.4.2.1], [3.5.2.1], reason 0x97.
-func (c *client) mqttOversizedPublishAnswer(pp *mqttPublish, qos byte, total int, maxPayload int32) (mqttInboundResp, error) {
+func (c *client) mqttOversizedPublishAnswer(pp *mqttPublish, qos byte, r mqttOversizedRefusal) (mqttInboundResp, error) {
 	if c.mqtt.proto != mqttProtoLevel5 {
 		return mqttInboundResp{}, ErrMaxPayload
 	}
-	rs := fmt.Sprintf("message size %d exceeds server maximum of %d after encoding", total, maxPayload)
+	rs := fmt.Sprintf("message size %d exceeds %s of %d after encoding", r.size, r.bound, r.limit)
 	if qos == 0 {
 		c.Debugf("Discarding QoS0 PUBLISH: %s", rs)
 	}
@@ -1180,16 +1243,17 @@ func mqttLatchFired(latch <-chan struct{}) bool {
 //
 // noLocal is the No Local stamp taken in mqttProcessPub, written into the HOLD so the
 // release reuses the stamp of the moment ownership transferred, which for QoS 2 is the
-// PUBREC ([MQTT-4.3.3], [MQTT-4.5.0-1]). stampRefusal is non-nil when the forms only
-// exceed max_payload BECAUSE of that stamp; it refuses a NEW publication, and is only
-// reached once the identifier is known not to be held (see mqttProcessPub).
+// PUBREC ([MQTT-4.3.3], [MQTT-4.5.0-1]). newHoldRefusal is non-nil when the PUBLISH may
+// not become a NEW hold: the forms exceed max_payload only BECAUSE of that stamp, or the
+// release's live send would exceed the identity's publishing limit. It is only reached once
+// the identifier is known not to be held (see mqttProcessPub).
 //
 // receiptNano is when the PUBLISH was received. A NEW hold carries its Message Expiry
 // Interval aged by the time the publication waited before this step (the inbound pipeline's
 // queue, its identifier chain), so a queued exchange does not restart its lifetime; fully
 // elapsed is carried as 0, which the release's expiry branch already treats as expired.
 // A DUP answered from an existing hold changes nothing. Spec5 [3.3.2.3.3].
-func (s *Server) mqttStoreQoS2MsgOnce(c *client, pp *mqttPublish, noLocal string, stampRefusal func() (mqttInboundResp, error), receiptNano int64) (mqttInboundResp, error) {
+func (s *Server) mqttStoreQoS2MsgOnce(c *client, pp *mqttPublish, noLocal string, newHoldRefusal func() (mqttInboundResp, error), receiptNano int64) (mqttInboundResp, error) {
 	pubrec := mqttPubAnswer(2, pp.pi, mqttReasonSuccess, _EMPTY_)
 	asm := c.mqtt.asm
 	subject := c.mqttQoS2InternalSubject(pp.pi)
@@ -1232,14 +1296,15 @@ func (s *Server) mqttStoreQoS2MsgOnce(c *client, pp *mqttPublish, noLocal string
 		}
 	}
 
-	// THE STAMP'S BUDGET, ordered exactly like authorization above and for the same
-	// reason. Only a new hold writes the stamp, so only a new publication can be too
-	// large because of it; a DUP of an exchange this broker already owns is answered from
-	// its hold, whose stamp was budgeted when it was accepted. Occupancy is otherwise
+	// THE STAMP'S BUDGET AND THE IDENTITY'S PUBLISHING LIMIT, ordered exactly like
+	// authorization above and for the same reason. Only a new hold writes the stamp, so only
+	// a new publication can be too large because of it; a DUP of an exchange this broker
+	// already owns is answered from its hold, whose stamp was budgeted when it was accepted,
+	// and whose admission is not retried against the limit of the connection that resends it. Occupancy is otherwise
 	// learned from the create CAS below, which would have to attempt the oversized store
 	// to learn it — so the hold is read first, with the same bounded read the denied
 	// path uses, and only when the stamp is what overflows.
-	if stampRefusal != nil {
+	if newHoldRefusal != nil {
 		rec, _, lerr := asm.loadQoS2Record(subject)
 		switch {
 		case lerr != nil:
@@ -1250,7 +1315,7 @@ func (s *Server) mqttStoreQoS2MsgOnce(c *client, pp *mqttPublish, noLocal string
 		default:
 			// v5: PUBREC 0x97, no Receive Maximum charge for an exchange that does not exist;
 			// 3.1.1: the error closes the connection.
-			return stampRefusal()
+			return newHoldRefusal()
 		}
 	}
 
