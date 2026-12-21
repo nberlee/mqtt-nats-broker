@@ -524,3 +524,8 @@ func mqttStaleProofPoint(id string) {
 		(*h)(id)
 	}
 }
+
+// mqttTestSessionAbandonedV observes each abandonment transition (session_abandon.go) under the
+// session lock, with the number of markers it took; it must neither block nor take a lock. Nil in
+// production.
+var mqttTestSessionAbandonedV atomic.Pointer[func(sess *mqttSession, released int)]

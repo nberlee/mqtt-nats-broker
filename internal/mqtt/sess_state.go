@@ -39,10 +39,13 @@ type mqttSession struct {
 	// by mu.
 	fastRestoreObserving string
 	// fastHintPIs indexes the restored allocations whose redelivery hint is armed (qos1_restore.go,
-	// takeRestoredHintsLocked); eligibility is the allocation's own state. fastHintsReady: this
-	// binding's initial replay has run, so the selector may take hints. Guarded by mu.
-	fastHintPIs    map[uint16]*mqttFastAlloc
-	fastHintsReady bool
+	// takeRestoredHintsLocked), and replayHintPIs the identifiers whose entry has a replay hint
+	// armed (replay_hint.go); eligibility is the entry's own state.
+	// restoredHintsReady: this binding's initial replay has run, so the selector may take hints.
+	// Guarded by mu.
+	fastHintPIs        map[uint16]*mqttFastAlloc
+	replayHintPIs      map[uint16]struct{}
+	restoredHintsReady bool
 	// fastSources: each source durable's fast-path eligibility verdict on the current binding
 	// (qos1_fast.go, fastSourceVerdictLocked). Guarded by mu.
 	fastSources map[string]*mqttFastSourceVerdict
@@ -802,6 +805,11 @@ type mqttSession struct {
 	resumeReadBy weak.Pointer[client]
 	lateNAKed    map[mqttDeferredKey]struct{}
 	deferredLate map[mqttDeferredKey]mqttLateMarker
+	// abandoned: this object left residence for good while the session lives on elsewhere, so no
+	// resume will read its markers; abandonNAKed is the ordinary sources it has NAKed since, at
+	// most one NAK each (session_abandon.go). Guarded by mu.
+	abandoned    bool
+	abandonNAKed map[mqttDeferredKey]struct{}
 	// testDrainAtDetach is this session's seams around the drain at detach and the resume
 	// cutoff. Nil in production.
 	testDrainAtDetach atomic.Pointer[mqttDrainAtDetachTestHooks]

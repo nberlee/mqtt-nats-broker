@@ -1933,11 +1933,9 @@ them in order where a later lint change depends on an earlier cleanup.
   unchanged, and more than 256 actions take further steps). Done 2026-12-21
   ([issue #208](https://github.com/nberlee/mqtt-nats-broker/issues/208)).
 
-- [ ] A cross-broker takeover's first PUBLISH can wait a whole AckWait: the displaced
-  broker records its queued offers as withheld without NAKing them after the new broker's
-  resume NAK pass, and the restored deliveries fill the Receive Maximum. No loss; seen on
-  the register route before the QoS 1 fast path, and not yet witnessed on the routes that
-  still use registers (QoS 2, shared and retained QoS 1)
+- [x] A delivery restored from its register after a takeover or a restart is re-offered at
+  once on its recorded source reply, a replay its allowance cuts goes when capacity returns,
+  and an abandoned session object NAKs its withheld offers (best effort). Done 2026-12-21
   ([issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263)).
 
 ### Connection close

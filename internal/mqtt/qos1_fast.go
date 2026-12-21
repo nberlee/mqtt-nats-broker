@@ -228,12 +228,16 @@ func (sess *mqttSession) sendFastPublish(pc, cc *client, sub *subscription, pi u
 		// withheld offer, re-offered when a snapshot lands and keeping its place in the source's
 		// order; left mapped it would wait for AckWait while a later offer went first.
 		sess.mu.Lock()
+		var owed string
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast && ack.sseq == sseq &&
 			ack.jsDur == sub.mqtt.jsDur && ack.regNonce == nonce && !ack.fast.attempted() && ack.sendNonce == _EMPTY_ {
 			sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
-			sess.recordFastWithheldLocked(sub.mqtt.jsDur, sseq, reply, mqttOriginOf(sub, cc))
+			if sess.recordFastWithheldLocked(sub.mqtt.jsDur, sseq, reply, mqttOriginOf(sub, cc)) == mqttWithheldNAKOwed {
+				owed = reply // the session was abandoned meanwhile (session_abandon.go)
+			}
 		}
 		sess.mu.Unlock()
+		sess.publishLateNAKs(owed)
 		return false
 	}
 	defer sec.end()

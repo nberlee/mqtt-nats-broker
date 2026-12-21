@@ -245,8 +245,12 @@ func (asm *mqttAccountSessionManager) detachConnectingClientForReDrive(es *mqttS
 	if es.c == c {
 		es.c = nil
 	}
+	// The re-drive binds the client to the object restored from the winning record: this one is
+	// resumed by nobody (session_abandon.go).
+	abandonNAKs := es.abandonLocked()
 	es.mu.Unlock()
 	asm.removeSessionIfCurrent(es)
+	es.publishLateNAKs(abandonNAKs...)
 }
 
 // abandonReDrivenSessionCaptured is transition T1: a PRE-BIND superseded discard on

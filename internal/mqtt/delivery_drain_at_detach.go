@@ -555,6 +555,9 @@ func (sess *mqttSession) handOffLateMarkersLocked(sub *subscription) []string {
 		if _, spent := sess.lateNAKed[k]; spent {
 			continue
 		}
+		if sess.abandonedMarkerLocked(k) {
+			continue // the abandonment's alone (session_abandon.go)
+		}
 		if !sess.markerOwnedLocked(&own, k) {
 			continue
 		}

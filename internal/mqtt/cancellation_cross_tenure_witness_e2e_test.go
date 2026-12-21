@@ -1903,6 +1903,9 @@ func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
 	// MQTT 5 at QoS 2, answered with a FAILED PUBREC: that is the acknowledgement that ends the
 	// exchange at its PUBLISH terminal (Rejected) and finalizes the drain claim, as a PUBACK did
 	// before QoS 1 took the fast path; a successful PUBREC would move finalization to the PUBREL.
+	// The recovered entry must stay without a reply of B's process: its redelivery hint would
+	// bring the re-offer at once (replay_hint.go).
+	testHoldRestoredHints(t)
 	w := testXHarnessV5(t, cid, testBFirstEvictHeld)
 	w.rejected = true
 	obs := w.observeA(t)

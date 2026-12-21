@@ -253,7 +253,7 @@ func (sess *mqttSession) fastWithheldReleasableLocked(durable string) bool {
 func (sess *mqttSession) takeFastWithheldLocked(durable string) []string {
 	var keys []mqttDeferredKey
 	for k := range sess.deferredFast {
-		if _, withheld := sess.deferred[k]; k.jsDur == durable && withheld {
+		if _, withheld := sess.deferred[k]; k.jsDur == durable && withheld && !sess.abandonedMarkerLocked(k) {
 			keys = append(keys, k)
 		}
 	}

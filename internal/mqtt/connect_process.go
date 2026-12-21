@@ -1515,7 +1515,7 @@ restoreSession:
 	// the CONNECT before its accept, exactly as an unsettled ownership does: nothing has landed,
 	// the capsule is kept, and the client's retry reads again (issue #107 7f).
 	if ferr := asm.reassertForkedGrantInto(es, acceptTok); ferr != nil {
-		asm.removeSession(es, true)
+		asm.abandonAndRemove(es)
 		return fmt.Errorf("refusing CONNECT for %q: %v", cid, ferr)
 	}
 
@@ -1619,7 +1619,7 @@ restoreSession:
 			resumePubs, resumeRels = nil, nil
 			goto restoreSession
 		}
-		asm.removeSession(es, true)
+		asm.abandonAndRemove(es)
 		return fmt.Errorf("refusing CONNECT for %q: outbound ownership not established: %v", cid, oerr)
 	}
 	// A clean-start HANDOFF has now installed the successor SERVING authority. The metadata
@@ -1678,11 +1678,11 @@ restoreSession:
 	servingTenure := es.boundEnt.Tenure
 	es.mu.Unlock()
 	if terr := es.mintAcceptanceTenure(ownBudget.deadlineView(es.jsa), servingTenure, acceptNonce); terr != nil {
-		asm.removeSession(es, true)
+		asm.abandonAndRemove(es)
 		return fmt.Errorf("refusing CONNECT for %q: %w", cid, terr)
 	}
 	if ierr := es.installAndReconcileTenure(c, acceptTok); ierr != nil {
-		asm.removeSession(es, true)
+		asm.abandonAndRemove(es)
 		return ierr
 	}
 	tl.begin("bind")

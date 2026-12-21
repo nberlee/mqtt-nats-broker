@@ -44,6 +44,9 @@ type mqttPending struct {
 	origin mqttOfferOrigin
 	// Persisted lifecycle metadata; it does not imply a current delivery offer.
 	sourceAckReply string
+	// replayHint is the NAK this process owes the entry's replay (replay_hint.go): armed only
+	// where recovery installs an acting register entry or the resume's allowance cuts a replay.
+	replayHint mqttReplayHint
 	// q2AffClaim is the subject of the assignment claim that authorized this
 	// delivery, set only for a session-affine shared QoS 2 copy. It travels with
 	// the pending entry because the claim's affine-side completion can only be

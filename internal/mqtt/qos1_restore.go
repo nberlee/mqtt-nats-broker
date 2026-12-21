@@ -338,7 +338,7 @@ var mqttTestFastRestoreReadHook = new(mqttKnob[func(sess *mqttSession) error])
 // eligibility bit, set at exactly two places (the install, and a restored re-offer refused because
 // checkpoint admission closed), neither of which arms an allocation whose source this binding's read
 // found gone (hintExcluded). ONE selector NAKs, under sess.mu, claiming what it selects: only once
-// this binding's initial replay is ready (fastHintsReady, reset at every bind), only while checkpoint
+// this binding's initial replay is ready (restoredHintsReady, reset at every bind), only while checkpoint
 // admission is open, in source order, and within the replay allowance of exactly the allocations it
 // selects, so an allocation it leaves out (denied, refused at this binding's packet size, its source
 // gone) keeps its Receive Maximum charge counted. A hint grants nothing: the allocation stays
@@ -419,19 +419,29 @@ func (sess *mqttSession) armedRestoredHintsLocked() []mqttRestoredHint {
 		}
 		out = append(out, mqttRestoredHint{pi: pi, ack: ack})
 	}
-	slices.SortFunc(out, func(x, y mqttRestoredHint) int {
+	mqttSortRestoredHints(out)
+	return out
+}
+
+// mqttSortRestoredHints orders hint candidates by source.
+func mqttSortRestoredHints(hs []mqttRestoredHint) {
+	slices.SortFunc(hs, func(x, y mqttRestoredHint) int {
 		if c := cmp.Compare(x.ack.sseq, y.ack.sseq); c != 0 {
 			return c
 		}
 		return cmp.Compare(x.ack.jsDur, y.ack.jsDur)
 	})
-	return out
 }
 
-// claimRestoredHintLocked disarms a selected allocation and returns the subject its NAK goes to.
+// claimRestoredHintLocked claims a selected hint and returns the subject its NAK goes to: a fast
+// allocation's is disarmed, another entry's replay hint is claimed on this binding
+// (claimReplayHintLocked).
 //
 // Session lock held on entry.
 func (sess *mqttSession) claimRestoredHintLocked(pi uint16, ack *mqttPending) string {
+	if ack.kind != mqttPendingFast {
+		return sess.claimReplayHintLocked(ack)
+	}
 	ack.fast.hintArmed = false
 	delete(sess.fastHintPIs, pi)
 	subj := mqttRestoredHintSubject(ack)
@@ -445,24 +455,33 @@ func (sess *mqttSession) claimRestoredHintLocked(pi uint16, ack *mqttPending) st
 // NAKed; false suppresses the NAK (the claim stands). Nil in production.
 var mqttTestRestoredHintHook = new(mqttKnob[func(sess *mqttSession, subj string) bool])
 
-// restoredHintsOpenLocked reports whether the selector may take hints now: this binding's initial
-// replay is ready and checkpoint admission is open (a re-offer meeting it closed would be refused).
+// restoredHintsOpenLocked reports whether the selector may take fast allocations' hints now: this
+// binding's initial replay is ready and checkpoint admission is open (a re-offer meeting it closed
+// would be refused). An entry's replay hint needs only the readiness.
 //
 // Session lock held on entry.
 func (sess *mqttSession) restoredHintsOpenLocked() bool {
-	return sess.fastHintsReady && !sess.fastCkFencedLocked() && sess.fastCkAdmitsLocked(0)
+	return sess.restoredHintsReady && !sess.fastCkFencedLocked() && sess.fastCkAdmitsLocked(0)
 }
 
-// takeRestoredHintsLocked is THE selector: the armed allocations whose hints go now, claimed, within
-// the replay allowance of exactly the selected set. The caller NAKs the returned subjects after
-// releasing the session lock.
+// takeRestoredHintsLocked is THE selector, of both kinds of restored hint: the armed fast
+// allocations (while checkpoint admission is open) and the entries whose replay hint is armed
+// (replay_hint.go), in source order, claimed, within the replay allowance of exactly the
+// selected set. The caller NAKs the returned subjects after releasing the session lock.
 //
 // Session lock held on entry.
 func (sess *mqttSession) takeRestoredHintsLocked() []string {
-	if len(sess.fastHintPIs) == 0 || !sess.restoredHintsOpenLocked() {
+	if !sess.restoredHintsReady || (len(sess.fastHintPIs) == 0 && len(sess.replayHintPIs) == 0) {
 		return nil
 	}
-	cands := sess.armedRestoredHintsLocked()
+	var cands []mqttRestoredHint
+	if len(sess.fastHintPIs) != 0 && sess.restoredHintsOpenLocked() {
+		cands = sess.armedRestoredHintsLocked()
+	}
+	if len(sess.replayHintPIs) != 0 {
+		cands = append(cands, sess.replayHintCandidatesLocked()...)
+		mqttSortRestoredHints(cands)
+	}
 	if len(cands) == 0 {
 		return nil
 	}
@@ -498,6 +517,9 @@ func (sess *mqttSession) excludeRestoredHintLocked(dur string, sseq uint64) {
 	delete(sess.deferredNaked, k)
 	delete(sess.deferredFast, k)
 	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
+		if ack := sess.pendingPublish[pi]; ack != nil && ack.jsDur == dur && ack.sseq == sseq {
+			sess.endReplayHintLocked(pi, ack) // an armed replay hint ends too
+		}
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast && ack.jsDur == dur && ack.sseq == sseq {
 			ack.fast.hintExcluded = true
 			ack.fast.hintArmed = false
@@ -530,7 +552,7 @@ func (sess *mqttSession) rearmRefusedRestoredHintLocked(cc *client, pi uint16, a
 //
 // Session lock held on entry.
 func (sess *mqttSession) resetRestoredHintsLocked() {
-	sess.fastHintsReady = false
+	sess.restoredHintsReady = false
 	for pi, a := range sess.fastHintPIs {
 		a.hintArmed = false
 		delete(sess.fastHintPIs, pi)
