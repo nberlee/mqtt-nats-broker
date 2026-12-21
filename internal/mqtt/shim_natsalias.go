@@ -87,6 +87,7 @@ const (
 	JSConsumerAlreadyExists   = server.JSConsumerAlreadyExists
 	JSExpectedLastSubjSeq     = server.JSExpectedLastSubjSeq
 	JSMessageTTL              = server.JSMessageTTL
+	JSMaxSubjectDetails       = server.JSMaxSubjectDetails
 	JSMsgId                   = server.JSMsgId
 	JSNoMessageFoundErr       = server.JSNoMessageFoundErr
 	JSSequenceNotFoundErrF    = server.JSSequenceNotFoundErrF

@@ -77,6 +77,12 @@ const (
 	mqttFloorSlack = 32
 )
 
+// ONE STEP'S ACTION BUDGET STAYS BELOW THE SERVER'S SUBJECT-LIST CAP, so a reclaimed exchange's action
+// listing handled entirely within it is the whole match set (deleteReclaimedActions): the server
+// returns every matching subject at offset zero up to JSMaxSubjectDetails and exactly that many past
+// it. Fails to compile if the budget ever reaches the cap.
+const _ = uint(JSMaxSubjectDetails - mqttFloorBatchPositions - 1)
+
 // mqttFloorClass is what a floor advance may do with one position.
 type mqttFloorClass uint8
 
@@ -650,8 +656,8 @@ func (jsa *mqttJSA) deleteRetiredPositionsUpTo(id, epoch, gen string, limit uint
 		}
 		if d.Kind == mqttDutyExchange && d.State == mqttDutyTerminal {
 			// ITS ACTIONS FIRST, then the exchange, then the duty (issue #192): the duty is the
-			// position's cleanup address, so it stands until a fresh listing of the actions is
-			// empty, and Del cannot pass a standing duty.
+			// position's cleanup address, so it stands until every listed action is gone
+			// (deleteReclaimedActions), and Del cannot pass a standing duty.
 			if done, err := jsa.deleteReclaimedActions(id, gen, d.Ref, mqttFloorBatchPositions); err != nil || !done {
 				return true, err
 			}
@@ -682,47 +688,50 @@ func (jsa *mqttJSA) deleteRetiredPositionsUpTo(id, epoch, gen string, limit uint
 }
 
 // deleteReclaimedActions removes the action records of one reclaimed exchange, at most budget of
-// them, and reports whether none remains.
+// them, and reports whether none remains. PRECONDITION: budget < JSMaxSubjectDetails.
 //
-// A DELETION-SAFE LOOP, never an offset walk: another broker may be deleting the same subjects, and
-// a deletion between two pages shifts an unread subject past the cursor. So it lists the FIRST page
-// of the exchange's action filter, deletes what it lists at the exact sequences it reads, and lists
-// again; only a fresh listing that is empty proves the filter empty. An action of a reclaimed
-// exchange is never written again: an acquisition needs the exchange and a register naming its
-// lineage (checkActionMembers, checkActionTokenMembers), and the floor reclaims neither while
-// either stands.
+// ONE LISTING, never an offset walk and never a confirming re-list (issue #208). Another broker may
+// be deleting the same subjects, so a page cursor could skip one; a single first-page listing cannot.
+// That listing is the whole match set once every subject in it was handled within the budget: the
+// server truncates a subject list only at JSMaxSubjectDetails entries, far above the budget. And
+// nothing is written under the filter again, which the STORE arbitrates: an action is written only
+// by an acquisition, whose atomic batch carries its register's token CAS at the sequence it read
+// (composeAcquisition), and the floor reclaims an exchange only once that register subject no
+// longer names the lineage (classifyFloorExchange), so a delayed acquisition is refused at its CAS.
+// A second listing could only have seen subjects written after the first, of which there are none,
+// and could not have fenced a write landing after itself either. A peer's concurrent delete only
+// removes: a read that finds nothing is skipped, and a delete that removes nothing is classified by
+// a re-read.
 func (jsa *mqttJSA) deleteReclaimedActions(id, gen, nonce string, budget int) (bool, error) {
+	if budget <= 0 {
+		return false, nil
+	}
 	filter := mqttActionWalkFilter(getHash(id), gen, nonce)
-	for budget > 0 {
-		subs, _, err := jsa.streamSubjects(mqttSessStreamName, filter)
-		if err != nil {
-			return false, fmt.Errorf("listing the actions of reclaimed exchange %q of generation %q: %w", nonce, gen, err)
+	subs, _, err := jsa.streamSubjects(mqttSessStreamName, filter)
+	if err != nil {
+		return false, fmt.Errorf("listing the actions of reclaimed exchange %q of generation %q: %w", nonce, gen, err)
+	}
+	for subj := range subs {
+		if budget == 0 {
+			return false, nil
 		}
-		if len(subs) == 0 {
-			return true, nil
+		budget--
+		smsg, lerr := jsa.loadLastMsgFor(mqttSessStreamName, subj)
+		if lerr != nil {
+			if isErrorOtherThan(lerr, JSNoMessageFoundErr) {
+				return false, fmt.Errorf("reading action %q of a reclaimed exchange: %w", subj, lerr)
+			}
+			continue
 		}
-		for subj := range subs {
-			if budget == 0 {
-				return false, nil
-			}
-			budget--
-			smsg, lerr := jsa.loadLastMsgFor(mqttSessStreamName, subj)
-			if lerr != nil {
-				if isErrorOtherThan(lerr, JSNoMessageFoundErr) {
-					return false, fmt.Errorf("reading action %q of a reclaimed exchange: %w", subj, lerr)
-				}
-				continue
-			}
-			if derr := jsa.deleteMsg(mqttSessStreamName, smsg.Sequence, true); derr != nil {
-				if again, aerr := jsa.loadLastMsgFor(mqttSessStreamName, subj); aerr == nil && again != nil {
-					return false, fmt.Errorf("deleting action %q of a reclaimed exchange: %w", subj, derr)
-				} else if aerr != nil && isErrorOtherThan(aerr, JSNoMessageFoundErr) {
-					return false, fmt.Errorf("deleting action %q of a reclaimed exchange was unresolved: %w", subj, aerr)
-				}
+		if derr := jsa.deleteMsg(mqttSessStreamName, smsg.Sequence, true); derr != nil {
+			if again, aerr := jsa.loadLastMsgFor(mqttSessStreamName, subj); aerr == nil && again != nil {
+				return false, fmt.Errorf("deleting action %q of a reclaimed exchange: %w", subj, derr)
+			} else if aerr != nil && isErrorOtherThan(aerr, JSNoMessageFoundErr) {
+				return false, fmt.Errorf("deleting action %q of a reclaimed exchange was unresolved: %w", subj, aerr)
 			}
 		}
 	}
-	return false, nil
+	return true, nil
 }
 
 // deleteReclaimedExchange removes one reclaimed exchange record by the exact sequence it stands at.

@@ -14193,14 +14193,29 @@ only this kind writes a marker or a representative. On a SEALED ledger the floor
 (the seal carries `Lo` and `Del` unchanged) and only `Del` may move.
 
 **Physical deletion follows the watermark.** For each position in `[Del, Lo)`: a reclaimed
-exchange duty's exchange record first, then the duty entry (a marker names no exchange),
-each by the exact sequence just read and each "removed nothing" classified by a re-read;
-then an `advance-floor` batch moves `Del`, which the boundary admits only over positions
-whose entries are gone and only up to the floor the ledger was read at. A crash anywhere
-leaves records in `[Del, Lo)` that no reader consults. Recovery finishes the deletions of
-a sealed generation before its root may retire (`mqttRootRetires` requires `Del == Lo`).
-Transition outcomes and action records are NOT deleted (their permanence is what
-arbitrates delayed attempts and certified token clearance).
+exchange duty's action records first, then its exchange record, then the duty entry (a
+marker names no exchange), each by the exact sequence just read and each "removed nothing"
+classified by a re-read; then an `advance-floor` batch moves `Del`, which the boundary
+admits only over positions whose entries are gone and only up to the floor the ledger was
+read at. A crash anywhere leaves records in `[Del, Lo)` that no reader consults: while the
+duty stands it names what is left to delete, and once it is gone so is everything it named.
+Recovery finishes the deletions of a sealed generation before its root may retire
+(`mqttRootRetires` requires `Del == Lo`).
+
+**An exchange's actions go in one listing per step** (`deleteReclaimedActions`,
+[issue #192](https://github.com/nberlee/mqtt-nats-broker/issues/192),
+[issue #208](https://github.com/nberlee/mqtt-nats-broker/issues/208)): one first-page
+listing of `ob.act.<idHash>.<gen>.<nonce>.*`, each listed action read and deleted, and done
+only when every listed action was handled within the step's budget, with no confirming
+listing; an exchange with more actions than the budget takes further steps, each listing
+again. That listing is the whole match set: the server truncates a subject list only at
+`JSMaxSubjectDetails` (100,000) entries, and the budget (`mqttFloorBatchPositions`, 256) is
+held below it at compile time. Nothing is written under the filter again, and the store
+arbitrates that: an action is written only by an acquisition, whose atomic batch carries its
+register's token CAS at the sequence it read, and the floor reclaims an exchange only once
+that register subject no longer names the lineage, so a delayed acquisition is refused at
+its CAS. A peer reclaiming the same exchange only deletes. Transition outcomes are not
+deleted here (see "Receipt batches").
 
 **Every reader reads `[Lo, Hi]`, and restarts only when the floor crosses it.** The one
 traversal (`mqttTraverseGenerationInventory`: resume, custody census, background
