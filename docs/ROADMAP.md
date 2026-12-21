@@ -940,35 +940,14 @@ there below are recorded in it.
   Fixed 2026-12-11, closed 2026-12-12
   ([issue #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
-- [ ] Explain why QoS 2 delivery measured slower on `main` (20825a2) than before the QoS 1
-  fast path: about 35 against 54-59 msg/s in an external measurement of an unidentified
-  baseline build. Not reproduced so far, and inconclusive by the rule fixed before
-  measuring (2026-12-20, one machine: 8 CPUs, 4.5 GiB). `make bench-outbound`'s QoS 2
-  burst, paired between d1bd73e (the fast path's parent) and 20825a2 over 10 interleaved
-  pairs, gave similar medians (standalone 17.9 against 18.9 msg/s, three brokers 33.9
-  against 33.1), though 20825a2's three-broker runs fell below 28.5 msg/s in 4 pairs
-  against 1. An external harness (native nats-server v2.15.2, 600 MiB GOMEMLIMIT per
-  process; 16 MQTT 5 publishers with one QoS 2 exchange in flight each, 2,000 messages of
-  128 bytes, one subscriber with Receive Maximum 65535; live and backlog cases; 10 rotated
-  rounds) found no comparison of v0.1.0-alpha.1, d1bd73e and 20825a2 slower; the 95%
-  intervals of 20825a2's paired rate ratios exclude 0.6 in both cases (lower bounds
-  0.838-0.939) but do not establish equivalence. That harness ran at about 10 msg/s, with
-  receipt gaps of about 20 s (up to 176 s) on every build, and only with keepalive off:
-  each PUBCOMP's terminal cleanup walked every stored PUBREL record of the session, one
-  store request each, on the read loop a PINGREQ waits behind, so that cost and the stall
-  grew with the outstanding exchanges. Terminal cleanup now reads an incremental
-  per-incarnation record index (2026-12-20): on 2,000 messages it settles in under 1 s
-  against 170-214 s, runs at about 17 msg/s against 7-8 and completes at keepalive 60
-  (single interleaved runs). The comparison above was measured with that stall on every
-  build. Repeated with only that walk stubbed out on all three builds (a diagnostic, never
-  a release build; 10 rotated rounds), the valid runs' rates measured the same in every
-  comparison: each 95% interval inside 0.90-1.10, about 22 msg/s on each build, so the
-  rule fixed before measuring finds no rate difference between those builds once the stall
-  is gone. Two stubbed runs (20825a2 live and d1bd73e backlog, one round) delivered a
-  publisher's message after later ones and were excluded from their pairs; the stub skips
-  the cleanup's correctness work, and their cause is not established. Next: the baseline
-  build's identity and the measuring tool's settings
-  ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
+- [x] Found that the QoS 2 slowdown on `main` was no regression: the baseline (c8614e1),
+  d1bd73e, 20825a2 and ef71ba4 gave similar receipt medians in the measured workload, and
+  each of them walked every stored PUBREL record on each PUBCOMP, so cleanup fell behind
+  and stalled with the outstanding exchanges. Terminal cleanup now reads an incremental
+  record index: receipt plus settlement of a 2,000-message QoS 2 burst takes about a
+  minute where those builds took 2-10 minutes or more, at a somewhat lower receipt rate
+  because the cleanup now runs during the burst. Done
+  2026-12-21 ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
 ### 0.5 Small pre-alpha fixes
 
