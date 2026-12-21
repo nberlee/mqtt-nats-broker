@@ -949,6 +949,13 @@ there below are recorded in it.
   because the cleanup now runs during the burst. Done
   2026-12-21 ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
+- [ ] Find what every build waits on during the receipt pause each QoS 2 burst shows
+  (2,000 messages, 16 publishers, one subscriber, nats-server 2.15.4): every measured
+  run's longest gap between receipts was about 6-28 s, from c8614e1 through the #264 fix,
+  which shortens it to about 6-12 s without removing it, against receipt durations of
+  about 31-69 s (settlement not included). Start from broker goroutine dumps taken during
+  the gap ([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270)).
+
 ### 0.5 Small pre-alpha fixes
 
 Added 2026-10-26 at the user's request: three gaps `docs/CONFORMANCE.md` states that are
