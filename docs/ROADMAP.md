@@ -1923,10 +1923,9 @@ them in order where a later lint change depends on an earlier cleanup.
   carrying the settlement and no reallocation while it is pending. Done 2026-12-18
   ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
-- [ ] Overlap a clean-start CONNECT's independent JetStream reads. Its requests run one
-  at a time (about 22 reads beside three durable commits); the reads that do not depend
-  on each other can be issued together, shortening the CONNECT on slow storage and the
-  number of serial waits a stalled store can hit.
+- [x] Dropped overlapping a clean-start CONNECT's independent JetStream reads, by owner
+  decision. Dropped 2026-12-21 (related:
+  [issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)).
 
 - [x] Reclaiming an exchange's actions drops the confirming listing: each step lists the
   filter once, one request fewer for an exchange that had actions (the empty case is
