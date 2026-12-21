@@ -176,11 +176,11 @@ func TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate(t *testing.T) {
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-qos2-slow-ack", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
+	since := time.Now()
 	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("once"))
 	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("once"))
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
+	testCompleteQoS2PastRetransmissions(t, sub, subr, sess, &testRetransmitted{qos: 2, pi: pi, topic: "foo",
+		payload: "once", since: since, ackWait: o.MQTT.AckWait})
 	done := time.Now()
 
 	// A PUBREL retransmitted before the PUBCOMP was processed is legitimate; a PUBLISH is not.

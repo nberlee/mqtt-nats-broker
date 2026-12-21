@@ -206,6 +206,7 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 		mqttTestDeliveryOfferedHookV.Store(nil)
 	})
 
+	since := time.Now()
 	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ar/t", 1, []byte("m0"))
 	flags, pi, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
 	if string(payload) != "m0" || mqttGetQoS(flags) != 2 {
@@ -217,7 +218,8 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("fixture: JetStream never re-offered the unacknowledged message")
 	}
-	testInflightCompleteQoS2(t, rig.sc, rig.sr, pi)
+	repeats := testCompleteQoS2PastRetransmissions(t, rig.sc, rig.sr, rig.sess, &testRetransmitted{qos: 2, pi: pi, topic: "ar/t",
+		payload: "m0", since: since, ackWait: rig.s.getOpts().MQTT.AckWait})
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 		rig.sess.mu.Lock()
 		defer rig.sess.mu.Unlock()
@@ -229,6 +231,10 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 	})
 	released.Do(func() { close(release) })
 
+	// The declined re-offer is never written. A PUBREL repeat written before the exchange
+	// ended is its own retransmission, read past by a flush that follows the end; after it
+	// the window is as strict as before.
+	testFlushPastPubRelRepeats(t, rig.sc, rig.sr, repeats)
 	if b, _, ok := testMQTTReadPacketReady(rig.sr, 3*time.Second); ok {
 		t.Fatalf("a further packet %x arrived after the one unique delivery", b)
 	}
@@ -289,6 +295,7 @@ func TestFailedSourceAckConfirmationStaysRecorded(t *testing.T) {
 // retransmits on the same 3.1.1 connection.
 func TestReofferOfUnacknowledgedDeliveryIsRetransmitted(t *testing.T) {
 	rig := newTestAckedReofferRig(t, "ar-unacked", 500*time.Millisecond, 2)
+	since := time.Now()
 	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ar/t", 1, []byte("m0"))
 	flags, pi, _, payload := testMQTTGetPubMsgEx(t, rig.sc, rig.sr, "ar/t", nil)
 	if string(payload) != "m0" || flags&mqttPubFlagDup != 0 {
@@ -302,7 +309,9 @@ func TestReofferOfUnacknowledgedDeliveryIsRetransmitted(t *testing.T) {
 	if d := rig.declined(); len(d) != 0 {
 		t.Fatalf("a re-offer of an unacknowledged delivery was declined: %v", d)
 	}
-	testInflightCompleteQoS2(t, rig.sc, rig.sr, pi)
+	// The retransmission read above counts against the exchange's allowance.
+	testCompleteQoS2PastRetransmissions(t, rig.sc, rig.sr, rig.sess, &testRetransmitted{qos: 2, pi: pi, topic: "ar/t",
+		payload: "m0", since: since, ackWait: rig.s.getOpts().MQTT.AckWait, seen: 1})
 }
 
 // TestHandedBackSourceIsNotRecorded: a hand-back is not a decision about the source's fate, so the

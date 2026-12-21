@@ -4363,6 +4363,7 @@ func TestMQTTQoS2RetriesPublish(t *testing.T) {
 
 	// Publish a message and close the pub connection.
 	var pubPI uint16 = 444
+	since := time.Now()
 	testMQTTPublish(t, cp, rp, qos2, false, false, "foo", pubPI, []byte("data1"))
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
@@ -4370,6 +4371,7 @@ func TestMQTTQoS2RetriesPublish(t *testing.T) {
 	// See that we got the message delivered to the sub, but don't PUBREC it
 	// yet.
 	subPI := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2, []byte("data1"))
+	held := &testRetransmitted{qos: 2, pi: subPI, topic: "foo", payload: "data1", since: since, ackWait: o.MQTT.AckWait}
 
 	// See that the message is redelivered again 2 times, with the DUP on, before we PUBREC it.
 	for i := 0; i < 2; i++ {
@@ -4378,12 +4380,14 @@ func TestMQTTQoS2RetriesPublish(t *testing.T) {
 		if pi != subPI {
 			t.Fatalf("Expected pi to be %v, got %v", subPI, pi)
 		}
+		held.seen++
 	}
 
 	// Finish the exchange and make sure there are no more attempts.
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, subPI)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, subPI)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c, subPI)
+	// The flush follows the exchange's end in the session, so its PINGRESP comes after every
+	// PUBREL the broker may still write; after it, no further attempt may arrive.
+	repeats := testCompleteQoS2PastRetransmissions(t, c, r, testMQTTResidentSession(t, s, "sub"), held)
+	testFlushPastPubRelRepeats(t, c, r, repeats)
 	testMQTTExpectNothing(t, r)
 }
 
@@ -4415,6 +4419,7 @@ func TestMQTTQoS2RetriesPubRel(t *testing.T) {
 
 	// Publish a message and close the pub connection.
 	var pubPI uint16 = 444
+	since := time.Now()
 	testMQTTPublish(t, cp, rp, qos2, false, false, "foo", pubPI, []byte("data1"))
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
@@ -4422,16 +4427,24 @@ func TestMQTTQoS2RetriesPubRel(t *testing.T) {
 	// See that we got the message delivered to the sub, PUBREC it and expect a
 	// PUBREL from the server.
 	subPI := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2, []byte("data1"))
+	pubRecAt := time.Now()
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, subPI)
 
 	// See that we get PUBREL redelivered several times, there's no DUP flag to
-	// check.
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, subPI)
+	// check. The first is read past retransmissions of the PUBLISH sent before the PUBREC
+	// was processed.
+	testReadPubRelPastRetransmissions(t, r, &testRetransmitted{qos: 2, pi: subPI, topic: "foo",
+		payload: "data1", since: since, ackWait: o.MQTT.AckWait})
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r, subPI)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r, subPI)
 
-	// Finish the exchange and make sure there are no more attempts.
+	// Finish the exchange and make sure there are no more attempts. The flush follows the
+	// exchange's end in the session, so its PINGRESP comes after every PUBREL the broker may
+	// still write; after it, nothing may arrive.
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, subPI)
+	ended := testAwaitPubRelEnded(t, testMQTTResidentSession(t, s, "sub"), subPI)
+	testFlushPastPubRelRepeats(t, c, r, testPubRelRepeats{pi: subPI,
+		pubRecAt: pubRecAt, endedAt: ended, ackWait: o.MQTT.AckWait, seen: 2})
 	testMQTTExpectNothing(t, r)
 }
 

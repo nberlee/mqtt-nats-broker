@@ -49,10 +49,12 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	// Two completed exchanges first, so the identifier under test is not the one a fresh
 	// allocator would hand out and the release assertion cannot pass by accident.
 	for _, payload := range []string{"one", "two"} {
+		since := time.Now()
 		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
 		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
-		testInflightCompleteQoS2(t, sub, subr, pi)
-		testMQTTFlush(t, sub, nil, subr)
+		repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, clientID), &testRetransmitted{qos: 2, pi: pi, topic: "foo",
+			payload: payload, since: since, ackWait: o.MQTT.AckWait})
+		testFlushPastPubRelRepeats(t, sub, subr, repeats)
 	}
 
 	// (1) The pair confirms and the send aborts before any byte leaves. Every section for
@@ -237,8 +239,10 @@ func TestMQTTInflightStrandedReservationOverADeletedConsumerIsReleased(t *testin
 	// And the session still works: a fresh publication is delivered over the repaired
 	// subscription. Checked AFTER the assertions above, because "nothing arrived" would
 	// also be the symptom of a subscription repair that failed for unrelated reasons.
+	since := time.Now()
 	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("after"))
 	got := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("after"))
-	testInflightCompleteQoS2(t, sub, subr, got)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, clientID), &testRetransmitted{qos: 2, pi: got, topic: "foo",
+		payload: "after", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
