@@ -2721,6 +2721,18 @@ delivering until they win or the connection closes, and the session's background
 writers stay yielded meanwhile; a stalled acquisition also keeps its flush's sections open
 and their identifiers reserved. No such stall was observed in the measured runs.
 
+### An atomic batch whose request timed out can outlive the broker's shutdown
+
+Shutdown refuses new atomic batches and waits, before it stops the JetStream request path,
+until every batch request it admitted has finished (`batch_join.go`). A request finishes
+when its COMMIT is answered, when its own request timeout expires, or when a start is
+abandoned; the last two stop waiting without cancelling what was queued or what the server
+already holds, so such a batch can still be processed after the request path stops. A
+nats-server that shuts down while it still holds a batch can create the batch's staging
+store after its own Shutdown has returned; that is upstream's shutdown race (the server's
+stream loop is not joined by its Shutdown), seen as a test's temporary directory that
+cannot be removed, and it is not compensated here.
+
 ### A PUBREL record stored after its exchange's terminal cleanup is left behind
 
 The writers of an outbound QoS 2 exchange's PUBREL record check the owner slot's phase and
