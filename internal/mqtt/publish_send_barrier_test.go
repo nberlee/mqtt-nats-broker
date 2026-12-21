@@ -278,6 +278,7 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 		t.Fatalf("the drain that failed on unavailable storage was never finished: token %q "+
 			"survived the shutdown", after.ActionToken)
 	}
+	since := time.Now()
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2"}, o2.MQTT.Host, o2.MQTT.Port)
 	defer c2.Close()
 	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
@@ -285,10 +286,10 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 	if gotPI != pi {
 		t.Fatalf("the redelivery used packet identifier %d, want the held %d", gotPI, pi)
 	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c2, gotPI)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, gotPI)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, gotPI)
-	testMQTTFlush(t, c2, nil, r2)
+	// The source consumer re-offers on the first server's AckWait, the shorter of the two.
+	repeats := testCompleteQoS2PastRetransmissions(t, c2, r2, testMQTTResidentSession(t, s2, "barrier-b2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "b2/topic",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, c2, r2, repeats)
 }
 
 // B3: A PEER'S TOKEN IS NEVER TOUCHED by the shutdown pass.

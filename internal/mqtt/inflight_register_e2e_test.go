@@ -1414,10 +1414,12 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	defer pub.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
+		since := time.Now()
 		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
 		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
-		testInflightCompleteQoS2(t, sub, subr, pi)
-		testMQTTFlush(t, sub, nil, subr)
+		repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-t2"), &testRetransmitted{qos: 2, pi: pi, topic: "foo",
+			payload: payload, since: since, ackWait: o.MQTT.AckWait})
+		testFlushPastPubRelRepeats(t, sub, subr, repeats)
 	}
 
 	// The seam: the FIRST send section that opens after the pair is confirmed aborts
@@ -1473,6 +1475,7 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
 
+	since := time.Now()
 	sub, subr = testInflightReconnect(t, o, "inflight-t2")
 	defer sub.Close()
 
@@ -1481,8 +1484,9 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the register's %d", gotPI, firstPI)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-t2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // T4 / T10: once the PUBLISH has actually been transmitted, its marker is gone and every
@@ -1558,16 +1562,18 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 
 // testInflightWarmAndTarget connects a subscriber and publisher, completes two exchanges so
 // the delivery under test is not identifier 1, and returns everything the fixture needs.
-func testInflightWarmAndTarget(t *testing.T, o *Options, subID, pubID string) (sub net.Conn, subr *mqttReader, pub net.Conn, pubr *mqttReader) {
+func testInflightWarmAndTarget(t *testing.T, s *Server, o *Options, subID, pubID string) (sub net.Conn, subr *mqttReader, pub net.Conn, pubr *mqttReader) {
 	t.Helper()
 	sub, subr = testInflightSubscriber(t, o, subID, 2)
 	pub, pubr = testMQTTConnect(t, &mqttConnInfo{clientID: pubID, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
+		since := time.Now()
 		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
 		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
-		testInflightCompleteQoS2(t, sub, subr, pi)
-		testMQTTFlush(t, sub, nil, subr)
+		repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, subID), &testRetransmitted{qos: 2, pi: pi, topic: "foo",
+			payload: payload, since: since, ackWait: o.MQTT.AckWait})
+		testFlushPastPubRelRepeats(t, sub, subr, repeats)
 	}
 	return sub, subr, pub, pubr
 }
@@ -1670,7 +1676,7 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, o, "inflight-x2", "pub-x2")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2", "pub-x2")
 	defer pub.Close()
 
 	// Abort EVERY section for this delivery at the INTENT window — intent has been
@@ -1720,6 +1726,7 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
+	since := time.Now()
 	sub, subr = testInflightReconnect(t, o, "inflight-x2")
 	defer sub.Close()
 
@@ -1728,8 +1735,9 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the held %d", gotPI, firstPI)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X2b: the intent delete's response is lost but the delete itself NEVER landed, then a crash.
@@ -1741,7 +1749,7 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, o, "inflight-x2b", "pub-x2b")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2b", "pub-x2b")
 	defer pub.Close()
 
 	// Every SENDER delete answers ambiguously and is never forwarded to the stream.
@@ -1768,14 +1776,16 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
+	since := time.Now()
 	sub, subr = testInflightReconnect(t, o, "inflight-x2b")
 	defer sub.Close()
 	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", gotPI)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2b"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X3: a crash AFTER the write and before the PUBACK, with persistence STOPPED after the
@@ -1790,7 +1800,7 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, o, "inflight-x3", "pub-x3")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x3", "pub-x3")
 	defer pub.Close()
 
 	// Persistence stops the instant the write returns: any SENDER delete issued after the
@@ -1823,14 +1833,16 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
+	since := time.Now()
 	sub, subr = testInflightReconnect(t, o, "inflight-x3")
 	defer sub.Close()
 	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the redelivery after a restart used %d, want %d", gotPI, firstPI)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x3"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X4: the intent delete answers AMBIGUOUSLY and no crash follows. Nothing is written, the
@@ -1843,7 +1855,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, o, "inflight-x4", "pub-x4")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x4", "pub-x4")
 	defer pub.Close()
 	defer sub.Close()
 
@@ -1851,6 +1863,12 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	var deletes []uint64
 	var reloads int
 	firstSection := make(chan struct{}, 1)
+	// The re-attempt is STAGED behind the silence check: it waits until the test has
+	// observed that the first section wrote nothing, so a test slower than AckWait still
+	// checks the first section alone rather than meeting the re-offer's first transmission.
+	silenceChecked := make(chan struct{})
+	var checked sync.Once
+	defer checked.Do(func() { close(silenceChecked) })
 	r1 := setMQTTTestMarkerDeleteHook(func(caller, subject string, seq uint64) error {
 		if caller != mqttMarkerCallerSender {
 			return nil
@@ -1866,6 +1884,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 			}
 			return errors.New("test: no response")
 		}
+		<-silenceChecked
 		return nil
 	})
 	defer r1()
@@ -1878,6 +1897,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	})
 	defer r2()
 
+	since := time.Now()
 	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	select {
 	case <-firstSection:
@@ -1886,6 +1906,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	}
 	// The first section: no PUBLISH, and the entry is held UNRESOLVED with its marker.
 	testMQTTExpectNothing(t, subr)
+	checked.Do(func() { close(silenceChecked) })
 	// The AckWait re-offer re-attempts the delete, which now lands: DUP=0, same identifier.
 	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	if gotPI <= 1 {
@@ -1911,8 +1932,9 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	if cur, tracked := testInflightEntry(t, s, "inflight-x4", gotPI); !tracked || cur.intentUnresolved || cur.markerSeq != 0 || !cur.transmitted {
 		t.Fatalf("after the landed re-attempt the entry is possibly-attempted, got tracked=%v %+v", tracked, cur)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x4"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X5: the intent delete is DEFINITELY refused (the server answered). Nothing is written and
@@ -1925,7 +1947,7 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, o, "inflight-x5", "pub-x5")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x5", "pub-x5")
 	defer pub.Close()
 	defer sub.Close()
 
@@ -1947,6 +1969,7 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	})
 	defer restore()
 
+	since := time.Now()
 	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
 	var markerSeq uint64
 	select {
@@ -1981,8 +2004,9 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	if gotPI != pi {
 		t.Fatalf("the re-offer used packet identifier %d, want the held %d", gotPI, pi)
 	}
-	testInflightCompleteQoS2(t, sub, subr, gotPI)
-	testMQTTFlush(t, sub, nil, subr)
+	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x5"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
+	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // testInflightPIFromMarkerSubject reads the packet identifier out of an unsent marker's

@@ -2010,10 +2010,10 @@ them in order where a later lint change depends on an earlier cleanup.
   count, consume or release now filter on the operation's goroutine, client, session or
   calling phase, each with a foreign reader or writer in the armed window as its witness.
   Done 2026-12-02.
-- [ ] Strict next-packet reads in sub-second-AckWait MQTT 3.1.1 tests: a QoS 1 or QoS 2
-  delivery left unacknowledged can be re-offered, with DUP, ahead of the SUBACK, UNSUBACK,
-  PINGRESP or PUBREL the test reads next. Each test either needs no re-offer and waits
-  longer, or reads past exactly the permitted redelivery.
+- [x] The sub-second-AckWait MQTT 3.1.1 tests that leave a QoS 2 delivery unanswered read
+  their next reply past its exact retransmissions, no more than AckWait allows, and flush
+  after a PUBCOMP only once the exchange has ended in the session, so their silences stay
+  literal. Done 2026-12-21.
 - [x] Pin the revived-filter restage test's late admission across the packet's save; the
   red was a fixture defect. Done 2026-12-05
   ([issue #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).

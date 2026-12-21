@@ -304,6 +304,7 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	cipub := &mqttConnInfo{clientID: "pub", cleanSess: true}
 	cp, rp := testMQTTConnect(t, cipub, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, rp, mqttConnAckRCConnectionAccepted, false)
+	since := time.Now()
 	testMQTTPublish(t, cp, rp, 2, false, false, "foo", 1, []byte("msg"))
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
@@ -311,12 +312,13 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	// Transmitted at QoS 2, PUBREC withheld: the register now holds QoS 2 for this
 	// exchange and that record is the only place the fact survives the restart.
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2, []byte("msg"))
+	held := &testRetransmitted{qos: 2, pi: pi, topic: "foo", payload: "msg", since: since, ackWait: o.MQTT.AckWait}
 
 	// The downgrade, while the exchange is outstanding. It is persisted with the
 	// session, so the restored subscription is QoS 1 and the recomputation the defect
 	// performs would produce QoS 1 after recovery too.
-	testMQTTSub(t, 2, c, r, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1})
-	testMQTTFlush(t, c, nil, r)
+	testSubPastRetransmissions(t, 2, c, r, []*mqttFilter{{filter: "foo", qos: 1}}, []byte{1}, held)
+	testFlushPastRetransmissions(t, c, r, held)
 
 	dir := strings.TrimSuffix(s.JetStreamConfig().StoreDir, JetStreamStoreDir)
 	s.Shutdown()
@@ -326,6 +328,7 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	s = testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s) // the restarted server; the earlier defer captured the first
 
+	resumed := time.Now()
 	c, r = testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
@@ -336,13 +339,12 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	if rpi != pi {
 		t.Fatalf("the resumed retransmission must reuse identifier %d, got %d", pi, rpi)
 	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, rpi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, rpi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c, rpi)
+	repeats := testCompleteQoS2PastRetransmissions(t, c, r, testMQTTResidentSession(t, s, "sub"), &testRetransmitted{qos: 2, pi: rpi, topic: "foo",
+		payload: "msg", since: resumed, ackWait: o.MQTT.AckWait})
 	// Wait for the PUBCOMP to be processed before the deferred shutdown: its completion is an
 	// atomic batch, and a shutdown landing mid-batch leaves the batch's staging files in the
 	// store directory the test's TempDir cleanup then cannot remove.
-	testMQTTFlush(t, c, nil, r)
+	testFlushPastPubRelRepeats(t, c, r, repeats)
 }
 
 // TestExchangeQoSDrainPubRelRecreatedUnderLoweredDrain is the drain half of this item,
@@ -560,6 +562,7 @@ func TestExchangeQoSPreRecDrainWithheldWhenPubRelSetupFails(t *testing.T) {
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "prerecpub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	since := time.Now()
 	testMQTTPublish(t, pc, pr, 2, false, false, "prerec/topic", 1, []byte("payload"))
 	testMQTTDisconnect(t, pc, nil)
 	pc.Close()
@@ -567,13 +570,14 @@ func TestExchangeQoSPreRecDrainWithheldWhenPubRelSetupFails(t *testing.T) {
 	// Transmitted at QoS 2. PUBREC is NEVER sent, so no intent is ever recorded — that is
 	// what distinguishes this fixture from the recreation one.
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, "prerec/topic", mqttPubQoS2, []byte("payload"))
+	held := &testRetransmitted{qos: 2, pi: pi, topic: "prerec/topic", payload: "payload", since: since, ackWait: o.MQTT.AckWait}
 
 	// Lower the subscription, then drain it: the drain is staged at QoS 1 while holding a
 	// QoS 2 exchange.
-	testMQTTSub(t, 2, c, r, []*mqttFilter{{filter: "prerec/topic", qos: 1}}, []byte{1})
-	testMQTTFlush(t, c, nil, r)
-	testMQTTUnsub(t, 3, c, r, []*mqttFilter{{filter: "prerec/topic"}})
-	testMQTTFlush(t, c, nil, r)
+	testSubPastRetransmissions(t, 2, c, r, []*mqttFilter{{filter: "prerec/topic", qos: 1}}, []byte{1}, held)
+	testFlushPastRetransmissions(t, c, r, held)
+	testUnsubPastRetransmissions(t, 3, c, r, []*mqttFilter{{filter: "prerec/topic"}}, held)
+	testFlushPastRetransmissions(t, c, r, held)
 
 	sess := testSubRevokeSession(t, s, "prerec")
 	sess.mu.Lock()
