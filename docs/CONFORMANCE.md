@@ -734,8 +734,11 @@ limits:
     deferred and its source NAKed when the admission's custody reservation is released,
     which is at once when every attempt settled and at AckWait at the latest. The cost is
     latency, with no finite bound under repeated contention, plus the settlement of each
-    attempt that reached the commit (up to six per offer): a resolution, and for one it
-    leaves unresolved a create-only aborted outcome record and a second resolution.
+    attempt that reached the commit (up to the derived attempt budget for each
+    single-delivery ladder or batch segment, plus extension attempts while every loss
+    remains stale and the delivery lifecycle remains live; each subsequent segment or
+    fallback single-delivery ladder starts with a fresh budget): a resolution, and for one
+    it leaves unresolved a create-only aborted outcome record and a second resolution.
   - **The converted foreground authority loops outlast the admitted background attempts,
     and only them.** The cancellation's withdrawal or tombstone
     (`markInflightRegisterCancelled`), the recovered PUBREC (`recordRecoveredPubRec`), the
