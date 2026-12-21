@@ -183,7 +183,7 @@ func testWaitReceiptsReclaimed(t *testing.T, asm *mqttAccountSessionManager, cid
 	}
 }
 
-// A long-lived persistent QoS 1 subscriber's receipts and actions stay bounded while every delivery
+// A long-lived persistent QoS 2 subscriber's receipts and actions stay bounded while every delivery
 // completes: its receipts are purged batch by batch by the run that wrote them, and its actions by
 // the floor.
 func TestALongLivedSubscriberKeepsItsReceiptsBounded(t *testing.T) {
