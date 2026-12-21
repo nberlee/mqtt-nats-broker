@@ -2150,8 +2150,11 @@ func testDrainNewDurables(t *testing.T, sess *mqttSession, before map[string]boo
 // The final unrelated SUBSCRIBE is what makes the loss observable: without a successful
 // save afterwards the dropped obligations stay latent in memory.
 func TestQuarantinedCompanionDrainRefusesTheWholeFilterOverSubscribe(t *testing.T) {
+	// No redelivery may race the assertions: neither AckWait's nor the restored main drain's
+	// replay hint (replay_hint.go), which would re-send its claimed delivery at the reconnect.
+	testHoldRestoredHints(t)
 	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 30 * time.Second // no redelivery may race the assertions
+	o.MQTT.AckWait = 30 * time.Second
 	s := testMQTTRunServer(t, o)
 	defer func() { testMQTTShutdownServer(s) }()
 
