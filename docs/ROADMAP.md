@@ -1039,9 +1039,10 @@ and issue #234 found outside those changes.
   re-drives it through its owner, both expiry branches and shutdown discharge it. Done 2026-12-12
   ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
 
-- [ ] Establish whether an MQTT client's user-JWT `max_payload` and `max_subscriptions` hold
-  on the traffic that rides the service connection, which the broker's MQTT layer does not
-  limit by them ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
+- [x] A user JWT's `max_payload` escaped every stored route; the identity's publishing limit
+  is now read at CONNECT and held on QoS 0/1/2, retained and Will publications.
+  `max_subscriptions` still holds only on QoS 0, a stated residual. Done 2026-12-21
+  ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
 
 ### 0.6 Findings from the first production deployment
 

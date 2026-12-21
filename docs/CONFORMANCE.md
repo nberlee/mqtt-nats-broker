@@ -1759,6 +1759,19 @@ A publish the account denies is not stored in `$MQTT_msgs`, not retained, not he
 authenticate; and a wildcard subscription overlapping a narrower subscribe deny does not
 receive QoS 1/2, retained or affine shared QoS 2 deliveries on the denied subject.
 
+**The identity's publishing limit is read at CONNECT and held on every route for new
+publications** ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255);
+`docs/ARCHITECTURE.md`, "The identity's publishing limit"). A publication whose live send
+would exceed the `max_payload` NATS holds the identity's connection to (a user JWT's, an
+account JWT's or the server's) is not stored, retained, held or delivered: MQTT 5 QoS 1/2
+get 0x97, MQTT 5 QoS 0 is discarded, MQTT 3.1.1 is disconnected; a Will over it is never
+published. Two limits remain. A JWT update that changes the limit while the client is
+connected is enforced by NATS on the identity's own connection only, as for permissions
+(residual 1). And an exchange or delayed Will already admitted keeps that admission: a QoS
+2 PUBLISH retransmitted on a later connection with a smaller limit is answered from its
+hold and released, and a delayed Will an earlier broker of this format version enqueued is
+published as enqueued.
+
 **Residual 1 — the permission snapshot is taken at CONNECT and never
 refreshed.** An ACL changed while a client is connected is enforced immediately
 on the routes NATS owns (QoS 0 on a user topic, and SUBSCRIBE admission) and
@@ -1884,9 +1897,13 @@ accepted cost. Conversely, two refusals can
 still produce a successful SUBACK for a raw subscription NATS did not register. A different
 asynchronous error on the same connection (a slow consumer on another subscription) can
 overwrite the permission violation before the check reads it. And a refusal for the
-server's subscription limit is not a permission violation, so the check does not look for
-it; nats.go reports it with one shared error value, so a baseline comparison could not tell
-a second consecutive refusal from the first either. The limit refusal is logged as the
+server's subscription limit (a user JWT's `max_subscriptions`, an account's, or the
+server's) is not a permission violation, so the check does not look for it; nats.go reports
+it with one shared error value, so a baseline comparison could not tell a second consecutive
+refusal from the first either, and no identity answer carries the limit for the broker to
+count against ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255),
+witnessed by `TestUserJWTSubscriptionLimitIsNotHeldOnStoredRoutes`). The limit refusal is
+logged as the
 `NATS client connection error` warning. A raw SUB NATS refused delivers no QoS 0
 publication, shared or not; a filter the broker installs as two raw SUBs (`foo/#` is
 `foo.>` and `foo`) keeps receiving QoS 0 on the one NATS accepted. The stored QoS 1/2

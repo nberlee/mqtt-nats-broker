@@ -128,10 +128,11 @@ type mqttInboundJob struct {
 	origin      string
 	receiptNano int64
 
-	// The QoS 2 stamp budget: non-zero when only the No Local stamp makes a NEW hold exceed
-	// max_payload (mqttProcessPub).
-	q2Stamped    int
-	q2MaxPayload int32
+	// The refusal a QoS 2 PUBLISH gets if it turns out to be a NEW hold rather than a
+	// retransmission of one this broker owns: the No Local stamp pushing a stored form past
+	// max_payload, or the release's live send past the identity's publishing limit
+	// (mqttProcessPub). The zero value refuses nothing.
+	q2NewHold mqttOversizedRefusal
 
 	// counted: this job holds one unanswered count on its identifier (Receive Maximum).
 	counted bool

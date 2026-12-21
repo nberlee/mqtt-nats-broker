@@ -14,12 +14,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
 
@@ -527,9 +529,23 @@ func (s *Server) authorizeClient(c *client) (mqttConnectRefusal, bool) {
 		return mqttRefusalServerUnavailable, false
 	}
 
+	// THE IDENTITY'S PUBLISHING LIMIT. NATS holds the identity's own connection to its
+	// max_payload, but QoS 1/2, retained and Will publications are stored through the
+	// service connection, so the broker must hold them to it too (issue #255). The server
+	// tells the connection that limit only in the INFO it writes after the PONG to the
+	// connection's first PING, and nats.go applies an INFO before it reads a later PONG, so
+	// one flush makes MaxPayload the identity's own. A connection that cannot be flushed
+	// has not told us, and is refused rather than admitted on the server-wide value.
+	if ferr := nc.Flush(); ferr != nil {
+		s.Debugf("MQTT: per-client NATS connection for %q could not be flushed to learn its publishing limit: %v", cid, ferr)
+		return mqttRefusalServerUnavailable, false
+	}
+	pubLimit := mqttPublishingLimit(nc.MaxPayload())
+
 	c.mu.Lock()
 	c.nrc = nc
 	c.ownNRC = true
+	atomic.StoreInt32(&c.pubLimit, pubLimit)
 	c.perms, c.mperms = id.pub, id.sub
 	c.authzSvcAccount = svcAccount
 	c.authzValid = true
@@ -537,6 +553,21 @@ func (s *Server) authorizeClient(c *client) (mqttConnectRefusal, bool) {
 	adopted = true // the client owns it now, and its teardown drains it
 	c.armIdentityExpiry(id.expires)
 	return mqttConnectRefusal{}, true
+}
+
+// mqttPublishingLimit converts the max_payload a NATS connection reports into the
+// identity's publishing limit. Zero is a real limit, not an absent one: nats-server keeps a
+// zero user limit and nats.go then refuses every non-empty publication. Only a negative
+// value, NATS's "no limit", is unlimited.
+func mqttPublishingLimit(maxPayload int64) int32 {
+	switch {
+	case maxPayload < 0:
+		return jwt.NoLimit
+	case maxPayload > math.MaxInt32:
+		return math.MaxInt32
+	default:
+		return int32(maxPayload)
+	}
 }
 
 // mqttDialRefusal classifies a failed per-client dial. Only the server's own answer that
@@ -773,12 +804,17 @@ type client struct {
 	// read under c.mu by the publication gate and the delivery guards. A nil
 	// value means "no permissions configured", i.e. unrestricted -- see
 	// mqttSubjectPermissions.
-	perms   *mqttSubjectPermissions
-	mperms  *mqttSubjectPermissions
-	subs    map[string]*subscription
-	mpay    int32
-	trace   bool
-	headers bool
+	perms  *mqttSubjectPermissions
+	mperms *mqttSubjectPermissions
+	subs   map[string]*subscription
+	mpay   int32
+	// pubLimit is the largest message the authenticated identity's own NATS connection may
+	// publish (its max_payload as NATS applies it: the user's, the account's and the
+	// server's, whichever is least), read from that connection at adoption. Meaningful only
+	// while ownNRC: it is written with it, once, and never read without it.
+	pubLimit int32
+	trace    bool
+	headers  bool
 
 	start time.Time
 	last  time.Time

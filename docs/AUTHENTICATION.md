@@ -190,6 +190,10 @@ a user JWT for the request's user key. The broker then reads that user's account
 permissions through `$SYS.REQ.USER.INFO` like any other identity, so the account the
 callout places a user in must be `APP`; a user placed elsewhere is refused.
 
+An issued user's `max_payload` holds on every MQTT publication, including the stored QoS
+1/2, retained and Will routes; its `max_subscriptions` holds only on QoS 0 delivery, and a
+SUBSCRIBE past it is still granted and served at QoS 1/2 (`docs/CONFORMANCE.md`).
+
 What each key can do, and so what to protect:
 
 - the responder's credentials let it answer for any connection sent to `AUTH`;
