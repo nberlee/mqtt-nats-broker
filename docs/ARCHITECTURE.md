@@ -1362,12 +1362,14 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   at the v2.15.4 pin it is off, and upstream's `main` states it becomes the default in
   2.16.0. Whatever it emits, the leader of an acknowledging consumer subscribes BOTH
   layouts (`consumer.go` `setLeader`), so either reply is accepted. The broker's
-  obligation is only to read what arrives and to answer on it verbatim. It parses by
-  token count in exactly two places, `ackReplyInfo` (the sequences, delivery count and
+  obligation is only to read what arrives and to answer on it verbatim. It parses by token
+  count in exactly two places, `ackReplyInfo` (the sequences, delivery count and
   timestamp) and `mqttParseSourceAckReply` (stream, consumer, sequence: the in-flight
-  register's shape check and the shared-group source-ACK gate's scope). It rebuilds a
-  reply in exactly one place, a restored fast-path allocation's redelivery hint
-  (`mqttRestoredSourceNakSubject`, "The QoS 1 fast path", Restore): the v1 subject
+  register's shape check and the shared-group source-ACK gate's scope). It NAKs a recorded
+  reply verbatim in one place, a register-restored delivery's redelivery hint ("A restored
+  register delivery is re-offered at once"), and rebuilds a reply in exactly one place, a
+  restored fast-path allocation's redelivery hint (`mqttRestoredSourceNakSubject`, "The
+  QoS 1 fast path", Restore): the v1 subject
   `$JS.ACK.<stream>.<consumer>.1.<sseq>.<dseq>.0.0` from the source and the delivery
   sequence its checkpoint entry recorded, and only ever to NAK it. That rests on two facts
   of the pin: the leader subscribes the v1 layout whatever `js_ack_fc_v2` says, and
@@ -1747,14 +1749,14 @@ undetectable afterwards; that precondition is the operator's.
 
 **Consumers are part of the backup.** `$MQTT_msgs` and `$MQTT_out` are InterestPolicy
 streams whose durables carry retention and delivery state, and a delivery the broker
-rebuilds on resume from its register is redelivered by its consumer, at most one AckWait
-after the start, since a rebuilt entry has no acknowledgement subject to NAK (see
-`resendPendingRedelivery`). A restored durable is adopted by name, keeping its persisted
-`DeliverSubject` and configuration, the zero inactivity threshold a depended-on consumer
-needs included. A restored per-run ephemeral (the retained index's observer, the
-session-record watch) is what a crashed run leaves: a new run creates its own under new
-names and never adopts it, and its inactivity threshold reaps it (see "Per-run ephemeral
-consumer identity").
+rebuilds on resume from its register is re-offered at once on its recorded reply, and by
+its consumer at most one AckWait after the start when that NAK goes unanswered (see "A
+restored register delivery is re-offered at once"). A restored durable is adopted by name,
+keeping its persisted `DeliverSubject` and configuration, the zero inactivity threshold a
+depended-on consumer needs included. A restored per-run ephemeral (the retained index's
+observer, the session-record watch) is what a crashed run leaves: a new run creates its
+own under new names and never adopts it, and its inactivity threshold reaps it (see
+"Per-run ephemeral consumer identity").
 
 **A network snapshot on a clustered JetStream loses the acknowledgements above the
 floor.** nats-server 2.15.4 snapshots a consumer on a clustered server from consumer
@@ -7501,7 +7503,8 @@ through the sends that follow it. Unmapped is not "never transmitted": a termina
 or past-PUBREC source is unmapped too, and its marker's NAK re-offers it to its owner, which
 keeps the fresh reply or declines it. A re-offer of a mapped exchange that a gate withholds
 is replayed by the resume when its entry carries an ack subject; an entry rebuilt from its
-register after a restart or a failover has none, and its re-offer waits for AckWait.
+register after a restart or a failover has none, and is re-offered on its register's recorded
+reply instead ("A restored register delivery is re-offered at once").
 
 ## The QoS 1 fast path
 
@@ -10065,6 +10068,54 @@ An unreadable register cannot participate in claim arbitration: its body cannot 
 rewritten while preserving the allocation identity, so a stale object may still know its
 sequence. It remains in the existing loud, fail-closed opaque state — the identifier is
 reserved and new allocation is withheld — rather than being guessed owned or closed.
+
+### A restored register delivery is re-offered at once
+
+[issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263). An exchange rebuilt
+from its register by a resume on another broker, or after a restart, has no reply of this
+process: its payload, and the reply its PUBACK or PUBREC settles the source on, come with
+the source's next offer, which the consumer makes at AckWait. Restored deliveries fill the
+Receive Maximum, so the binding's first PUBLISH waited a whole AckWait (30 s by default),
+and at a saturated consumer nothing else moved either. Every ordinary source register
+records the reply its source was offered under (`source_ack_reply`, shape-checked to bind
+the source), and the pinned server honours a NAK on any delivery attempt of a
+still-pending sequence ("An acknowledgement reply has two layouts, and the broker reads
+both"), so the resume NAKs that recorded reply, verbatim, and the re-offer comes at once
+(`replay_hint.go`).
+
+- **Eligibility is the install's fact.** The custody-gated PUBLISH install of
+  `recoverInflightRegisters` arms an entry, and nothing else does: an acting (ordinary,
+  not affine) PUBLISH-phase entry over a source register whose recorded reply binds its
+  source. `mqttRecoveredPending` also builds the past-PUBREC placeholders and the
+  marker-opaque reservations, so it never arms. A retained delivery records no source
+  reply and is replayed from verified material right after the CONNACK instead
+  (`replayRecoveredRetained`). Shared group sources are eligible: the NAK asks the GROUP
+  for a re-offer, which another member may take (`docs/CONFORMANCE.md`, the shared
+  delivery another member consumed).
+- **Eligibility ends for good** when an offer of its source reaches the entry (its own
+  reply is refreshed and a same-process resume replays on that), when this binding's read
+  finds the source gone (`excludeRestoredHintLocked`, the one exclusion transition), or
+  with the entry.
+- **One NAK per entry per binding.** A claim records the binding it was made on. A
+  same-process rebind keeps eligibility, so the next binding hints an entry whose claimed
+  re-offer never arrived, or one the previous binding's allowance never reached; recovery
+  skips a resident entry, so nothing has to re-arm it.
+- **One selector.** `takeRestoredHintsLocked` takes both kinds of restored hint, the fast
+  path's armed allocations (while checkpoint admission is open) and the entries whose
+  replay hint is armed, in source order, within the replay allowance of exactly the
+  selected set. The initial replay collects armed entries with its own replays, captured
+  at resume or not (a cold resume captured its snapshot before recovery installed them),
+  under one allowance; the freed-slot pass (`deferredNaksLocked`) takes what the allowance
+  cut.
+- **A replay the allowance cuts is owed too.** The resume arms the same replay hint on an
+  entry it cuts from its replay (a Receive Maximum lowered below what the session holds),
+  on the entry's own reply, so the freed-slot pass replays it when capacity returns
+  instead of at AckWait. A fast-path allocation keeps its own hint.
+
+A hint grants nothing: the entry stays as recovery installed it until the re-offer's
+frame. AckWait stays the fallback when the NAK is lost, or when the consumer has
+redelivered the source since and its acknowledgement floor passed the recorded delivery
+sequence.
 
 ### An acknowledged PUBLISH is not sent again (issue #117)
 
@@ -12766,6 +12817,28 @@ check is per durable (`recordReferencesDurableLocked`, no set built; a pass over
 memberships, 200 shared memberships and 500 markers with a transaction open
 (`BenchmarkReferencedDurablesUnderSessionLock`), and a settled pass prunes lingering
 markers so later passes pay nothing for them.
+
+**An abandoned session object releases its withheld offers**
+([issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263),
+`session_abandon.go`). The cutoff above is a resume of the SAME object. When the object
+leaves residence for good while the session lives on (the remote-persist eviction, the
+foreign-state disposal, the post-bind re-drive detach, the expiry fire that finds a newer
+record, a refused CONNECT that discards the object), nothing will ever resume it, and a
+successor on another broker cannot read its memory. The one transition, `abandonLocked`,
+runs in the section that detaches or discards the object: it takes every marker of an
+ordinary non-shared source the record references and NAKs it once the locks are released,
+and from then on the writer NAKs such an offer at once (a real origin only; bookkeeping
+records). One claim per source (`abandonNAKed`) bounds both; every other reader leaves that
+class alone on an abandoned object. Not abandonment: the clean-disconnect and expiry drain
+timeouts and the refused-discard repark (the object can be re-added), the deferred and
+parked disconnects, the ordinary detach and the incarnation retirement, whose reset removes
+the old ownership and markers itself. The contract is best effort and weaker than "only
+issued licenses a NAK": the NAK may precede this object's own subscription teardown, which
+loses nothing for an ordinary subscription (no queue group, so a re-offer reaching it does
+not divert the successor's copy, and the detached callback records or NAKs, never
+acknowledges), but can spend the prompt re-offer on this object before the successor's
+interest is effective, leaving AckWait. A shared group's source (a queue group) is left to
+AckWait.
 
 What remains is in `docs/CONFORMANCE.md` ("A QoS 1 publish racing its subscriber's detach
 can still wait for AckWait"): the push consumer's `didNotDeliver` that does not requeue,

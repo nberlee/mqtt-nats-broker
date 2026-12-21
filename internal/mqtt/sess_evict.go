@@ -88,6 +88,9 @@ type evictDecision struct {
 	// The Session Expiry Interval is deliberately NOT carried: it is connection-owned and
 	// stays mutable, so the tail reads it under the lock that consumes the Will instead.
 	action *mqttDeferredDisconnect
+	// abandonNAKs are the withheld offers the abandonment released, published by the tail with no
+	// lock held.
+	abandonNAKs []string
 }
 
 // evictDecideOnce is the eviction worker's decision: ONE as.mu critical section
@@ -302,6 +305,8 @@ func (as *mqttAccountSessionManager) evictDecideOnce(cIDHash string, st *session
 	// connection's copy and the session's in SEPARATE critical sections, the second only
 	// while sess.c == c, and this route holds no ownership gate and can detach between them.
 	d.action = sess.takeDeferredDisconnectLocked()
+	// Resumed by nobody from here: its withheld offers are the successor's (session_abandon.go).
+	d.abandonNAKs = sess.abandonLocked()
 	sess.mu.Unlock()
 	d.voc, d.forked, d.ec = voc, forked, ec
 	if d.forked {
@@ -494,6 +499,7 @@ func (as *mqttAccountSessionManager) evictDisplacedOnRemotePersist(s *Server, cI
 		switch d.out {
 		case evictApplied:
 			applied = true
+			d.sess.publishLateNAKs(d.abandonNAKs...)
 			// The displaced connection's Will, BEFORE the notify and the close. This route
 			// detaches inside the as.mu section and then closes, and a detached client's
 			// close publishes only an IMMEDIATE Will (mqttPublishOwedWill), so an armed or

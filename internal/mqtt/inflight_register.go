@@ -12323,6 +12323,10 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			skipped++
 			continue
 		}
+		// INSTALLED, so its redelivery hint may be armed, here and nowhere else: the recorded
+		// source reply asks the consumer for the re-offer that carries its payload now rather than
+		// at AckWait (replay_hint.go).
+		sess.armRegisterHintLocked(rv.rec.PI, restored, rv.rec)
 		// HANDOFF (issue #90 WP2): the restored ACTING entry now owns this allocation's
 		// acknowledgement, so an AckRoute naming the same allocation retires — the two never both
 		// route it.

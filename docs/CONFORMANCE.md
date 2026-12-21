@@ -118,18 +118,23 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   NAK path drains deferred deliveries on session resume (`resendPendingRedelivery`). A
   re-offer of a message the client has already been sent is never recorded as withheld,
   so it never takes a freed slot's NAK from a delivery waiting at the cap: that exchange
-  is resent by the resume's replay, or after a restart or failover, whose rebuilt entry has
-  no ack subject to NAK, at AckWait. A fast-path QoS 1 delivery restored from its checkpoint
-  is replayed at once by any resume, after a restart and on another broker too: its
-  checkpoint entry records the delivery sequence its frame was first sent under, and the
-  resume NAKs the acknowledgement subject rebuilt from it (`docs/ARCHITECTURE.md`, "The
-  QoS 1 fast path", Restore). It waits for AckWait only when no sequence was recorded,
-  when the NAK is lost, or on a server that stops honouring the v1 acknowledgement layout.
-  A withheld source that is already past its exchange
-  (acknowledged, being disposed of, or past PUBREC) can still take one NAK, whose re-offer
-  goes to that exchange's owner and transmits nothing
-  ([issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162)). Spec5
-  [4.9]. Tests: `TestMQTTv5ReceiveMaximumPromptRelease` /
+  is resent by the resume's replay. After a restart or failover a register-backed
+  delivery (QoS 2, shared and retained QoS 1) rebuilt from its register is re-offered at
+  once too: the resume NAKs the source reply its register recorded
+  (`docs/ARCHITECTURE.md`, "A restored register delivery is re-offered at once"); a
+  shared one is re-offered to the group, which may hand it to another member. It waits
+  for AckWait only when that NAK is lost or the consumer's acknowledgement floor has
+  passed the recorded delivery; a retained one is replayed from its verified material.
+  A fast-path QoS 1 delivery restored from its checkpoint is replayed at once by any
+  resume, after a restart and on another broker too: its checkpoint entry records the
+  delivery sequence its frame was first sent under, and the resume NAKs the
+  acknowledgement subject rebuilt from it (`docs/ARCHITECTURE.md`, "The QoS 1 fast path",
+  Restore). It waits for AckWait only when no sequence was recorded, when the NAK is lost,
+  or on a server that stops honouring the v1 acknowledgement layout. A withheld source
+  that is already past its exchange (acknowledged, being disposed of, or past PUBREC) can
+  still take one NAK, whose re-offer goes to that exchange's owner and transmits nothing
+  ([issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162)). Spec5 [4.9].
+  Tests: `TestMQTTv5ReceiveMaximumPromptRelease` /
   `TestMQTTv5ReceiveMaximumPromptReleaseQoS2` (`internal/mqtt/mqtt_v5_test.go`).
 - **Zero-payload JetStream ack/management delivery** (uncovered while fixing
   `test_flow_control1`): the JSA transport's payload-trim guard in
@@ -4973,6 +4978,13 @@ the failing rounds traced, no offer reached any broker callback. These remain:
 - **Shared, session-affine QoS 2 and PUBREL deliveries** keep the unsubscribe at detach,
   and a server shutdown unsubscribes every delivery subscription not already being
   drained.
+- **An offer the displaced broker still holds after a takeover by another broker**
+  ([issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263)). The abandoned
+  object NAKs it (`docs/ARCHITECTURE.md`, "An abandoned session object releases its
+  withheld offers"), best effort: it is re-offered at AckWait when that NAK reaches the
+  old broker's subscription before the successor's interest is effective, when the old
+  broker died, when its source is a shared group's, or when the same source is decided a
+  second time after the NAK. Later publications can then overtake it.
 - **A rejoined shared group** another member kept alive, rejoined before any settled
   reader pass pruned the old marker, makes it eligible again; its NAK asks the group for
   redelivery (one extra offer at most). After a settled pass the marker is gone and that

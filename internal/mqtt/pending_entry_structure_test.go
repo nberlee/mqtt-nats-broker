@@ -630,7 +630,7 @@ var pendingStructureAnySites = map[string]int{
 var pendingStructureActs = map[string]int{
 	"beginSendLocked":            3, // the action path, and the fast path's licence mint (one frame per allocation per binding)
 	"mqttPendingRedeliverable":   1,
-	"resendPendingRedelivery":    1,
+	"resendPendingRedelivery":    2, // and the replay hint's validation, which a fast allocation's hint does not take
 	"mqttProcessPublishReceived": 7, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
 	"drainClaimEligibleLocked":   1,
 	"pubRelWriteKindLocked":      3, // the PUBREL callback's exact-kind check at write entry
@@ -969,6 +969,12 @@ var pendingStructureFieldWrites = map[string]int{
 	"maybeCompleteFastRecoveryLocked|fast.hintExcluded|DETACHED": 1, // copied from its record before the install
 	"maybeCompleteFastRecoveryLocked|fast.hintReply|DETACHED":    1,
 	"rearmRefusedRestoredHintLocked|fast.hintReply|RESIDENT":     1, // the refused re-offer's own reply
+	// An entry's replay hint (replay_hint.go), under sess.mu: armed at the custody-gated register
+	// install or at the resume's allowance cut, claimed per binding, ended by an offer or the exclusion.
+	"armRegisterHintLocked|replayHint|RESIDENT":           1,
+	"armCutReplayHintLocked|replayHint|RESIDENT":          1,
+	"claimReplayHintLocked|replayHint.claimedOn|RESIDENT": 1,
+	"endReplayHintLocked|replayHint|RESIDENT":             1,
 	// A marker-proven clearance (outbound_marker_clearance.go), under sess.mu: the marker a successor
 	// consumed is no longer the resident entry's deletion debt, a send outcome on the same allocation.
 	"advanceResidentAfterMarkerClearanceLocked|intentUnresolved|RESIDENT": 1,
@@ -1249,6 +1255,20 @@ var pendingStructureEscapes = map[string]int{
 	"takeRestoredHintsLocked|ARG claimRestoredHintLocked":               1,
 	"takeRestoredHintsLocked|ARG make":                                  1, // the replay set's capacity
 	"takeRestoredHintsLocked|ARG replayAllowanceLocked":                 1, // the allowance of exactly the selected set
+	// The replay hint (replay_hint.go): predicate and subject reads, the selector's candidates, and the
+	// transitions that arm, claim or end it under the caller's sess.mu.
+	"recoverInflightRegistersOnce|ARG armRegisterHintLocked":    1, // arms what the custody-gated install installed
+	"armCutReplayHintLocked|ARG mqttReplayHintSubject":          1, // a read
+	"claimReplayHintLocked|ARG mqttReplayHintSubject":           1, // a read
+	"claimRestoredHintLocked|ARG claimReplayHintLocked":         1, // the replay hint's claim
+	"excludeRestoredHintLocked|ARG endReplayHintLocked":         1, // the source is gone: the hint ends
+	"trackPublishAs|ARG endReplayHintLocked":                    1, // an offer reached the entry: the hint ends
+	"replayHintCandidatesLocked|ARG replayHintSelectableLocked": 1, // a predicate read
+	"replayHintCandidatesLocked|INLIT":                          1, // a selector candidate, never stored beyond the call
+	"replayHintSelectableLocked|ARG mqttPendingRedeliverable":   1, // a predicate read
+	"replayHintSelectableLocked|ARG mqttReplayHintSubject":      1, // a read
+	"resendPendingRedelivery|ARG mqttReplayHintSubject":         1, // a read: the subject its hint NAKs
+	"resendPendingRedelivery|ARG replayHintSelectableLocked":    2, // predicate reads, at the scan and at the final validation
 
 	// A discard settling its source (outbound_discard_settlement.go): the removal's result is
 	// returned in a struct, the settlement reads the removed entry under the untrack's lock and

@@ -131,6 +131,9 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	own := sess.markerOwnershipLocked()
 	all := make([]deferredNak, 0, len(sess.deferred))
 	for k, subj := range sess.deferred {
+		if sess.abandonedMarkerLocked(k) {
+			continue // the abandonment's alone (session_abandon.go)
+		}
 		if _, fast := sess.deferredFast[k]; fast && !sess.fastWithheldReleasableLocked(k.jsDur) {
 			continue // re-offered now it would only be withheld again: its blocker's release NAKs it
 		}
@@ -209,6 +212,13 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
 	}
 	key := mqttDeferredKey{dur, sseq}
+	// AN ABANDONED OBJECT is resumed by nobody (session_abandon.go): an ordinary source its record
+	// references is NAKed now, once; a second decision for it records a marker nothing releases.
+	// The zero origin is bookkeeping whose callers publish nothing: it records, as below.
+	if sess.abandoned && origin.cc != (weak.Pointer[client]{}) && sess.abandonReleasableLocked(dur) &&
+		sess.recordReferencesDurableLocked(dur) && sess.abandonClaimLocked(key) {
+		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldNAKOwed)
+	}
 	// The zero origin (bookkeeping) carries no subscription, so it is never NAKed nor tagged.
 	late := origin.cc != weak.Make(sess.c) && sess.resumeCutoffPassedLocked()
 	if late && origin.drain != nil && origin.drain.issued {
@@ -623,7 +633,9 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		}
 	} else {
 		// The exchange's own subject is refreshed by its re-offer. No withheld marker can stand
-		// beside a mapped sequence, so there is none to consume here (issue #162).
+		// beside a mapped sequence, so there is none to consume here (issue #162). An offer reached
+		// an entry whose replay hint was armed, so that NAK is no longer owed.
+		sess.endReplayHintLocked(pi, ack)
 		ack.jsAckSubject = jsAckSubject
 		ack.sseq = sseq
 		ack.jsDur = jsDur
@@ -1091,13 +1103,12 @@ func (sess *mqttSession) retrackPublishLocked(c *client, pi uint16, ack *mqttPen
 // NAKs are ordered by stream sequence so redeliveries preserve original order
 // [MQTT-4.6.0-1], and re-use the original packet identifiers.
 //
-// The NAK — the PROMPTNESS of the redelivery — is a same-server-reconnect
-// optimization: it needs a live per-attempt JetStream ack subject, and an entry
-// rebuilt by the resume barrier from its durable in-flight register has none until
-// its first redelivery arrives, so after a restart or a failover redelivery falls
-// back to the AckWait interval. The packet IDENTIFIER no longer depends on any of
-// this: it is restored from the register itself, before any source interest exists.
-// See inflight_register.go.
+// The NAK is the PROMPTNESS of the redelivery. A same-process entry NAKs its live
+// per-attempt ack subject; an entry rebuilt from its durable in-flight register after a
+// restart or a failover has none, and is NAKed on its register's recorded source reply as
+// a restored hint instead (replay_hint.go), with AckWait the fallback. The
+// packet IDENTIFIER does not depend on any of this: it is restored from the register
+// itself, before any source interest exists. See inflight_register.go.
 //
 // resumePubs/resumeRels are the pending identities captured when the session was
 // attached to this connection, BEFORE any subscription was restored. Only those
@@ -1122,8 +1133,9 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		// against the other would misread a live copy as reaped, release its packet
 		// identifier and skip its redelivery. See qos2_shared_affine.go.
 		jsDur string
-		// hint: a restored allocation's redelivery hint (qos1_restore.go), claimed only if it
-		// survives to the send; pi is 0 for a Blocked record's, which is read but never sent.
+		// hint: a restored allocation's redelivery hint or an entry's replay hint
+		// (qos1_restore.go, replay_hint.go), claimed only if it survives to the
+		// send; pi is 0 for a Blocked record's, which is read but never sent.
 		hint bool
 	}
 	bySeq := func(a, b pendingNak) int {
@@ -1156,6 +1168,12 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			if subj := mqttRestoredHintSubject(ack); subj != _EMPTY_ {
 				pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, subj, ack.jsDur, true})
 			}
+			continue
+		}
+		if sess.replayHintSelectableLocked(pi, ack) {
+			// An entry with an ARMED replay hint is a candidate by it, captured at resume or not: a cold
+			// resume captured resumePubs before register recovery installed it (replay_hint.go).
+			pubNaks = append(pubNaks, pendingNak{pi, ack.sseq, mqttReplayHintSubject(ack), ack.jsDur, true})
 			continue
 		}
 		_, atResume := resumePubs[mqttPendingRef{pi, ack.sseq, ack.jsDur}]
@@ -1412,7 +1430,13 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		if ack == nil || ack.sseq != n.sseq || ack.jsDur != n.jsDur {
 			continue
 		}
-		if n.hint {
+		if n.hint && ack.kind != mqttPendingFast {
+			// An entry's replay hint goes only while it is still selectable on this binding;
+			// otherwise it stays eligible for a later pass.
+			if !sess.replayHintSelectableLocked(n.pi, ack) {
+				continue
+			}
+		} else if n.hint {
 			// A hint goes only for the allocation it was collected for, still armed and eligible, and
 			// only while checkpoint admission is open; otherwise it stays armed for a later pass.
 			a := ack.fast
@@ -1462,6 +1486,13 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	deferredCap := sess.resumeDeferredAllowanceLocked(capacity, replayed)
 	slices.SortFunc(pubNaks, bySeq)
 	if len(pubNaks) > capacity {
+		// A replay the allowance cuts is owed a NAK when capacity returns, not at AckWait
+		// (replay_hint.go); a cut hint keeps its own arming.
+		for _, n := range pubNaks[capacity:] {
+			if !n.hint {
+				sess.armCutReplayHintLocked(n.pi)
+			}
+		}
 		pubNaks = pubNaks[:capacity]
 	}
 	// The surviving hints are CLAIMED here, under the lock their allowance was computed in; the rest
@@ -1479,7 +1510,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	pubNaks = sent
 	var lateHints []string
 	if sess.c == c {
-		sess.fastHintsReady = true
+		sess.restoredHintsReady = true
 		lateHints = sess.takeRestoredHintsLocked()
 	}
 	sess.mu.Unlock()

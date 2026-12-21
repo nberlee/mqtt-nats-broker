@@ -531,6 +531,9 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 		as.removeSession(sess, false)
 		sess.mu.Lock()
 		action := sess.takeDeferredDisconnectLocked()
+		// A newer record speaks for the session: this object is resumed by nobody
+		// (session_abandon.go).
+		abandonNAKs := sess.abandonLocked()
 		sess.mu.Unlock()
 		var handoff uint64
 		if as.pendingExpiries != nil {
@@ -543,6 +546,7 @@ func (as *mqttAccountSessionManager) expireSessionFired(s *Server, idHash string
 			s.Errorf("MQTT: %v", terr)
 		}
 		as.handoffVoidVerdictsOnGateRelease(sess)
+		sess.publishLateNAKs(abandonNAKs...)
 		if h := mqttTestExpiryHandoffHookV.Load(); h != nil && handoff != 0 {
 			(*h)(idHash, handoff)
 		}

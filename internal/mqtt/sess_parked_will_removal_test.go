@@ -17,13 +17,15 @@ import (
 // resident session alone (issue #238). So every route that takes a resident out of the maps
 // either takes the action with it or is one at which none can be present, and a new route
 // must be put here with its reason. A resumed session holds none: a settled action is re-driven
-// through its owner before the bind, and the bind refuses one parked since (mqttProcessConnect),
+// through its owner before the bind, and the bind refuses one parked since (mqttProcessConnect, whose
+// refusals remove through abandonAndRemove),
 // so the removals that only ever see a bound or re-minted object are listed as such.
 func TestEveryResidentRemovalAccountsForAParkedAction(t *testing.T) {
 	want := map[string]string{
-		// Its four removals follow the bind, which a parked action refuses (a settled one was
-		// re-driven through its owner first), or a clean-start retirement, whose capsule took it.
-		"mqttProcessConnect": "bound or re-minted: re-driven before the bind, or the capsule took it",
+		// mqttProcessConnect's four refusals after the bind, which a parked action refuses (a settled
+		// one was re-driven through its owner first), or a clean-start retirement, whose capsule took
+		// it; the removal that also abandons the object (session_abandon.go) is theirs.
+		"abandonAndRemove": "bound or re-minted: re-driven before the bind, or the capsule took it",
 		// A bound connection's own close: the session was bound, so it carried none.
 		"mqttHandleClosedClient": "bound until this close: nothing parked",
 		// Takes the action in the critical section that detaches.

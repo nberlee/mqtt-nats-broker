@@ -421,7 +421,7 @@ func newTestHintRig(t *testing.T, id string, rm uint16, n int) *testHintRig {
 		defer h.sess.mu.Unlock()
 		for i, p := range h.pis {
 			e := h.sess.pendingPublish[p]
-			if !mqttRestoredUntransmitted(e) || e.sseq != h.seqs[i] || !h.sess.fastHintsReady {
+			if !mqttRestoredUntransmitted(e) || e.sseq != h.seqs[i] || !h.sess.restoredHintsReady {
 				return fmt.Errorf("fixture: X%d at %d is not restored and replayed: %+v", i+1, p, e)
 			}
 		}
@@ -475,7 +475,7 @@ func (h *testHintRig) arm(is ...int) {
 
 // replay runs this binding's initial replay again, from not ready.
 func (h *testHintRig) replay() {
-	h.locked(func(sess *mqttSession) { sess.fastHintsReady = false })
+	h.locked(func(sess *mqttSession) { sess.restoredHintsReady = false })
 	h.sess.resendPendingRedelivery(h.client, nil, nil)
 }
 
@@ -689,7 +689,7 @@ func TestRestoredHintsWaitForTheBindingsReplay(t *testing.T) {
 	h := newTestHintRig(t, "rh-ready", 10, 1)
 	h.locked(func(sess *mqttSession) {
 		h.arm(0)
-		sess.fastHintsReady = false
+		sess.restoredHintsReady = false
 		_ = sess.deferredNaksLocked()
 	})
 	if c := h.claimed(); len(c) != 0 {
@@ -701,7 +701,7 @@ func TestRestoredHintsWaitForTheBindingsReplay(t *testing.T) {
 	}
 	// The reused session: ready, X armed again, and a new resume paused before its restore.
 	h.locked(func(sess *mqttSession) {
-		sess.fastHintsReady = true
+		sess.restoredHintsReady = true
 		h.arm(0)
 	})
 	before := len(h.claimed())
