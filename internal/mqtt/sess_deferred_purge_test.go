@@ -514,6 +514,7 @@ func (e *testDeferredEnv) armLateSettle(t *testing.T) (settle func(), nonce func
 	if ack := e.sess.pendingPublish[pi2]; ack != nil {
 		n2 = ack.regNonce
 	}
+	testOpenAdmissionLocked(t, e.sess, pi2) // its store is out
 	e.sess.mu.Unlock()
 	if pi2 == 0 || !isNew || n2 == _EMPTY_ {
 		t.Fatalf("the second allocation was not armed: pi=%d isNew=%v nonce=%q", pi2, isNew, n2)

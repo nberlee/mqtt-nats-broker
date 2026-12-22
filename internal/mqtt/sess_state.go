@@ -958,7 +958,8 @@ type mqttPersistedSession struct {
 	// the verdict ("an absence is not a fact").
 	//
 	// What DOES remove one is always a positive fact that makes the verdict unnecessary or
-	// not ours to hold: the register was never created, the cancellation is durable on the
+	// not ours to hold: the register was never created and never will be (the admission that would
+	// have written it is over and no attempt landed), the cancellation is durable on the
 	// register itself, the register is provably gone, a peer's claim on it means the
 	// durable decision is the peer's and a competing verdict must not be persisted, or
 	// recovery restored the allocation as a possibly-attempted acting entry, superseding the

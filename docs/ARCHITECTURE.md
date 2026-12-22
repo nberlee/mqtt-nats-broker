@@ -9273,21 +9273,34 @@ The invariants, in the order they matter:
   resurrects an abandoned one. The nonce is minted with the ALLOCATION, one step ahead of
   the store that writes it, so a cancellation that lands while the CAS is still on the
   wire has something immutable to name. A verdict is removed only against proof: the
-  register's confirmed deletion, its tombstone landing, or a cancellation settled before
-  any CAS was ever issued — the one place absence is provable. Since
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) there is a fourth:
-  recovery's acting restoration of that allocation as possibly attempted, which supersedes
-  the verdict's "never transmitted" (`retireSupersededVerdictLocked`). A scan that fails
+  register's confirmed deletion, its tombstone landing, recovery's acting restoration of
+  that allocation as possibly attempted, which supersedes the verdict's "never transmitted"
+  (`retireSupersededVerdictLocked`,
+  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)), or proof that no
+  register of the allocation exists or ever will
+  ([issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)). That last proof is
+  the admission's custody reservation's, and it is whole only where the reservation is
+  removed: the ladder has returned, so no attempt will start, and every attempt it
+  submitted, possibly none, positively never landed (`mqttAdmissionRemoval.neverLanded`).
+  An attempt that landed, or one dropped because its scope retired, which says nothing
+  about whether it committed, is not that proof and the verdict stays. An allocation
+  cancelled before its reservation opened has no attempt to call void, so no verdict is
+  staged at all and its entry goes with the cancellation, the identifier excluded until its
+  subject is read absent (`admissionNeverOpenedLocked`, `holdCancelledLocked`). The
+  slot-only (experimental affine) store takes no reservation and has only its own
+  no-CAS-issued exit (`releaseCancelledReservation`). A scan that fails
   to FIND the register deliberately keeps the verdict, because scan-time absence cannot
-  rule out a superseded broker's create-only CAS landing late; kept, the verdict is
+  rule out a create-only CAS landing late: a slot-only create names no authority while a
+  persisted nonce names no class, so the scan cannot tell which verdicts an authority
+  advance would protect, and a tenure fence does not exclude an admission ladder still
+  running under the same tenure. Kept, the verdict is
   self-healing — the scan that finally sees the register deletes it and retires the
   verdict then, including a register found already TOMBSTONED, which is proof in hand
   rather than an absence question. Proof-keyed retirement is also what keeps `VoidedRegs`
-  bounded across a client that subscribes and unsubscribes forever; the stated residual is
-  one nonce per crash that lands between a register's confirmed deletion and the very next
-  session save, since only a fence against a superseded broker's late CAS could license
-  retiring that verdict on absence, and a time-based fence would rest a correctness
-  invariant on a timing assumption.
+  bounded across a client that subscribes and unsubscribes forever; what can stay is stated
+  in `docs/CONFORMANCE.md` ("The reclamation pass reclaims IDENTIFIERS, not VERDICTS").
+  Only a fence against a late CAS could license retiring such a verdict on absence, and a
+  time-based fence would rest a correctness invariant on a timing assumption.
 - **Its durability is a tracked revision, not an assumed save.** The verdict is often
   recorded by a delivery goroutine while the UNSUBSCRIBE that caused it holds the record
   fence, and that transaction may already have marshalled its record — so the addition

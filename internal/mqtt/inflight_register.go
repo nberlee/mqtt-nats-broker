@@ -2101,6 +2101,9 @@ func (as *mqttAccountSessionManager) deleteInflightRegisterConfirmed(seq uint64,
 //
 // sess.mu must be held.
 //
+// An allocation whose admission never opened has no store on the wire, so its cancellation stages
+// nothing (admissionNeverOpenedLocked).
+//
 // It reports false ONLY when the staging was REFUSED (the licence is not the object's accepted
 // one): an entry with nothing to stage (no store in flight, no nonce) is not a decision this
 // connection was refused, and its caller proceeds exactly as before.
@@ -2108,7 +2111,43 @@ func (sess *mqttSession) cancelRegPendingLocked(ack *mqttPending, lic mqttDestro
 	if ack == nil || !ack.regPending || ack.regNonce == _EMPTY_ {
 		return true
 	}
+	if sess.admissionNeverOpenedLocked(ack) {
+		// NOTHING TO CALL VOID, now or later, so no verdict is staged: a nonce no register can carry
+		// would stay on the record for the life of the generation. The decision itself is still
+		// this connection's to make or not.
+		return sess.voidDecisionLicensedLocked(lic)
+	}
 	return sess.stageVoidVerdictLocked(lic, ack.regNonce)
+}
+
+// holdCancelledLocked replaces ack, which a teardown has just cancelled at pi, by the
+// reservation that stands until its store settles. An allocation whose admission never opened has no
+// store to settle one: its delivery may end without entering an admission at all (a discard), so the
+// entry goes at once and the identifier is excluded until its subject is read absent, as a drain
+// leaves it.
+//
+// sess.mu must be held.
+func (sess *mqttSession) holdCancelledLocked(pi uint16, ack *mqttPending) {
+	if sess.admissionNeverOpenedLocked(ack) {
+		sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), ack.regNonce)
+		delete(sess.pendingPublish, pi)
+		return
+	}
+	sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectExactly(ack), mqttNewCancelledHold(ack.regNonce))
+}
+
+// admissionNeverOpenedLocked reports whether ack is a source delivery's allocation whose admission
+// has not opened its custody reservation (openAdmissionCustodyLocked), so no write of its register
+// was submitted. A caller that cancels it removes the entry in the same critical section, which
+// makes that final: the opening requires the entry.
+//
+// False for the slot-only class, whose store takes no reservation (storeInflightRegister), and for
+// an allocation with no source: a retained copy's admission settles its own (admitRetainedCopyOnce).
+//
+// sess.mu must be held.
+func (sess *mqttSession) admissionNeverOpenedLocked(ack *mqttPending) bool {
+	return ack.jsDur != _EMPTY_ && !mqttDurIsSlotOnlyClass(ack.jsDur) &&
+		!ack.custody && !sess.custody.admissionHeld(sess.gen, ack.regNonce)
 }
 
 // stageVoidVerdictLocked is the ONE way a NEW void decision enters the verdict
@@ -2123,11 +2162,19 @@ func (sess *mqttSession) cancelRegPendingLocked(ack *mqttPending, lic mqttDestro
 //
 // sess.mu must be held.
 func (sess *mqttSession) stageVoidVerdictLocked(lic mqttDestroyLicence, nonce string) bool {
-	if !lic.entOK || !sess.boundEntOK || lic.ent != sess.boundEnt {
+	if !sess.voidDecisionLicensedLocked(lic) {
 		return false
 	}
 	sess.voidRegNonceLocked(nonce)
 	return true
+}
+
+// voidDecisionLicensedLocked reports whether lic is the object's accepted entitlement, which a new
+// void decision requires (stageVoidVerdictLocked).
+//
+// sess.mu must be held.
+func (sess *mqttSession) voidDecisionLicensedLocked(lic mqttDestroyLicence) bool {
+	return lic.entOK && sess.boundEntOK && lic.ent == sess.boundEnt
 }
 
 // voidRegNonceLocked records that one register is void, whatever the reason.
@@ -2244,7 +2291,8 @@ func (sess *mqttSession) creditVoidedRegsLocked(rev uint64) {
 }
 
 // forgetVoidedReg drops a void-register verdict whose register is provably dealt with:
-// deleted, tombstoned, or now carried as an owed delete against its exact sequence.
+// deleted, tombstoned, now carried as an owed delete against its exact sequence, or proven never
+// to have landed (retireNeverLandedVerdictLocked).
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) forgetVoidedReg(nonce string) {
@@ -2252,6 +2300,18 @@ func (sess *mqttSession) forgetVoidedReg(nonce string) {
 		return
 	}
 	sess.mu.Lock()
+	sess.forgetVoidedRegLocked(nonce)
+	sess.mu.Unlock()
+}
+
+// forgetVoidedRegLocked is forgetVoidedReg for a caller whose proof was made in this same critical
+// section.
+//
+// sess.mu must be held.
+func (sess *mqttSession) forgetVoidedRegLocked(nonce string) {
+	if nonce == _EMPTY_ {
+		return
+	}
 	if _, ok := sess.voidedRegNonces[nonce]; ok {
 		delete(sess.voidedRegNonces, nonce)
 		sess.voidedRegsRev++
@@ -2272,7 +2332,6 @@ func (sess *mqttSession) forgetVoidedReg(nonce string) {
 		}
 		delete(sess.settledVoidReservations, nonce)
 	}
-	sess.mu.Unlock()
 }
 
 // retireSupersededVerdictLocked retires one allocation's void verdict because recovery
@@ -4756,7 +4815,7 @@ func (sess *mqttSession) cancelPendingRegistrationsLocked(durable string, lic mq
 		sess.cpending.deleteSeq(durable, sseq)
 		// The session's own bookkeeping (the zero origin): a cancellation records as today.
 		sess.recordWithheldAttemptLocked(durable, sseq, ack.jsAckSubject, mqttOfferOrigin{})
-		sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectExactly(ack), mqttNewCancelledHold(ack.regNonce))
+		sess.holdCancelledLocked(pi, ack)
 	}
 	return out
 }
@@ -5124,7 +5183,7 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 					cancels = append(cancels, mqttRegCancellation{
 						pi: pi, nonce: ack.regNonce, durable: durable, sseq: sseq, reply: ack.registerSourceAckReply(),
 					})
-					sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectExactly(ack), mqttNewCancelledHold(ack.regNonce))
+					sess.holdCancelledLocked(pi, ack)
 					continue
 				}
 			}
@@ -12822,10 +12881,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// late register ordinary — an abandoned consumer's register nothing anywhere calls
 	// void, holding its identifier at every later resume. Kept, the verdict is
 	// self-healing instead: the scan that finally SEES the late register deletes it with
-	// proof (the loop above) and retires the verdict then. The residue is a nonce whose
-	// register never lands at all, which is bounded stale metadata: the no-CAS-issued
-	// path retires its own verdict (releaseCancelledReservation), so what remains is one
-	// entry per store whose every attempt definitively failed.
+	// proof (the loop above) and retires the verdict then. A store that never landed retires its
+	// own verdict where that is proven (retireNeverLandedVerdictLocked), on the broker that ran it;
+	// the residue is a nonce whose proof was never made or never saved (docs/CONFORMANCE.md).
 	//
 	// (This replaced an absence-based cleanup that a review showed to be exactly the
 	// late-CAS hazard above.)

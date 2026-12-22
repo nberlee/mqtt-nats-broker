@@ -797,6 +797,7 @@ func TestStagingCancelsAnAllocationWhoseStoreIsStillInFlight(t *testing.T) {
 	sess.pendingPublish = map[uint16]*mqttPending{
 		pi: {jsDur: dur, sseq: sseq, jsAckSubject: "ack.71", regPending: true, regNonce: "zzzzzzzzzzzzzzzzzzzzzz"},
 	}
+	testOpenAdmissionLocked(t, sess, pi) // its store is out
 	// The premise, or this test proves nothing: the entry matches what
 	// confirmInflightRegister requires to PROCEED — present, still regPending, and naming
 	// this durable and sequence. Its store completing would then clear regPending and the

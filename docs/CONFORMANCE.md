@@ -1874,9 +1874,14 @@ re-attempts the same exact delete.
 
   **The reclamation pass reclaims IDENTIFIERS, not VERDICTS**, except that its fence
   step's confirmed delete forgets a verdict naming that fence. A void verdict retained
-  because a foreign shared claim did not provably supersede ours is kept indefinitely, and
-  so is a verdict whose register later disappears (a scan-time absence cannot exclude a
-  late CAS); storage for those is bounded by the number of such cancellations, not by
+  because a foreign shared claim did not provably supersede ours is kept until the
+  session's generation ends, and so is a verdict whose register is gone, or never landed,
+  without this broker's proof on the saved record: a crash or a takeover between that proof
+  and the next session save, an admission attempt whose scope retired before its outcome was
+  known, or an experimental affine store whose every attempt failed. A scan-time absence
+  cannot stand in for the proof, because it cannot exclude a late CAS
+  ([issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)). Each costs one nonce
+  on the session record; storage is bounded by the number of such cancellations, not by
   traffic.
 
   **A cancelled experimental affine delivery can still be served after its pending fence

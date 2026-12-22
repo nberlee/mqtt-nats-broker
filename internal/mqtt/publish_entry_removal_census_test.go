@@ -87,7 +87,8 @@ var frozenRemovals = map[removalSite]struct {
 }{
 	{"releaseCancelledReservation", "delete"}:          {1, removalCancelledPlaceholder},
 	{"releaseSettledVoidReservationsLocked", "delete"}: {1, removalCancelledPlaceholder},
-	{"forgetVoidedReg", "delete"}:                      {1, removalCancelledPlaceholder},
+	{"holdCancelledLocked", "delete"}:                  {1, removalCancelledPlaceholder},
+	{"forgetVoidedRegLocked", "delete"}:                {1, removalCancelledPlaceholder},
 	{"confirmInflightRegister", "delete"}:              {2, removalCancelledPlaceholder},
 	{"abandonInflightRegister", "delete"}:              {1, removalCancelledPlaceholder},
 	{"purgeConsumerPendingModeLocked", "delete"}:       {1, removalProvenUnsent},

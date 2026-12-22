@@ -375,6 +375,18 @@ func testInstallRigAuthority(t *testing.T, asm *mqttAccountSessionManager, sess 
 	return a
 }
 
+// testOpenAdmissionLocked opens the custody reservation of pi's allocation, as its admission does
+// before its first write: from here on its register store may be on the wire.
+//
+// sess.mu must be held.
+func testOpenAdmissionLocked(t *testing.T, sess *mqttSession, pi uint16) {
+	t.Helper()
+	ack := sess.pendingPublish[pi]
+	if ack == nil || !sess.openAdmissionCustodyLocked(sess.gen, pi, ack.regNonce) {
+		t.Fatalf("fixture: the admission of identifier %d could not open its custody", pi)
+	}
+}
+
 // peer restores through a distinct account session manager while sharing the same
 // JetStream. That is the cross-broker boundary: session-object claims differ even
 // though the persisted session generation is the same.
@@ -2494,7 +2506,7 @@ func TestMQTTInflightTeardownLadderTombstoneBoundsVerdicts(t *testing.T) {
 func TestMQTTInflightConsumerPurgeSecuresCancellations(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-purge-secure")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 	sseq := e.publishSource(t, dur)
 	e.sess.mu.Lock()
@@ -2709,6 +2721,7 @@ func TestMQTTInflightUnsubStagesCancellationWithMembershipRemoval(t *testing.T) 
 	if ack := e.sess.pendingPublish[pi]; ack != nil {
 		nonce = ack.regNonce
 	}
+	testOpenAdmissionLocked(t, e.sess, pi) // its store is out
 	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
 	e.sess.cons = map[string]*ConsumerConfig{sid: cc}
 	idHash := e.sess.idHash
@@ -3172,6 +3185,7 @@ func TestMQTTInflightCancelledRegisterSurvivesCrashBeforeConfirm(t *testing.T) {
 	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
 	tok := e.sess.beginRecordTx()
 	e.sess.mu.Lock()
+	testOpenAdmissionLocked(t, e.sess, pi) // its store is out
 	e.sess.cons = map[string]*ConsumerConfig{sid: cc}
 	e.sess.stageDrain(sid, cc, nil, mqttTestLicence(e.sess, nil))
 	e.sess.mu.Unlock()
@@ -3459,6 +3473,7 @@ func TestMQTTInflightStalledStoreHoldsReservation(t *testing.T) {
 	// teardown while "in flight".
 	e.sess.mu.Lock()
 	pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 3100, 1), mqttOfferOrigin{})
+	testOpenAdmissionLocked(t, e.sess, pi) // its store is out
 	cancels, _ := e.sess.voidRegistrationsLocked(dur, mqttTestLicenceLocked(e.sess, nil))
 	e.sess.mu.Unlock()
 	if len(cancels) != 1 {
@@ -3495,6 +3510,7 @@ func TestMQTTInflightUnprovenSettleKeepsReservation(t *testing.T) {
 	e.sess.mu.Lock()
 	pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 3200, 1), mqttOfferOrigin{})
 	nonce := e.sess.pendingPublish[pi].regNonce
+	testOpenAdmissionLocked(t, e.sess, pi) // its store is out
 	cancels, _ := e.sess.voidRegistrationsLocked(dur, mqttTestLicenceLocked(e.sess, nil))
 	idHash, gen := e.sess.idHash, e.sess.gen
 	e.sess.mu.Unlock()
@@ -4374,7 +4390,7 @@ func TestMQTTInflightSharedRejoinUnaffectedByOldVerdict(t *testing.T) {
 func TestMQTTInflightSchedulingEntryWaitsForASerializedVerdict(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-serialized-release")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 	// Verdict A is recorded and provably saved.
 	e.sess.mu.Lock()
@@ -4443,7 +4459,7 @@ func TestMQTTInflightSchedulingEntryWaitsForASerializedVerdict(t *testing.T) {
 func TestMQTTInflightAbandonDropsAProvenSchedulingEntry(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-abandon-proven")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 	e.sess.mu.Lock()
 	pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 4200, 1), mqttOfferOrigin{})
@@ -4626,12 +4642,13 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 
 	// And the provable-absence path: a cancellation whose store never issued a CAS
 	// retires its own verdict.
+	slotOnlyDur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 	e.sess.mu.Lock()
-	pi2, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 4400, 1), mqttOfferOrigin{})
+	pi2, _ := e.sess.trackPublish(slotOnlyDur, testInflightAckSubject(slotOnlyDur, 4400, 1), mqttOfferOrigin{})
 	nonce2 := e.sess.pendingPublish[pi2].regNonce
-	e.sess.voidRegistrationsLocked(dur, mqttTestLicenceLocked(e.sess, nil))
+	e.sess.voidRegistrationsLocked(slotOnlyDur, mqttTestLicenceLocked(e.sess, nil))
 	e.sess.mu.Unlock()
-	if e.sess.storeInflightRegister(e.c, pi2, 1, dur, 4400, e.nonceOf(pi2), _EMPTY_, _EMPTY_) {
+	if e.sess.storeInflightRegister(e.c, pi2, 1, slotOnlyDur, 4400, e.nonceOf(pi2), _EMPTY_, _EMPTY_) {
 		t.Fatalf("a cancelled allocation must not be released for sending")
 	}
 	e.sess.mu.Lock()
@@ -4658,7 +4675,7 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 func TestMQTTInflightStaleStoreCannotReleaseNewerReservation(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-stale-settle")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 	// Allocation A, whose store is "stalled": trackPublish ran, storeInflightRegister has
 	// not read the entry yet.
@@ -4729,7 +4746,7 @@ func TestMQTTInflightSchedulingEntryDropIsOrderIndependent(t *testing.T) {
 	// Ordering A: the verdict's save lands BEFORE the store settles.
 	t.Run("verdict-durable-then-settle", func(t *testing.T) {
 		e := testNewInflightEnv(t, "client-order-a")
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 		e.sess.mu.Lock()
 		pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 5300, 1), mqttOfferOrigin{})
@@ -4766,7 +4783,7 @@ func TestMQTTInflightSchedulingEntryDropIsOrderIndependent(t *testing.T) {
 	// Ordering B: the store settles, and a stream-rung proof then retires the nonce.
 	t.Run("settle-then-rung-proof", func(t *testing.T) {
 		e := testNewInflightEnv(t, "client-order-b")
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next() // a store that takes no custody reservation
 
 		e.sess.mu.Lock()
 		pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 5400, 1), mqttOfferOrigin{})

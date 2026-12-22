@@ -447,7 +447,7 @@ func (sess *mqttSession) settleBatchAttempt(gen string, items []*mqttBatchAdmiss
 		}
 	case mqttTransitionNeverLanded:
 		for _, it := range items {
-			if sess.custody.attemptNeverLanded(gen, it.nonce, out.Handle) {
+			if sess.custody.attemptNeverLanded(gen, it.nonce, out.Handle).freed {
 				released = true
 			}
 		}
