@@ -408,7 +408,8 @@ func TestAPossiblyLandedWillIsSettledByItsRecordAndNeverByTheFailSafe(t *testing
 		if err := e.asm.runAnchorTransition(e.clientID, *e.ref, mqttAnchorRemove, 0, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.asm.jsa.deleteMsg(mqttWillQStreamName, e.landedSeq.Load(), true); err != nil {
+		// The broker's own outbox scan ends a record whose anchor is discharged, and may be first.
+		if err := e.asm.jsa.deleteMsg(mqttWillQStreamName, e.landedSeq.Load(), true); err != nil && mqttClassifyDeleteError(err) != mqttDeleteGone {
 			t.Fatal(err)
 		}
 		unblock()
