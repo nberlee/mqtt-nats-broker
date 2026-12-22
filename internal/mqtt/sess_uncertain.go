@@ -1050,8 +1050,9 @@ func (d mqttForeignDisposition) applyWill(sess *mqttSession, asm *mqttAccountSes
 //
 // Every caller is record-derived, so the Will is consumed or discharged, never discarded:
 // those verdicts establish that the record is not ours, never who took it, and suppressing
-// a Will on them is silent loss (issue #86). The one disposal licensed to discard a Will, a
-// proven in-process replacement, settles through disposeCaptured.
+// a Will on them is silent loss (issue #86). A proven in-process replacement, the one
+// takeover licensed to discard a Will, settles it in discardTakenOverClient (the re-drive's
+// after disposeCaptured).
 //
 // No lock held on entry (other than the ownership gate).
 func (sess *mqttSession) disposeForeignStateLocked(asm *mqttAccountSessionManager,
