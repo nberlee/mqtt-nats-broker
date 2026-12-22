@@ -46,7 +46,7 @@ extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 | MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every admitted QoS 1/2 register in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.4 |
 | [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632); adjacent: issue [#9062](https://github.com/nats-io/nats-server/issues/9062) (third party, open) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
-| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party, open) with fix PR [#9073](https://github.com/nats-io/nats-server/pull/9073) (open) | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; #9073 not witness-tested here |
+| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party), closed by PR [#9073](https://github.com/nats-io/nats-server/pull/9073), merged to `main` on 2026-12-22, not in a release | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; the correction is on nats-server `main`, unreleased and not witness-tested here |
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: to be reported by the owner (ROADMAP section 8) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); #9046 not witness-tested here |
 | PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
@@ -293,25 +293,34 @@ correction of the conflation, and the issue stays open:
   occupant at sequence 1 while every read of it answers `message not found` (issue #110 and
   issue #111, which still reproduce).
 
-**Upstream: nats-server issue [#9072](https://github.com/nats-io/nats-server/issues/9072)**
-(filed by a third party on 2026-12-20, open). It reports the remaining case above with a
+**Upstream: nats-server issue
+[#9072](https://github.com/nats-io/nats-server/issues/9072)** (filed by a third party on
+2026-12-20, closed on 2026-12-22 by PR #9073). It reports the remaining case above with a
 witness on v2.15.4 and names the same discarded error (`_, seq, _ :=
 fs.lastSeqLocked(subject)` in `LoadLastSeq`, `server/filestore.go`, read again here on
-2026-12-22). With a KV history of five, a create-only publish (KV `Create`) is admitted over
-an existing key whose block cannot be read: with the block unreadable (`permission denied`)
-on one server, and on all three servers of an R3 stream; and with a compressed block that
-fails to decompress, on one server. With a history of one and the block unreadable, the
-write instead fails: on one server JetStream is disabled and the client gets no reply; on
-three servers with the block unreadable only on the leader, the leader disables JetStream
-and the client times out, yet both other servers store the new value and drop the old one,
-which the new leader then serves. The fix PR
-[#9073](https://github.com/nats-io/nats-server/pull/9073) (open, unmerged on 2026-12-22)
-makes `LoadLastSeq` return the lookup's error and read `""` / `>` through `msgForSeq`
-rather than `LoadLastMsg`. Neither the report's witness nor the PR has been run here. #9072
-replaces the report this section deferred: this broker's evidence (its create-only
-writers, listed in `docs/CONFORMANCE.md` as far as named so far and to be audited as
-complete first) goes to the owner as a comment there, not as a new issue. The item closes
-when a release carries a correction and the pin moves onto it.
+2026-12-22). With a KV history of five, a create-only publish (KV `Create`) is admitted
+over an existing key whose block cannot be read: with the block unreadable (`permission
+denied`) on one server, and on all three servers of an R3 stream; and with a compressed
+block that fails to decompress, on one server. With a history of one and the block
+unreadable, the write instead fails: on one server JetStream is disabled and the client
+gets no reply; on three servers with the block unreadable only on the leader, the leader
+disables JetStream and the client times out, yet both other servers store the new value
+and drop the old one, which the new leader then serves.
+
+**Corrected on nats-server `main`, not released (2026-12-22).** PR
+[#9073](https://github.com/nats-io/nats-server/pull/9073) was merged to `main` on
+2026-12-22 (merge commit `ef851475`) and closed #9072. Its `server/filestore.go` change:
+`LoadLastSeq` returns the error of `lastSeqLocked` instead of discarding it, and reads
+`""` / `>` through `msgForSeq` rather than `LoadLastMsg`, mapping only a deleted record or
+end of store to `ErrStoreMsgNotFound`; `lastSeqLocked` reports `ErrStoreClosed` only for a
+closed store, and an open store without blocks as not found. The admission checks are
+unchanged and clear only `ErrStoreMsgNotFound` for an expectation of zero, so a lookup
+that fails now refuses the create-only write. That is a reading of the merged diff;
+neither the witness of #9072 nor ours has been run against it, and the latest release is
+still v2.15.4. Issue #9072 took the place of the report this section deferred, so no
+report from this broker is owed for it. The item closes when a release carries the
+correction, the witnesses are run on it, and the pin moves onto it under the ordinary
+reviewed-bump procedure.
 
 ## INPROCESS-REFUSAL: a refused in-process connect waits out the write deadline
 
