@@ -19204,16 +19204,18 @@ MQTT; the service credentials must stay private (an MQTT client presenting them 
 with the service user's rights), and they come from the environment, so `-nats-user`
 on the command line does not rewrite the baked users.
 
-**Upstream residual.** A connect the server refuses over an in-process connection (a
-wrong password, an account connection limit) is not refused promptly: nats.go's
-handshake write deadline is replaced by its 1-minute `FlusherTimeout` and nats-server
-writes its `-ERR` on the unbuffered pipe, so both sides block until nats-server's write
-deadline (10 s by default) closes it, and the client reports `io: read/write on closed
-pipe` instead of the server's error. So a wrong MQTT credential in embedded mode is
-answered, about 10 s late, with the server-unavailable CONNACK (0x03 / 0x88) rather than
-the bad-credential one: the broker reports what the dependency told it. Recorded in `docs/known-upstream-issues.md`
-(INPROCESS-REFUSAL) and stated in `docs/CONFORMANCE.md`; the broker does not work around
-it.
+**Upstream residual.** A connect the server refuses over an in-process connection (a wrong
+password, an account connection limit) is not refused promptly: nats.go's handshake write
+deadline is replaced by its 1-minute `FlusherTimeout` and nats-server writes its `-ERR` on
+the unbuffered pipe, so both sides block until nats-server's write deadline (10 s by
+default) closes it, and the client reports `io: read/write on closed pipe` instead of the
+server's error. So with auth passthrough (the default) a wrong MQTT credential in embedded
+mode is answered late (about 10 s with one server and both sides' default deadlines) with
+the server-unavailable CONNACK (0x03 / 0x88) rather than the bad-credential one: the
+broker reports what the dependency told it. Recorded in `docs/known-upstream-issues.md`
+(INPROCESS-REFUSAL, [issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201);
+the nats-server half is upstream issue #9045 with an open fix PR, #9046) and stated in
+`docs/CONFORMANCE.md`; the broker does not work around it.
 
 ## The Helm chart
 

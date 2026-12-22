@@ -7392,11 +7392,14 @@ default) while nats-server writes its `-ERR` on the unbuffered `net.Pipe` from
 closes the pipe, and the client reports `io: read/write on closed pipe` rather than the
 server's error. Witnessed against the pin for a wrong password and for an account
 connection limit, each refused over TCP within milliseconds with the real error. Recorded
-in `docs/known-upstream-issues.md` (INPROCESS-REFUSAL); the broker does not work around
-it.
+in `docs/known-upstream-issues.md` (INPROCESS-REFUSAL,
+[issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)); the nats-server
+half is upstream issue #9045, whose fix PR #9046 is open, and this gap stays while the pin
+carries the defect. The broker does not work around it.
 
-What it costs here, stated for the observed default configuration (not a universal
-bound):
+What it costs here, stated for the observed default configuration, one server with both
+sides' default deadlines (not a universal bound: whichever deadline expires first decides
+the delay and the error):
 
 - **An MQTT CONNECT with wrong credentials is refused about 10 s late.** The
   auth-passthrough dial is what the server refuses. The broker's CONNECT deadline has
