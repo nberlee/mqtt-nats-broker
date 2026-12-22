@@ -4523,7 +4523,7 @@ and `$MQTT_shared` (moved onto `$MQTT_sess` on 2026-11-09) and `$MQTT_teardown`
   serves the account. A config mutated
   *after* a manager initialized leaves that manager serving on its original decision,
   while every later initialization (another broker, or the same one restarted) refuses,
-  surfacing as CONNECT failures on the refusing broker only. The recovery for both is
+  so that broker's `Start` fails and it does not serve. The recovery for both is
   **stop-all**: stop every broker for the account, delete **all seven** broker-owned
   streams, restart. The seven are one recreation unit; there is no in-place fix and no
   partial procedure ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
@@ -4824,21 +4824,25 @@ transaction's CAS ([issue #79](https://github.com/nberlee/mqtt-nats-broker/issue
 
 **A refused resume is answered, but never with a DISCONNECT**: the displacement DISCONNECT
 is gated on a written CONNACK, so no `0x8E` or `0x89` DISCONNECT is sent for a refusal
-inside the CONNECT. Within the **post-accept-save, pre-success-CONNACK window**, the whole
-scope of this claim, a v5 client gets a **failure CONNACK** with a legal reason code and a
-Reason String from every site (the register recovery, the restore path, the
-shared-membership ownership write, the plain QoS 1/2 reconciliation verdicts, the lifetime
-grant); only a **failed success-CONNACK write** stays silent, its channel being what
-failed.
+inside the CONNECT. Within the **window from the connection's bind (`connectReceived` set)
+to the success CONNACK**, the whole scope of this claim, a v5 client gets a **failure
+CONNACK** with a legal reason code and a Reason String from every site (the register
+recovery, the restore path, the shared-membership ownership write, the plain QoS 1/2
+reconciliation verdicts, the lifetime grant); only a **failed success-CONNACK write**
+stays silent, its channel being what failed.
 
-**Exits EARLIER in the CONNECT stay silent, a stated residual.** A CONNECT refused before
-the accept save (an unresolved record state, a post-clear failure that disposes the old
-client) gets no CONNACK, except a client-ID gate held past its ownership deadline, which
-gets v5 CONNACK 0x89
-([issue #155](https://github.com/nberlee/mqtt-nats-broker/issues/155)). The signal is
-scoped to the point where this connection is bound and its session accepted
-([issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54)). A **3.1.1** client
-gets a bare close wherever it is refused: its CONNACK has no reason code above 5.
+**Most exits EARLIER in the CONNECT stay silent, a stated residual.** A CONNECT refused
+before the accept save for an unresolved record state, or by a post-clear failure that
+disposes the old client, gets no CONNACK, and so does one whose tenure is refused after
+the accept save but before the bind. Some earlier refusals do answer before the close:
+a CONNACK return code from the parser, an authentication or authorization refusal, and a
+stored session that does not match its client ID (identifier rejected), at both versions;
+and at v5 only, a malformed CONNECT's reason, and 0x89 for a client-ID gate held past its
+ownership deadline ([issue #155](https://github.com/nberlee/mqtt-nats-broker/issues/155))
+or for a session still completing in-flight work. The signal is scoped to the point where
+this connection is bound and its session accepted
+([issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54)). Inside that window
+a **3.1.1** client gets a bare close: its CONNACK has no reason code above 5.
 
 Three residuals attach to that signal.
 
@@ -5089,7 +5093,7 @@ What the new behaviour costs, stated:
 
 ### A session object removed without its reset keeps working while its work is unresolved
 
-A takeover through another broker (the session-record watch's eviction), a foreign
+The session-record watch's eviction, a foreign
 disposition, the expiry hand-off to the record path, a re-drive detach and the CONNECT
 path's refusal removals take a session object out of the account maps without resetting
 it: its generation and incarnation tracker stand. Its background work continues on its own

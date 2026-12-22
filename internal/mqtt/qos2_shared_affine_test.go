@@ -397,9 +397,9 @@ func TestValidateQoS2AssignStream(t *testing.T) {
 
 // validateOutStream's list is DIFFERENT from the claim stream's, because this
 // owner does different things to $MQTT_out: append-only stores, consumer
-// delivery, interest-based drop. It never deletes or purges messages there, so
-// DenyDelete/DenyPurge are deliberately NOT prerequisites — a positive row
-// asserts that, so a future copy-paste from the claim validator is caught.
+// delivery, interest-based drop, exact-sequence deletes. It never purges there, so
+// DenyPurge is deliberately NOT a prerequisite — a positive row asserts that, so a
+// future copy-paste from the claim validator is caught.
 func TestValidateOutStream(t *testing.T) {
 	t.Parallel()
 	good := func() *StreamInfo {

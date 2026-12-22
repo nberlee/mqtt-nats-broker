@@ -413,12 +413,11 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// whose PUBLISH entry a successful PUBREC already replaced has no entry to find.
 	// Hygiene, not a drain. Holds that reserve nothing are dropped so the registry stays
 	// bounded; the ones that still reserve something are left exactly as they are. This
-	// deliberately does NOT retire a PUBREL's acknowledgement debt: sess.c is untouched
-	// here, so on the clean-start path the displaced client is still bound and its debt
-	// is still holding an identifier the client itself still holds (issue #91).
-	// The predicate consults sess.retiringOwnerCID as well as the bound client, so a
-	// retirement that detached before this ran still reads the displaced connection's
-	// debts as LIVE and does not free an identifier it still holds (issue #91).
+	// deliberately does NOT retire a PUBREL's acknowledgement debt: the permit requires that
+	// no client is bound, and where a retirement detached one (retireBoundIncarnationChecked)
+	// it recorded that connection in sess.retiringOwnerCID, which the predicate consults, so
+	// the displaced connection's debts still read as LIVE and an identifier it still holds is
+	// not freed (issue #91).
 	sess.sweepDeadSendHoldsLocked()
 }
 
@@ -607,7 +606,8 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	// broker; here it can simply be prevented. See qos2_release_claim.go.
 	//
 	// Reopened on EVERY exit path, because two callers reuse this object as a fresh
-	// session; the re-mint below is what makes that safe.
+	// session; the permit's drained tracker and the re-mint together make that safe (see
+	// reopenQoS2ReleaseFence).
 	sess.closeQoS2ReleaseAndDrain()
 	defer sess.reopenQoS2ReleaseFence()
 

@@ -298,10 +298,9 @@ func TestBindLosesToAnAbandonment(t *testing.T) {
 // T-resume-abandon: a persistent session reconnects without Clean Start and pauses before its
 // bind; the sweep abandons the resume. The generation stays current and the record says the
 // session is disconnected with its prior lifetime, as after a CONNECT refused before CONNACK. The
-// prior lifetime is the PAIR the CONNECT's own lifetime save replaced: a resume requesting expiry
-// zero saved a clean session, and the abandonment restores it persistent, so the next resume
-// finds the session and its pending QoS 1 message. Mutation: the abandonment restoring the
-// expiry alone (the zero-expiry arm reads Clean and the next resume discards the session).
+// prior lifetime is the PAIR the record already carries, because the grant follows the bind: a
+// resume requesting expiry zero never persisted a clean session, so the next resume finds the
+// session and its pending QoS 1 message.
 func TestResumeAbandonmentKeepsTheGeneration(t *testing.T) {
 	for _, requested := range []uint32{600, 0} {
 		t.Run(fmt.Sprintf("requested expiry %d", requested), func(t *testing.T) {

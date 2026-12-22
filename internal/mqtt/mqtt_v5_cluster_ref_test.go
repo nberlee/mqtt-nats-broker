@@ -776,7 +776,7 @@ func TestMQTTv5SharedSubscriptionStreamConsumerLimits(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	// First connect initializes the account's MQTT streams.
+	// Start's initialization created the account's MQTT streams.
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "climshare", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTReadConnAckV5(t, r)

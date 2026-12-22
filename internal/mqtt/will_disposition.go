@@ -196,7 +196,7 @@ func (c *client) mqttSettleWillOnTakeover(asm *mqttAccountSessionManager, sess *
 	case mqttWillOwedDelayed:
 		// The displaced connection's OWN lifetime caps the delay -- a DISCONNECT
 		// override if it sent one, else its own interval, never the session's, which
-		// this takeover has already overwritten.
+		// this takeover may already have overwritten.
 		action.expiryInterval = c.mqtt.sessionExpiry
 		if ov := c.mqtt.lifetimeOverride; ov != nil {
 			action.expiryInterval = *ov

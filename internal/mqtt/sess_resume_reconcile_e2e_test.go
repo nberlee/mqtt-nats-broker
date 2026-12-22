@@ -1732,7 +1732,7 @@ func TestMQTTReconcileIndeterminateRefusesConnect(t *testing.T) {
 			recSeqBefore, recSeqAfter, below.Subject)
 	}
 	if ps.ExpiryInterval != mqttSessionNeverExpire || ps.Clean {
-		t.Fatalf("the restored record carries ExpiryInterval=%d Clean=%v, want the session's own persistent lifetime",
+		t.Fatalf("the record after the refused resume carries ExpiryInterval=%d Clean=%v, want the session's own persistent lifetime",
 			ps.ExpiryInterval, ps.Clean)
 	}
 	consumers, err := asm.jsa.consumerList(mqttStreamName)
@@ -2631,13 +2631,13 @@ func TestMQTTReconcileSkippedFilterRefusesTheResume(t *testing.T) {
 // A refused resume must not apply its own Session Expiry Interval
 // ---------------------------------------------------------------------------
 
-// Review finding: the accept save persists the CONNECT's requested Session
-// Expiry Interval BEFORE the phase runs, and the abort helper deliberately
+// Review finding: the accept save once persisted the CONNECT's requested Session
+// Expiry Interval BEFORE the phase ran, and the abort helper deliberately
 // preserves c.mqtt.sess so ordinary close bookkeeping still runs. A reconnect
-// asking for interval 0 whose resume is then REFUSED would therefore have that
-// bookkeeping discard a persistent session outright (doClean) — the client,
-// never told the resume happened, retries and finds Session Present 0 with its
-// subscriptions and durables gone.
+// asking for interval 0 whose resume was then REFUSED would have had that
+// bookkeeping discard a persistent session outright (doClean): the client,
+// never told the resume happened, would retry and find Session Present 0 with
+// its subscriptions and durables gone.
 //
 // What actually protects it is ORDERING, not a restore: the requested interval and
 // Clean flag are applied at the GRANT point, which runs after this phase, so a resume
@@ -2923,7 +2923,7 @@ func TestMQTTDetachedDeliveryRecordsItsWithheldAttempt(t *testing.T) {
 // refusal — the restarted broker then reports Session Present 0 here. (An earlier
 // version named "skip the save in restoreRefusedResumeLifetime"; no such function
 // exists, so that mutation was unwritable and is not claimed.)
-func TestMQTTReconcileRefusedResumePersistsRestoredLifetime(t *testing.T) {
+func TestMQTTReconcileRefusedResumeKeepsItsPersistedLifetime(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
@@ -2959,7 +2959,7 @@ func TestMQTTReconcileRefusedResumePersistsRestoredLifetime(t *testing.T) {
 	// restores from it does not read a clean, zero-expiry session.
 	ps, _ := testReconcileRecord(t, asm, cid)
 	if ps.ExpiryInterval != mqttSessionNeverExpire || ps.Clean {
-		t.Fatalf("record after a refused resume: ExpiryInterval=%d Clean=%v, want the persistent lifetime restored",
+		t.Fatalf("record after a refused resume: ExpiryInterval=%d Clean=%v, want the persistent lifetime kept",
 			ps.ExpiryInterval, ps.Clean)
 	}
 	if cc := ps.Cons[sid]; cc == nil || cc.Durable != oldDur {
@@ -3087,21 +3087,18 @@ func TestMQTTReconcileFailedRepairStrandsNoDeferredMarker(t *testing.T) {
 	testReconcileExpectQoS1(t, c2, r2, topic, []byte("after-strand"))
 }
 
-// A refused resume whose lifetime write cannot be issued yet still converges
-// the record once the earlier write resolves.
+// A resume refused while the session is unresolved issues no lifetime write, so
+// the record keeps the session's own lifetime once the earlier write resolves.
 //
-// Review finding, in the terms the code actually uses: while a session is already
-// unresolved, save refuses at entry, so a lifetime write issued then lives only in
-// memory while the record still carries the earlier CONNECT's — and the readback's
+// Review finding, against the earlier restore design: while a session was already
+// unresolved, save refused at entry, so a lifetime write issued then lived only in
+// memory while the record still carried the earlier CONNECT's — and the readback's
 // continuations reconciled only the consumer replacements, never the lifetime. A
-// restart in between would read the wrong one and discard the session. (The finding
+// restart in between would have read the wrong one and discarded the session. (The finding
 // was once written against a "restoreRefusedResumeLifetime" helper, which does not
 // exist; what carries the lifetime is applyRequestedLifetime and its landed
 // continuation.)
-//
-// Mutation check: drop the lifetime restore's save and the record still carries the
-// refused CONNECT's zero interval after resolution.
-func TestMQTTReconcileUncertainRefusalStillRestoresLifetime(t *testing.T) {
+func TestMQTTReconcileUncertainRefusalKeepsItsPersistedLifetime(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
@@ -3115,8 +3112,8 @@ func TestMQTTReconcileUncertainRefusalStillRestoresLifetime(t *testing.T) {
 	asm := testMQTTGetGlobalASM(t, s)
 	testReconcileDeleteConsumer(t, asm, oldDur)
 
-	// Make the REPAIR save ambiguous: the session is left unresolved, which is
-	// exactly the state in which the lifetime write cannot be issued.
+	// Make the REPAIR save ambiguous: the session is left unresolved, and the
+	// phase refuses the resume before its grant.
 	var mu sync.Mutex
 	var armed, suppressed bool
 	restoreSave := setMQTTTestSessSaveHook(func(sess *mqttSession) error {
@@ -3171,8 +3168,8 @@ func TestMQTTReconcileUncertainRefusalStillRestoresLifetime(t *testing.T) {
 		t.Fatal("the session should be unresolved after an ambiguous repair save")
 	}
 
-	// Resolve it the way the periodic pass does: the settlement carries the restored
-	// lifetime into the record along with everything else those bytes marshalled.
+	// Resolve it the way the periodic pass does: the settlement carries the session's
+	// own lifetime into the record along with everything else those bytes marshalled.
 	if err := asm.lockSession(sess, nil); err != nil {
 		t.Fatalf("lockSession: %v", err)
 	}
@@ -3184,7 +3181,7 @@ func TestMQTTReconcileUncertainRefusalStillRestoresLifetime(t *testing.T) {
 
 	ps, _ := testReconcileRecord(t, asm, cid)
 	if ps.ExpiryInterval != mqttSessionNeverExpire || ps.Clean {
-		t.Fatalf("record after resolution: ExpiryInterval=%d Clean=%v, want the session's own persistent lifetime restored",
+		t.Fatalf("record after resolution: ExpiryInterval=%d Clean=%v, want the session's own persistent lifetime",
 			ps.ExpiryInterval, ps.Clean)
 	}
 	// The resolution settled the repair forward — it re-attempted the repair
@@ -3423,23 +3420,6 @@ func TestMQTTReconcileRefusedResumeStillRecordsAGatedDelivery(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c3, pi)
 }
 
-// A lifetime restore rejected by clustered contention (10164) is retried, not
-// abandoned.
-//
-// Review finding: the restore save treated both CAS kinds as terminal, so
-// transient contention left the record carrying the refused CONNECT's
-// Clean=true / zero interval while memory held the restored one — and a restart
-// before any later write read the record as disposable and discarded the
-// session.
-//
-// A competing write discovered while a refused resume is being unwound hands the
-// session over instead of restoring it locally.
-//
-// Review finding: the grant's own save can be the thing that shows the record moved
-// past our base — and the code merely logged, then detached and armed a local expiry
-// timer for a session it could no longer confirm it owned, which is the
-// stale-write posture disposeForeignSessionLocked exists to prevent.
-//
 // A successful repair leaves no never-transmitted marker naming the durable it
 // retired.
 //

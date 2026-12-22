@@ -272,7 +272,7 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
     instance.
 
   - [x] **Generalise the pre-CONNACK refusal signal.** Done for all three disposing sites
-    in the post-accept-save, pre-success-CONNACK window; earlier exits still refuse
+    in the window from the bind to the success CONNACK; most earlier exits still refuse
     without a CONNACK. A future change must not undo it: the CONNACK never reads a
     disposal vocabulary, `preConnackRefusalFor` has no `default`, and the disposal is the
     caller's so the signal can precede it.
@@ -2280,63 +2280,9 @@ the alpha work in sections 0 to 7 is done.
   [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99) and
   [issue #134](https://github.com/nberlee/mqtt-nats-broker/issues/134).
 
-- [ ] **Sweep the comment corpus for six false-claim families, indexed by CLAIM rather
-  than by phrasing.** Filed 2026-08-26. **Not an alpha blocker**: every instance is a
-  comment or a doc sentence, and the code was confirmed sound. A claim written five
-  different ways is not greppable, so the families are enumerated by claim, not by grep
-  pattern. The families are: **(1) the lifetime-restoration fiction**: comments saying
-  `abortAcceptedResume` puts the session lifetime back. It does not: it abandons the
-  restore gate and calls `mqttAbortAcceptedConnect`. What protects the lifetime is
-  ORDERING, because `applyRequestedLifetime` runs after the earlier refusal sites. Some of
-  these comments name mutations that **cannot be written** (`restoreRefusedResumeLifetime`
-  does not exist). **(2) the
-  [issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86) ownership
-  inference**: verdict comments asserting that a rejected CAS, an absent record or a gone
-  record means another owner holds the session. It means the attempted write did not land.
-  This subset is [issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86)'s
-  distinction and is what can mislead later Will/disposal work into treating a concession
-  as a demonstrated takeover. **(3) refusal-signal contradictions**: comments still saying
-  a pre-CONNACK refusal writes no packet, or that no packet can identify an unrestored
-  filter, when the code three lines later builds that filter's key into the Reason String
-  the v5 failure CONNACK carries. *Seed locations, a SAMPLE and explicitly not a census:*
-  family 1 at `internal/mqtt/sess_resume_reconcile.go:407` and
-  `internal/mqtt/sess_resume_reconcile_e2e_test.go:2696-2706`; family 2 at
-  `sess_resume_reconcile.go:283` (`mqttRejectionForeign`, reached by
-  `classifyRejectedProbe` from an ABSENT record), `shared_group_arbitrate.go:107` and
-  `:149`, `sess_uncertain.go:419-421` and `:858-870`, `mqtt.go:12135` and `:13354`; family
-  3 at `mqtt.go:12878` and `docs/ARCHITECTURE.md:3495-3497`. **(4) the unscoped retry
-  premise**: comments stating that "every MQTT connection retries the whole
-  initialization" without the scope that makes it true. It holds only until one attempt
-  succeeds or `Start`'s own attempt fails and exits: `startMQTT` opens the listener before
-  the eager initialization, so a CONNECT in that window drives initialization itself, and
-  after any success the CONNECT path re-initializes nothing. The four known sites were
-  corrected 2026-08-28; the family is what remains. **(5) the "`$MQTT_rmsgs` issues no
-  delete API request" claim**: false, since the rollback has always issued
-  `CONSUMER.DELETE` against `$MQTT_rmsgs`; what is true, and is what the corrected sites
-  now say, is that the owner issues no MESSAGE delete, which is the only thing
-  `DenyDelete` gates. The seven known sites were corrected by the ephemeral-consumer
-  identity item, which needed a wrap- and phrasing-insensitive sweep (one instance was
-  WRAPPED across two lines, one phrased passively); the family is what remains. **(6) the
-  re-minted-generation safety claim**: `reopenQoS2ReleaseFence` justifies reopening the
-  release fence inside `clear()` with "Safe because the incarnation has been re-minted by
-  then, so a newly admitted release works on the fresh generation's subjects, which this
-  teardown cannot name." **False in both directions.** A PUBREL derives its hold subject
-  BEFORE it reaches `beginQoS2ReleaseOp`, so a release admitted after the reopen can name
-  the RETIRED generation's subjects; and the fresh generation's subjects are not out of
-  reach either: they are exactly what a displaced connection can write to, which is the
-  single-broker silent loss
-  [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) records. The
-  family, not the one site: any comment asserting that a re-mint by itself puts the
-  previous connection out of reach of the new incarnation's names.
-  [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) owns the code fix;
-  this bullet owns the corpus. *How to close it:* index by the CLAIM: read every comment
-  that asserts one of the six, rather than grepping for the wording that happened to be
-  used. **[issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86) cross-links
-  family 2 only**, and stays scoped to successor evidence. For exact identifiers, use a
-  **zero-match symbol closure** over the removed identifiers (including test-only ones, or
-  a dead helper survives it), plus a **generated prose review set** from a normalized,
-  word-bounded term list with every match dispositioned, its breadth measured rather than
-  argued.
+- [x] Swept the comment corpus for the six false-claim families by claim and corrected every
+  live instance, 2026-12-22 ([issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86),
+  [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)).
 
 - [x] **Re-census [issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37)'s
   claim-transition and claim-reap route inventory from the tree.** Parked with the

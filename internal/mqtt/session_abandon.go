@@ -14,7 +14,7 @@
 // AN ABANDONED SESSION OBJECT RELEASES ITS WITHHELD OFFERS (docs/ARCHITECTURE.md, "Delivery
 // subscriptions are drained at detach", An abandoned session object; issue #263). A withheld
 // marker is process memory, read by a resume of the SAME object. When the object leaves residence
-// for good while the session lives on (another broker took it over, a foreign owner was found, a
+// for good while the session lives on (the session-record watch's eviction, a foreign disposal, a
 // re-drive or a refused CONNECT discarded it, an expiry found a newer record), no resume will ever
 // read its markers, and a successor elsewhere cannot: each such offer waited for AckWait, and later
 // publications overtook it.

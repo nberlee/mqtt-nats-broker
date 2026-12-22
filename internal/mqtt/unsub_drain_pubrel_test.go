@@ -1392,7 +1392,7 @@ func testDrainMessageExpiryProps(secs uint32) []byte {
 // already moved past and the reconnect would be rejected, before any recovery
 // could run. The readback has to classify the write: same base sequence means it
 // did not land, a newer record whose bytes match ours means it did (adopt it), and
-// anything else belongs to somebody else. This exercises the middle case, which is
+// anything else is not ours. This exercises the middle case, which is
 // the one that must not be mistaken for either neighbour.
 func TestMQTTDrainAmbiguousIntentSaveAdoptsItsOwnRecord(t *testing.T) {
 	o := testMQTTDefaultOptions()

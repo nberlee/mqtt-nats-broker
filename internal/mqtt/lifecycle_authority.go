@@ -107,13 +107,13 @@ const (
 	// client was ever told about; abandonment discards it.
 	mqttPendingFresh mqttPendingAcceptKind = 1
 	// mqttPendingResume: the acceptance preserved an established session; abandonment
-	// restores the session's prior lifetime and leaves the generation current.
+	// rewrites its record with the prior lifetime and leaves the generation current.
 	mqttPendingResume mqttPendingAcceptKind = 2
 )
 
 // mqttPriorLifetime is a resumed session's lifetime before the pending CONNECT: its expiry and
-// whether it was a clean session, the PAIR the CONNECT's own lifetime save replaces (a requested
-// expiry of zero persists a clean session), so an abandonment restores both.
+// whether it was a clean session, the PAIR an abandonment writes and the boundary checks. The
+// grant follows the bind, so the record of a pending acceptance still carries it.
 type mqttPriorLifetime struct {
 	ExpiryInterval uint32 `json:"expiry"`
 	Clean          bool   `json:"clean,omitempty"`

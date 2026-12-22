@@ -2172,7 +2172,7 @@ func TestReDriveBudgetsAreIndependentThroughAConnect(t *testing.T) {
 	// interception is the ISSUING phase of the metadata batch (fired before the send), matched by
 	// this client's session-record subject: it reproduces a CERTAIN rejection (nothing lands),
 	// which the accept loop classifies exactly as a real store outcome — 10071 spends a re-drive
-	// CYCLE (a peer's record won), 10164 spends a create-RETRY (contention, the executor re-sends
+	// CYCLE (the subject moved), 10164 spends a create-RETRY (contention, the executor re-sends
 	// the SAME frozen attempt). This fixture is SYNTHETIC contention: it proves the two counters
 	// are INDEPENDENT (a run inside both budgets is accepted; one shared counter gives up early),
 	// not an absolute ownership deadline and not real clustered contention.

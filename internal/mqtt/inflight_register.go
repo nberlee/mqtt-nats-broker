@@ -9255,7 +9255,8 @@ func (sess *mqttSession) sendSectionOpenLocked(pi uint16, token string) bool {
 // sendReservedLocked, so one this never reaches blocks no allocation and no
 // transmission. It is emphatically NOT the drain for the acknowledgement debt: clear()
 // never assigns sess.c, a persistent-session disconnect never calls clear() at all, and
-// on the clean-start path clear() runs while the displaced client is still bound — so a
+// on the clean-start path clear() runs after the displaced client detached, while that
+// client may still hold the identifier (read through sess.retiringOwnerCID) — so a
 // debt dropped here would leak in the first case and free an identifier the client is
 // still holding in the third (issue #91).
 //

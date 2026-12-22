@@ -1781,11 +1781,12 @@ restoreSession:
 	// clears connectReceived). Suppression when the frame exceeds the client's Maximum Packet
 	// Size is tolerated, exactly as it already was here: the refusal proceeds regardless.
 	//
-	// SCOPE, and it is narrower than "every refusal": this covers the POST-ACCEPT-SAVE,
-	// pre-success-CONNACK window, which is where this closure is defined and where every
-	// call to it sits. Exits EARLIER in the CONNECT — an unresolved record state, a
-	// post-clear failure that disposes the old client — return without a signal and are
-	// deliberately out of scope, as they were for the issue #54 half of this work.
+	// SCOPE, and it is narrower than "every refusal": this covers the window from the bind
+	// (connectReceived set) to the success CONNACK, which is where this closure is defined
+	// and where every call to it sits. Exits EARLIER in the CONNECT — an unresolved record
+	// state, a post-clear failure that disposes the old client, a tenure refusal between
+	// the accept save and the bind — return without a signal and are deliberately out of
+	// scope, as they were for the issue #54 half of this work.
 	//
 	// Within that window the ONE exit still silent is the failed success-CONNACK write,
 	// which has no channel left to explain itself on, because the channel is what just
@@ -1956,11 +1957,7 @@ restoreSession:
 	// close. Its recovery, a clean start, is one the client can only choose if it
 	// knows there is something to recover from. v5 only: a 3.1.1 CONNACK has no
 	// reason code above 5, so that connection gets the bare close it gets today.
-	// Every other refusal in the post-accept-save window now carries a reason too — that
-	// generalisation has landed and is no longer an open roadmap item. Earlier exits in
-	// the CONNECT are outside that window and stay silent; see refusePreConnack.
-	// refuseRestore is refusePreConnack at the restore path's own reason code. Kept as a name
-	// because the restore sites read better for it, not as a second mechanism.
+	// Earlier exits in the CONNECT are outside that window; see refusePreConnack.
 	refuseRestore := func(rerr error) {
 		refusePreConnack(mqttReasonImplementationSpecificError, rerr.Error())
 	}
@@ -2186,12 +2183,12 @@ restoreSession:
 		// end-to-end delivery. What it proves is that no step of this restoration
 		// reported failure, which is exactly what the CONNACK is about to claim.
 		//
-		// One unrestored filter refuses the whole CONNECT: there is no packet on
-		// this path that could tell the client WHICH filter died, which is the
-		// finding. The v5 failure CONNACK is what stops a persistently unrestorable
-		// filter from becoming an unexplained silent-close loop; it is legal here
-		// precisely because no CONNACK has been written, so it is the first packet
-		// ([MQTT-3.2.0-1]). A 3.1.1 connection gets the bare close it gets today.
+		// One unrestored filter refuses the whole CONNECT. A resume has no SUBACK, so the
+		// filter's session key is supplied as the v5 failure CONNACK's Reason String,
+		// subject to Reason String validation and the client's Maximum Packet Size. That
+		// CONNACK stops a persistently unrestorable filter from becoming an unexplained
+		// silent-close loop; it is legal here because no CONNACK has been written, so it
+		// is the first packet ([MQTT-3.2.0-1]). A 3.1.1 connection gets a bare close.
 		if f := mqttFirstUnrestoredFilter(filters); f != nil {
 			// sessionKey rather than filter: for a shared subscription the two differ, and
 			// the topic alone is ambiguous — the same client may hold both a plain and a
@@ -2218,9 +2215,8 @@ restoreSession:
 	//
 	// So an unparseable key REFUSES THE RESUME, and it does so here rather than at the leave:
 	// this is the side of the CONNACK where refusing costs nothing the client can observe. The
-	// pre-CONNACK abort discards the Will and leaves the lifetime ungranted, no acknowledged
-	// session is left unusable, and being pre-CONNACK it is a site the refusal signal can
-	// explain to a v5 client.
+	// pre-CONNACK abort discards the Will and leaves the lifetime ungranted, and no acknowledged
+	// session is left unusable. The connection is 3.1.1, so the refusal is a bare close.
 	//
 	// A broker-minted key always parses (mqttFilter.sessionKey writes the shape
 	// mqttParseSharedKey accepts), so this is corrupt, unsupported or out-of-band state — which
@@ -2274,19 +2270,19 @@ restoreSession:
 	}
 
 	// GRANT the requested Session Expiry Interval and Clean flag, AFTER THE BIND (issue #133):
-	// everything that could refuse this CONNECT has now passed, the recovery save and the bind
-	// included, so a refused resume leaves the record on its prior lifetime and only a failed
-	// success CONNACK write can follow a persisted grant. This is the first moment the
-	// session may take on what the client asked for — and it is persisted here
+	// every earlier refusal has passed, the recovery save and the bind included, so a resume
+	// refused before here keeps its prior lifetime. After a persisted grant come only a failed
+	// success CONNACK write and the 3.1.1 forced leave's failed exits. This is the first
+	// moment the session may take on what the client asked for — and it is persisted here
 	// too, because the accept save deliberately carried the OLD lifetime and a
 	// session whose record disagrees with its memory would be resumed, or
 	// expired, on the wrong terms after a restart. Only when something actually
 	// changed: an ordinary reconnect that keeps its interval writes nothing.
 	//
-	// A failure refuses the CONNECT and puts the two fields back. Nothing else
-	// needs unwinding, because the record was never made to describe the new
-	// lifetime — which is precisely what the earlier restore-after-the-fact
-	// machinery existed to repair. Spec5 [3.1.2.11.2].
+	// A failure refuses the CONNECT. A definite local failure puts the two fields back;
+	// an unresolved one puts them back and re-applies them if the write proves durable,
+	// so the record may come to describe the new lifetime; a disposing outcome restores
+	// nothing, because the session is evicted. Spec5 [3.1.2.11.2].
 	//
 	// The grant used to dispose the session ITSELF and return a bare error, so this
 	// caller signalled 0x83 after the close was already scheduled and could not tell a

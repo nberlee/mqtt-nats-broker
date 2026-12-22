@@ -1782,8 +1782,9 @@ func TestPubRelFenceRefusesStaleAcceptance(t *testing.T) {
 // that changes generation, sequence and write identity together cannot tell which check is
 // load-bearing — and a proof with a missing conjunct passes such a test unchanged.
 //
-// The three outcomes are not interchangeable. Displacement is durable evidence that
-// somebody else owns the session; indeterminate means the question could not be answered,
+// The three outcomes are not interchangeable. Displacement is durable evidence that this
+// object is no longer the current accepted incarnation, or no longer bound to the
+// connection asking; indeterminate means the question could not be answered,
 // and the two callers act on them differently: the transmission fence refuses on both,
 // while the custody repair must not treat one unreadable moment as a takeover.
 func TestProveAcceptedIncarnationConjuncts(t *testing.T) {

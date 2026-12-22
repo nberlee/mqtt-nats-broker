@@ -1284,13 +1284,12 @@ var errQ2AffStorageImmutable = errors.New("storage type can not be updated")
 //
 // It is a recovery, not a preflight, and that distinction is the whole reason the
 // owner's path may have it. issue #68's decision 4 forbids adding a REFUSAL here,
-// because a refusal during CONNECT-time restoration of a saved shared filter is
-// silently skipped — there is no SUBACK on that path — and the only remedy that
-// removes the silence closes the connection, publishing the client's Will and, at
-// a zero Session Expiry Interval, deleting the session. This function is entered
-// only AFTER a create that has already failed, and only on one exact cause, so it
-// can turn a current failure into a success and can never produce one. A
-// speculative lookup before the create could not say the same.
+// because a refusal during CONNECT-time restoration of a saved shared filter
+// refuses the whole CONNECT before its CONNACK (issue #54), so a refusal that
+// persists refuses every resume. This function is entered only AFTER a create that
+// has already failed, and only on one exact cause, so it can turn a current failure
+// into a success and can never produce one. A speculative lookup before the create
+// could not say the same.
 //
 // It also closes a defect that exists with no contender anywhere: an operator who
 // reloads MQTT.ConsumerMemoryStorage breaks affine resume for every session whose
