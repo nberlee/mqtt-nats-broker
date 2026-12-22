@@ -947,10 +947,12 @@ certificates.
 compare-and-swap admitted where the server could not look the subject up; at the pinned
 v2.15.4 an occupant still in the store's per-subject state is found even when its record
 cannot be read, and a failed per-subject lookup still reads as an empty subject). The
-create-only writes: every transition outcome (and the ABORTED verdict that competes for
-the same subject), each closure, a creation's authority and a shard's first registry
-record, a reopen's session record, the first name-ownership claim at revision 1, and each
-closure certificate.
+create-only writes named so far (the list is not audited as complete): every transition
+outcome (and the ABORTED verdict that competes for the same subject), each closure, a
+creation's authority and a shard's first registry record, a reopen's session record, the
+first name-ownership claim at revision 1, each closure certificate, and each fenced
+generation record (`createFencedGenRecord`): a generation's completion certificate and an
+affine readiness record.
 
 The broker adds no compensation: each defect closes with its upstream correction and a
 reviewed pin bump (`docs/known-upstream-issues.md`).

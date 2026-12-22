@@ -1104,9 +1104,13 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   [issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34)'s route inventory.
   See `docs/known-upstream-issues.md`
   ([issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112)) for the summary;
-  the full census of this broker's create-only writers and the
-  demonstrated-versus-suspected analysis go to the upstream report, to be filed after
-  alpha. The check is made
+  the upstream report is nats-server issue
+  [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party,
+  open; fix PR [#9073](https://github.com/nats-io/nats-server/pull/9073) open), and this
+  broker's create-only writers and the demonstrated-versus-suspected analysis go there as
+  a comment for the owner to post. The writers listed under issue #112 in
+  `docs/CONFORMANCE.md` are those named so far; the list is not audited as complete, and
+  the audit precedes that comment. The check is made
   before the proposal and is not repeated at clustered apply (`canConsistencyCheck :=
   !isClustered`, `server/stream.go`), yet two writes from one base across a leader
   transition cannot both reach a proposal
@@ -16798,8 +16802,8 @@ prerequisite and adds no compensation.
   create-only CAS is admitted over an unreadable occupant). Every
   transition's create-only outcome and closure, a creation's authority
   and its first registry shard, a reopen's session record, the first name-ownership claim,
-  and the closure and completion certificates (`publishDurableCloseCert`,
-  `publishGenCompletionCert`).
+  the closure and completion certificates (`publishDurableCloseCert`,
+  `publishGenCompletionCert`), and the affine readiness record (`publishAffineReadiness`).
 
 ## Orphan reconciliation
 
