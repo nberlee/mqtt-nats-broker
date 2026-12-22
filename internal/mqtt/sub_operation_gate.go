@@ -630,7 +630,7 @@ func (c *client) mqttSettleLiveArbitration(asm *mqttAccountSessionManager, sess 
 		// Phase 1, then the transaction, then the Will: the consume does JetStream work and
 		// the fence cannot be held across it, and the ownership gate is still held, which is
 		// what mqttConsumeWillUnderGate requires.
-		d := sess.disposeForeignStateLocked(asm, c, false)
+		d := sess.disposeForeignStateLocked(asm, c)
 		if err := sess.endRecordTx(tok); err != nil {
 			c.Errorf("MQTT: %v", err)
 		}

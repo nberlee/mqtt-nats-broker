@@ -2492,7 +2492,7 @@ func TestMQTTBoundRejectionDisplacedSaysNothing(t *testing.T) {
 		// licensed=false: this stages the RECORD-DERIVED eviction, whose vocabulary is now
 		// the unsettled one. A remote persist observation establishes that our record moved,
 		// never who moved it.
-		d := e.sess.disposeForeignStateLocked(e.asm, nil, false)
+		d := e.sess.disposeForeignStateLocked(e.asm, nil)
 		if !d.applied || d.stale != b.bc {
 			t.Fatalf("the fixture must stage the eviction's own state: applied=%v stale=%p", d.applied, d.stale)
 		}

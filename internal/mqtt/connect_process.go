@@ -760,7 +760,7 @@ CHECK:
 	}
 	disposeThroughPhases := func(owner *client, voc mqttDisposalVocabulary, fence *mqttWillFence) {
 		target := es
-		d := target.disposeForeignStateFenced(asm, owner, false, fence)
+		d := target.disposeForeignStateFenced(asm, owner, fence)
 		var tail func()
 		if d.applied && d.stale != nil {
 			stale := d.stale

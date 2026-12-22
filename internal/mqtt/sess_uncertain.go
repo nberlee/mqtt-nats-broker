@@ -932,9 +932,9 @@ func (sess *mqttSession) dischargeDeferredIfUnbound(c *client) {
 func (sess *mqttSession) disposeForeignSessionLocked(asm *mqttAccountSessionManager, c *client,
 	voc mqttDisposalVocabulary) {
 
-	// licensed=false: every caller of this wrapper reached its verdict from a RECORD, and a
+	// Never a discard: every caller of this wrapper reached its verdict from a RECORD, and a
 	// record establishes at most that the subject is no longer ours. issue #86.
-	d := sess.disposeForeignStateLocked(asm, c, false)
+	d := sess.disposeForeignStateLocked(asm, c)
 	// PHASE 2. The Will action first, then the report: consuming is irreversible, so it
 	// must not run before phase 1's identity check has said this disposal is ours, and it
 	// must not run after the close it authorises. A refused disposal carries
@@ -1045,21 +1045,19 @@ func (d mqttForeignDisposition) applyWill(sess *mqttSession, asm *mqttAccountSes
 // Everything irreversible about the Will happens in phase 2 (mqttForeignDisposition.
 // applyWill), outside sess.mu and after the caller's record transaction has closed. What
 // belongs here is only what has to be ATOMIC with the identity check: which client was
-// bound, which action was parked, and which of the two the licence lets us act on. Reading
-// those in a later critical section would let a competing disposal take the same action and
-// leave both believing they owed its Will.
+// bound and which action was parked. Reading those in a later critical section would let a
+// competing disposal take the same action and leave both believing they owed its Will.
 //
-// licensed says the caller PROVED a successor — an in-process same-client-ID replacement it
-// holds both ends of. Only that may discard the Will, and only an armed one
-// (mqttSettleWillOnTakeover). Every record-derived caller passes false
-// and the Will is consumed or discharged instead: those verdicts establish that the record
-// is not ours, never who took it, and suppressing a Will on them is silent loss. issue #86.
+// Every caller is record-derived, so the Will is consumed or discharged, never discarded:
+// those verdicts establish that the record is not ours, never who took it, and suppressing
+// a Will on them is silent loss (issue #86). The one disposal licensed to discard a Will, a
+// proven in-process replacement, settles through disposeCaptured.
 //
 // No lock held on entry (other than the ownership gate).
-func (sess *mqttSession) disposeForeignStateLocked(asm *mqttAccountSessionManager, c *client,
-	licensed bool) mqttForeignDisposition {
+func (sess *mqttSession) disposeForeignStateLocked(asm *mqttAccountSessionManager,
+	c *client) mqttForeignDisposition {
 
-	return sess.disposeForeignStateFenced(asm, c, licensed, nil)
+	return sess.disposeForeignStateFenced(asm, c, nil)
 }
 
 // disposeForeignStateFenced is disposeForeignStateLocked with an explicit delayed-Will
@@ -1068,7 +1066,7 @@ func (sess *mqttSession) disposeForeignStateLocked(asm *mqttAccountSessionManage
 //
 // No lock held on entry (other than the ownership gate).
 func (sess *mqttSession) disposeForeignStateFenced(asm *mqttAccountSessionManager, c *client,
-	licensed bool, fence *mqttWillFence) mqttForeignDisposition {
+	fence *mqttWillFence) mqttForeignDisposition {
 
 	// The identity check comes BEFORE any mutation. A stale caller that discarded the
 	// deferred close and only then noticed the binding had changed would have
@@ -1101,10 +1099,6 @@ func (sess *mqttSession) disposeForeignStateFenced(asm *mqttAccountSessionManage
 	}
 	d := mqttForeignDisposition{applied: true, stale: stale, action: action, fence: fence}
 	switch {
-	case licensed && stale != nil:
-		// A demonstrated takeover. It owns the Will's fate, and the parked action goes
-		// with it — exactly as before issue #86, because here a successor really does exist.
-		d.will = mqttWillActionSettleOnTakeover
 	case action != nil:
 		// A parked action outranks a live Will because they cannot both exist: parking is
 		// what MOVED the Will off the connection, so the action carries it along with the

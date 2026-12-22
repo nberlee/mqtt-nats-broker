@@ -2058,7 +2058,7 @@ func (c *client) mqttProcessSubs(filters []*mqttFilter) (subs []*subscription, a
 		// Phase 1 prepares; the Will action runs in phase 2, after this packet's record
 		// transaction is closed by the caller's defer and while the ownership gate is still
 		// held, which is what mqttConsumeWillUnderGate requires.
-		d := sess.disposeForeignStateLocked(asm, c, false)
+		d := sess.disposeForeignStateLocked(asm, c)
 		willPhase = func() { d.applyWill(sess, asm) }
 		if d.applied && d.stale != nil {
 			voc, stale := v.voc, d.stale

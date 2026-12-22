@@ -600,7 +600,7 @@ func TestMQTTPersistEvictReplacementObject(t *testing.T) {
 
 	// Dispose the old object through the real foreign disposition, then restore
 	// and persist a replacement — the accept-save shape a reconnect leaves.
-	e.sess.disposeForeignSession(nil, mqttDisposalTakenOver)
+	e.sess.disposeForeignSession(nil, mqttDisposalOwnershipUnsettled)
 	if e.resident(e.sess) {
 		t.Fatal("fixture: the old object must be disposed while the worker is parked")
 	}
