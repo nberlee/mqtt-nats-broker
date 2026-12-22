@@ -49,28 +49,25 @@ The remaining unit C follow-ups are **NONBLOCKING**:
   replacement licence is kept nonce-only.
 
 **Shared-subscription QoS 2 scope decision — TAKEN 2026-09-02.** The first alpha supports
-shared subscriptions at QoS 0 and QoS 1. A shared-filter SUBSCRIBE requesting QoS 2 is
-accepted at **granted QoS 1** (`SUBACK 0x01`) by default; ordinary, non-shared QoS 2 stays
-supported. The existing session-affine shared-QoS-2 implementation is deliberately retained
-behind an explicit experimental or non-production gate, but it is no longer an alpha
-commitment. Its persistent state has no upgrade or downgrade contract: disabling the gate
-with experimental state present, or carrying that state across an incompatible build, is
-unsupported. Operators must reset that state rather than expect migration, reinterpretation
-or cleanup support from a build in which the experiment is disabled.
+shared subscriptions at QoS 0 and QoS 1: a shared-filter SUBSCRIBE requesting QoS 2 is
+granted QoS 1 (`SUBACK 0x01`) by default, and ordinary, non-shared QoS 2 stays supported.
+The session-affine shared-QoS-2 implementation stays behind an explicit experimental,
+non-production gate and is not an alpha commitment. Its persistent state has no upgrade or
+downgrade contract: disabling the gate with that state present, or carrying it across an
+incompatible build, is unsupported, and operators must reset that state.
 
-This decision retires the shared-QoS-2-only release gates without declaring their defects
-fixed. [issue #51](https://github.com/nberlee/mqtt-nats-broker/issues/51),
+The decision retires the shared-QoS-2-only release gates without declaring their defects
+fixed: [issue #51](https://github.com/nberlee/mqtt-nats-broker/issues/51),
 [issue #52](https://github.com/nberlee/mqtt-nats-broker/issues/52),
 [issue #53](https://github.com/nberlee/mqtt-nats-broker/issues/53),
 [issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68),
 [issue #74](https://github.com/nberlee/mqtt-nats-broker/issues/74) and
-[issue #75](https://github.com/nberlee/mqtt-nats-broker/issues/75), plus any
-affine-only branch of a wider
-finding, are gathered under [the dedicated post-alpha chapter](#p-shared-subscription-qos-2-post-alpha--maybe-someday).
-Other roadmap work is proved against the supported QoS-0/1 shared path and the ordinary
-QoS-2 path. It may preserve the experimental path when cheap, but it must not grow scope,
-reject a sound general fix, or fail an alpha gate merely to keep that path working. An
-experimental regression is recorded in that chapter for the later investment decision.
+[issue #75](https://github.com/nberlee/mqtt-nats-broker/issues/75), plus any affine-only
+branch of a wider finding, are gathered under [the dedicated post-alpha
+chapter](#p-shared-subscription-qos-2-post-alpha--maybe-someday). Other work is proved
+against the supported shared QoS 0/1 and ordinary QoS 2 paths; it may keep the
+experimental path when cheap, but must not grow scope, reject a sound general fix or fail
+an alpha gate for it, and an experimental regression is recorded in that chapter.
 
 - [x] **Enforce the alpha shared-subscription QoS ceiling.** MQTT 5 grants a shared QoS 2
   request QoS 1 (Maximum QoS and Shared Subscription Available unchanged; 3.1.1 treats
@@ -94,10 +91,8 @@ open follow-ups.
 
 ### 0.1 Remove pre-release persistence compatibility
 
-Do these before further MQTT-core implementation. The broker has no released
-persisted-state contract, so carrying these paths through subsequent session,
-retained-message, and Will changes would make every change maintain and test
-formats that no user release depends on. Each checkbox is one commit.
+Done before further MQTT-core work, since no released persisted-state contract existed;
+each checkbox was one commit.
 
 - [x] [issue #60: Remove inherited retained-message
 compatibility](https://github.com/nberlee/mqtt-nats-broker/issues/60).
@@ -116,19 +111,17 @@ guide from NATS Server's embedded MQTT listener.
 
 ### 0.2 The supported HA scope: multi-frontend
 
-Decided 2026-08-10: the first alpha supports multiple MQTT frontends against a
-replicated JetStream cluster, keeping the README's horizontally scalable,
-cross-instance HA promise. Every item in this subsection that is reachable in the
-supported feature set is therefore an unconditional alpha blocker. The 2026-09-02
-shared-QoS-2 scope decision is orthogonal: affine-only findings and branches are parked in
-chapter P, while shared QoS 0/1 and ordinary QoS 2 remain subject to this HA bar. The
-premise that stale stream-leader work could propose after a fast election is retired
+Decided 2026-08-10: the first alpha supports multiple MQTT frontends against a replicated
+JetStream cluster, so every item here reachable in the supported feature set is an
+unconditional alpha blocker; affine-only branches are parked in chapter P, while shared
+QoS 0/1 and ordinary QoS 2 stay under this HA bar. The premise that stale stream-leader
+work could propose after a fast election is retired
 ([issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34),
 closed 2026-08-16) by the `test/depproof/` route inventory and the NATS maintainer's
 confirmation
 ([`nats-server#8469`](https://github.com/nats-io/nats-server/issues/8469#issuecomment-5304075553)).
-No further lineage is to be added on the strength of the old premise without checking it
-against that inventory.
+No lineage is added on the strength of that premise without checking it against the
+inventory.
 
 - [x] Decide and document the first-alpha HA support level: multi-frontend HA stays in
   alpha scope. Decided 2026-08-10.
@@ -173,13 +166,12 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
   fork classification and repair are kept, and `$MQTT_origin` is refused at startup.
 
 - [x] **Prove or retire the accepted-CONNECT atomic-batch write path.** Proved 2026-08-17:
-  batch identity is carried in the stream entry encoding and enforced at apply, so a FIFO
-  prefix split of the accept batch applies nothing (its two limits are in
-  `docs/ARCHITECTURE.md`). Consequence audited the same day: the authored-record fork
-  machinery is RETAINED, because an unconditional write to the record subject still
-  reaches the forked verdict; the same-base boundary is stated once, in
-  `docs/CONFORMANCE.md`, and a stale comment found later is an ordinary defect, not a
-  reopening. [issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34).
+  batch identity is enforced at apply, so a FIFO prefix split of the accept batch applies
+  nothing (two limits in `docs/ARCHITECTURE.md`); the authored-record fork machinery is
+  retained, because an unconditional write still reaches the forked verdict, and the
+  same-base boundary is stated once, in `docs/CONFORMANCE.md`: a stale comment found
+  later is an ordinary defect, not a reopening;
+  [issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34).
 
   - [x] [issue #36: Add write lineage to inbound QoS 2
     state](https://github.com/nberlee/mqtt-nats-broker/issues/36). Audited 2026-08-17: no
@@ -189,10 +181,10 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
 
   - [x] [issue #66: Bound the inbound QoS 2 hold purge and the discard marker it
     leaves](https://github.com/nberlee/mqtt-nats-broker/issues/66). Done 2026-08-18: the
-    hold purge takes a proven cutoff and has no unbounded form, the `discarded` marker
-    carries a `Fence`, and the awaited arm never purges (a vacancy licenses only
-    re-competition; removing that restores the loss). The per-write `0 < Fence <
-    markerSeq` coherence check was designed and deleted; do not re-propose it.
+    hold purge takes a proven cutoff, the `discarded` marker carries a `Fence`, and the
+    awaited arm never purges (a vacancy licenses only re-competition; removing that
+    restores the loss); the per-write `0 < Fence < markerSeq` coherence check was
+    designed and deleted, do not re-propose it.
 
   - [x] [issue #37: Add write lineage to shared QoS 2
     assignments](https://github.com/nberlee/mqtt-nats-broker/issues/37). Closed 2026-08-18
@@ -210,20 +202,18 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
 
   - [x] [issue #68: Reconcile assignments independently of owner
     resume](https://github.com/nberlee/mqtt-nats-broker/issues/68). PARKED, NOT FIXED:
-    removed from the alpha gate by the 2026-09-02 shared-QoS-2 scope decision and gathered
-    in chapter P, with on-behalf restoration and part of the accumulation half landed.
-    Residual 8 (a `materialized` assignment whose copy is gone waits for its owner) and
-    W-c (the nonterminal `claimed` population) stay open there; W-c's sweep-side
-    settlement is refuted. This box is not an executable alpha item and later alpha lanes
-    must not be redirected into it; the next research (which record states residual 8's
-    population occupies) starts only after an explicit decision to invest in shared QoS 2.
+    removed from the alpha gate by the 2026-09-02 scope decision and gathered in chapter
+    P (on-behalf restoration and part of the accumulation half landed). Residual 8 (a
+    `materialized` assignment whose copy is gone waits for its owner) and W-c (the
+    nonterminal `claimed` population; its sweep-side settlement is refuted) stay open
+    there. Not an executable alpha item, and later alpha lanes must not be redirected into
+    it; its next research waits for an explicit decision to invest in shared QoS 2.
 
   - [x] **Report a delivered shared QoS 2 message truthfully instead of as `Lost`.** Done
     2026-08-30, split out of
-    [issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68): `PubRecProven`,
-    proven by a stored PUBREL carrying a bound `(claim subject, copy subject)` pair, is
-    the only fact that outranks `Lost`, and generic `AffineDone` deliberately does not. It
-    does not close [issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68).
+    [issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68): `PubRecProven`
+    (a stored PUBREL carrying a bound claim/copy subject pair) is the only fact that
+    outranks `Lost`, generic `AffineDone` does not, and it does not close issue #68.
 
   - [x] **A saved shared filter that fails restoration at CONNECT is silently dropped.**
     Closed with [issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54), which
@@ -238,48 +228,41 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
 
   - [x] [issue #79: Arbitrate ownership after any shared group durable
     create](https://github.com/nberlee/mqtt-nats-broker/issues/79). Done: a CONNECT that
-    installed, repaired or adopted shared interest proves ownership with one classified
-    record write, `proveSharedMembershipOwnership` (the trigger is restored interest, not
-    a create), and an authoritatively absent durable is recreated;
-    [issue #80](https://github.com/nberlee/mqtt-nats-broker/issues/80) closed the live
-    half.
+    restored shared interest proves ownership with one classified record write
+    (`proveSharedMembershipOwnership`), and an authoritatively absent durable is
+    recreated; [issue #80](https://github.com/nberlee/mqtt-nats-broker/issues/80) closed
+    the live half.
 
   - [x] [issue #80: Arbitrate a live SUBSCRIBE's shared interest before it
     serves](https://github.com/nberlee/mqtt-nats-broker/issues/80). Done: a live SUBSCRIBE
-    proves membership ownership before anything it touched serves; its QoS 1/2, PUBREL and
-    affine deliveries wait, shared QoS 0 is dropped, and plain QoS 0 is deliberately
-    exempt. Follow-up coverage accepted as non-blocking and not claimed done: the four ack
-    arms at the ownership-CAS boundary, the resume fall-through chain, a shared QoS 0 drop
-    (needs a v5 fixture), PUBREL and affine inside the window, a mixed packet, disposal
-    ordering with an exactly-one-DISCONNECT oracle, forked-keeps-the-Will in both forms,
-    and the eventual-Foreign arm (an ambiguous proof the tail resolves to Foreign), which
-    needs a second broker, so the single-broker fixture reaches the unclassified arm only.
-    A replicated second-broker oracle (a rejected ownership CAS, Foreign disposes) and a
-    single-broker oracle (the unclassified arm) landed.
+    proves membership ownership before anything it touched serves (QoS 1/2, PUBREL and
+    affine deliveries wait, shared QoS 0 is dropped, plain QoS 0 is exempt). Coverage
+    owed, non-blocking and not claimed done: the four ack arms at the ownership-CAS
+    boundary, the resume fall-through chain, a shared QoS 0 drop (needs a v5 fixture),
+    PUBREL and affine inside the window, a mixed packet, disposal ordering with an
+    exactly-one-DISCONNECT oracle, forked-keeps-the-Will in both forms, and the
+    eventual-Foreign arm (needs a second broker; only a replicated rejected-CAS oracle and
+    the single-broker unclassified arm landed).
 
   - [x] **`sharedDurablesHeldByOthers` fails OPEN on an undecodable record.** Done; the
     holder scan was since deleted by
     [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s shared-group
-    lifecycle transfer (`9530f86`, 2026-09-22). A group consumer's fate is the group
-    record's arbitrated holder count on `$MQTT_shared`, a durable is withheld where no
-    readable, valid lifecycle authority licenses its deletion, and the undecodable-record
-    refusal stands at the five remaining `$MQTT_sess` ingresses.
+    lifecycle transfer (`9530f86`, 2026-09-22), and the undecodable-record refusal stands
+    at the five remaining `$MQTT_sess` ingresses.
 
   - [x] [issue #84: Release a failed shared filter's own state independently of the
     last-holder answer](https://github.com/nberlee/mqtt-nats-broker/issues/84). Done: a
-    failed shared filter discharges its own state, keyed on the durable and deliver
-    subject rather than `sess.cons`, unless a surviving membership still owns the durable.
-    Since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s transfer
-    the consumer goes to the group record's verdict execution.
+    failed shared filter discharges its own state unless a surviving membership still
+    owns the durable; since
+    [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s transfer the
+    consumer goes to the group record's verdict execution.
 
   - [x] **Release a shared UNSUBSCRIBE's and a SUBSCRIBE rollback's own state
     independently of the last-holder answer**
-    ([issue #85](https://github.com/nberlee/mqtt-nats-broker/issues/85)). Done, widened to
-    the SUBSCRIBE rollback: the fence asks whether a membership that survives the
-    operation still reaches the durable, over an explicit `mqttSharedSurvivors` set, and
-    nothing may discriminate a shared sid from a plain one lexically. The two planned
-    resolver-continuation tests were not written, so the surviving-key premise across the
-    ownership gate is argued, not tested.
+    ([issue #85](https://github.com/nberlee/mqtt-nats-broker/issues/85)). Done over an
+    explicit `mqttSharedSurvivors` set; nothing may discriminate a shared sid from a plain
+    one lexically. The two planned resolver-continuation tests were not written, so the
+    surviving-key premise across the ownership gate is argued, not tested.
 
   - [x] **The 3.1.1 forced leave's post-CONNACK destructive exit.** Done: the leave stays
     after the CONNACK (moving it before stays refuted) and is now a convergence obligation
@@ -295,12 +278,12 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
     caller's so the signal can precede it.
 
   - [x] [issue #86: Prove a successor before claiming a
-    takeover](https://github.com/nberlee/mqtt-nats-broker/issues/86). Done 2026-08-27: no
-    persisted shape proves a successor, so `mqttDisposalTakenOver` is reachable only from
-    the in-process same-client-ID replacement, and every record-derived route reports
-    `mqttDisposalOwnershipUnsettled` (`0x89`), which mints nothing. A future change must
-    not undo the single reader, the explicit fork bit, the Will action chosen by licence
-    rather than by vocabulary, phase 2's position, and the absence of a re-park.
+    takeover](https://github.com/nberlee/mqtt-nats-broker/issues/86). Done 2026-08-27:
+    `mqttDisposalTakenOver` is reachable only from the in-process same-client-ID
+    replacement, and every record-derived route reports `mqttDisposalOwnershipUnsettled`
+    (`0x89`). A future change must not undo the single reader, the explicit fork bit, the
+    Will action chosen by licence rather than by vocabulary, phase 2's position, and the
+    absence of a re-park.
 
   - [x] [issue #69: Re-read copy absence after the reaper's own SourceAcked
     transition](https://github.com/nberlee/mqtt-nats-broker/issues/69). Done: the reaper
@@ -310,10 +293,9 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
 
   - [x] [issue #70: Make the ten broker-owned streams one recreation
     unit](https://github.com/nberlee/mqtt-nats-broker/issues/70). Done 2026-09-01 under
-    the 2026-08-31 owner ruling: a count preflight refuses a partial bundle and a
-    per-stream epoch stamp refuses a member from another incarnation, so recreating one
-    stream is refused. The by-construction generalisation stays abandoned, and the
-    table-callback ordering is a fact of the code, read not guarded.
+    the 2026-08-31 owner ruling: a count preflight and a per-stream epoch stamp refuse a
+    partial or mixed bundle, so recreating one stream is refused; the by-construction
+    generalisation stays abandoned, and the table-callback ordering is read, not guarded.
 
   - [x] [issue #38: Add write lineage to outbound in-flight
     registers](https://github.com/nberlee/mqtt-nats-broker/issues/38). Closed 2026-08-22
@@ -334,13 +316,11 @@ base](https://github.com/nberlee/mqtt-nats-broker/issues/31): every session-reco
 
   - [x] [issue #40: Revalidate quiet resident-session
     ownership](https://github.com/nberlee/mqtt-nats-broker/issues/40). Done 2026-09-03 in
-    two units: the incarnation completion lease (`226e5f8`, 2026-09-02), then the
-    two-dimensional PUBREL classifier, the licensed retirement of a bound session whose
-    record was deleted, and a sweep that retains live session-generation state without a
-    matching retirement watermark. `discardAbsentWinnerClaim` is deliberately ungated
-    under the supported-scope ruling, and recording `Q2AffGen` in the watermark is
-    refused. Any change that moves a detach earlier must re-check every predicate that
-    reads `sess.c` to decide liveness.
+    two units (the incarnation completion lease, `226e5f8`, 2026-09-02, then the PUBREL
+    classifier, licensed retirement and generation sweep). `discardAbsentWinnerClaim` is
+    deliberately ungated under the supported-scope ruling, recording `Q2AffGen` in the
+    watermark is refused, and a change moving a detach earlier must re-check every
+    predicate reading `sess.c` for liveness.
 
   - [x] Make ephemeral-consumer cleanup guaranteed rather than best-effort. Done: both
     per-broker ephemeral consumers derive their name and delivery subject from a
@@ -417,9 +397,9 @@ never licenses changing a test assertion.
   retained QoS 1/2 send does not reserve its packet identifier.** Done 2026-08-31; since
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c a retained
   QoS 1/2 delivery is an admitted exchange with its own register, so its identifier
-  survives a restart. Named, not absorbed:
-  a retained frame on a rolled-back subscription keeps its `pendingPublish` entry until
-  the next resume, and the `trackPublishRetained() == 0` downgrade delivers at QoS 0 where
+  survives a restart. Named, not absorbed: a
+  retained frame on a rolled-back subscription keeps its `pendingPublish` entry until the
+  next resume, and the `trackPublishRetained() == 0` downgrade delivers at QoS 0 where
   [MQTT-3.8.4-6] / Spec5 [3.8.4-8] require the delivered QoS to EQUAL min(published,
   granted).
 
@@ -438,11 +418,9 @@ never licenses changing a test assertion.
   UNSUBSCRIBE drain leaves a recovered PUBLISH entry reserving its
   identifier.** Closed 2026-09-05 with
   [issue #94](https://github.com/nberlee/mqtt-nats-broker/issues/94): the drain's ordered
-  handoff installs the same-nonce PUBREL owner and the source suppression, then
-  compare-deletes the PUBLISH entry and its guarded `cpending` mapping. The suppression is
-  installed, as **already durable**, only when the acquired action's slot is past PUBREC
-  (that slot is the durable statement); on the drain-intent path no retirement is
-  installed: the drain state machine owns that source.
+  handoff installs the same-nonce PUBREL owner and the source suppression (as already
+  durable only when the acquired slot is past PUBREC; none on the drain-intent path), then
+  compare-deletes the PUBLISH entry and its guarded `cpending` mapping.
 
 - [x] **[issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96):
   adopting a drain erases an unfinished past-PUBREC intent.** Done 2026-09-05: a
@@ -518,23 +496,20 @@ never licenses changing a test assertion.
 
 - [x] [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107):
   every supported outbound route (ordinary QoS 1/2, shared-group QoS 1, retained QoS 1/2)
-  admits, acquires, acknowledges, restores and retires through the outbound obligation
-  authority, so removing the last durable representation cannot leave a peer entitled to
-  serve the obligation; "no peer entitled" is never reduced to "no peer observed alive".
-  Accepted with
+  goes through the outbound obligation authority, so removing the last durable
+  representation cannot leave a peer entitled to serve the obligation ("no peer entitled"
+  is never reduced to "no peer observed alive"). Accepted with
   [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108) by the
   integrated gate on 2026-10-08. The affine cleanup family and its
   [issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) premise remain
-  chapter P's ("issue #107's affine completion work"). If enrolled production generations
-  carrying an affine cleanup duty become reachable before issue #109 lands, this split
-  stops being acceptable; clearing that population is chapter P's promotion item's
-  business, not an alpha obligation.
+  chapter P's; this split stops being acceptable if enrolled production generations
+  carrying an affine cleanup duty become reachable before issue #109 lands (clearing that
+  population is chapter P's promotion item's business, not an alpha obligation).
 
 **[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) was
-relocated, unresolved, to chapter P on 2026-09-20**, under the ruling that
-session-affine shared-subscription QoS 2 is not an alpha release feature. It is
-experimental-only: not alpha-selectable, and not an alpha prerequisite. Its defect stands
-and its evidence is preserved intact at
+relocated, unresolved, to chapter P on 2026-09-20**: session-affine shared-subscription
+QoS 2 is not an alpha release feature, so it is experimental-only, not alpha-selectable
+and not an alpha prerequisite; its defect stands at
 [issue #109, in chapter P](#issue-109-affine-claim-admission-is-fenced-only-in-memory).
 
 - [x] [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108):
@@ -542,22 +517,20 @@ and its evidence is preserved intact at
   accepted with it on 2026-10-08.
 
 - [x] [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108): the
-  custody ledger is the one authority for capacity and identifier release: completion,
-  occupancy and observation finished stay separate facts, neither occupancy nor the end of
-  observation establishes completion, and identity checks limit which obligation a release
-  affects but never supply release authority. Accepted cost: a peer-deleted register, or a
-  delete with an ambiguous result, reserves one identifier and one Receive Maximum charge
-  until the generation is discarded. Accepted with
+  custody ledger is the one authority for capacity and identifier release; neither
+  occupancy nor the end of observation establishes completion, and identity checks never
+  supply release authority. Accepted cost: a peer-deleted register, or a delete with an
+  ambiguous result, reserves one identifier and one Receive Maximum charge until the
+  generation is discarded. Accepted with
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) on 2026-10-08.
 
 - [x] [issue #99: Terminal-completion evidence and reconciliation across allocation
   replacement](https://github.com/nberlee/mqtt-nats-broker/issues/99): durable
   lineage-bound completion survives allocation replacement, never releases another
-  exchange, and drives durable and memory convergence after finite storage failure without
-  another offer or resume; reopening allocation after an incomplete recovery keeps its
-  next-complete-resume bound (`docs/CONFORMANCE.md`). The lineage is correlation, not
-  proof of one continuing obligation: inheritance alone authorizes no release, and an
-  identifier is never released on an observed absence. Closed 2026-10-11 with
+  exchange, and converges after finite storage failure without another offer or resume;
+  reopening allocation after an incomplete recovery keeps its next-complete-resume bound
+  (`docs/CONFORMANCE.md`). Inheritance alone authorizes no release, and an identifier is
+  never released on an observed absence. Closed 2026-10-11 with
   [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90).
 
 - [x] **A closed-but-present delivery subscription under a live `cons[sid]`.** Closed by
@@ -573,11 +546,11 @@ and its evidence is preserved intact at
 
 - [x] **A quarantined packet identifier has no live-session release.** Closed 2026-10-11:
   [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7b deleted the
-  quarantine for every class, so nothing is left to release; the three holds with no live
-  release are stated in `docs/CONFORMANCE.md`. Side findings, not worked: the
-  "Shared-register takeover arbitration excludes unreadable records" residual in
-  `docs/CONFORMANCE.md` and the "LOST arbitration" passage in `docs/ARCHITECTURE.md` still
-  describe the deleted resume claim contest, and mutation M26 no longer fails
+  quarantine for every class; the three holds with no live release are stated in
+  `docs/CONFORMANCE.md`. Side findings, not worked: the "Shared-register takeover
+  arbitration excludes unreadable records" residual in `docs/CONFORMANCE.md` and the "LOST
+  arbitration" passage in `docs/ARCHITECTURE.md` still describe the deleted resume claim
+  contest, and mutation M26 no longer fails
   `TestMQTTInflightUnsupportedSharedShapeIsRefusedBeforeTheContest`.
 
 - [x] [issue #76: Derive the outgoing DUP flag from MQTT
@@ -600,10 +573,9 @@ retransmission](https://github.com/nberlee/mqtt-nats-broker/issues/76).
   fence of the serving generation is disposed of only under a licence naming that
   generation and tenure, with no admission of its nonce whose ladder has not returned, and
   after a confirmed `fence-pending-disposal` authority advance. Done 2026-10-12 for the
-  supported classes; the experimental affine remainder is chapter P's. P-14#1 stays
-  orthogonal: `releaseCancelledReservation` retires the nonce verdict outside the
-  settlement owner, on an exit that writes nothing; any design that keys verdict
-  retirement on settlement must route it through that owner.
+  supported classes; the affine remainder is chapter P's. P-14#1 stays orthogonal:
+  `releaseCancelledReservation` retires the nonce verdict outside the settlement owner, so
+  a design keying verdict retirement on settlement must route it through that owner.
 
 - [x] [issue #75: Preserve same-topic ordering for affine QoS 2
 deliveries](https://github.com/nberlee/mqtt-nats-broker/issues/75).
@@ -626,8 +598,7 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
 
 - [x] A takeover destroys only an ARMED Will: `mqttSettleWillOnTakeover` leaves an
   owed-now Will to the teardown and consumes an owed-delayed one into the outbox with its
-  close-anchored deadline, and the deferred-disconnect park's take moved inside its
-  commit. Done 2026-10-12. The two-Will disposal
+  close-anchored deadline. Done 2026-10-12. The two-Will disposal
   ([issue #127](https://github.com/nberlee/mqtt-nats-broker/issues/127)) lost its route
   when a resume began taking a settled parked action at the bind (issue #238).
 
@@ -747,22 +718,18 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
 
 - [x] Accepted residual (2026-10-12 convergence triage): a displaced connection's send
   intent after certification can strand one identifier and Receive Maximum charge per
-  exchange until generation discard; disclosed in `docs/CONFORMANCE.md`. A fix, if taken
-  up, is an ordering design with the witness's assertions inverted deliberately;
+  exchange until generation discard; disclosed in `docs/CONFORMANCE.md`; its witness
+  asserts the residual, so a fix inverts those assertions deliberately;
   [issue #123](https://github.com/nberlee/mqtt-nats-broker/issues/123).
 
 - [x] Accepted residual (2026-10-12 convergence triage): a displaced resident subscription
   churns refused admissions while its eviction is delayed, shown only under the fixture's
-  hold; stated in `docs/CONFORMANCE.md`. A fix, if taken up, needs a deterministic
-  witness of the churn and of the starvation, and a design that stops or bounds a
-  displaced session's delivery processing while preserving the successor's service;
+  hold; stated in `docs/CONFORMANCE.md`;
   [issue #124](https://github.com/nberlee/mqtt-nats-broker/issues/124).
 
 - [x] Accepted residual (2026-10-12 convergence triage): a drain finalize retried with no
   connection leaves the retired drain's consumer until resume settlement or generation
-  disposal; disclosed in `docs/CONFORMANCE.md`. A fix, if taken up, needs an ownership
-  design for the disposal decision on connectionless retries, plus a deterministic
-  witness of in-session disposal after the failure;
+  disposal; disclosed in `docs/CONFORMANCE.md`;
   [issue #126](https://github.com/nberlee/mqtt-nats-broker/issues/126).
 
 - [x] Refuse userinfo in every configured `-nats` URL at startup, so URL credentials no
@@ -770,23 +737,21 @@ write](https://github.com/nberlee/mqtt-nats-broker/issues/39).
   Done 2026-10-25; [issue #129](https://github.com/nberlee/mqtt-nats-broker/issues/129).
 
 - [x] Answer a clean-start CONNECT without waiting on its predecessor's teardown: the
-  gate wait is event-driven, bounded by the ownership deadline and answered 0x89; a clean
-  close releases the gate once its retirement is durably owned and the successor displaces
-  the marked record; the orphan sweep is also licensed by a discarding closure. Done
-  2026-11-01; [issue #155](https://github.com/nberlee/mqtt-nats-broker/issues/155).
+  gate wait is event-driven, bounded by the ownership deadline and answered 0x89, and a
+  clean close releases the gate once its retirement is durably owned. Done 2026-11-01;
+  [issue #155](https://github.com/nberlee/mqtt-nats-broker/issues/155).
 
 - [x] A fired session expiry for a resident session keeps its timer entry until it claims
-  the client-ID gate, in one critical section, so a resume's cancel reaches it; such a
-  fire meeting a held gate retries under its own token instead of dropping the deadline;
-  the fire's re-read asks `mqttSessionOverdue`. Record-driven expiry is unchanged. Done 2026-12-09;
+  the client-ID gate, so a resume's cancel reaches it, and a fire meeting a held gate
+  retries under its own token instead of dropping the deadline; record-driven expiry is
+  unchanged. Done 2026-12-09;
   [issue #222](https://github.com/nberlee/mqtt-nats-broker/issues/222). The record-driven
   re-arm's displacement of a newer deadline stays at baseline as a `docs/CONFORMANCE.md`
   residual, [issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231).
 
-- [x] `TestMQTTMaxAckPending`'s red after a restart: the harness keyed embedded servers by
-  the raw store path, so the restart idiom's trimmed path (trailing separator) started a
-  second nats-server on the same store, which recovered a stale consumer floor; keyed by
-  the clean path now. A later delivery no longer waits behind a restored allocation whose
+- [x] `TestMQTTMaxAckPending`'s red after a restart: the harness started a second
+  nats-server on the same store (embedded servers keyed by the raw store path), now keyed
+  by the clean path; a later delivery no longer waits behind a restored allocation whose
   source is gone. Done 2026-12-19;
   [issue #260](https://github.com/nberlee/mqtt-nats-broker/issues/260).
 
@@ -807,7 +772,8 @@ there below are recorded in it.
 
 - [x] A withheld marker beside a started exchange took a freed slot's NAK and was
   budgeted twice at resume (the I5 drop was unaffected); a marker now names only an
-  unmapped source. Fixed 2026-11-02; [issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162).
+  unmapped source. Fixed 2026-11-02;
+  [issue #162](https://github.com/nberlee/mqtt-nats-broker/issues/162).
 
 - [x] Reproduce and fix a reconnect racing its own DISCONNECT with Session Expiry 0: the
   takeover persists the bound connection's ending override before its resume decision.
@@ -905,64 +871,55 @@ there below are recorded in it.
 - [x] Carried the four unexplained reds of the batching item's verification into the
   [verification ledger](https://github.com/nberlee/mqtt-nats-broker/issues/136), all
   accepted as nonblocking on present evidence; a recurrence gets its own issue and a box
-  under §2 "Intermittent reds", citing its archived entry, and any untagged `-race` failure
-  reopens this box, its full output investigated without presuming the same cause. Carried
-  2026-10-30.
+  under §2 "Intermittent reds", citing its archived entry, and any untagged `-race`
+  failure reopens this box, its full output investigated without presuming the same
+  cause. Carried 2026-10-30.
 
-- [x] Classified Paho `test_subscribe_options` on a slow store: the missing retained message
-  arrives late (serial durable replay contending on the client's authority record), not
-  lost; accepted as a latency residual in `docs/CONFORMANCE.md`, not fixed. Classified
-  2026-11-02; [issue #156](https://github.com/nberlee/mqtt-nats-broker/issues/156).
+- [x] Classified Paho `test_subscribe_options` on a slow store: the missing retained
+  message arrives late (serial durable replay contending on the client's authority
+  record), not lost; accepted as a latency residual in `docs/CONFORMANCE.md`, not fixed.
+  Classified 2026-11-02;
+  [issue #156](https://github.com/nberlee/mqtt-nats-broker/issues/156).
 
-- [x] Named and removed the cause of the periodic `$MQTT_sess` stalls: the sweeps walked the
-  sparse session records by sequence, and one wildcard read crossed every cold block of the
-  stream per tick; they now list the session subjects and load each by subject. Done
-  2026-11-08 ([issue #179](https://github.com/nberlee/mqtt-nats-broker/issues/179)).
+- [x] Removed the cause of the periodic `$MQTT_sess` stalls: the sweeps list the session
+  subjects and load each by subject instead of walking the sparse records by sequence.
+  Done 2026-11-08 ([issue #179](https://github.com/nberlee/mqtt-nats-broker/issues/179)).
 
-- [x] In the reproduced adoption/resume failure the orphan sweep preserved the fresh
-  incarnation's inbound QoS 2 hold: the test read the previous connection's generation from
-  a same-ID client still tearing down. It now checks the hold for the reconnected socket and
-  verifies a successful PUBCOMP. Closed 2026-12-18
+- [x] The reproduced adoption/resume failure was the test reading a previous connection's
+  generation, not a lost inbound QoS 2 hold; the test now checks the reconnected
+  socket's hold and a successful PUBCOMP. Closed 2026-12-18
   ([issue #256](https://github.com/nberlee/mqtt-nats-broker/issues/256)).
 
-- [x] Determined where deliveries stayed after a cross-broker takeover: on the serving
-  broker, as its own pending entries, refused at every send by a stale terminal
+- [x] Deliveries stranded after a cross-broker takeover were refused by a stale terminal
   worker's exclusion of their re-minted identifier (instrumented reproductions; the
-  historical run is consistent with them); the exclusion now records the allocation it
-  read and lets only that one send; one custody-rooted order is a stated
-  residual. Done 2026-12-19
+  historical run is consistent with them); the exclusion now records the
+  allocation it read and lets only that one send, and one custody-rooted order is a
+  stated residual. Done 2026-12-19
   ([issue #257](https://github.com/nberlee/mqtt-nats-broker/issues/257)).
 
-- [x] Found why `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` once read
-  a Receive Maximum occupancy of 1 after recovery: the custody dispatcher releases the
-  charge after recovery returns, and the test read it first. The test now holds the
-  dispatcher across recovery's sample and waits for custody to let go of the identifier.
-  Fixed 2026-12-11, closed 2026-12-12
+- [x] `TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot` read the Receive
+  Maximum occupancy before the custody dispatcher released it after recovery; the test
+  now holds the dispatcher and waits for the release. Fixed 2026-12-11, closed 2026-12-12
   ([issue #206](https://github.com/nberlee/mqtt-nats-broker/issues/206)).
 
-- [x] Found that the QoS 2 slowdown on `main` was no regression: the baseline (c8614e1),
-  d1bd73e, 20825a2 and ef71ba4 gave similar receipt medians in the measured workload, and
-  each of them walked every stored PUBREL record on each PUBCOMP, so cleanup fell behind
-  and stalled with the outstanding exchanges. Terminal cleanup now reads an incremental
-  record index: receipt plus settlement of a 2,000-message QoS 2 burst takes about a
-  minute where those builds took 2-10 minutes or more, at a somewhat lower receipt rate
-  because the cleanup now runs during the burst. Done
-  2026-12-21 ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
+- [x] The QoS 2 slowdown on `main` was no regression: each measured build back to the
+  c8614e1 baseline walked every stored PUBREL record on each PUBCOMP; terminal cleanup
+  now reads an incremental record index, so a 2,000-message QoS 2 burst settles in about
+  a minute in the measured workload (was 2-10 minutes or more), at a somewhat lower
+  receipt rate. Done 2026-12-21
+  ([issue #264](https://github.com/nberlee/mqtt-nats-broker/issues/264)).
 
-- [x] Found what the receipt pause in a QoS 2 burst waits on: the subscription's delivery
-  admissions and acquisitions keep losing their authority check to the session's own PUBREL
-  acquisitions, one per PUBREC, while the previous burst's acquisitions land (seen on `main`
-  and at c8614e1). Removing the pause by serializing those writers moved the work into
-  settlement without shortening completion in the one run measured, so no fix is taken; the
-  fast rig was not rerun. Done 2026-12-21
+- [x] The receipt pause in a QoS 2 burst is delivery admissions and acquisitions losing
+  their authority check to the session's own PUBREL acquisitions; serializing those
+  writers moved the work into settlement without shortening completion in the one run
+  measured, so no fix is taken, and the fast rig was not rerun. Done 2026-12-21
   ([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270)).
 
 ### 0.5 Small pre-alpha fixes
 
-Added 2026-10-26 at the user's request: three gaps `docs/CONFORMANCE.md` states that are
-small to close and should not ship in the alpha. One item, because each is a contained
-change to a refusal or shutdown path and none needs a new mechanism. It is an alpha
-blocker: the gate's "every unconditional alpha blocker" box covers it.
+Added 2026-10-26 at the user's request as one alpha-blocking item: three small gaps
+`docs/CONFORMANCE.md` stated, covered by the gate's "every unconditional alpha blocker"
+box.
 
 - [x] Close three small stated gaps: admission enforces the CONNECT deadline by the clock
   ([issue #77](https://github.com/nberlee/mqtt-nats-broker/issues/77)), a refused CONNECT
@@ -970,8 +927,8 @@ blocker: the gate's "every unconditional alpha blocker" box covers it.
   ([issue #65](https://github.com/nberlee/mqtt-nats-broker/issues/65)), and closure
   certificates are joined at graceful shutdown. Done 2026-10-26.
 
-Added 2026-11-04 at the user's request: supported-path findings that no unchecked box
-carried, so document order never reached them. Each is an alpha blocker.
+Added 2026-11-04 at the user's request, each an alpha blocker: supported-path findings
+that no unchecked box carried.
 
 - [x] Traced and fixed the two QoS 1 waits for AckWait: a detaching connection's delivery
   subscription is drained and a predecessor's offer is recorded or NAKed
@@ -985,107 +942,97 @@ carried, so document order never reached them. Each is an alpha blocker.
   Done 2026-11-04 ([issue #71](https://github.com/nberlee/mqtt-nats-broker/issues/71)).
 
 - [x] Removed the `nonce` parameter `reapRegisterGatedOutcome` never read, from it,
-  `reapRegisterWithVerdictGated` and their callers: the door matches on the reference and
-  deletes against its own load. Done 2026-11-05
+  `reapRegisterWithVerdictGated` and their callers. Done 2026-11-05
   ([issue #172](https://github.com/nberlee/mqtt-nats-broker/issues/172)).
 
-Added 2026-11-05 at the user's request: an embedded rolling upgrade that does not
-converge. An alpha blocker: the embedded StatefulSet is a supported deployment.
+Added 2026-11-05 at the user's request, an alpha blocker: an embedded rolling upgrade that
+did not converge (the embedded StatefulSet is a supported deployment).
 
 - [x] MQTT initialization retries availability failures within the server run, without a
   budget (decided against), and `/healthz` is bound before the embedded server starts, so
   neither an unanswered request nor a probe cuts recovery short. Done 2026-11-05
   ([issue #177](https://github.com/nberlee/mqtt-nats-broker/issues/177)).
 
-Added 2026-11-08 at the user's request: a supported-path defect a production deployment
-logged. An alpha blocker: it surfaces as an ERROR every few hours.
+Added 2026-11-08 at the user's request, an alpha blocker: a supported-path defect a
+production deployment logged as an ERROR every few hours.
 
 - [x] A closing's seal and release settle against a competing closer: a refusal for
   contention alone (10071, 10164, a stale prior) spends no attempt and waits before its
   re-read, within one allowance per closing, charged per retry on a recovery visit. Done
   2026-11-09 ([issue #178](https://github.com/nberlee/mqtt-nats-broker/issues/178)).
 
-Added 2026-11-09 at the user's request: the retained per-CONNECT records grow without bound
-under a production prober that connects once a minute with a fresh clean session. An alpha
-blocker: it reverses the 2026-10-23 "not an alpha precondition" disposition.
+Added 2026-11-09 at the user's request, an alpha blocker (reversing the 2026-10-23 "not an
+alpha precondition" disposition): per-CONNECT records grew without bound under a prober.
 
 - [x] Merged `$MQTT_inflight` and `$MQTT_shared` into `$MQTT_sess`, eight streams, so the
-  reclaimer's fences can be members of one atomic batch: existing protocol steps and
-  classifications preserved, with the widened scan-cost and deadline-bounded liveness
-  exposure stated; an account still holding either retired stream is refused. Done
-  2026-11-09 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
+  reclaimer's fences can be members of one atomic batch, with the widened scan-cost and
+  deadline-bounded liveness exposure stated; an account still holding either retired
+  stream is refused. Done 2026-11-09
+  ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
 
-- [x] Reclaimed the records every CONNECT and every discarded generation leaves: lifecycles,
-  generations and Will anchors on the authority, one-batch acceptance and teardown,
-  `$MQTT_teardown` retired (seven streams), retired generations and lifecycles purged. Done
-  2026-11-11 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
+- [x] Reclaimed the records every CONNECT and every discarded generation leaves (one-batch
+  acceptance and teardown, `$MQTT_teardown` retired, seven streams, retired generations
+  and lifecycles purged). Done 2026-11-11
+  ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
 
-Added 2026-12-10 at the user's request: a session-expiry deadline a stale record read can
-displace, found by issue #222's review and stated as a `docs/CONFORMANCE.md` residual.
+Added 2026-12-10 at the user's request: a stale-read session-expiry displacement found by
+issue #222's review.
 
-- [x] A session-expiry deadline is installed only by a writer that decides it: the record
-  route keeps its entry across its read and installs under its token, a reconcile worker
-  overtaken by a local read hands off to a fresh read, and a superseded resident hands off
-  to one tokened timer; a later sweep that finds an overdue record for a hash not resident
-  here and a still-pending timer pulls it forward to an immediate re-read; a fire that
-  finds a resident not yet due re-arms the resident's own deadline into an empty slot. A
+- [x] A session-expiry deadline is installed only by a writer that decides it, every
+  overtaken or superseded writer handing off to one fresh read or tokened timer; a
   resident's stale long timer is a stated residual. Done 2026-12-10
   ([issue #231](https://github.com/nberlee/mqtt-nats-broker/issues/231)).
-- [x] A record-driven expiry's unclaimed gate sample is refuted as a defect: a local CONNECT
-  after the decision is arbitrated by the teardown claim as a peer's is. Done 2026-12-10
-  ([issue #233](https://github.com/nberlee/mqtt-nats-broker/issues/233)).
+- [x] A record-driven expiry's unclaimed gate sample is refuted as a defect: a local
+  CONNECT after the decision is arbitrated by the teardown claim as a peer's is. Done
+  2026-12-10 ([issue #233](https://github.com/nberlee/mqtt-nats-broker/issues/233)).
 
-Added 2026-12-11 at the user's request: findings that the reviews of issue #231, issue #233
-and issue #234 found outside those changes.
+Added 2026-12-11 at the user's request: findings the reviews of issue #231, issue #233 and
+issue #234 found outside those changes.
 
 - [x] A CONNECT that held a session or was yielded a due expiry, and refuses leaving no
-  session resident, hands the record to one fresh read at its gate release, replacing any
-  installed entry; a refusal that leaves the session resident, and a yield to a gate holder
-  that is not a CONNECT, stay a stated residual. Done 2026-12-11
+  session resident, hands the record to one fresh read at its gate release; a refusal
+  that leaves the session resident, and a yield to a gate holder that is not a CONNECT,
+  stay a stated residual. Done 2026-12-11
   ([issue #234](https://github.com/nberlee/mqtt-nats-broker/issues/234)).
 - [x] A session record with a null consumer entry does not decode, so every reader refuses
   it through its undecodable-record arm. Done 2026-12-11
   ([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)).
 - [x] Every removal of a resident accounts for a parked disconnect's Will: a resume
-  re-drives it through its owner, both expiry branches and shutdown discharge it. Done 2026-12-12
-  ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
+  re-drives it through its owner, both expiry branches and shutdown discharge it. Done
+  2026-12-12 ([issue #238](https://github.com/nberlee/mqtt-nats-broker/issues/238)).
 
-- [x] A user JWT's `max_payload` escaped every stored route; the identity's publishing limit
-  is now read at CONNECT and held on QoS 0/1/2, retained and Will publications.
-  `max_subscriptions` still holds only on QoS 0, a stated residual. Done 2026-12-21
-  ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
+- [x] A user JWT's `max_payload` is read at CONNECT and held on QoS 0/1/2, retained and
+  Will publications; `max_subscriptions` still holds only on QoS 0, a stated residual.
+  Done 2026-12-21 ([issue #255](https://github.com/nberlee/mqtt-nats-broker/issues/255)).
 
 ### 0.6 Findings from the first production deployment
 
 Added 2026-11-22 at the user's request: defects a 3-pod embedded deployment (NFS-backed
-store, R3) logged over five days on `780fd9d` and during its rollout to v0.1.0-alpha.1.
-Ordered by severity. The evidence and the source reading are in each issue; none is
-reproduced yet.
+store, R3) logged over five days on `780fd9d` and during its rollout to v0.1.0-alpha.1,
+ordered by severity; the evidence and the source reading are in each issue.
 
 - [x] A serving generation's outcomes are reclaimed by the run that wrote them, in receipt
-  batches it purges once every attempt in them is decided and fenced; three kinds write no
-  outcome; a reclaimed position's actions go with it; format 2. Done 2026-11-24
-  ([issue #192](https://github.com/nberlee/mqtt-nats-broker/issues/192)).
+  batches purged once every attempt in them is decided and fenced; format 2. Done
+  2026-11-24 ([issue #192](https://github.com/nberlee/mqtt-nats-broker/issues/192)).
 
-- [x] A frozen batch whose shared directory or registry shard moved is recomposed rather than
-  re-sent, after resolving an earlier commit, within a shared-shard allowance; an indeterminate
-  claim is the stated reconnect residual. Done 2026-11-22
+- [x] A frozen batch whose shared directory or registry shard moved is recomposed rather
+  than re-sent, within a shared-shard allowance; an indeterminate claim is the stated
+  reconnect residual. Done 2026-11-22
   ([issue #186](https://github.com/nberlee/mqtt-nats-broker/issues/186)).
 
-- [x] A SUBSCRIBE filter refused while JetStream did not answer closes the connection after
-  the packet's own outcome (v5 DISCONNECT 0x89), classified by the account assistant's
-  unanswered-request sequence per filter, with the over-attribution stated. Done 2026-11-24
+- [x] A SUBSCRIBE filter refused while JetStream did not answer closes the connection
+  after the packet's own outcome (v5 DISCONNECT 0x89), classified per filter, with the
+  over-attribution stated. Done 2026-11-24
   ([issue #187](https://github.com/nberlee/mqtt-nats-broker/issues/187)).
 
 - [x] Every write-boundary refusal the store's CAS would have made is marked a stale
-  expectation, compared before anything the standing record holds, so a ledger moved inside
-  the boundary keeps a delivery's admission extended and in order. Done 2026-11-25
+  expectation, so a ledger moved inside the boundary keeps a delivery's admission
+  extended and in order. Done 2026-11-25
   ([issue #189](https://github.com/nberlee/mqtt-nats-broker/issues/189)).
 
 - [x] `/readyz` answers `503 jetstream not answering` while a serving broker's JetStream
-  observation fails: account info and session stream info through its own assistant in
-  rounds 2 s apart, plus the embedded server's own health; the handler reads the result,
-  and what it does not prove is stated. Done 2026-11-26
+  observation (account info, session stream info, the embedded server's health) fails;
+  what it does not prove is stated. Done 2026-11-26
   ([issue #188](https://github.com/nberlee/mqtt-nats-broker/issues/188)).
 
 - [x] A session ended by a stopping broker and reopened elsewhere gets prompt recovery
@@ -1102,17 +1049,16 @@ reproduced yet.
 - [x] Paced each broker's background consumer deletes. Done 2026-12-08
   ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
 
-- [x] Reproduced the 0x89 ownership-unsettled disposals in production: after the network
-  reset a client's connection, the client reconnected to a peer broker, and the stale
-  broker's record watch observed the peer's session record and correctly evicted its
-  local session; the 2026-11-18 and 2026-12-08 occurrences match that shape. Done
-  2026-12-12 ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)).
+- [x] Reproduced the 0x89 ownership-unsettled disposals in production: a client reset by
+  the network reconnected to a peer broker, and the stale broker's record watch correctly
+  evicted its local session. Done 2026-12-12
+  ([issue #190](https://github.com/nberlee/mqtt-nats-broker/issues/190)).
 
-- [x] The asynchronous errors nats.go reports for a per-client NATS connection are JSON
-  records (a frozen WARN, a permission violation at DEBUG), a denied `$SYS.REQ.USER.INFO`
-  on a client's connection is refused at once through a flush barrier beside the reply
-  wait (unless an account mapping renames the subject), and log texts no longer name the
-  placeholder account `$G`. Done 2026-11-27
+- [x] Per-client NATS connection asynchronous errors are JSON records (a frozen WARN, a
+  permission violation at DEBUG), a denied
+  `$SYS.REQ.USER.INFO` on a client's connection is refused at once (unless an account
+  mapping renames the subject), and log texts no longer name the placeholder account
+  `$G`. Done 2026-11-27
   ([issue #191](https://github.com/nberlee/mqtt-nats-broker/issues/191)).
 
 - [x] Decided that the embedded nats-server configuration is never reloaded in place: a
@@ -1122,19 +1068,15 @@ reproduced yet.
   user without a password. Done 2026-11-28
   ([issue #196](https://github.com/nberlee/mqtt-nats-broker/issues/196)).
 
-- [x] `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent failure was a fixture
-  race, not an admission defect: it sampled the background attempt in the release hook, which
-  runs after the release has woken it. The test now orders the coordinator's own events and
-  the ladder's writes, checks that the release hook finds the delivery promoted, and requires
-  the floor unit's non-waiting admission to be refused. Done 2026-11-29
+- [x] `TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack`'s intermittent failure was a
+  fixture race (it sampled the background attempt after the release woke it), not an
+  admission defect; the test now orders the coordinator's events. Done 2026-11-29
   ([issue #197](https://github.com/nberlee/mqtt-nats-broker/issues/197)).
 
 - [x] `TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands`'s intermittent failure
-  was a fixture race, not a custody defect: the void's withdrawal hints its lineage and the
-  custody dispatcher's re-read releases the identifier, which the test read before that
-  re-read ran. The test now waits for the dispatcher to take its hints and exit, and
-  requires the hinted re-read to be the release. Done 2026-11-30
-  ([issue #199](https://github.com/nberlee/mqtt-nats-broker/issues/199)).
+  was a fixture race, not a custody defect (the test read the identifier before the
+  custody dispatcher's hinted re-read released it); the test now waits for that release.
+  Done 2026-11-30 ([issue #199](https://github.com/nberlee/mqtt-nats-broker/issues/199)).
 
 ## P. Shared-subscription QoS 2 (post-alpha / maybe someday)
 
@@ -1604,8 +1546,8 @@ documentation, and release artifacts. Make them before creating those surfaces.
 - [x] Decide the product name: `mqtt-nats-broker`. Decided 2026-10-17.
 
 - [x] Rename the product to `mqtt-nats-broker` (2026-10-17): module path, binary, image,
-  persisted consumer metadata keys (renamed, not migrated) and operator defaults. The
-  `MQTTNB_` environment prefix is kept, with no aliases.
+  consumer metadata keys (renamed, not migrated) and defaults; the `MQTTNB_` environment
+  prefix is kept, with no aliases.
 
 ### Durable enforcement of the session/marker coupling
 
@@ -1616,11 +1558,10 @@ documentation, and release artifacts. Make them before creating those surfaces.
 
 ### In-flight verdict schema names
 
-- [x] Rename the in-flight verdict surfaces
-  ([issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)):
-  `VoidedRegs` (`voided_regs`) and `voidedRegNonces`, with no migration and no dual-key
-  reader; a record carrying `cancelled_regs` decodes with no verdicts. Decided and done
-  2026-10-17.
+- [x] Rename the in-flight verdict surfaces to `VoidedRegs` (`voided_regs`) and
+  `voidedRegNonces`, with no migration and no dual-key reader (a `cancelled_regs` record
+  decodes with no verdicts). Done 2026-10-17
+  ([issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)).
 
 ### Default stream replica count
 
@@ -1637,54 +1578,46 @@ documentation, and release artifacts. Make them before creating those surfaces.
 
 ### Contracts in place by the first release
 
-Added 2026-11-06 at the user's request. Every interface one broker, or a later version,
-reads gets its version and its written rules before the first release: without a version
-from day one, a later release has to infer what wrote a record. Each item is an alpha
-blocker.
+Added 2026-11-06: every interface a broker, or a later version, reads got its version and
+written rules before the first release; each item was an alpha blocker.
 
 **The alpha guarantees no version compatibility; the guarantee starts at beta.** During
-alpha a breaking change is decided case by case, weighing what compatibility would cost
-to build against how destructive the break is for an operator (a refusal with recreate
-guidance, a purge, a migration). From beta, the contracts below are kept. The migration
-machinery itself waits for the first breaking change that needs one; until a second
-format exists there is nothing to migrate. Until the first release, the compatibility
-boundary's "no compatibility" rule stands, and this policy is written into it as its
-"Release phases" and "The persisted format".
+alpha a break is decided case by case (what compatibility would cost against how
+destructive the break is for an operator: a refusal with recreate guidance, a purge, a
+migration); from beta the contracts below are kept. Migration machinery waits for the
+first break that needs one. The policy is the compatibility boundary's "Release phases"
+and "The persisted format".
 
 - [x] **Persisted format.** Every broker-owned stream carries `mqtt_nats_broker_format`
-  (format `1`) beside the recovery epoch, and a missing or other value is refused at startup
-  before the shape is judged; the format's definition, change rules and golden fixtures
-  (`internal/mqtt/testdata/storeformat/`, regenerated until format 1 freezes at the first
-  release) are in `docs/ARCHITECTURE.md` "The persisted format". Done 2026-11-06.
+  beside the recovery epoch, and a missing or other value is refused at startup;
+  definition, change rules and golden fixtures (`internal/mqtt/testdata/storeformat/`) in
+  `docs/ARCHITECTURE.md` "The persisted format". Done 2026-11-06.
 
-- [x] **Broker-to-broker protocol.** `mqtt_nats_broker_format` versions the protocol too:
-  the store, peers' decision rules, the live `Nmqtt-*` envelope and derived names; same
-  version coexists, a bump is an offline transition; channels pinned by
-  `broker_protocol_channels_test.go` (`docs/ARCHITECTURE.md` "The broker-to-broker
+- [x] **Broker-to-broker protocol.** `mqtt_nats_broker_format` versions the protocol too
+  (store, decision rules, `Nmqtt-*` envelope, derived names); same version coexists, a
+  bump is an offline transition (`docs/ARCHITECTURE.md` "The broker-to-broker
   protocol"). Done 2026-11-06.
 
 - [x] **NATS dependency floor.** Contract (version, JetStream API level 5, settings) in
-  `docs/ARCHITECTURE.md` "Compatibility boundary", read from the linked module; startup
-  refuses the dialed server's version and header support and the meta leader's API level.
-  Done 2026-11-08.
+  `docs/ARCHITECTURE.md` "Compatibility boundary"; startup refuses the dialed server's
+  version and header support and the meta leader's API level. Done 2026-11-08.
 
 - [x] **Configuration surface.** One settings table defines every flag and `MQTTNB_`
-  variable, read strictly; `internal/config/testdata/surface.txt` pins names, kinds and
-  defaults, and `values.schema.json` the chart's values; no deprecation path before the
-  first release (`docs/ARCHITECTURE.md` "The configuration surface"). Done 2026-11-08.
+  variable, read strictly, pinned by `internal/config/testdata/surface.txt` and
+  `values.schema.json` (`docs/ARCHITECTURE.md` "The configuration surface"). Done
+  2026-11-08.
 
 - [x] **Permission contract.** One definition (`internal/mqtt/permission_contract.go`) of
   the MQTT identities' denies, the service identity's grant per auth-passthrough mode and
-  domain, and the no-response-permissions rule; shipped ACLs checked against it, a runtime
-  witness under the exact grant, a `$`-root census; the JetStream reply token no longer
-  breaks on a dotted host name (`docs/ARCHITECTURE.md` "The permission contract"). Done
-  2026-11-08.
+  domain, and the no-response-permissions rule; shipped ACLs checked against it, with a
+  runtime witness under the exact grant (`docs/ARCHITECTURE.md` "The permission
+  contract"). Done 2026-11-08.
 
 - [x] **Operational interface.** One definition (`internal/operational`) of the probe
   answers (`starting` until the broker serves, `draining` from the signal), the exit
-  statuses (a stop during startup is 0, a refusal 1) and the frozen JSON records with
-  typed fields; pinned, rendered into `docs/OPERATIONS.md`, producers censused
-  (`docs/ARCHITECTURE.md` "The operational interface"). Done 2026-11-08.
+  statuses (a stop during startup 0, a refusal 1) and the frozen JSON records, rendered
+  into `docs/OPERATIONS.md` (`docs/ARCHITECTURE.md` "The operational interface"). Done
+  2026-11-08.
 
 ## 2. Make the MQTT core maintainable
 
@@ -1710,9 +1643,6 @@ boundary's "no compatibility" rule stands, and this policy is written into it as
 
 ### Dead-code and reachability cleanup
 
-Each checkbox below is intentionally scoped as one reviewable commit. Complete
-them in order where a later lint change depends on an earlier cleanup.
-
 - [x] Connect MQTT option validation to production startup: one `ValidateOptions`, run by
   `Start` and by the command before NATS or the health port. Done 2026-10-17
   ([issue #56](https://github.com/nberlee/mqtt-nats-broker/issues/56)).
@@ -1733,8 +1663,8 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Delete the parked WebSocket placeholder path from production flow. Done 2026-10-18
   ([issue #58](https://github.com/nberlee/mqtt-nats-broker/issues/58)).
 
-- [x] Remove the upstream-only QoS and `MaxProtocolVersion` switches: a reference test
-  does not justify a mode no deployment can select; 3.1.1 and 5.0 are accepted, anything
+- [x] Remove the upstream-only QoS and `MaxProtocolVersion` switches (a reference test
+  does not justify a mode no deployment can select): 3.1.1 and 5.0 are accepted, anything
   else refused, and `$MQTT_msgs` and `$MQTT_rmsgs` require `AllowMsgTTL` on every broker.
   Done 2026-10-18 ([issue #58](https://github.com/nberlee/mqtt-nats-broker/issues/58)).
 
@@ -1744,9 +1674,8 @@ them in order where a later lint change depends on an earlier cleanup.
   [issue #137](https://github.com/nberlee/mqtt-nats-broker/issues/137)).
 
 - [x] Re-enable reachability lint for the protocol core: no file is excluded from any
-  analyzer, `make lint-go` runs four clean passes, and the exceptions are four
-  `//nolint:unused` named zero values. Done 2026-10-19
-  ([issue #59](https://github.com/nberlee/mqtt-nats-broker/issues/59)).
+  analyzer, and the exceptions are four `//nolint:unused` named zero values. Done
+  2026-10-19 ([issue #59](https://github.com/nberlee/mqtt-nats-broker/issues/59)).
 
 - [x] Remove the JetStream request leftovers the query audit found; every JS API reply is
   `$MQTT.JSA.<node id>.<kind>.<nuid>`. Done 2026-10-20
@@ -1755,7 +1684,7 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Delete `-consumer-replicas`: consumers on the interest-retention streams inherit the
   stream's replica count, and the flag now fails startup as undefined. Done 2026-10-25.
 
-- [x] Correct the code comments the dead-text cut found stale, by semantic family; #154's
+- [x] Correct the stale code comments the dead-text cut found, by semantic family; #154's
   retained-identifier residual dropped (no population reaches it). Done 2026-11-02
   ([#147](https://github.com/nberlee/mqtt-nats-broker/issues/147),
   [#149](https://github.com/nberlee/mqtt-nats-broker/issues/149),
@@ -1764,9 +1693,8 @@ them in order where a later lint change depends on an earlier cleanup.
   [#153](https://github.com/nberlee/mqtt-nats-broker/issues/153),
   [#154](https://github.com/nberlee/mqtt-nats-broker/issues/154)).
 
-- [x] Give the withheld-marker recordings discriminating tests (the refused-restore test
-  already asserted its marker; the timed-out verdict and a detached delivery now assert
-  theirs) and delete the unreachable per-subscription phase-gate wait. Done 2026-11-02
+- [x] Give the withheld-marker recordings discriminating tests and delete the unreachable
+  per-subscription phase-gate wait. Done 2026-11-02
   ([issue #158](https://github.com/nberlee/mqtt-nats-broker/issues/158)).
 
 - [x] Decided fork repair keeps excluding shared-subscription membership: it names ledger
@@ -1774,13 +1702,12 @@ them in order where a later lint change depends on an earlier cleanup.
   ([issue #159](https://github.com/nberlee/mqtt-nats-broker/issues/159)).
 
 - [x] Pin `commitUnsub`'s resolver token on the real shared and plain UNSUBSCRIBE release
-  paths: a verdict the release newly stages must be credited before the resolver's transaction
+  paths: a verdict the release stages must be credited before the resolver's transaction
   closes, or a crash can strand its identifier. Done 2026-11-03
   ([issue #160](https://github.com/nberlee/mqtt-nats-broker/issues/160)).
 
 - [x] Corrected the comments naming identifiers that no longer exist, by census over every
-  Go file (stale doc heads and stranded docs included), and stated the teardown purge as
-  the obligation it discharges rather than a late-cancellation history. Done 2026-11-03
+  Go file, and stated the teardown purge as the obligation it discharges. Done 2026-11-03
   ([issue #161](https://github.com/nberlee/mqtt-nats-broker/issues/161),
   [issue #167](https://github.com/nberlee/mqtt-nats-broker/issues/167)).
 
@@ -1799,16 +1726,16 @@ them in order where a later lint change depends on an earlier cleanup.
   through bounded ownership-record reads (`mqttPubRelSweepAllowance`), and `consumerList`
   pages by distinct names. Done 2026-10-20.
 
-- [x] Audit every JetStream query and request pattern, as a record: one disposition per
-  pattern; the leader-routed management GET stays for correctness-sensitive loads, and the
-  service connection's library replies use `$MQTT.inbox`. Done 2026-10-20
+- [x] Audit every JetStream query and request pattern, one disposition per pattern; the
+  leader-routed management GET stays for correctness-sensitive loads, and the service
+  connection's library replies use `$MQTT.inbox`. Done 2026-10-20
   ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
 - [x] Settle the JetStream API error contract on no responders: a `Status` reply is an
   ambiguous `ApiError`, and a double ack fails on it. Done 2026-10-20
   ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
-- [x] Evaluate pipelining the inbound QoS 1/2 ack paths. Decided 2026-10-21 by the user:
+- [x] Evaluate pipelining the inbound QoS 1/2 ack paths: decided 2026-10-21 by the user,
   GO, adaptive per connection, with no per-installation switch unless the adaptive design
   cannot meet the bound; 8416's dedup/discard protocol is rejected
   ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132),
@@ -1844,28 +1771,23 @@ them in order where a later lint change depends on an earlier cleanup.
   contract change: a corrupted cached duty is not re-detected by the identifier walk. Done
   2026-10-27 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
-- [x] Admit several deliveries per subscription in one batch: batched admission and
-  acquisition, boundary reads prefetched, and a retiring incarnation stopping its delivery
-  callback's work. Batching back-to-back acknowledgement advances was deferred 2026-10-29;
-  the completion carrying the exchange it already read and the per-PUBACK authority read
-  stay unbuilt. The standalone atomic-batch latency (file storage) is a candidate upstream
-  performance report. Done 2026-10-30
-  ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
+- [x] Admit several deliveries per subscription in one batch. Batching back-to-back
+  acknowledgement advances was deferred 2026-10-29, and the completion carrying the
+  exchange it already read and the per-PUBACK authority read stay unbuilt; the standalone
+  atomic-batch latency (file storage) is a candidate upstream performance report. Done
+  2026-10-30 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
-- [x] Brought per-session memory under control: a disconnected client is released while its
-  session stays (session state names connections by weak pointer; finished retained work
-  releases them), the read buffer follows traffic from 512 bytes, `-max-ack-pending`
-  sets the QoS 1/2 push window (a scale, not a backlog bound) and `-pprof-addr` serves
-  loopback profiles. Done 2026-11-05
-  ([#174](https://github.com/nberlee/mqtt-nats-broker/issues/174),
+- [x] Brought per-session memory under control: a disconnected client is released while
+  its session stays, the read buffer follows traffic, `-max-ack-pending` sets the QoS 1/2
+  push window (a scale, not a backlog bound) and `-pprof-addr` serves loopback profiles.
+  Done 2026-11-05 ([#174](https://github.com/nberlee/mqtt-nats-broker/issues/174),
   [#175](https://github.com/nberlee/mqtt-nats-broker/issues/175),
   [#176](https://github.com/nberlee/mqtt-nats-broker/issues/176)).
 
-- [x] A slow CONNECT names its steps: a CONNECT reaching 250 ms to its CONNACK logs one
-  diagnostic line with every step's duration. A clean close's continuation walks its
-  inbound QoS 2 holds at a provisional width of 8 once the gate is released, which cut
-  the measured CONNECT slowdown during a predecessor's reclamation; adopters and the
-  sweep keep width 32 (`docs/ARCHITECTURE.md`). Done 2026-11-07.
+- [x] A slow CONNECT names its steps: one diagnostic line with every step's duration once
+  it reaches 250 ms to its CONNACK; a clean close's continuation walks its inbound QoS 2
+  holds at a provisional width of 8 once the gate is released, adopters and the sweep at
+  32 (`docs/ARCHITECTURE.md`). Done 2026-11-07.
 
 - [x] A late admission whose register its own cancellation tombstone moved after the
   read-back is withdrawn and removed by its confirmation's second pass through the door; a
@@ -1873,8 +1795,8 @@ them in order where a later lint change depends on an earlier cleanup.
   ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).
 
 - [x] A landed batch item whose read-back fails is settled from a re-read of its slot,
-  never re-admitted, so a cancelled item's tombstone ends its exchange as on the
-  single route; a cancelled item whose reads never resolve queues its withdrawal for the
+  never re-admitted, so a cancelled item's tombstone ends its exchange as on the single
+  route; a cancelled item whose reads never resolve queues its withdrawal for the
   custody dispatcher. Done 2026-12-13
   ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)).
 
@@ -1895,17 +1817,14 @@ them in order where a later lint change depends on an earlier cleanup.
   by the review of [issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249).
 
 - [x] Decided what a QoS 1 delivery durably costs: a prototype with in-memory QoS 1
-  identifiers, a fenced whole-map session checkpoint and confirmed source settlement cleared
-  the order-of-magnitude gate on standalone and R3, measured as paired drain-rate gains for
-  one subscriber's 2,000-message backlog after a reconnect (14-58x confirming serially,
-  87-178x pipelined). Done 2026-12-14
+  identifiers and a fenced session checkpoint cleared the order-of-magnitude gate on
+  standalone and R3. Done 2026-12-14
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
 - [x] Adopted the QoS 1 fast path for ordinary non-shared QoS 1 (in-memory identifiers, a
   fenced per-generation checkpoint, confirmed source settlement, an immediate re-offer on
-  takeover), with shared QoS 1 cut to batched admission on its registers and retained
-  QoS 1 and QoS 2 unchanged; the owner's external benchmark measured QoS 1 35-110x
-  faster on `main` at 20825a2. Done 2026-12-18
+  takeover); shared QoS 1 uses batched admission on its registers, and retained QoS 1 and
+  QoS 2 are unchanged. Done 2026-12-18
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).
 
 - [x] An UNSUBSCRIBE that tears down a retained adoption saves the record omitting its durable
@@ -1914,9 +1833,8 @@ them in order where a later lint change depends on an earlier cleanup.
 
 - [x] A broker stopped between a flush's batched acquisition and its writes no longer
   strands its unwritten deliveries: a serving successor consumes each still-standing
-  unsent marker and ends the holder's PUBLISH token, and a holder writes only on its own
-  performed consumption (format 4). Done 2026-12-18
-  ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
+  unsent marker, and a holder writes only on its own performed consumption (format 4).
+  Done 2026-12-18 ([issue #247](https://github.com/nberlee/mqtt-nats-broker/issues/247)).
 
 - [x] A Message Expiry or Maximum Packet Size discard acknowledges its source only on its
   own landed withdrawal (at once when it had no register), with an owed withdrawal
@@ -1929,7 +1847,7 @@ them in order where a later lint change depends on an earlier cleanup.
 
 - [x] Reclaiming an exchange's actions drops the confirming listing: each step lists the
   filter once, one request fewer for an exchange that had actions (the empty case is
-  unchanged, and more than 256 actions take further steps). Done 2026-12-21
+  unchanged; more than 256 actions take further steps). Done 2026-12-21
   ([issue #208](https://github.com/nberlee/mqtt-nats-broker/issues/208)).
 
 - [x] A delivery restored from its register after a takeover or a restart is re-offered at
@@ -1954,66 +1872,54 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Repair three pre-existing intermittent reds: two fixture repairs, and foreground
   priority held by one coordinator per client identifier. Done 2026-11-01.
 
-- [x] `TestMQTTReconcileRegisterIdentityInvariant`'s lost third CONNECT was a fixture: an
-  unfenced close let the next CONNECT take over, and the flapper jail closed the one
-  after. Every plain close before a same-ID reconnect in that file is now fenced, and the
-  tests that lacked the fence also fail on a takeover; the refused-resume test there waits
-  for its withheld delivery before reconnecting. Done 2026-11-03
+- [x] `TestMQTTReconcileRegisterIdentityInvariant`'s lost third CONNECT was a fixture:
+  every plain close before a same-ID reconnect in that file is now fenced. Done 2026-11-03
   ([issue #164](https://github.com/nberlee/mqtt-nats-broker/issues/164)).
 
 - [x] `TestWillPendingArmAbortsThePassOnATransientFactOutage` and
-  `TestMQTTWillOutboxReplicatedTerminalDoneStands` were fixtures: a claim loop's late initial
-  pass acted on the seeded records. The two-broker environment now awaits both initial passes,
-  and every Will test that seeds a record a scan could act on keeps the loops' ticks out.
-  Done 2026-11-03 ([issue #165](https://github.com/nberlee/mqtt-nats-broker/issues/165),
+  `TestMQTTWillOutboxReplicatedTerminalDoneStands` were fixtures: the two-broker
+  environment awaits both initial claim passes, and Will tests that seed a record keep the
+  loops' ticks out. Done 2026-11-03
+  ([issue #165](https://github.com/nberlee/mqtt-nats-broker/issues/165),
   [issue #169](https://github.com/nberlee/mqtt-nats-broker/issues/169)).
 
 - [x] `TestMQTTInboundPipeRegistrationsAndJoin`'s shutdown-abandoned store was a fixture:
-  its drop seam swallowed every request, so a Will claim scan caught in the window held
-  shutdown past the store's own timeout. The seam now drops only that store, whose wait
-  outlasts a healthy shutdown, and the server is released only after shutdown completes.
-  Done 2026-11-03 ([issue #168](https://github.com/nberlee/mqtt-nats-broker/issues/168)).
+  its drop seam now drops only that store. Done 2026-11-03
+  ([issue #168](https://github.com/nberlee/mqtt-nats-broker/issues/168)).
 
 - [x] Three more reds were test defects, each reproduced on demand: the peer-witness
-  recorder dropped a transition whose reply was lost though it landed, and now decides it
-  by its outcome record; the WebSocket Pong wait parsed a half-written frame as final; and
-  the three `MaxConn = 1` tests ran in parallel, where another test's dial to a reused port
-  took the one slot, so they run sequentially. Done 2026-11-07.
+  recorder decides a transition by its outcome record, the WebSocket Pong wait no longer
+  parses a half-written frame as final, and the three `MaxConn = 1` tests run
+  sequentially. Done 2026-11-07.
 
-- [x] `TestCoreLogsFollowLogLevelOnStdout`'s broker exited at startup because another
-  socket took its MQTT port, which the test fixture had released before the broker bound
-  it. A reserved test port now lies outside the ephemeral range Linux states (a host
-  that does not state it gets no reservation) and is probed on the wildcard address the
-  broker binds, and a port once handed out is never probed or handed out again in a test
-  binary. A process binding an explicit port in between can still take it. Done
-  2026-12-01 ([issue #202](https://github.com/nberlee/mqtt-nats-broker/issues/202)).
+- [x] `TestCoreLogsFollowLogLevelOnStdout`'s broker lost its released MQTT port: a
+  reserved test port now lies outside the ephemeral range Linux states (a host that does
+  not state it gets no reservation) and is never handed out twice in a test binary; a
+  process binding an explicit port in between can still take it. Done 2026-12-01
+  ([issue #202](https://github.com/nberlee/mqtt-nats-broker/issues/202)).
 
-- [x] `TestReadinessFollowsTheLifecycle`'s preflight subtest read `/readyz` as 0 because
-  its "the broker connected" wait counted the fixture's own setup client, which the
-  server drops asynchronously, and probed before the broker bound the health port. The
-  fixture now returns only once its server counts no clients. Done 2026-12-01 ([issue
-  #203](https://github.com/nberlee/mqtt-nats-broker/issues/203)).
+- [x] `TestReadinessFollowsTheLifecycle`'s preflight subtest read `/readyz` too early: the
+  fixture now returns only once its server counts no clients. Done 2026-12-01
+  ([issue #203](https://github.com/nberlee/mqtt-nats-broker/issues/203)).
 
 - [x] Test fixtures draw ports from one allocator outside the ephemeral range
   (`internal/testports`), and a harness restart asks the kernel again for a port its
-  first start learned from it. Done 2026-12-01 ([issue
-  #204](https://github.com/nberlee/mqtt-nats-broker/issues/204)).
+  first start learned from it. Done 2026-12-01
+  ([issue #204](https://github.com/nberlee/mqtt-nats-broker/issues/204)).
 
-- [x] Two reds on `6b4d001` were test defects, each reproduced on demand:
-  `TestMQTTRejectedRecordGateHeld` charged a startup sweep's read of the record to the
-  gated pass, so its load and save counters now count the pass's goroutine only; and `TestMQTTReconcileAdoptedDrainRepairedAtNextConnect`'s
-  500 ms AckWait let a drain redeliver its started message before the out-of-band delete,
-  so it waits 30 s. Done 2026-12-02.
-- [x] The process-global record hooks observe only the operation their test drives:
-  every fixture whose hook a startup sweep, a record watch worker, the receipt driver,
-  the lifecycle or outbound recovery pass, a drain finalization or a sibling scan could
-  count, consume or release now filter on the operation's goroutine, client, session or
-  calling phase, each with a foreign reader or writer in the armed window as its witness.
-  Done 2026-12-02.
+- [x] Two reds on `6b4d001` were test defects: `TestMQTTRejectedRecordGateHeld` counts
+  only the gated pass's goroutine, and
+  `TestMQTTReconcileAdoptedDrainRepairedAtNextConnect` waits 30 s of AckWait. Done
+  2026-12-02.
+
+- [x] The process-global record hooks observe only the operation their test drives: every
+  fixture whose hook a concurrent pass could count, consume or release filters on the
+  operation's goroutine, client, session or calling phase. Done 2026-12-02.
+
 - [x] The sub-second-AckWait MQTT 3.1.1 tests that leave a QoS 2 delivery unanswered read
-  their next reply past its exact retransmissions, no more than AckWait allows, and flush
-  after a PUBCOMP only once the exchange has ended in the session, so their silences stay
-  literal. Done 2026-12-21.
+  past its exact retransmissions and flush after a PUBCOMP only once the exchange has
+  ended. Done 2026-12-21.
+
 - [x] Pin the revived-filter restage test's late admission across the packet's save; the
   red was a fixture defect. Done 2026-12-05
   ([issue #205](https://github.com/nberlee/mqtt-nats-broker/issues/205)).
@@ -2024,9 +1930,9 @@ them in order where a later lint change depends on an earlier cleanup.
   chart's optional NATS dependency and the shared-pod example override the server image
   to `synadia/nats-server:2.15.2-alpine3.22`. Done 2026-10-27.
 
-- [x] Move the toolchain to Go 1.27.4 and `jwt` to 2.8.3, `nkeys` to 0.4.17,
-  `automemlimit` to 1.0.2, `klauspost/compress` to 1.20.4, the `golang.org/x` modules to
-  their latest, and golangci-lint to 2.15.0; nats-server 2.15.3 assessed and not adopted
+- [x] Move the toolchain to Go 1.27.4, golangci-lint to 2.15.0, and `jwt`, `nkeys`,
+  `automemlimit`, `klauspost/compress` and the `golang.org/x` modules to their then-latest;
+  nats-server 2.15.3 assessed and not adopted
   (CONSUMERINFO-NONODE-NOTFOUND, `docs/known-upstream-issues.md`). Done 2026-11-16.
 
 - [x] Move the pin and the floor to nats-server 2.15.4, which carries
@@ -2044,10 +1950,9 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Support MQTT TLS and mutual TLS as tested production listener modes.
 
 - [x] Expose TLS on a second listener, or document why a single configurable listener is
-  sufficient. Decided one listener: `-port` selects it in either mode, with no implicit
-  port change when TLS flags are set, and TLS deployments use `-port 8883`. The ruling
-  that 1883 and 8883 cannot be served at once was reversed on 2026-10-25 by the item
-  below.
+  sufficient: `-port` selects the listener in either mode, with no implicit port change
+  when TLS flags are set (TLS deployments use `-port 8883`); `-plain-port` below adds the
+  second listener (2026-10-25).
 
 - [x] Reload certificate, private-key, and client-CA changes from projected
   Kubernetes Secrets without restarting the process or pod.
@@ -2066,10 +1971,8 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Cover expiry, malformed files, mismatched keys, CA rollover, concurrent
   handshakes, and failed reload recovery in native tests.
 
-- [x] Prove the reload's resource lifetime: superseded configurations, client-CA pools and
-  the watcher are released, repeated reloads under connection churn leave memory,
-  goroutines and descriptors without sustained growth, and the reload churn runs in
-  `make resource-soak`. Done 2026-10-23 with the six items above as `internal/tlsreload`
+- [x] Prove the reload's resource lifetime under connection churn (in
+  `make resource-soak`). Done 2026-10-23 with the six items above as `internal/tlsreload`
   (`docs/ARCHITECTURE.md` "TLS material reload").
 
 - [x] Serve plaintext and TLS MQTT at once, for example 1883 and 8883. `-port` keeps its
@@ -2085,10 +1988,9 @@ them in order where a later lint change depends on an earlier cleanup.
 
 - [x] Add native integration tests for MQTT 3.1.1 and 5.0 over WebSocket.
 
-- [x] Replace or retire the parked upstream WebSocket reference tests once equivalent
-  behavior is covered. Done 2026-10-24 with the three items above: `-ws-port` serves MQTT
-  over WebSocket and WSS (`docs/ARCHITECTURE.md` "MQTT over WebSocket"), and the parked
-  `mqtt_ws_ref_test.go` and its build tag are deleted.
+- [x] Replace or retire the parked upstream WebSocket reference tests: deleted. Done
+  2026-10-24 with the three items above (`-ws-port`, `docs/ARCHITECTURE.md` "MQTT over
+  WebSocket").
 
 ## 4. Build the runtime image
 
@@ -2110,11 +2012,10 @@ them in order where a later lint change depends on an earlier cleanup.
 - [x] Build and smoke-test linux/amd64 and linux/arm64 images in CI: the `image-external`
   job, on a native runner per platform. Done 2026-10-24.
 
-- [x] **Embedded NATS: an in-process JetStream mode and a second production image**, by
-  the user's decision of 2026-10-24: the broker with NATS embedded, as its own Deployment
-  with NATS elsewhere, or as an extra container in the NATS chart's pods, each
-  single-server and clustered. `-nats-embedded-config` and the `embedded` image target
-  (tags suffixed `-embedded`). Done 2026-10-24.
+- [x] **Embedded NATS: an in-process JetStream mode and a second production image**
+  (`-nats-embedded-config`, the `embedded` image target, tags suffixed `-embedded`): the
+  broker with NATS embedded, as its own Deployment with NATS elsewhere, or as an extra
+  container in the NATS chart's pods, each single-server or clustered. Done 2026-10-24.
 
 ## 5. Package for Kubernetes
 
@@ -2157,8 +2058,8 @@ them in order where a later lint change depends on an earlier cleanup.
   `make helm-check` and `make helm-smoke`. Done 2026-10-25.
 
 - [x] Package and publish the chart as an OCI artifact in GitHub Container Registry only
-  as part of an alpha release: release wiring, nothing published until the alpha tag, and
-  the GHCR push first exercised by that tag. Done 2026-10-25.
+  as part of an alpha release; the GHCR push was first exercised by that tag. Done
+  2026-10-25.
 
 ## 6. Document migration and security
 
@@ -2180,9 +2081,8 @@ them in order where a later lint change depends on an earlier cleanup.
   auth callout, each run by a test.
 
 - [x] Document MQTT-topic to NATS-subject mapping and denial of the internal
-  `$MQTT.>` namespace. See "Reserved `$MQTT.>` namespace" in
-  `docs/ARCHITECTURE.md`; the migration guide should link it rather than restate
-  it.
+  `$MQTT.>` namespace: "Reserved `$MQTT.>` namespace" in `docs/ARCHITECTURE.md`, linked
+  rather than restated by the migration guide.
 
 - [x] Include Kubernetes Secret and live TLS rollover examples: `docs/AUTHENTICATION.md`,
   "Kubernetes".
@@ -2287,14 +2187,12 @@ The first alpha may be tagged only when:
   documentation"). Done 2026-11-01.
 
 - [x] The full test, race, lint, conformance, Paho, container, and deployment
-  gates pass with no unexplained failures or skips. Audited 2026-11-21: every CI failure
-  on main since 2026-11-05 is explained. The Paho CONNECT timeouts by
-  [issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183), a clustered
-  broker's startup exit by
-  [issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184), and
-  [issue #185](https://github.com/nberlee/mqtt-nats-broker/issues/185) by the admission
-  livelock fixed in 66ee4af. Green on c928d31 (run 45048364547), 2026-11-22; the tag
-  waits for its own commit's green run.
+  gates pass with no unexplained failures or skips. Audited 2026-11-21, every CI failure
+  on main since 2026-11-05 explained
+  ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183),
+  [issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184),
+  [issue #185](https://github.com/nberlee/mqtt-nats-broker/issues/185)); green on
+  c928d31, 2026-11-22.
 
 - [x] CI is green from a clean checkout on every supported architecture. Green on
   c928d31, 2026-11-22.
@@ -2331,9 +2229,9 @@ the alpha work in sections 0 to 7 is done.
   variable is not read rather than refused. Done 2026-11-30.
 
 - [x] Startup refuses an argument left once the flags are parsed (`invalid command line:
-  unexpected argument`), which used to be ignored together with every flag after it:
-  `-auth-passthrough false` turned passthrough on. A break for the next release's changelog
-  entry; disable passthrough with `-auth-passthrough=false`. Done 2026-12-01
+  unexpected argument`), which used to be ignored with every flag after it, so
+  `-auth-passthrough false` turned passthrough on; disable it with
+  `-auth-passthrough=false`. A break for the next release's changelog. Done 2026-12-01
   ([issue #200](https://github.com/nberlee/mqtt-nats-broker/issues/200)).
 
 - [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release
@@ -2367,75 +2265,20 @@ the alpha work in sections 0 to 7 is done.
   released correction to adopt in a pin bump. Elapsed time and an unchanged unchecked box
   are not triggers.
 
-- [ ] **Sweep the documentation corpus for stale
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) status claims, by
-  MANIFEST rather than by search.** Filed 2026-09-10 by the
-  [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)/
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) split filing. **Not
-  an alpha blocker**: it is documentation consistency about existing findings, not a newly
-  demonstrated broker defect.
-
-  **The authoritative status, stated here so this bullet cannot itself misdirect planning:
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) LANDED
-  2026-09-09. [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99) and
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) closed together
-  on 2026-10-11.**
-
-  **An author-selected list of relevant regions does not prove a superset.** A complete
-  file manifest supplies the finite outer boundary; semantic review still supplies the
-  evidence.
-
-  **The method this sweep must use.** Freeze a revision and generate a **mechanical
-  manifest
-  of all tracked documentation under `docs/`**. Read **every** document in that manifest and
-  record one of three dispositions per document: reviewed / no relevant claim / correction
-  needed. **Search results assist discovery; they do not define inclusion.** For each claim
-  found, distinguish **historical diagnosis**, **delivered protection**, **current
-  mechanism** and **still-open obligation** — correcting by qualification rather than by
-  deletion, so rejected designs and valid residuals survive. Acceptance is the reconciliation
-  of status, dependencies, mechanism descriptions and acceptance obligations across that
-  corpus, followed by a holistic review.
-
-  **Nine coverage seeds, which OVERLAP and span eight files. They are seeds, not a
-  census**,
-  and their actual dispositions belong to the sweep: `docs/ROADMAP.md`'s
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) bullet;
-  [issue #136](https://github.com/nberlee/mqtt-nats-broker/issues/136)'s
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) entry;
-  `docs/ARCHITECTURE.md`'s [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)
-  sections;
-  [issue #144](https://github.com/nberlee/mqtt-nats-broker/issues/144)'s
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) entry;
-  `docs/CONFORMANCE.md`'s
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) sections;
-  [issue #141](https://github.com/nberlee/mqtt-nats-broker/issues/141)'s
-  [issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54) material;
-  [issue #131](https://github.com/nberlee/mqtt-nats-broker/issues/131)'s
-  [issue #89](https://github.com/nberlee/mqtt-nats-broker/issues/89)/
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)/
-  [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99) material;
-  [issue #134](https://github.com/nberlee/mqtt-nats-broker/issues/134)'s unsent-marker
-  section; and `docs/CONFORMANCE.md`'s restore-gate residual. **Note that the filing change
-  already touched several of these** — it corrected
-  [issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54) and
-  [issue #89](https://github.com/nberlee/mqtt-nats-broker/issues/89)/
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) material and
-  introduced [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)
-  — so they are not untouched pre-existing text and must not be audited on
-  that assumption.
-
-  **Already corrected by the filing change, and not to be re-done blindly:** the
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)
-  entries in
-  [issue #144](https://github.com/nberlee/mqtt-nats-broker/issues/144) and
-  [issue #136](https://github.com/nberlee/mqtt-nats-broker/issues/136);
-  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)'s own `[x]`
-  roadmap bullet (its pre-closure diagnosis and design now live in the issue);
-  `docs/ARCHITECTURE.md`'s rebind-race DUP consequence (the race
-  itself STANDS and was deliberately not deleted); and `docs/CONFORMANCE.md`'s restore-gate
-  first-transmission DUP assertions and its affine paragraph. **Deliberately NOT retracted
-  anywhere, and still open:** the lost prompt NAK, the AckWait delay, the ordering residual,
-  and the displaced-broker window.
+- [x] Swept every tracked document under `docs/` (manifest at c630a54) for stale
+  [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) status claims,
+  2026-12-22: two ARCHITECTURE sentences that still gave a never-transmitted re-offer DUP
+  were corrected; the lost prompt NAK, the AckWait delay, the ordering residual and the
+  displaced-broker window stay open. Seeds:
+  [issue #136](https://github.com/nberlee/mqtt-nats-broker/issues/136),
+  [issue #144](https://github.com/nberlee/mqtt-nats-broker/issues/144),
+  [issue #141](https://github.com/nberlee/mqtt-nats-broker/issues/141),
+  [issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54),
+  [issue #131](https://github.com/nberlee/mqtt-nats-broker/issues/131),
+  [issue #89](https://github.com/nberlee/mqtt-nats-broker/issues/89),
+  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90),
+  [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99) and
+  [issue #134](https://github.com/nberlee/mqtt-nats-broker/issues/134).
 
 - [ ] **Sweep the comment corpus for six false-claim families, indexed by CLAIM rather
   than by phrasing.** Filed 2026-08-26. **Not an alpha blocker**: every instance is a
