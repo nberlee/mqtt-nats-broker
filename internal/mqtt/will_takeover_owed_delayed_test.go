@@ -471,7 +471,7 @@ func TestMQTTUngatedParkTakesTheWillOnlyAtItsCommit(t *testing.T) {
 		defer closeWit()
 		drive(t, f, id, func(sess *mqttSession, oc *client, closeAt int64) {
 			testOwedDelayedWaitPast(closeAt, 1)
-			d := sess.disposeForeignStateLocked(f.asm, oc, false)
+			d := sess.disposeForeignStateLocked(f.asm, oc)
 			d.applyWill(sess, f.asm)
 			f.asm.unlockSession(sess)
 		})

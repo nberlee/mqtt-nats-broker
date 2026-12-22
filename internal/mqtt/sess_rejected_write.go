@@ -532,7 +532,7 @@ func (c *client) settleBoundRejectionGated(asm *mqttAccountSessionManager, sess 
 		// Phase 1 prepares it and phase 2 runs it here, with this frame's own record
 		// transaction already closed by settleRecordRejectionBound and the ownership gate
 		// still held — mqttConsumeWillUnderGate's precondition.
-		d := sess.disposeForeignStateLocked(asm, c, false)
+		d := sess.disposeForeignStateLocked(asm, c)
 		d.applyWill(sess, asm)
 		if !d.applied {
 			// The identity check refused: the session was rebound while this verdict was

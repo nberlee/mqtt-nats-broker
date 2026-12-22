@@ -6,6 +6,9 @@ package mqtt
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log/slog"
 	"os"
 	"strings"
@@ -197,7 +200,7 @@ func TestRefusedDisposalTouchesNoWill(t *testing.T) {
 	other := e.bindSocketAttemptLog(t, mqttProtoLevel5)
 	other.armWill()
 
-	d := e.sess.disposeForeignStateLocked(e.asm, b.bc, false)
+	d := e.sess.disposeForeignStateLocked(e.asm, b.bc)
 	if d.applied {
 		t.Fatal("the identity check must refuse a caller whose binding moved")
 	}
@@ -229,7 +232,9 @@ func TestRefusedDisposalTouchesNoWill(t *testing.T) {
 //
 // A broker that simply never discards a Will passes the consume row; one that always
 // discards passes the discard row. Only both together pin the rule that the LICENCE — not
-// the vocabulary, and not the verdict's name — decides.
+// the vocabulary, and not the verdict's name — decides. disposeCaptured is the one
+// disposal that takes the licence: a proven in-process replacement passes it, and every
+// record-derived disposal (disposeForeignStateLocked takes none) consumes.
 func TestLicenceSeparatesDiscardFromConsume(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -237,16 +242,22 @@ func TestLicenceSeparatesDiscardFromConsume(t *testing.T) {
 		want     mqttWillAction
 	}{
 		{"a proven in-process replacement discards", true, mqttWillActionSettleOnTakeover},
-		{"a record-derived disposal consumes", false, mqttWillActionConsumeLive},
+		{"an unlicensed disposal consumes", false, mqttWillActionConsumeLive},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := testNewRejectionEnv(t, "f084lic")
-			b := e.bindSocketAttemptLog(t, mqttProtoLevel5)
-			b.armWill()
+			e := testNewInflightEnv(t, "licence-table")
+			displaced := e.c
+			// The state a retirement leaves behind: detached, with a live connection in the
+			// capsule and nothing parked.
+			e.sess.mu.Lock()
+			e.sess.c = nil
+			e.sess.deferredDisconnect = nil
+			e.sess.mu.Unlock()
+			capsule := &mqttRetiredBinding{client: displaced}
 
-			d := e.sess.disposeForeignStateLocked(e.asm, b.bc, tc.licensed)
+			d := e.asm.disposeCaptured(e.sess, capsule, tc.licensed)
 			if !d.applied {
-				t.Fatal("the disposal must apply: this caller is the bound one")
+				t.Fatal("a captured disposition is past its identity check by construction")
 			}
 			if d.will != tc.want {
 				t.Fatalf("Will action = %v, want %v", d.will, tc.want)
@@ -264,7 +275,7 @@ func TestParkedActionOutranksLiveWill(t *testing.T) {
 	b := e.bindSocketAttemptLog(t, mqttProtoLevel5)
 	testPlantDeferredAction(t, e, false)
 
-	d := e.sess.disposeForeignStateLocked(e.asm, b.bc, false)
+	d := e.sess.disposeForeignStateLocked(e.asm, b.bc)
 	if !d.applied {
 		t.Fatal("the disposal must apply")
 	}
@@ -452,6 +463,54 @@ func testTakeoverClaimSites(t *testing.T, name string) []string {
 		}
 	}
 	return sites
+}
+
+// TestNoTestDrivesARecordDerivedDisposalWithTheTakeoverClaim closes the blind spot of
+// TestOnlyOneReaderOfTheTakeoverClaim, which reads production files only: a fixture that
+// hands mqttDisposalTakenOver to a record-derived disposal exercises a route production
+// never takes, and a test of it proves nothing about the routes that exist (issue #86).
+func TestNoTestDrivesARecordDerivedDisposalWithTheTakeoverClaim(t *testing.T) {
+	recordDerived := map[string]bool{
+		"disposeForeignSession":       true,
+		"disposeForeignSessionLocked": true,
+		"mqttNotifyForeignDisposal":   true,
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read the package directory: %v", err)
+	}
+	fset := token.NewFileSet()
+	var stray []string
+	for _, e := range entries {
+		fn := e.Name()
+		if e.IsDir() || !strings.HasSuffix(fn, "_test.go") {
+			continue
+		}
+		f, perr := parser.ParseFile(fset, fn, nil, parser.SkipObjectResolution)
+		if perr != nil {
+			t.Fatalf("parse %s: %v", fn, perr)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || !recordDerived[sel.Sel.Name] {
+				return true
+			}
+			for _, a := range call.Args {
+				if id, ok := a.(*ast.Ident); ok && id.Name == "mqttDisposalTakenOver" {
+					stray = append(stray, fmt.Sprintf("%s: %s", fset.Position(call.Pos()), sel.Sel.Name))
+				}
+			}
+			return true
+		})
+	}
+	if len(stray) != 0 {
+		t.Fatalf("a record-derived disposal is driven with the takeover claim, which no "+
+			"production route passes it:\n%s", strings.Join(stray, "\n"))
+	}
 }
 
 // TestVocabulariesSayDifferentThings pins the CLAIM TEXTS as literals.
@@ -694,7 +753,7 @@ func TestConnectDisposalsAllUseThePhasedHelper(t *testing.T) {
 			continue
 		}
 		// Each helper's own body is a permitted caller of its phase 1 here.
-		if strings.Contains(code, "d := target.disposeForeignStateFenced(asm, owner, false, fence)") ||
+		if strings.Contains(code, "d := target.disposeForeignStateFenced(asm, owner, fence)") ||
 			strings.Contains(code, "d := asm.disposeCaptured(target, capsule, false)") {
 			continue
 		}
@@ -767,7 +826,7 @@ func TestTeardownIncompleteConsumesAgainstTheRetiringIncarnation(t *testing.T) {
 	e.sess.seq, e.sess.gen = 0, mqttNewSessGen()
 	e.sess.mu.Unlock()
 
-	d := e.sess.disposeForeignStateFenced(e.asm, nil, false, fence)
+	d := e.sess.disposeForeignStateFenced(e.asm, nil, fence)
 	if !d.applied || d.will != mqttWillActionConsumeLive {
 		t.Fatalf("the teardown-incomplete arm consumes the live Will: applied=%v will=%v",
 			d.applied, d.will)
@@ -870,7 +929,7 @@ func TestWillExpiryIsReadAtConsumptionNotSnapshotted(t *testing.T) {
 	b.bc.mqtt.sessionExpiry = mqttSessionNeverExpire
 	b.bc.mu.Unlock()
 
-	d := e.sess.disposeForeignStateLocked(e.asm, b.bc, false)
+	d := e.sess.disposeForeignStateLocked(e.asm, b.bc)
 	if !d.applied || d.will != mqttWillActionConsumeLive {
 		t.Fatalf("the disposal must prepare a live consume: applied=%v will=%v", d.applied, d.will)
 	}
