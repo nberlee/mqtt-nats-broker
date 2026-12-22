@@ -1413,8 +1413,8 @@ func (s *Server) mqttStoreQoS2MsgOnce(c *client, pp *mqttPublish, noLocal string
 // license, are stated once in issue #66 (https://github.com/nberlee/mqtt-nats-broker/issues/131) — it is not one
 // watermark for all four arms, so do not summarise it as one here.
 // Both callers run on the inbound QoS 2 path, well after mqttProcessConnect installed
-// c.mqtt.sess (which the delivery path already dereferences unguarded), and a
-// re-mint only ever happens on a discard, which ends the connection.
+// c.mqtt.sess (which the delivery path already dereferences unguarded), and a re-mint
+// runs only over a drained tracker, so never while either caller holds its lease.
 func (c *client) mqttQoS2InternalSubject(pi uint16) string {
 	sess := c.mqtt.sess
 	sess.mu.Lock()

@@ -10,8 +10,8 @@
 //
 // Retries are real: Start opens the listener (startMQTT) BEFORE it initializes the
 // account manager, so a CONNECT arriving in that window drives initialization
-// itself, and a failed attempt is retried by the next CONNECT or by Start's own
-// call — within one server run, under one identity.
+// itself, and a failed attempt is retried by the next CONNECT or Start's retry loop
+// until one succeeds or startup ends — within one server run, under one identity.
 //
 // So the name and the delivery subject are DERIVED from a per-server-run token, and
 // an attempt asks for the same consumer rather than minting another one. What that

@@ -402,8 +402,8 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 			// The same applies to a sequence whose removal is UNCONFIRMED: its record
 			// state is unknown, so acking would destroy a message the stored record
 			// may still claim (I1). Leave it pending; the resolution discharges the
-			// ack once it proves the removal durable, and a foreign verdict makes it
-			// somebody else's message entirely. See unsub_drain.go.
+			// ack once it proves the removal durable, and a foreign verdict takes it
+			// out of this session's hands entirely. See unsub_drain.go.
 			unconfirmed := st != nil && st.unclaimUnconfirmed
 			// A third reason to leave it pending, and it is the same shape as the other
 			// two: the record does not yet say what this drain claims. An unresolved

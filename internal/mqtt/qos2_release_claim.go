@@ -206,11 +206,14 @@ func (sess *mqttSession) closeQoS2ReleaseAndDrain() {
 	}
 }
 
-// reopenQoS2ReleaseFence admits releases again. clear() is not only a teardown:
-// two paths REUSE the session object as a fresh session, and a permanently closed
-// fence would make every later inbound QoS 2 exchange on it answer 0x92. Safe
-// because the incarnation has been re-minted by then, so a newly admitted release
-// works on the fresh generation's subjects, which this teardown cannot name.
+// reopenQoS2ReleaseFence admits releases again. clear() is not only a teardown: two
+// paths REUSE the session object as a fresh session, and a permanently closed fence
+// would make every later inbound QoS 2 exchange on it answer 0x92. Safe because of
+// the incarnation lease together with the re-mint: a release is leased from before it
+// derives its hold subject until it ends and the fence closes over a drained tracker,
+// so a release admitted after the reopen derived its subject from the re-minted
+// generation, which this teardown cannot name. An intact return deletes nothing and
+// needs no re-mint.
 //
 // sess.mu not held on entry.
 func (sess *mqttSession) reopenQoS2ReleaseFence() {

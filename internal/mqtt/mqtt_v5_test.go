@@ -6207,8 +6207,8 @@ func TestMQTTv5WillDelaySurvivesRestart(t *testing.T) {
 			testSetStoreDir(o, dir)
 			s = testMQTTRunServer(t, o)
 
-			// The first MQTT connect creates the account session manager, whose
-			// sweep re-arms the persisted Will.
+			// Start's initialization created the account session manager and
+			// started its Will claim loop, which drives the persisted Will.
 			cs, rs := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "wdrsub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 			defer cs.Close()
 			testMQTTReadConnAckV5(t, rs)
@@ -6339,8 +6339,8 @@ func TestMQTTv5SessionExpiryPersistedAcrossRestart(t *testing.T) {
 	testSetStoreDir(o, dir)
 	s = testMQTTRunServer(t, o)
 
-	// The sweep runs when the first MQTT connect recreates the account session
-	// manager.
+	// Start's initialization recreated the account session manager and started
+	// its sweeper; this connect is a probe.
 	cp2, rp2 := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "seprobe", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer cp2.Close()
 	testMQTTReadConnAckV5(t, rp2)
@@ -6948,7 +6948,7 @@ func TestMQTTv5SessionExpiryOwnerCrashSweep(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	// First MQTT connect creates the account session manager (and its sweeper).
+	// Start's initialization created the account session manager and started its sweeper.
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "crashaux", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTReadConnAckV5(t, r)

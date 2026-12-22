@@ -3736,8 +3736,8 @@ func (sess *mqttSession) proveAcceptedIncarnation(cc *client) (mqttAcceptancePro
 			// whoever holds the object now.
 			return mqttAcceptanceProof{}, mqttAcceptanceDisplaced
 		case ps.Gen != _EMPTY_ && ps.Gen != gen:
-			// Another incarnation's record is at the head. Our own generation changes only
-			// through clear() on this object, so this is somebody else's.
+			// Another incarnation's record is at the head: its generation is not the one
+			// this object carries, so it is not ours.
 			return mqttAcceptanceProof{}, mqttAcceptanceDisplaced
 		case headSeq == seq && ps.WID == wid && ps.WID != _EMPTY_:
 			return mqttAcceptanceProof{gen: gen, wid: wid, seq: seq}, mqttAcceptanceCurrent

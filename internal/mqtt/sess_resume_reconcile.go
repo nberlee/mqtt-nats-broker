@@ -385,10 +385,10 @@ func (sess *mqttSession) disownPhaseSub(sub *subscription) {
 // It clears exactly those two exposures — this connection's Will, and the
 // parser's pre-CONNACK connected flag (whose production reads are confined to
 // MQTT parsing; clearing it is what suppresses the parser's v5 DISCONNECT
-// branch). The session's own lifetime is restored by the caller
-// (abortAcceptedResume), which is what keeps an unacknowledged resume from
-// applying its Session Expiry Interval. This helper deliberately PRESERVES
-// c.mqtt.sess/c.mqtt.cp:
+// branch). Neither this helper nor abortAcceptedResume touches the session's
+// lifetime: a resume takes the requested terms only at its grant
+// (applyRequestedLifetime), so one refused before that keeps its own. This
+// helper deliberately PRESERVES c.mqtt.sess/c.mqtt.cp:
 // mqttHandleClosedClient reads the session directly and independently of the
 // flag, and for a local refusal that bookkeeping must run — it is what detaches
 // the client from the resident session and persists/schedules a finite expiry.

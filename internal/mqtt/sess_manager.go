@@ -1355,8 +1355,9 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// validated, and rolling back whatever this attempt confirmably created if
 	// either fails.
 	//
-	// Every connection retries this whole function UNTIL one attempt succeeds, or
-	// until Start's own attempt fails and tears the server down: the listener opens
+	// Every connection retries this whole function UNTIL one attempt succeeds or
+	// startup ends (Start's retry loop meets a terminal failure or is cancelled, and
+	// tears the server down): the listener opens
 	// in startMQTT before Start initializes the manager, so a CONNECT arriving in
 	// that window drives initialization itself. What a retry must not do is mint
 	// another consumer, which is why both names are derived. See

@@ -581,8 +581,8 @@ type mqtt struct {
 	// sessionExpiry is the effective Session Expiry Interval THIS connection
 	// negotiated (a v5 DISCONNECT may update it). It duplicates the session's own
 	// field on purpose: the session's belongs to whichever connection currently
-	// holds it, and a same-client-ID CONNECT overwrites it at the moment it
-	// rebinds — before the connection it displaces has finished closing. Deciding
+	// holds it, and a same-client-ID CONNECT overwrites it when it takes over
+	// (a resume at its grant), even before the displaced one has closed. Deciding
 	// a displaced connection's Will delay from the replacement's interval gets it
 	// backwards in both directions (publishing a delayed Will the reconnect should
 	// have cancelled, or discarding an immediate one). Set under c.mu at CONNECT,
@@ -612,10 +612,10 @@ type mqtt struct {
 	// otherwise be confused with. Not the session's CONFIRMED terms
 	// (sess.expiryInterval / sess.clean), which move only under the ownership
 	// gate. And not a CONNECT's REQUESTED terms, which sessionExpiry above also
-	// carries and which the broker may still refuse -- those must never reach the
-	// close, which is what mqttAbortAcceptedConnect exists to guarantee. Because
-	// this is written only by the DISCONNECT packet handler, a connection whose
-	// CONNECT was refused never has one. issue #45.
+	// carries and which the broker may still refuse -- a resumed session takes them
+	// only at its grant (applyRequestedLifetime), a cleared or new one when bound.
+	// Because this is written only by the DISCONNECT packet handler, a connection
+	// whose CONNECT was refused never has one. issue #45.
 	//
 	// Written and read only under c.mu, never marshalled, never crossing a
 	// broker.

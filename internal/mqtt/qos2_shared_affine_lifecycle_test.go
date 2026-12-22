@@ -4121,16 +4121,13 @@ func testQ2AffReadRecordAfterRestart(t *testing.T, b *testQ2AffBroker, name, idH
 // contender it is free: nothing is stored, no source is acked, and the stall is
 // left exactly as it is today with no client connected to notice. On the owner it
 // provably costs a live connection — a refusal while a saved shared filter is
-// being restored at CONNECT is silently skipped (processSubs, sub_process.go)
-// because there is no SUBACK on that path, and the only remedy that removes the
-// silence closes the connection, which publishes the client's Will and, at a zero
-// Session Expiry Interval, deletes the session.
+// being restored at CONNECT refuses the whole CONNECT before its CONNACK (issue
+// #54), so a refusal that persists refuses every resume.
 //
 // "No closed connection, no Will, no cleared session" is deliberately NOT the
-// oracle here, and must never become it: a per-filter refusal never closes the
-// connection anyway, so an implementation that silently dropped the restored
-// filter would satisfy all three while delivering nothing. Every shape below
-// asserts a POSITIVE outcome instead — a success reason code, or a message
+// oracle here, and must never become it: an implementation that silently dropped
+// the restored filter would satisfy all three while delivering nothing. Every shape
+// below asserts a POSITIVE outcome instead — a success reason code, or a message
 // carried end to end over the path the arm was supposed to have broken.
 func TestQ2AffOwnerProvisioningGainsNoNewRefusals(t *testing.T) {
 	t.Parallel()
@@ -4198,7 +4195,7 @@ func TestQ2AffOwnerProvisioningGainsNoNewRefusals(t *testing.T) {
 				b.publish(t, 2, "saved")
 				_, payload, qos, pi, ok := testMQTTTryReadPublishV5(rr, 10*time.Second)
 				if !ok {
-					t.Fatal("the restored shared filter delivered nothing: its affine provisioning was refused and the failure silently skipped")
+					t.Fatal("the restored shared filter delivered nothing: the resume restored no working affine path")
 				}
 				if qos != 2 || string(payload) != "saved" {
 					t.Fatalf("unexpected delivery: payload=%q qos=%d", payload, qos)

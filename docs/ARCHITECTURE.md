@@ -1503,7 +1503,7 @@ per-owner:
 |---|---|---|---|
 | `$MQTT_sess` | THREE record families, each in its own subject space. **Session records**: per-subject record CAS, `loadLastMsgFor`, filtered scans, exact-sequence confirmed deletes (teardown release, expiry, and the restore's delete of an obsolete record); **one ephemeral `AckNone` session-record watch consumer per broker**, filtered to the session-record space, created under a name derived from the server run and DELETED by name when a failed attempt rolls back what it confirmably created (see "The session-record watch" and "Per-run ephemeral consumer identity"); an acceptance and a teardown claim commit the record in ONE atomic batch with the authority. Every record carries `WID`/`PWID`, the write's own identity and its parent's. **In-flight and outbound records** (`$MQTT.inflight.>`, once their own stream `$MQTT_inflight`): create-only register CAS, the register+**unsent-marker** PAIR in one atomic batch ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)), exact-sequence deletes of both classes, bounded enumerate-load-classify reap per retiring incarnation (teardown, registers then markers under one watermark), bounded register walk and a separate `...<gen>.*.unsent` marker walk; and the [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) outbound authority (see "The records" under "The outbound obligation authority"): the per-client authority CAS, every authority transition as ONE atomic batch over its members (exchange, action, resource, ledger and duty, retained manifest, chunks and `rel`, closure and recovery root, the session record, the lifecycle registry shard), with the authority unless it is an authority-free completion (`mqttAttemptAuthorityFree`) and a create-only outcome unless its kind is receipt-free (`mqttKindWritesReceipt`), the name-ownership CAS keyed by physical consumer name (absent → LIVE → RETIRED, never reused), create-only completion, readiness and close certificates, exact-sequence deletes of `rel`, retained material, recovery roots, a discarded obligation's records, and the exchanges, actions and duty entries of positions a live generation's inventory floor retired ([issue #114](https://github.com/nberlee/mqtt-nats-broker/issues/114), [issue #192](https://github.com/nberlee/mqtt-nats-broker/issues/192)), and **bounded filter purges** of a retired generation's and a retired lifecycle's records and of a run's settled receipt batches ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133); see "Lifecycles and generations"). **Name ownerships, the lifecycle registry and the directory shards are never deleted within the recovery epoch; every other outbound record leaves by an exact delete or by its scope's purge**, so the stream is non-empty for an account from its first accepted CONNECT; no consumers. **Shared-group lifecycle records** (`$MQTT.shared.>`, once their own stream `$MQTT_shared`): group-record CAS (`$MQTT.shared.grp.<qkey>`) and acquisition-ledger CAS (`$MQTT.shared.shl.<hash>.<gen>`, created by a generation's first acquisition and purged with its generation), a join committing the pair in one atomic batch with the authority as read, and a group-record LISTING with point reads for the retiring-entry sweep; no message delete and no consumers, and a group record is never removed within the recovery epoch. Every CAS is per subject, so no write of one family waits behind another's expectation; what the families share is the one stream leader | **exactly three subjects** — `$MQTT.sess.<domainTk>>`, `$MQTT.inflight.>` and `$MQTT.shared.>` — compared as a SET (order-independent, duplicates refused); **`AllowAtomicPublish` required** (an acceptance, a teardown claim, the PUBLISH-phase register and its unsent marker ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)), every [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) authority transition and a shared join carry `Nats-Batch-*` headers, which a stream without it rejects, failing every CONNECT — and the batch's apply-layer indivisibility is what makes the authority and the record one commit; see the atomic-batch contract above); `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1`; no global limits; no `MaxMsgSize` cap; **`DenyDelete` fatal** (the teardown delete is a record's only exit; nobody resumes a marked record, so a denied delete locks the client ID out permanently; and every terminal in-flight path deletes at an exact sequence); **`DenyPurge` fatal** (it blocks the reclamation of every retired generation and lifecycle, whose records then accumulate for the life of the account). The shared-group records' former **`DenyDelete` requirement is given up**: it made their own stream immune to the upstream `MaxMsgsPer` revival defect, and on this stream they are neighbours of records that are rewritten and deleted (`docs/known-upstream-issues.md`); no `Sources`; no `SubjectDeleteMarkerTTL`; a **well-formed account recovery epoch** in `Metadata` (validated on the same snapshot; unrelated keys accepted) — this stream MINTS it, so the requirement here is well-formedness rather than equality, and every other broker-owned stream must then carry that exact value; **`MaxConsumers` unlimited** (one watch consumer per live broker, so a finite cap eventually rejects a legitimate broker start — note a configured `0` normalizes to unlimited) | `ConsumerLimits.*` (a stream `InactiveThreshold` below the watch's requested 5 minutes, or any positive `MaxAckPending` against `AckNone`, already fails the consumer create at initialization, naming the consumer — as on `$MQTT_rmsgs`); `AllowMsgTTL` (no `Nats-TTL` header sent) |
 | `$MQTT_willq` | create-only CAS enqueue per WillID, state-advance CAS, filtered scans, exact-sequence deletes (confirmed terminal, no-wait scan cleanup); no purge, no consumers | exactly ONE subject (`$MQTT.willq.<domainTk>>`); `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1` (each per-Will subject is a single-record CAS slot); no global limits; no `Sources`; no `MaxMsgSize` cap; **`DenyDelete` fatal** with the accumulation rationale: per-WillID subjects mean deletion is the only removal, so denying it grows the outbox monotonically and every scan re-walks every Will ever fired (`done` precedes the delete, so nothing re-fires); the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyPurge`; `MaxConsumers`/`ConsumerLimits`; `AllowMsgTTL`; **`AllowAtomicPublish`** — audited and NOT required here: only the accepting session save emits batch headers, and it writes to `$MQTT_sess`. This row states its own prerequisites rather than deriving them from `$MQTT_sess`, which would import that stream's three-subject set and its atomic-publish requirement, neither of which applies |
-| `$MQTT_msgs` | plain stores with per-message TTL; durable, drained and shared queue consumers, each with an explicit `MaxAckPending`; consumer deletes; `loadMsg` by sequence; **no message delete, no purge** | **`InterestPolicy`**; `MaxMsgsPer` unlimited; no global limits; no `MaxMsgSize` cap (a review round proposed a threshold at the broker's max payload, since the PUBLISH admission preflight bounds the complete stored form; disproven — QoS 1/2 Will stores bypass that preflight, so no positive cap is provably inert); **`AllowMsgTTL` required** (every broker accepts MQTT 5.0, so any stored PUBLISH may carry a `Nats-TTL` for Message Expiry); no `Sources`; no `SubjectDeleteMarkerTTL`; `MaxConsumers` unlimited (one durable per subscription/group/drain); `ConsumerLimits.MaxAckPending` fatal when non-zero and **below** the broker's effective cap; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyDelete`/`DenyPurge` (no delete or purge exists); `Discard` (inert with every limit unlimited); **`ConsumerLimits.InactiveThreshold`** (runtime refusal by the drain and shared/affine guards, and by [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) admission, which refuses a depended-on source consumer unless the stream limit reads verified-zero and the consumer's effective threshold is zero, a snapshot at admission and not a fence; waived at startup because a limit can be imposed later; see below); `Duplicates` (best-effort narrowing only) |
+| `$MQTT_msgs` | plain stores with per-message TTL; durable, drained and shared queue consumers, each with an explicit `MaxAckPending`; consumer deletes; `loadMsg` by sequence; **no message delete, no purge** | **`InterestPolicy`**; `MaxMsgsPer` unlimited; no global limits; no `MaxMsgSize` cap (a review round proposed a threshold at the broker's max payload, since the PUBLISH admission preflight bounds the complete stored form; disproven — QoS 1/2 Will stores bypass that preflight, so no positive cap is provably inert); **`AllowMsgTTL` required** (every broker accepts MQTT 5.0, so any stored PUBLISH may carry a `Nats-TTL` for Message Expiry); no `Sources`; no `SubjectDeleteMarkerTTL`; `MaxConsumers` unlimited (one durable per subscription/group/drain); `ConsumerLimits.MaxAckPending` fatal when non-zero and **below** the broker's effective cap; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyDelete`/`DenyPurge` (no message delete or purge exists; the consumer deletes are `CONSUMER.DELETE` requests, which `DenyDelete` does not gate); `Discard` (inert with every limit unlimited); **`ConsumerLimits.InactiveThreshold`** (runtime refusal by the drain and shared/affine guards, and by [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) admission, which refuses a depended-on source consumer unless the stream limit reads verified-zero and the consumer's effective threshold is zero, a snapshot at admission and not a fence; waived at startup because a limit can be imposed later; see below); `Duplicates` (best-effort narrowing only) |
 | `$MQTT_rmsgs` | per-topic store with TTL incl. empty-body tombstones (the durable deletion authority); batched `loadLastMsgForMulti` reads; **no explicit message-delete or purge API calls**; one ephemeral `AckNone` consumer per broker, with `IdleHeartbeat`, which this owner both CREATES and DELETES by name — the delete is what gives a retried initialization a fresh `DeliverAll` position, and a mid-run reset its `DeliverByStartSequence` resume at W+1 (see "Per-run ephemeral consumer identity" and "The retained index is ordered by stream sequence") | `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1`; no global limits; no `MaxMsgSize` cap; **`AllowMsgTTL` required** (as on `$MQTT_msgs`); no `SubjectDeleteMarkerTTL` (markers were evaluated and declined by [issue #63](https://github.com/nberlee/mqtt-nats-broker/issues/63): they require `AllowRollup`, which the shared shape refuses; a marker SOURCED in from an upstream is recognised and applied as a deletion); `MaxConsumers` unlimited (one ephemeral consumer per broker); the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | **`DenyDelete`** (the owner issues no MESSAGE delete — the tombstone plus `MaxMsgsPer: 1` store-time replacement carry correctness, and both that eviction and TTL expiry are store-internal reaping `DenyDelete` does not gate — and the CONSUMER deletes it does issue are `CONSUMER.DELETE` requests, which `DenyDelete` does not gate either); `DenyPurge`; **`Sources`** (supported cross-account retained topology); `ConsumerLimits.*` (a hostile limit already fails the consumer create at initialization, naming the consumer) |
 | `$MQTT_qos2in` | hold/claim CAS at `<idHash>.<gen>.<PI>` (+ `.rel` sibling), exact-sequence deletes, confirmed exact-subject hold purge (discard + orphan sweep), bounded walk | `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1`; no global limits; no `MaxMsgSize` cap; `DenyDelete` fatal; **`DenyPurge` fatal** (blocks the confirmed exact-subject hold purge); no `Sources`; no `SubjectDeleteMarkerTTL`; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `MaxConsumers`/`ConsumerLimits` (no consumers); `AllowMsgTTL`; `Duplicates` |
 | `$MQTT_qos2assign` | create-only claim CAS, transition CAS, exact-sequence reap; no purge, no consumers | as `$MQTT_qos2in` but `DenyPurge` waived; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyPurge` (nothing purges by subject); `MaxConsumers`/`ConsumerLimits`; `AllowMsgTTL` |
@@ -4721,11 +4721,11 @@ paths**: the same create-or-update runs either way, differing only in which
 deliberate.** A refusal costs different things on the two paths. On the contender
 it is free: nothing is stored, no source is acked, and no client is connected to
 notice. On the owner it costs a live connection — a refusal while a saved shared
-filter is being restored at CONNECT is silently skipped, because there is no SUBACK
-on that path, and the only remedy that removes the silence closes the connection,
-publishing the client's Will and, at a zero Session Expiry Interval, deleting the
-session. `ensureQ2AffineConsumerSubscription` therefore gains **no** new refusal:
-its initial create is unchanged and it performs no lookup and no stream preflight.
+filter is being restored at CONNECT refuses the whole CONNECT before its CONNACK
+([issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54)), so a refusal
+that persists refuses every resume. `ensureQ2AffineConsumerSubscription` therefore
+gains **no** new refusal: its initial create is unchanged and it performs no lookup
+and no stream preflight.
 
 It gains exactly one thing, and it can only turn a current failure into a success:
 **a post-failure recovery on a storage-type conflict**. `MemoryStorage` is
@@ -6762,16 +6762,18 @@ group durable exists, and does not prove an installed subscription yields
 end-to-end delivery. What it proves is that no step of this restoration reported
 failure, which is what the CONNACK is about to claim.
 
-One unrestored filter refuses the whole CONNECT: there is no packet on this path
-that could say *which* filter died, which is the finding. A v5 connection is told
-the reason (0x83, with the filter named) because that refusal is the first packet
-and a filter that can never be restored — a subscribe permission revoked since it
+One unrestored filter refuses the whole CONNECT. A resume has no SUBACK to say
+*which* filter died, so a v5 connection learns it from the refusal itself: 0x83,
+with the filter's session key supplied as the Reason String, subject to Reason
+String validation and the client's Maximum Packet Size. That refusal is the first
+packet, and a filter that can never be restored — a subscribe permission revoked since it
 was saved is the reachable case — would otherwise be an endless silent close with
 no hint that a clean start is the recovery. A 3.1.1 connection has no reason code
-above 5 and gets the bare close. Every other refusal **in the post-accept-save,
-pre-success-CONNACK window** carries a reason too, and inside that window only the failed
-success-CONNACK write is silent. Exits earlier in the CONNECT remain silent and are a
-stated residual. See "The pre-CONNACK refusal signal".
+above 5 and gets the bare close. Every other refusal **from the connection's bind to
+the success CONNACK** carries a reason too, and inside that window only the failed
+success-CONNACK write is silent. Most exits earlier in the CONNECT stay silent, a tenure
+refusal between the accept save and the bind among them, a stated residual. See "The
+pre-CONNACK refusal signal".
 
 **The reorder needs one new fact, and it is a property of the CONNECTION.**
 [MQTT-3.2.0-1] makes the CONNACK the first packet a client sees, and restoration
@@ -7088,8 +7090,11 @@ under `c.mu` and **no longer touches the session at all**, which is why it needs
 no ownership test. A late DISCONNECT from a displaced connection records an
 obligation on its own client struct, and its close then finds the session
 rebound and does nothing with it. "Late" is defined by one ordering point, below.
-The requested terms must never reach the close
-— `mqttAbortAcceptedConnect` exists to guarantee that — and because
+A resumed session takes the requested terms only at the grant, which follows
+every refusal site before it, so a resume refused there keeps its prior lifetime
+(`mqttAbortAcceptedConnect` touches no lifetime field); a grant whose write is
+unresolved is refused too, yet takes effect if that write proves durable. A
+cleared or new session takes the terms when it is bound. And because
 `lifetimeOverride` is written only by this packet, a connection whose CONNECT
 was refused never has one.
 
@@ -7296,8 +7301,10 @@ DUP is the exchange's transmitted bit
 ### The pre-CONNACK refusal signal
 
 A v5 client is told **why** its resume was refused, at every refusal in the
-**post-accept-save, pre-success-CONNACK window** — which is the scope of this claim, and
-exits earlier in the CONNECT are a stated residual in `docs/CONFORMANCE.md`. In that window
+**window from the connection's bind (`connectReceived` set) to the success CONNACK** —
+which is the scope of this claim, and exits earlier in the CONNECT, a tenure refusal
+between the accept save and the bind among them, are a stated residual in
+`docs/CONFORMANCE.md`. In that window
 the sites are: register recovery, the shared-ownership disposing, unresolved
 and
 local arms, the **plain QoS 1/2 reconciliation verdicts**, the **lifetime grant**, and the
@@ -10573,13 +10580,13 @@ teardown seals this generation's acquisition ledger, releases every acquisition 
 that requires the sealed ledger to be empty — releases the record. See "A group durable
 is held by arbitration, not counted by a scan".
 
-A session object can also leave the account maps WITHOUT being torn down: a takeover
-through another broker evicts it, as do a foreign disposition, the expiry hand-off to the
-record path, a re-drive detach and the CONNECT path's refusal removals. Its generation and
-tracker stand, so its background work continues until that work resolves; the retention
-this leaves is a stated residual (`docs/CONFORMANCE.md`, "A session object removed without
-its reset keeps working while its work is unresolved", and
-[issue #138](https://github.com/nberlee/mqtt-nats-broker/issues/138), D1).
+A session object can also leave the account maps WITHOUT being torn down: the
+session-record watch's eviction removes it, as do a foreign disposition, the expiry
+hand-off to the record path, a re-drive detach and the CONNECT path's refusal removals.
+Its generation and tracker stand, so its background work continues until that work
+resolves; the retention this leaves is a stated residual (`docs/CONFORMANCE.md`, "A
+session object removed without its reset keeps working while its work is unresolved",
+and [issue #138](https://github.com/nberlee/mqtt-nats-broker/issues/138), D1).
 
 ### A clean close releases the client-ID gate once its retirement is durably owned
 

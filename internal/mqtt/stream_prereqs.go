@@ -1111,8 +1111,8 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 // same consumer instead of minting another one, and the previous attempt's is either
 // removed definitely (the observer) or adopted (this one). Retries are real —
 // startMQTT opens the listener before Start initializes the manager, so a CONNECT
-// arriving in that window drives initialization itself, and a failed attempt is
-// retried by the next CONNECT or by Start's own call.
+// arriving in that window drives initialization itself, and a failed attempt is retried
+// by the next CONNECT or Start's retry loop until one succeeds or startup ends.
 //
 // The watch CREATES without deleting. It is DeliverNew, so it has no historical
 // position to lose by adopting its own consumer, and ActionCreate is what keeps the
@@ -1269,10 +1269,10 @@ func (as *mqttAccountSessionManager) mqttResolveObserverOccupant(stream, name, o
 //
 // It is BEST-EFFORT and is NOT part of the cardinality guarantee: its own delete can
 // be lost and nothing retries it. What it buys is promptness for the attempt no retry
-// follows — Start's own, after which the process exits — so a cleanly failed start
-// leaves nothing rather than a five-minute stray. "No retry follows" is the common
-// case, not a guarantee: the listener opens before the eager initialization, so a
-// CONNECT can be queued on the manager mutex while that attempt fails.
+// follows — the last before startup ends, after which Start shuts down — so a cleanly
+// failed start leaves nothing rather than a five-minute stray. "No retry follows" is
+// the common case, not a guarantee: the listener opens before the eager initialization,
+// so a CONNECT can be queued on the manager mutex while that attempt fails.
 // getOrCreateMQTTAccountSessionManager refuses to create a manager once the server is
 // marked not-running, and the instant that remains is a stated residual (see
 // docs/CONFORMANCE.md), not a second mechanism.

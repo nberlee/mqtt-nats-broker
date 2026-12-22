@@ -1088,7 +1088,7 @@ func (sess *mqttSession) disposeForeignStateFenced(asm *mqttAccountSessionManage
 	action := sess.takeDeferredDisconnectLocked()
 	sess.c = nil
 	sess.seqUncertain, sess.pendingWrite = false, nil
-	// A foreign owner holds the session: this object is resumed by nobody (session_abandon.go).
+	// The record is not ours: this object is resumed by nobody (session_abandon.go).
 	abandonNAKs := sess.abandonLocked()
 	sess.mu.Unlock()
 	sess.publishLateNAKs(abandonNAKs...)
