@@ -364,12 +364,14 @@ PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open, under review
 2026-12-22): when an in-process connection is marked closed with a flush pending, the
 server keeps reading and discarding what the client sends until the connection closes, so
 the client's write completes and it reads the `-ERR`. Its tests cover a wrong password,
-missing credentials and a denying auth callout. Read from the source, the change applies
-to any such close and so also to the account-limit refusal, but the witness above has not
-been run against it. The nats.go half (the handshake's writes bounded by `FlusherTimeout`
-rather than by the deadline `processConnectInit` sets) matched no report in searches of
-nats.go's issues and pull requests on 2026-12-22 (`InProcessServer`, closed pipe,
-`FlusherTimeout`, in-process); the owner reports it (`docs/ROADMAP.md` section 8).
+missing credentials, a denying auth callout and the server's connection limit
+(`max_connections`). Read from the source, the change applies to any such close and so
+also to an account's connection limit, the witness's second case, which those tests do not
+cover; the witness above has not been run against it. The nats.go half (the handshake's
+writes bounded by `FlusherTimeout` rather than by the deadline `processConnectInit` sets)
+matched no report in searches of nats.go's issues and pull requests on 2026-12-22
+(`InProcessServer`, closed pipe, `FlusherTimeout`, in-process); the owner reports it
+(`docs/ROADMAP.md` section 8).
 
 **Here.** Embedded mode with auth passthrough refuses a wrong MQTT credential about 10 s
 late, and a wrong service credential fails startup after the same delay with the pipe
