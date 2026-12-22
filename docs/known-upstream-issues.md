@@ -27,19 +27,15 @@ chapters P and U by name) and none is an alpha blocker. The alpha gate owes only
 the dependency floor: when a correction ships, the pin and the documented floor
 move onto it and the item is ticked.
 
-Pin: `nats-server v2.15.4`, moved from v2.15.2 on 2026-12-16 with the floor; v2.15.3 was
-never pinned. Unlike the bump before it, the delta changes the store and the JetStream files
-(`docs/ARCHITECTURE.md`, "The v2.15.2 → v2.15.4 audit"), so every issue below with a
-witness was re-run on v2.15.4 on 2026-12-16, beside v2.15.2 (and v2.15.3 where it brackets
-a
-change). CONSUMERINFO-NONODE-NOTFOUND is corrected in v2.15.4; issue #112's witness stops
-reproducing from v2.15.3 without an upstream correction (its section); every other issue
-still reproduces. CALLOUT-CONN-TYPES is corrected in v2.15.2. Each issue's section names the
-versions and `main` revision it was tested on.
-INPROCESS-REFUSAL was re-run again on 2026-12-22, on the pin and on both projects' `main`
-(its section).
-DRAIN-ACROSS-RECONNECT, a nats.go defect, is corrected in nats.go v1.56.0, the client pin
-since 2026-11-17.
+Pin: `nats-server v2.15.4`, moved from v2.15.2 with the floor on 2026-12-16 (v2.15.3 was
+never pinned; `docs/ARCHITECTURE.md`, "The v2.15.2 → v2.15.4 audit"). Every issue below
+with a witness was re-run on it that day, beside v2.15.2 (and v2.15.3 where it brackets a
+change), and each section names the versions and `main` revision it was tested on.
+Corrected and adopted: CALLOUT-CONN-TYPES (v2.15.2), CONSUMERINFO-NONODE-NOTFOUND
+(v2.15.4) and DRAIN-ACROSS-RECONNECT (nats.go v1.56.0, the client pin since 2026-11-17).
+The witness of issue #112 stops reproducing from v2.15.3 without an upstream correction
+(its section); every other issue still reproduces. INPROCESS-REFUSAL was re-run again on
+2026-12-22, on the pin and on both projects' `main` (its section).
 
 ## Index
 
@@ -51,7 +47,7 @@ since 2026-11-17.
 | [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | To be filed | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Not yet filed; the witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused), while a per-subject lookup that fails still reads as an empty subject |
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: to be reported by the owner (ROADMAP section 8) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); #9046 not witness-tested here |
 | PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
-| CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**: reproduced on v2.15.3 (2 of 9 runs), not on v2.15.4 (0 of 9), and again on v2.15.4 with the fix reverted (3 of 9); closed by the v2.15.4 pin and floor |
+| CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
 | BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
 
@@ -83,26 +79,22 @@ a clean shutdown, and no index or rebuild cause is inferred from it.
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107): a clean tree fails
 `TestMQTTMaxAckPending` when a single inert permanent record is added to
 `$MQTT_inflight` (then a stream of its own), so any account whose in-flight records share
-a non-empty stream at a crash
-restart is exposed. Since
+a non-empty stream at a crash restart is exposed. Since
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) that stream
-is non-empty for every account from its
-first accepted CONNECT, so the population is any account with an admitted register,
-no longer only multi-session accounts. Not claimed for every restart, and not claimed
-universal (below).
+is non-empty for every account from its first accepted CONNECT, so the population is any
+account with an admitted register, no longer only multi-session accounts. Not claimed for
+every restart, and not claimed universal (below).
 
 **[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) and the stream
-merge widen the potential exposure.** The shared-group transfer's records had a
-dedicated `$MQTT_shared` stream whose `DenyDelete` left no tombstone and so no revival
-shape; since 2026-11-09 they are in the `$MQTT.shared.` space of `$MQTT_sess`, a stream
-that deletes, and that immunity is given up
+merge widen the potential exposure.** Shared-group records live in the `$MQTT.shared.`
+space of `$MQTT_sess` since 2026-11-09, a stream that deletes, giving up the no-tombstone
+immunity of their former `DenyDelete` stream
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)). A group record
 is CAS-rewritten under `MaxMsgsPer:1` but never deleted, so the witnessed
 rewritten-then-explicitly-deleted shape does not apply to it (a shared ledger is purged
-with its generation, below); what changes is that it is now a permanent neighbour of
-records that are, and its presence can keep a block holding
-an eligible deleted register from collapsing. No group-record revival is claimed: none
-has been witnessed. The
+with its generation, below); as a permanent neighbour of records that are, its presence
+can keep a block holding an eligible deleted register from collapsing. No group-record
+revival is claimed: none has been witnessed. The
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) cutover keeps
 long-lived records in the `$MQTT.inflight.` space too: every accepted CONNECT CASes the
 per-client authority and leaves lifecycle-scoped transition outcomes that live until the
@@ -151,9 +143,9 @@ block's first sequence or already in the deleted map, before the explicit-delete
 tombstone is written (`server/filestore.go` near L6097 on v2.15.0). The
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) authority
 classes cannot be separated from the registers: an atomic batch is per stream, and the
-authority commits with the register it authorizes. The shared-group records once had a
-stream of their own for this reason, and share `$MQTT_sess` since the merge, so that the
-reclamation of issue #133 can fence them in the same batch. So the single-session
+authority commits with the register it authorizes. The shared-group records share
+`$MQTT_sess` since the merge so that the reclamation of issue #133 can fence them in the
+same batch. So the single-session
 exposure returns by design and is accepted as a disposition, and the register path in the
 `$MQTT.inflight.` space remains subject to this defect until upstream corrects it.
 
@@ -238,10 +230,10 @@ answers `message not found`.
 **Re-run on v2.15.4 (2026-12-16): reproduces.** Both the read by sequence and the
 last-for-subject read of the damaged record answer `message not found`.
 
-**The point-read absence census was RETIRED on 2026-10-15.** Its two checks that state a
-transport fact survive as `internal/mqtt/jsa_msgget_transport_test.go`: every point read
-enters through the five `mqttJSA` message-GET methods and one decode arm, no second
-decoder of their replies exists, and no direct-get route exists.
+`internal/mqtt/jsa_msgget_transport_test.go` pins the transport facts (the point-read
+absence census was retired on 2026-10-15): every point read enters through the five
+`mqttJSA` message-GET methods and one decode arm, with no second decoder and no direct-get
+route.
 
 ## issue #112: a create-only CAS does not prove the subject was empty
 
@@ -338,16 +330,14 @@ closes when a released correction is adopted under the ordinary reviewed-bump pr
 
 ## CALLOUT-CONN-TYPES: an auth callout issued user's connection types are not applied
 
-**What.** In operator mode, a user JWT that an auth callout issued with
-`allowed_connection_types: [MQTT]` was admitted on a standard client connection on
-v2.15.1. **Fixed in v2.15.2**: the callout's reply handler now checks the issued user
-with `connectionTypeAllowed`. The witness fails on v2.15.1 and passes on v2.15.2
-(2026-10-27), and the pin and the floor moved to v2.15.2 that day. Nothing to file.
+**Fixed in v2.15.2** (pin and floor since 2026-10-27): the callout's reply handler now
+checks an issued user's `allowed_connection_types` with `connectionTypeAllowed`; on
+v2.15.1 a user issued `[MQTT]` was admitted on a standard connection. Nothing to file.
 
-**Here.** Nothing in the broker depended on the defect: auth passthrough always dials a
-standard connection, and the broker reads the issued user's account and permissions
-itself. At the 2.15.2 floor a callout that restricts its issued users to `MQTT` alone
-refuses them on that standard connection, which `docs/AUTHENTICATION.md` now says.
+**Here.** Nothing in the broker depended on the defect: it reads the issued user's account
+and permissions itself. At the 2.15.2 floor a callout that restricts its issued users to
+`MQTT` alone refuses them on the standard connection auth passthrough always dials, which
+`docs/AUTHENTICATION.md` says.
 
 ## PUSH-DIDNOTDELIVER: a push consumer does not requeue a delivery it knows failed
 
@@ -372,53 +362,29 @@ not work around it.
 
 ## DRAIN-ACROSS-RECONNECT: a drained subscription keeps its server interest across a reconnect
 
-**What.** nats.go `Subscription.Drain` kept the subscription in the connection's map
-until its queue was empty, and on v1.55.0 `resendSubscriptions` re-sent SUB for every
-entry, draining ones included; `checkDrained` then removed it locally with no UNSUB, so
-the server kept the interest until the next reconnect and routed to a sid the client
-discarded. **Fixed in nats.go v1.56.0** by
+**Fixed in nats.go v1.56.0** (the client pin since 2026-11-17) by
 [nats-io/nats.go#2232](https://github.com/nats-io/nats.go/pull/2232): a draining
-subscription is not re-sent. `TestDrainedSubscriptionLeavesNoServerInterestAcrossReconnect`
-fails on v1.55.0 and passes on v1.56.0 (2026-11-17), and the pin moved to v1.56.0 that
-day. Nothing to file.
+subscription is no longer re-sent on reconnect, so it leaves no server interest
+(`TestDrainedSubscriptionLeavesNoServerInterestAcrossReconnect`). Nothing to file.
 
 **Here.** A delivery subscription drained at detach across a service-connection reconnect
 no longer keeps a JetStream push consumer active while its session is offline.
 
 ## CONSUMERINFO-NONODE-NOTFOUND: a recovering member reports a committed consumer not found
 
-**What.** v2.15.3 changed `jsConsumerInfoRequest` (`server/jetstream_api.go`, the
-`node == nil` branch): a member that holds a consumer's assignment but has not created the
-consumer's Raft node yet now answers `$JS.API.CONSUMER.INFO` with "consumer not found"
-(10014) after `errRespDelay` (500 ms), where v2.15.2 answered success with the
-assignment's configuration. Commit
+**Fixed in v2.15.4** (pin and floor since 2026-12-16) by PR
+[#8894](https://github.com/nats-io/nats-server/pull/8894): a member holding a committed
+consumer assignment without its Raft node no longer answers "consumer not found" (10014)
+after 500 ms, a regression from commit
 [384ae21b6d4b](https://github.com/nats-io/nats-server/commit/384ae21b6d4bb31ef2d7d8d8b16629f0b8041983),
-PR [#8741](https://github.com/nats-io/nats-server/pull/8741), released in v2.15.3. It is
-right for an assignment that is not committed, and wrong for a committed one whose node is
-only being created, which every restart and `resetClusteredState` produce. A requester
-takes the first reply; when the leader's valid reply is slower than 500 ms, the false one
-wins.
+PR [#8741](https://github.com/nats-io/nats-server/pull/8741), released in v2.15.3. A
+3-node witness with injected delays reproduced it on v2.15.3 (2 of 9 runs) and on v2.15.4
+with the fix reverted (3 of 9), not on v2.15.4 (0 of 9). Nothing to file.
 
-**Why it matters here.** The broker reads a consumer-info "not found" as absence
-(`mqttClassifyConsumerInfoResponse`), and on the client's reconnect replaces the durable
-with a fresh `DeliverNew` consumer, so the old durable's undelivered and unacknowledged
-messages are skipped.
-
-**Witness.** A 3-node cluster, 120 committed R3 durables with a backlog, one server
-restarted and probed through, with witness-only delays widening both the window without a
-Raft node (50 ms per consumer) and the leader's reply (700 ms): a committed consumer was
-reported not found in 2 of 3 runs on v2.15.3 and in none on v2.15.2. Without the leader
-delay, over 2.5 million replies gave none on either.
-
-**Upstream.** PR [#8894](https://github.com/nats-io/nats-server/pull/8894), "Consumer info
-not found for consumer without Raft node yet", released in v2.15.4: a member holding a
-committed assignment without its node no longer answers, and only an assignment still in
-flight is answered "not found".
-
-**Fixed in v2.15.4 (2026-12-16).** With both witness-only delays, a committed consumer was
-reported not found in 2 of 9 runs on v2.15.3 and in 0 of 9 on v2.15.4; on the v2.15.4 tree
-with the fix reverted, in 3 of 9, so the witness still discriminates. The pin and the floor
-moved to v2.15.4 that day.
+**Here.** The broker reads a consumer-info "not found" as absence
+(`mqttClassifyConsumerInfoResponse`) and would replace the durable with a fresh
+`DeliverNew` consumer, skipping its undelivered and unacknowledged messages; nothing is
+exposed at the v2.15.4 floor, and a v2.15.3 peer is below it.
 
 ## BATCH-SYNC-UNDER-STREAM-LOCK: an R1 batch commit syncs while holding the stream's locks
 

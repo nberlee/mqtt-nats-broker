@@ -7288,8 +7288,10 @@ that fits.
 Every refusing arm owes the restore verdict its terminal, and owes it as
 `abandonRestoreGate` **alone**: post-CONNACK there is no licence to discard the Will or clear
 acceptance. Waking the withheld deliveries is the point — parked, they wait out their bound,
-find the session detached, and can no longer record themselves as never transmitted, so their
-redelivery reaches the client marked DUP.
+find the session detached, and record themselves as withheld and owed to the session
+(`recordWithheldDeliveryLocked`), so the next resume, or a late NAK, re-offers them; their
+DUP is the exchange's transmitted bit
+([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)).
 
 ### The pre-CONNACK refusal signal
 
@@ -7842,8 +7844,9 @@ packets under their **original** identifiers, for QoS 1 as much as QoS 2, and ac
 broker restart, a failover or a resume on another broker as much as a same-process
 reconnect. `pendingPublish`, `pendingPubRel`, `cpending` and the packet-identifier
 allocator are memory-only; without a durable fact the tracking maps come back empty, the
-delivery looks unstarted, and the redelivery goes out with DUP set under a **freshly
-allocated** identifier, which a client is entitled to read as a new message.
+delivery looks unstarted, and the redelivery goes out as a first transmission (DUP=0)
+under a **freshly allocated** identifier, which a client is entitled to read as a new
+message.
 
 An **in-flight register** supplies the missing durable fact
 (`internal/mqtt/inflight_register.go`): one small record per started PUBLISH-phase
