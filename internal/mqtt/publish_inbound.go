@@ -1472,18 +1472,8 @@ type mqttInboundRelease struct {
 	storeNano   int64
 	holdNoLocal string
 	origin      string
-	// opBegun: this release was admitted by beginQoS2ReleaseOp and owes endQoS2ReleaseOp.
-	opBegun bool
 	// expiredAtIssue: the hold aged out between its fences and its issuance.
 	expiredAtIssue bool
-}
-
-// end releases the release op, once. Every route out of a release that began one calls it.
-func (r *mqttInboundRelease) end() {
-	if r != nil && r.opBegun {
-		r.opBegun = false
-		r.sess.endQoS2ReleaseOp()
-	}
 }
 
 const mqttQoS2NotFound = "no message found for the packet identifier"
@@ -1651,25 +1641,6 @@ func (j *mqttInboundJob) releaseFences() bool {
 	// issue #40's, closed by a retirement licence in place of every inference from absence
 	// (https://github.com/nberlee/mqtt-nats-broker/issues/131). Do not restate their
 	// boundary in this file.
-	if r.sess != nil {
-		if !r.sess.beginQoS2ReleaseOp() {
-			// This session is being discarded on this broker. Deliver nothing and claim
-			// nothing: the discard is about to destroy this hold, and the client's
-			// session state with it. Answering 0x92 is the same answer the durable claim
-			// would have produced had the discard been on another broker.
-			return answer(mqttReasonPacketIDNotFound, mqttQoS2NotFound)
-		}
-		r.opBegun = true
-	}
-	// Every route that does not continue to the onward delivery ends the op here; one that
-	// continues hands it to the release's completion (or its drop).
-	cont := false
-	defer func() {
-		if !cont {
-			r.end()
-		}
-	}()
-
 	claimStatus, claimSeq, cerr := asm.claimQoS2Release(s, r.subject, r.gen, seq)
 	switch claimStatus {
 	case mqttQoS2ClaimClaimed, mqttQoS2ClaimAlreadyClaimed:
@@ -1794,7 +1765,6 @@ func (j *mqttInboundJob) releaseFences() bool {
 
 	r.origin = c.mqttStampedOrigin(string(r.pp.subject), r.pp.msg)
 	j.rel = r
-	cont = true
 	return true
 }
 
@@ -1815,7 +1785,6 @@ func (r *mqttInboundRelease) issue(j *mqttInboundJob) {
 
 // complete waits for the onward store (S) and commits the terminal state (C).
 func (r *mqttInboundRelease) complete(j *mqttInboundJob) {
-	defer r.end()
 	c, asm, pi := r.c, r.asm, r.pi
 	if r.expiredAtIssue {
 		// Branch X, reached at issuance. Released nonterminally and confirmed before the

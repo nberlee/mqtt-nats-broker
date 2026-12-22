@@ -599,17 +599,8 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	sess.mu.Unlock()
 	q2AffGen, q2AffDur := sess.closeQ2AffAndDrain()
 
-	// Same fence for the INBOUND QoS 2 release, and for the same reason: a PUBREL
-	// admitted before this point performs JetStream round trips between its claim and
-	// its fan-out, so without this it could deliver a message out of this session
-	// after the discard completed. Its durable claim arbitrates that against a peer
-	// broker; here it can simply be prevented. See qos2_release_claim.go.
-	//
-	// Reopened on EVERY exit path, because two callers reuse this object as a fresh
-	// session; the permit's drained tracker and the re-mint together make that safe (see
-	// reopenQoS2ReleaseFence).
-	sess.closeQoS2ReleaseAndDrain()
-	defer sess.reopenQoS2ReleaseFence()
+	// No inbound QoS 2 release of this incarnation is executing: each runs under its
+	// completion lease, and the permit proves the tracker drained (sess_lease.go).
 
 	sess.mu.Lock()
 	id := sess.id

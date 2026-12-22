@@ -2284,16 +2284,10 @@ the alpha work in sections 0 to 7 is done.
   live instance, 2026-12-22 ([issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86),
   [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)).
 
-- [ ] [issue #279](https://github.com/nberlee/mqtt-nats-broker/issues/279): decide whether
-  the resume abandonment's lifetime rewrite (`mqttComposeResumeAbandon`), which changes
-  nothing since the grant runs after the bind, and the inbound QoS 2 release fence
-  (`closeQoS2ReleaseAndDrain`), which the incarnation completion lease may make redundant,
-  are deleted or kept with a comment saying why. **Not a correctness gap.**
-
-- [ ] [issue #279](https://github.com/nberlee/mqtt-nats-broker/issues/279): correct two
-  stale statements: `sess_successor_claim_test.go`'s header says the discharge branches
-  on an elapsed `willDeadline` (it branches on `willDelayed`), and `docs/CONFORMANCE.md`
-  says a takeover drops a parked Will (it discharges it).
+- [x] Decided issue #279's two observations and corrected its two stale statements,
+  2026-12-22 ([issue #279](https://github.com/nberlee/mqtt-nats-broker/issues/279)): the
+  inbound QoS 2 release fence was deleted as redundant with the incarnation completion
+  lease, the resume abandonment's lifetime rewrite was kept with a comment saying why.
 
 - [x] **Re-census [issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37)'s
   claim-transition and claim-reap route inventory from the tree.** Parked with the

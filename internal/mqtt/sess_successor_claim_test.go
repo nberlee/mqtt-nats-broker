@@ -29,16 +29,17 @@ import (
 // connection leaves behind when it closes while its record write is unresolved.
 //
 // Every field the discharge reads is set explicitly, because a zero value in any of them
-// changes which branch the discharge takes: willDeadline in the past is "already due" and
-// publishes directly, willDeadline in the future enqueues on the outbox.
+// changes what the discharge does: willDelayed decides the branch (an undelayed Will is
+// published at once, a delayed one is enqueued on the outbox whatever its deadline), and
+// willDeadline is the deadline that outbox record carries.
 func testPlantDeferredAction(t *testing.T, e *testRejectionEnv, delayed bool) *mqttDeferredDisconnect {
 	t.Helper()
 	e.sess.mu.Lock()
 	gen, seq := e.sess.gen, e.sess.seq
 	e.sess.mu.Unlock()
 
-	// UnixNANO, the unit willDeadline is kept in. Seconds here would read as a
-	// deadline decades in the past and send every row down the already-due branch.
+	// UnixNANO, the unit willDeadline is kept in: a delayed row's outbox record must carry
+	// a deadline in the future, not one decades in the past.
 	deadline := time.Now().Add(-time.Minute).UnixNano()
 	if delayed {
 		deadline = time.Now().Add(time.Hour).UnixNano()

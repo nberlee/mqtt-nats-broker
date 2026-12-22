@@ -75,6 +75,10 @@ func mqttAbandonedLife(prev *mqttLifecycleState) mqttLifecycleState {
 
 // mqttComposeResumeAbandon abandons the pending resume acceptance of prev, with the session
 // record rewritten at recSeq from rec.
+//
+// The grant follows the bind, so a pending resume's record already carries the Prior pair
+// and writing it restates rather than restores. It is composed from Prior anyway, so the
+// result is the post-state the persisted acceptance and mqttCheckResumeAbandonRules define.
 func mqttComposeResumeAbandon(prev *mqttOutboundAuthority, prevSeq uint64, txn, recSubj string, recSeq uint64,
 	rec *mqttPersistedSession) (*mqttAuthorityTransition, error) {
 

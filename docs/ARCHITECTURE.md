@@ -3987,8 +3987,10 @@ subject frees it **competes for the claim again** rather than reading the emptin
 own licence — the claim it waited on may have belonged to an earlier exchange and been
 reaped by the current one's releaser, which frees the subject without anything having
 terminated — and if the budget expires it leaves both records rather than destroying a
-payload a crashed releaser's retry still needs; on the same broker an in-process fence
-refuses to admit a release at all. A `discarded` marker is never reaped by the DISCARD
+payload a crashed releaser's retry still needs; on the same broker no release is
+executing at all, because the teardown runs under a retirement permit over a drained
+incarnation tracker and every release holds its lease until it completes ("The
+incarnation completion lease"). A `discarded` marker is never reaped by the DISCARD
 itself — it is the only durable proof that a late releaser must lose — and one that
 legitimately fences an exchange is left to be aged out. A RELEASER may reap one, under a
 single condition it can prove: when its own hold sits above the fence the marker records,
@@ -10734,6 +10736,13 @@ authoritative and unchanged —
 
 So a JSA timeout abandons the WAITER, not necessarily the already-queued operation, and
 the retirement owes no wait beyond the synchronous owner's return.
+
+The same drain is the only same-broker exclusion between an inbound QoS 2 release and a
+discard of its session: a PUBREL holds its lease (the packet's on the direct driver, its
+job's when queued) from before it derives its hold subject until it has completed or
+dropped, so no release of the retiring incarnation is executing once the permit exists
+([issue #279](https://github.com/nberlee/mqtt-nats-broker/issues/279) deleted the
+separate release fence that restated this). Across brokers the release claim arbitrates.
 
 **Where ownership is acquired.** Not a list of sites — four structural boundaries:
 
@@ -18045,9 +18054,8 @@ publications between two.
 **Releases of one connection take turns classifying.**
 `classifyQoS2ReleaseAgainstRetirement` refuses a held record transaction, so overlapping
 releases of one connection are serialized around it by the pipe; each still takes the
-transaction and reads the authority fresh. `beginQoS2ReleaseOp` is a counter, so
-overlapping releases are admitted and a discard waits for all of them; the claim and the
-proof are per hold subject.
+transaction and reads the authority fresh. Each holds its own lease, so a discard on
+this broker waits for all of them; the claim and the proof are per hold subject.
 
 **Receive Maximum.** The server's inbound Receive Maximum counts distinct packet
 identifiers that are UNANSWERED (a QoS 1 or QoS 2 PUBLISH whose PUBACK or PUBREC is not
@@ -18091,9 +18099,9 @@ aborted, the packet sends nothing and closes nothing: the failure position prece
 receipt order and owns the connection's ending.
 On every readLoop exit the latch then fires: unstarted jobs are dropped (only possible
 when the transport went away underneath them), a release the issuer has not yet claimed
-stops before its onward store (`endQoS2ReleaseOp`, claim left: the state an indeterminate
-release leaves), while one the issuer has claimed (its onward store may already be
-submitted) keeps its lease and release op and completes, every SUBMITTED store is awaited
+stops before its onward store (claim left: the state an indeterminate release leaves),
+while one the issuer has claimed (its onward store may already be submitted) keeps its
+lease and completes, every SUBMITTED store is awaited
 and completed (which releases its reply registration through `await`), and the readLoop
 joins the pipe's goroutines before `mqttHandleClosedClient`. Nothing is written after the
 abort, and nothing after a server DISCONNECT: responses are written through the

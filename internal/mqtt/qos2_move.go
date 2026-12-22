@@ -108,8 +108,8 @@
 //     dossier rather than a restatement here. The
 //     wire is not ordered by it: a releaser that claimed first is committed, and
 //     its live fan-out may land after the discard released the session record. A
-//     discard that observes a claim waits briefly, and on the same broker an
-//     in-process fence closes the window outright.
+//     discard that observes a claim waits briefly, and on the same broker the
+//     incarnation completion lease excludes it (sess_lease.go).
 //  5. A superseded PUBREL is answered 0x92 after its message was in fact
 //     delivered. Honest about the identifier's state; no loss, and the
 //     superseding generation's payload is untouched.

@@ -429,18 +429,6 @@ type mqttSession struct {
 	q2AffInFlight int
 	q2AffCond     *sync.Cond
 
-	// qos2RelClosing / qos2RelInFlight / qos2RelCond are the same fence for the
-	// INBOUND QoS 2 release (qos2_release_claim.go), and exist for the same reason:
-	// a PUBREL claims the release and then performs JetStream round trips, so
-	// without this a release admitted before clear() could still fan out after the
-	// discard finished and its CONNACK reported Session Present false. The durable
-	// claim arbitrates that across brokers; this closes it outright on THIS one,
-	// where it can be closed. clear() sets qos2RelClosing (no new release may start)
-	// and waits on qos2RelCond until qos2RelInFlight drains, before it scans.
-	qos2RelClosing  bool
-	qos2RelInFlight int
-	qos2RelCond     *sync.Cond
-
 	// pendingPublish maps packet identifiers (PI) to JetStream ACK subjects for
 	// QoS1 and 2 PUBLISH messages pending delivery to the session's client.
 	pendingPublish map[uint16]*mqttPending
