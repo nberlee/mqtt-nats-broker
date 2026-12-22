@@ -1608,23 +1608,7 @@ func TestMQTTInboundPipeLeases(t *testing.T) {
 		setInboundHook(t, &mqttTestTrackerEventV, func(_ *mqttIncarnationTracker, e string, owners int) {
 			events <- ev{e, owners}
 		})
-		// The takeover's CONNACK body (flags, reason): only an accepted one with no session
-		// present is a retirement that completed rather than one that gave up as busy.
-		conn2 := make(chan [2]byte, 1)
-		go func() {
-			c, err := net.Dial("tcp", net.JoinHostPort(f.o.MQTT.Host, strconv.Itoa(f.o.MQTT.Port)))
-			if err != nil {
-				return
-			}
-			t.Cleanup(func() { c.Close() })
-			if _, err := c.Write(mqttV5CreateConnect(&mqttV5ConnInfo{clientID: f.cid, cleanStart: true})); err != nil {
-				return
-			}
-			if pt, body, err := inboundAckBenchReadPacket(bufio.NewReader(c)); err == nil &&
-				pt&mqttPacketMask == mqttPacketConnectAck && len(body) >= 2 {
-				conn2 <- [2]byte{body[0], body[1]}
-			}
-		}()
+		conn2 := inboundTakeoverAckAsync(t, f)
 		owners := -1
 		for sawWait := false; !sawWait; {
 			select {
@@ -1945,6 +1929,36 @@ func inboundTakeoverAsync(t *testing.T, f *inboundPipeFix) <-chan time.Time {
 		}
 	}()
 	return done
+}
+
+// inboundTakeoverAckAsync is inboundTakeoverAsync reporting the CONNACK body (flags, reason)
+// instead of its time: only an accepted one with no session present is a retirement that
+// completed rather than one that gave up as busy.
+func inboundTakeoverAckAsync(t *testing.T, f *inboundPipeFix) <-chan [2]byte {
+	ack := make(chan [2]byte, 1)
+	conns := make(chan net.Conn, 1)
+	t.Cleanup(func() {
+		select {
+		case c := <-conns:
+			c.Close()
+		default:
+		}
+	})
+	go func() {
+		c, err := net.Dial("tcp", net.JoinHostPort(f.o.MQTT.Host, strconv.Itoa(f.o.MQTT.Port)))
+		if err != nil {
+			return
+		}
+		conns <- c
+		if _, err := c.Write(mqttV5CreateConnect(&mqttV5ConnInfo{clientID: f.cid, cleanStart: true})); err != nil {
+			return
+		}
+		if pt, body, err := inboundAckBenchReadPacket(bufio.NewReader(c)); err == nil &&
+			pt&mqttPacketMask == mqttPacketConnectAck && len(body) >= 2 {
+			ack <- [2]byte{body[0], body[1]}
+		}
+	}()
+	return ack
 }
 
 // inboundAwaitClientGone waits until no client with id is registered: its closeConnection,
