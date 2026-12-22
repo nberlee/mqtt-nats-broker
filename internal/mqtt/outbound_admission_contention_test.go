@@ -181,7 +181,10 @@ func TestAdmissionContentionKeepsTheSubscriptionsOrder(t *testing.T) {
 // attempt's boundary reads were prefetched and before any check runs: the identifier census then
 // reads the prefetched ledger and passes, and the allocation's second read sees it moved. An
 // attempt that creates its generation's ledger is left alone. Every attempt's commit outcome of
-// that operation is collected by a commit wrapper.
+// that operation is collected by a commit wrapper. A moved attempt that an EARLIER boundary check
+// refused as stale (the session's own concurrent writer moved a member read before the ledger)
+// never reached the allocation's read, so its move does not count toward n and a later attempt
+// is moved in its place.
 func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string, n int32) (*atomic.Int32, *[]error, *sync.Mutex) {
 	t.Helper()
 	jsa := sess.jsa
@@ -189,6 +192,8 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 		return at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Op == op
 	}
 	var moved atomic.Int32
+	var movedMu sync.Mutex
+	movedAttempts := map[*mqttAuthorityTransition]bool{}
 	window := func(at *mqttAuthorityTransition) {
 		if !admission(at) || moved.Load() >= n {
 			return
@@ -227,6 +232,9 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 			t.Errorf("moving the ledger: %v", err)
 			return
 		}
+		movedMu.Lock()
+		movedAttempts[at] = true
+		movedMu.Unlock()
 		moved.Add(1)
 	}
 	jsa.testTransitionPrefetched.Store(&window)
@@ -236,6 +244,14 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 	var outcomes []error
 	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		seq, err := send()
+		movedMu.Lock()
+		wasMoved := movedAttempts[at]
+		delete(movedAttempts, at)
+		movedMu.Unlock()
+		if wasMoved && err != nil && mqttIsStaleExpectation(err) &&
+			!strings.Contains(err.Error(), "high-water that has moved") {
+			moved.Add(-1)
+		}
 		if admission(at) {
 			mu.Lock()
 			outcomes = append(outcomes, err)
