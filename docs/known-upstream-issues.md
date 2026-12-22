@@ -36,6 +36,8 @@ change). CONSUMERINFO-NONODE-NOTFOUND is corrected in v2.15.4; issue #112's witn
 reproducing from v2.15.3 without an upstream correction (its section); every other issue
 still reproduces. CALLOUT-CONN-TYPES is corrected in v2.15.2. Each issue's section names the
 versions and `main` revision it was tested on.
+INPROCESS-REFUSAL was re-run again on 2026-12-22, on the pin and on both projects' `main`
+(its section).
 DRAIN-ACROSS-RECONNECT, a nats.go defect, is corrected in nats.go v1.56.0, the client pin
 since 2026-11-17.
 
@@ -47,7 +49,7 @@ since 2026-11-17.
 | [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
 | [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | To be filed | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Not yet filed; the witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused), while a per-subject lookup that fails still reads as an empty subject |
-| INPROCESS-REFUSAL | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | To be reported to nats.go and nats-server after the alpha (ROADMAP section 8) | embedded mode's refusal latency for a wrong MQTT credential or service credential (a stated residual, not a blocker) | Witness ready; reproduces on v2.15.4 with nats.go v1.56.0; `InProcessConn` unchanged on `main` |
+| INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: to be reported by the owner (ROADMAP section 8) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); #9046 not witness-tested here |
 | PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**: reproduced on v2.15.3 (2 of 9 runs), not on v2.15.4 (0 of 9), and again on v2.15.4 with the fix reverted (3 of 9); closed by the v2.15.4 pin and floor |
 | BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` |
@@ -283,32 +285,56 @@ option) whose connect the server refuses (a wrong password; an account
 `max_connections` limit) does not get the refusal. Over TCP the same connect fails in
 milliseconds with `nats: Authorization Violation` or `nats: maximum account active
 connections exceeded`; in-process it fails after 10 s with `io: read/write on closed
-pipe`. A correct connect is unaffected (under a millisecond).
+pipe`. A correct connect is unaffected (a few milliseconds).
 
-**Where (nats-server v2.15.1, nats.go v1.54.0), from goroutine stacks taken
-during the hang.** nats.go `processConnectInit` sets the connect deadline
-(`nats.go:2900`, `Timeout`, 2 s by default), then `sendConnect` writes the PING through
-`timeoutWriter` (`nats.go:3205` → `2354` → `6921`), which replaces the write deadline with
-`FlusherTimeout` (1 minute by default, installed at `nats.go:2326`). nats-server, having
-read CONNECT and refused it, is in `flushAndClose` writing `-ERR` (`client.go:6134` →
-`1890`) on the unbuffered `net.Pipe` that `InProcessConn` returns (`server.go:2913`,
-unchanged on `main`). Neither side reads; nats-server's write deadline (10 s default)
-closes the pipe. Two contracts are involved: nats.go's connect `Timeout` does not bound
-the handshake's writes, and the in-process transport lets the server's refusal block on
-a client that is itself blocked writing.
+**Where (nats-server v2.15.4, nats.go v1.56.0), from goroutine stacks taken during the
+hang.** nats.go `processConnectInit` sets the connect deadline (`nats.go:2970`, `Timeout`,
+2 s by default; the option is documented as the dial timeout), then `sendConnect` writes
+CONNECT and PING through `timeoutWriter` (`nats.go:3339` → `2398` → `7212`), which
+replaces the write deadline with `FlusherTimeout` (1 minute by default, installed by
+`newWriter` at `nats.go:2370`). nats-server refuses the CONNECT while processing it and
+queues `-ERR`; its `writeLoop`, seeing the connection closed, flushes it in
+`flushAndClose` (`client.go:1460` → `6383` → `1915`) on the unbuffered `net.Pipe` that
+`InProcessConn` returns (`server.go:3700`). Neither side reads; nats-server's write
+deadline (10 s default) closes the pipe. Two contracts are involved: the deadline
+`processConnectInit` sets does not bound the handshake's writes, and the in-process
+transport lets the server's refusal block on a client that is itself blocked writing.
 
 **Witness.** A test outside this repository:
 one server from a configuration file, a wrong-password connect and an over-limit connect,
 each over TCP and in-process; it requires the in-process refusal to match the TCP error
 within the 2 s connect timeout, and fails on both cases on v2.15.1, and again on v2.15.4
 with nats.go v1.56.0 (both in-process refusals take 10 s and report a closed pipe, while
-TCP refuses in under 1 ms; 2026-12-16).
+TCP refuses in under 1 ms; 2026-12-16). Re-run on 2026-12-22 on the pin and on both
+projects' `main` (nats-server `99d56b48`, 2026-12-18; nats.go `6149f9dd`, 2026-12-21), it
+fails on both cases the same way (10.0 s and the pipe error in-process; 1 to 3 ms and the
+server's error over TCP). One deadline at a time, for the wrong password (2026-12-01, on
+v2.15.2 and both projects' `main` of that day): a `FlusherTimeout` of 500 ms returns a
+write timeout after about 1 s (the PING write, then `connect`'s close flushing through the
+same writer); a server `write_deadline` of 500 ms returns the pipe error after 0.5 s;
+neither delivers the refusal.
 
-**Here.** Embedded mode refuses a wrong MQTT credential about 10 s late, and a wrong
-service credential fails startup after the same delay with the pipe error.
-`docs/CONFORMANCE.md` states it; the broker does not work around it (no buffered pipe,
-no shortened `FlusherTimeout`, no extra reader). Reporting it to both projects is a
-post-alpha roadmap item (section 8); the user writes the reports personally.
+**Upstream.** The nats-server half was filed independently as issue
+[#9045](https://github.com/nats-io/nats-server/issues/9045) (2026-12-15, open), with fix
+PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open, under review on
+2026-12-22): when an in-process connection is marked closed with a flush pending, the
+server keeps reading and discarding what the client sends until the connection closes, so
+the client's write completes and it reads the `-ERR`. Its tests cover a wrong password,
+missing credentials and a denying auth callout. Read from the source, the change applies
+to any such close and so also to the account-limit refusal, but the witness above has not
+been run against it. The nats.go half (the handshake's writes bounded by `FlusherTimeout`
+rather than by the deadline `processConnectInit` sets) matched no report in searches of
+nats.go's issues and pull requests on 2026-12-22 (`InProcessServer`, closed pipe,
+`FlusherTimeout`, in-process); the owner reports it (`docs/ROADMAP.md` section 8).
+
+**Here.** Embedded mode with auth passthrough refuses a wrong MQTT credential about 10 s
+late, and a wrong service credential fails startup after the same delay with the pipe
+error: measured with one server and both sides' default deadlines. Which deadline expires
+first decides the delay and the error (the witness above shortens each in turn), and
+nats.go opens a new in-process pipe for each URL in its pool (`createConn`), so a pool
+holding more URLs allows more such waits. `docs/CONFORMANCE.md` states it; the broker does
+not work around it (no buffered pipe, no shortened `FlusherTimeout`, no extra reader). It
+closes when a released correction is adopted under the ordinary reviewed-bump procedure.
 
 ## CALLOUT-CONN-TYPES: an auth callout issued user's connection types are not applied
 

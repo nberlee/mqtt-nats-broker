@@ -2336,19 +2336,36 @@ the alpha work in sections 0 to 7 is done.
   entry; disable passthrough with `-auth-passthrough=false`. Done 2026-12-01
   ([issue #200](https://github.com/nberlee/mqtt-nats-broker/issues/200)).
 
-- [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release.**
-  Filed 2026-10-24 by the user's decision. A connect the server refuses over an
-  in-process connection waits out nats-server's 10 s write deadline and reports `io:
-  read/write on closed pipe` instead of the refusal. In embedded mode, a wrong MQTT
-  credential is therefore refused about 10 s late. The mechanism, the source locations
-  and the witness are in `docs/known-upstream-issues.md` (INPROCESS-REFUSAL); the residual
-  is stated in `docs/CONFORMANCE.md`. The user reads, verifies and writes the reports
-  personally, because the NATS maintainers do not want AI-written issues. The witness
-  (against nats-server v2.15.1 and nats.go v1.54.0) and the stack notes are the material
-  for that.
-  Before reporting, re-run the witness against the then-current pin and check both
-  projects' `main` and issue trackers: a fix upstream turns this into a pin bump. Not an
-  alpha blocker: the refusal still happens, only late.
+- [ ] **Report INPROCESS-REFUSAL to nats.go and nats-server, after the alpha release
+  ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)).** Filed
+  2026-10-24 by the user's decision. A connect the server refuses over an in-process
+  connection waits out nats-server's write deadline and reports `io: read/write on closed
+  pipe` instead of the refusal. In embedded mode with auth passthrough, where NATS rejects
+  the per-client dial, a wrong MQTT credential is therefore refused about 10 s late (one
+  server, both sides' default deadlines) with the server-unavailable CONNACK. The
+  mechanism, the source locations and the witness are in `docs/known-upstream-issues.md`
+  (INPROCESS-REFUSAL); the residual is stated in `docs/CONFORMANCE.md`. The witness still
+  reproduces on the pin (nats-server v2.15.4, nats.go v1.56.0) and on both projects'
+  `main` (2026-12-22).
+  The nats-server report is filed: issue
+  [#9045](https://github.com/nats-io/nats-server/issues/9045), by a third party, with fix
+  PR [#9046](https://github.com/nats-io/nats-server/pull/9046), both open. A comment from
+  the owner there (the account-limit case, which the PR's tests do not cover) is optional
+  and not a condition for this box. **What this box still owes is the nats.go report**
+  (the handshake's writes are not bounded by the connect deadline), which the user reads,
+  verifies and writes personally, because the NATS maintainers do not want AI-written
+  issues; before writing it, re-run the witness against the then-current pin and check
+  nats.go's `main` and tracker. The box closes when that report is filed or the owner
+  withdraws it. The defect itself stays recorded in `docs/known-upstream-issues.md` until
+  a released correction is adopted under the reviewed-bump procedure. Not an alpha blocker:
+  the connect still fails, only late and with the pipe error instead of the refusal.
+  **Autonomous selection skips this box** while its only outstanding actions are the
+  owner's or upstream's and the documentation is current on `main` (or an open pull request
+  carries the refresh, whose work is then resumed rather than duplicated). It becomes
+  selectable again on an owner instruction or report disposition, a relevant upstream
+  change (#9046 revised, merged or closed, or nats.go changing its handshake writes), or a
+  released correction to adopt in a pin bump. Elapsed time and an unchanged unchecked box
+  are not triggers.
 
 - [ ] **Sweep the documentation corpus for stale
   [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) status claims, by

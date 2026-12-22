@@ -111,8 +111,10 @@ A refused password is logged only at `debug`, as `MQTT auth passthrough rejected
 - **0x05 / 0x87 with a Will:** the Will topic is in the reserved `$MQTT/` namespace.
 - **No CONNACK at all:** the connection was over `-max-conns`, or it sent no CONNECT
   within `-connect-timeout`.
-- **In the embedded topology, a wrong password** is answered 0x03 / 0x88 about 10 s
-  late, a NATS server behavior (`docs/known-upstream-issues.md`).
+- **In the embedded topology with auth passthrough, a wrong password** is answered
+  0x03 / 0x88 late (about 10 s with one server and default deadlines), a NATS behavior
+  (`docs/known-upstream-issues.md`, INPROCESS-REFUSAL,
+  [issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)).
 
 ## A publish or subscription is refused
 
