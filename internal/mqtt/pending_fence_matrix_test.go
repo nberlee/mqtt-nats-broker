@@ -110,6 +110,23 @@ func (f *t36Fix) cancel(t *testing.T) []mqttRegCancellation {
 	return cancels
 }
 
+// cancelUnderReservation cancels the allocation once its admission has opened its reservation, so the
+// cancellation stages a verdict, and returns with that admission over.
+func (f *t36Fix) cancelUnderReservation(t *testing.T) {
+	t.Helper()
+	var once atomic.Bool
+	f.e.asm.mu.Lock()
+	f.e.asm.testAdmitReserved = func(_ *mqttSession, n string) {
+		if n == f.nonce && once.CompareAndSwap(false, true) {
+			f.cancel(t)
+		}
+	}
+	f.e.asm.mu.Unlock()
+	if f.admit() || !once.Load() {
+		t.Fatalf("fixture: the admission must be cancelled under its reservation (cancelled=%v)", once.Load())
+	}
+}
+
 func (f *t36Fix) admit() bool {
 	return f.e.sess.admitInflightPublish(f.e.c, f.pi, f.qos, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil)
 }
@@ -837,7 +854,7 @@ func t36Row14UncoveredVerdict(t *testing.T) {
 	}
 	mqttTestSessSaveHookV.Store(&hook)
 	t.Cleanup(func() { mqttTestSessSaveHookV.Store(nil) })
-	f.cancel(t)
+	f.cancelUnderReservation(t)
 	ok, _ := f.fenceStands(t)
 	if !ok {
 		t.Fatal("fixture: the fence must land")
@@ -881,7 +898,7 @@ func t36Row15RecoveryWithoutCoverage(t *testing.T) {
 	}
 	mqttTestSessSaveHookV.Store(&hook)
 	t.Cleanup(func() { mqttTestSessSaveHookV.Store(nil) })
-	f.cancel(t)
+	f.cancelUnderReservation(t)
 	if ok, _ := f.fenceStands(t); !ok {
 		t.Fatal("fixture: the fence must land")
 	}
