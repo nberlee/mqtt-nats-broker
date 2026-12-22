@@ -351,10 +351,10 @@ func TestEmbeddedConfigRefusesExplicitNATSURLs(t *testing.T) {
 	})
 }
 
-// TestValidateRefusesNATSURLCredentials: a NATS URL may not carry userinfo in any form
+// TestValidateRefusesUnusableNATSURLs: a NATS URL may not be a WebSocket one, and may not carry userinfo in any form
 // nats.go reads as userinfo, and the refusal never repeats the credential. The sentinels
 // appear in no diagnostic, so finding one in an error is a leak.
-func TestValidateRefusesNATSURLCredentials(t *testing.T) {
+func TestValidateRefusesUnusableNATSURLs(t *testing.T) {
 	sentinels := []string{"USERSENT", "S3CRETPW", "T0KENSENT", "S3%ZZ"}
 	for _, tc := range []struct {
 		name, urls, want string // want: "" accepted, else a substring of the refusal
@@ -373,6 +373,8 @@ func TestValidateRefusesNATSURLCredentials(t *testing.T) {
 		{"empty user", "nats://:S3CRETPW@h:4222", "#1 (nats://h:4222) carries credentials"},
 		{"malformed port", "nats://USERSENT:S3CRETPW@h:bad", "#1 does not parse"},
 		{"bad escape", "nats://USERSENT:S3%ZZ@h:4222", "#1 does not parse"},
+		{"websocket without credentials", "ws://h:8080", "#1 (ws://h:8080) is a WebSocket URL"},
+		{"secure websocket, second of two", "nats://a:4222, WSS://b:443/", "#2 (wss://b:443) is a WebSocket URL"},
 		{"plain", "nats://h:4222", ""},
 		{"scheme-less", "h:4222", ""},
 		{"ipv6", "nats://[::1]:4222", ""},

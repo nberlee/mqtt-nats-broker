@@ -1155,7 +1155,7 @@ func TestMQTTInboundPipeShutdownAbortsEveryWait(t *testing.T) {
 		leave()
 		<-done
 	})
-	t.Run("service-account invalidation", func(t *testing.T) {
+	t.Run("identity invalidation", func(t *testing.T) {
 		_, s := authzBroker(t, authzConfOneAccount)
 		asm := asmOf(t, s)
 		c, mr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "pipe-inval", cleanStart: true, user: "alice", pass: "pw"},
@@ -1178,7 +1178,7 @@ func TestMQTTInboundPipeShutdownAbortsEveryWait(t *testing.T) {
 		}
 		<-waiting
 		sc := clientByID(t, s, "pipe-inval")
-		s.invalidateAuthPassthroughClients()
+		sc.nrc.Opts.DisconnectedErrCB(sc.nrc, nil) // the client's own NATS connection dropped
 		if !mqttLatchFired(sc.mqtt.abortLatch()) {
 			t.Fatal("the invalidation closed the transport without firing the abort latch")
 		}

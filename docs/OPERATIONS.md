@@ -28,8 +28,8 @@ cannot be bound stops startup (exit 1).
 | `503 jetstream not answering` | the broker serves, its NATS service connection is connected, and its last completed JetStream round failed, began before the connection's last reconnect, or is older than its bound, or no round has completed yet |
 | `200 ready` | the broker serves, its NATS service connection is connected, and its last completed JetStream round succeeded, began after the connection's last reconnect, and is within its bound |
 
-Readiness reflects the broker's own NATS connection and whether JetStream answers it, not
-its identity. While it serves, the broker observes JetStream in rounds, each starting 2 s
+Readiness reflects the broker's own NATS connection and whether JetStream answers it.
+While it serves, the broker observes JetStream in rounds, each starting 2 s
 after the previous one ended (so at least 7 s apart while a request times out). Each round
 asks JetStream for its account's info (answered by the meta leader) and its session
 stream's info, which must name the stream's leader, and, with the embedded server, runs
@@ -42,10 +42,11 @@ success counts for 13 s from when its requests began (2 s plus two 5 s waits plu
 only if that round began after the service connection's last reconnect, and the pod
 returns without any client traffic once a round succeeds. The two `JetStream readiness
 probe` records below report the rounds' changes. A client's per-connection NATS link going
-down does not change readiness, and a service connection that reconnected but could not be
-identified can answer `200 ready` while every auth-passthrough CONNECT is refused (the
-`could not be identified` record below says so). Readiness only steers the Service: a
-CONNECT that reaches a withdrawn broker is served or refused on its own requests. There is
+down does not change readiness. A service credential moved to another account does: the
+broker stays disconnected (`503 nats disconnected`) and logs the `NATS service connection
+refused` record below, until the credential is back in the account it started in or the
+broker is restarted to serve the new one. Readiness only steers the Service: a CONNECT
+that reaches a withdrawn broker is served or refused on its own requests. There is
 no metrics endpoint.
 
 ## Startup
@@ -366,9 +367,7 @@ release.
 | `NATS client connection error` | `WARN` | `client_id` (string), `err` (text) | per asynchronous error an auth-passthrough client's NATS connection reports, other than a permission violation (a slow consumer dropping messages, for one) |
 | `JetStream readiness probe failed` | `WARN` | `check` (string), `err` (text) | per change, while the broker serves, from a readiness probe that succeeded (or none yet) to one that failed; `check` is `account info`, `session stream info` or `embedded server health`, and `err` says whether it went unanswered, was refused or was not answered by the stream's leader |
 | `JetStream readiness probe succeeded again` | `INFO` | none | per change back to a readiness probe that succeeded |
-| `MQTT: the service connection reconnected but could not be identified; no CONNECT is accepted` | `ERROR` | `err` (text) | per reconnect whose identity request fails; `/readyz` can answer `200 ready` once a JetStream observation begun after the reconnect succeeds |
-| `MQTT: the service connection dropped while it was being re-identified; the account stays unknown` | `WARN` | none | per occurrence |
-| `MQTT: the service connection reconnected into another account; disconnecting every auth-passthrough client` | `ERROR` | `account` (string), `previous_account` (string) | per occurrence |
+| `NATS service connection refused: the server put it in another account or named none` | `ERROR` | `bound_account` (string), `err` (text) | once per run of identical refusals, not per attempt; `/readyz` answers `503 nats disconnected` until the credential is back in `bound_account` |
 | `MQTT: refusing CONNECT: the service connection's account is not currently established` | `WARN` | none | per CONNECT refused for it |
 | `MQTT: refusing CONNECT` | `WARN` | `client_id` (string), `reason` (text) | per CONNECT whose identity cannot be established or is bound to another account |
 | `MQTT TLS configuration reloaded` | `INFO` | `subject` (string), `serial` (string), `not_after` (time), `generation` (integer) | per applied TLS reload |

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
-	"github.com/nats-io/nats.go"
 )
 
 // The MQTT core's frozen records (docs/OPERATIONS.md, "Records"): each producer site is
@@ -149,45 +148,6 @@ func TestConnectRefusalsAreFrozenRecords(t *testing.T) {
 			t.Fatal("admitted")
 		}
 		logs.requireFrozenRecord(t, "MQTT: refusing CONNECT: the service connection's account is not currently established", "WARN", nil)
-	})
-}
-
-// TestServiceReconnectOutcomesAreFrozenRecords drives the service connection's reconnect
-// handler through each outcome that leaves CONNECTs refused or clients disconnected.
-func TestServiceReconnectOutcomesAreFrozenRecords(t *testing.T) {
-	_, s := authzBroker(t, authzConfOneAccount)
-	logs := captureServerLog(s)
-	svcAccount, _ := s.serviceAccount()
-	reconnected := s.nrc.Opts.ReconnectedCB
-	if reconnected == nil {
-		t.Fatal("no reconnect handler on the service connection")
-	}
-
-	t.Run("not identified", func(t *testing.T) {
-		withUserInfoHook(t, func() ([]byte, error) { return nil, errors.New("synthetic reconnect identity failure") })
-		reconnected(s.nrc)
-		logs.requireFrozenRecord(t, "MQTT: the service connection reconnected but could not be identified; no CONNECT is accepted",
-			"ERROR", map[string]any{"err": "synthetic reconnect identity failure"})
-	})
-	t.Run("dropped while being identified", func(t *testing.T) {
-		nc, err := nats.Connect(s.nrc.ConnectedUrl(), nats.UserInfo("svc", "svcpw"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		withUserInfoHook(t, func() ([]byte, error) {
-			nc.Close()
-			return userInfoBody(t, &natsserver.UserInfo{UserID: "svc", Account: svcAccount}), nil
-		})
-		reconnected(nc)
-		logs.requireFrozenRecord(t, "MQTT: the service connection dropped while it was being re-identified; the account stays unknown", "WARN", nil)
-	})
-	t.Run("into another account", func(t *testing.T) {
-		withUserInfoHook(t, func() ([]byte, error) {
-			return userInfoBody(t, &natsserver.UserInfo{UserID: "svc", Account: "ANOTHER"}), nil
-		})
-		reconnected(s.nrc)
-		logs.requireFrozenRecord(t, "MQTT: the service connection reconnected into another account; disconnecting every auth-passthrough client",
-			"ERROR", map[string]any{"account": "ANOTHER", "previous_account": svcAccount})
 	})
 }
 

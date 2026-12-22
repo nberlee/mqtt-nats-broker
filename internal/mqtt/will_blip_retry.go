@@ -179,11 +179,7 @@ func (s *Server) kickOwedImmediateWills() {
 // Anything else calling this directly would escape the shutdown lifecycle.
 //
 // deliverWillRecord's own account fence remains the authority: this does not decide
-// that a Will may be published, it only asks again. A Will whose account is still
-// not the current one stays parked -- which is why each record is asked
-// individually rather than the pass giving up on the first refusal. A broker that
-// came back in a DIFFERENT account must publish none of these and discard none of
-// them either; the original account may yet return.
+// that a Will may be published, it only asks again, and a refused one stays parked.
 func (s *Server) dischargeOwedImmediateWills() {
 	q := &s.owedWills
 	for i := 0; ; i++ {
@@ -228,9 +224,7 @@ func (s *Server) dischargeOwedImmediateWills() {
 // discardOwedImmediateWills reports and releases everything still held. Shutdown
 // calls it after the dispatch gate is closed, so nothing can be parked behind it.
 //
-// It logs rather than publishing: the service connection is not necessarily back,
-// and a Will published during shutdown into an account nobody has re-identified is
-// the failure the account fence exists to prevent.
+// It logs rather than publishing: the service connection is not necessarily back.
 func (s *Server) discardOwedImmediateWills() {
 	q := &s.owedWills
 	q.mu.Lock()

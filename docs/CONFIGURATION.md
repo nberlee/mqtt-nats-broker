@@ -8,7 +8,7 @@ equivalent. Installation and the NATS prerequisites are in
 
 | Flag | Env | Default | Description |
 |------|-----|---------|-------------|
-| `-nats` | `MQTTNB_NATS_URLS` | `nats://127.0.0.1:4222` | Comma-separated NATS URLs, without credentials (refused: give them with `-nats-user`/`-nats-pass` or `-nats-creds`) |
+| `-nats` | `MQTTNB_NATS_URLS` | `nats://127.0.0.1:4222` | Comma-separated `nats://` or `tls://` URLs (`ws://` and `wss://` are refused), without credentials (refused: give them with `-nats-user`/`-nats-pass` or `-nats-creds`) |
 | `-nats-embedded-config` | `MQTTNB_NATS_EMBEDDED_CONFIG` | | Run an embedded nats-server from this native configuration file instead of connecting to `-nats` ([details](ARCHITECTURE.md#embedded-nats)) |
 | `-nats-creds` | `MQTTNB_NATS_CREDS` | | NATS `.creds` file (service conn) |
 | `-nats-user` | `MQTTNB_NATS_USER` | | NATS user (service conn); keep URL credential-less under auth passthrough |

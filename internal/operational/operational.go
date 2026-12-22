@@ -270,12 +270,8 @@ var (
 		fields("check", String, "err", Text), "per change, while the broker serves, from a readiness probe that succeeded (or none yet) to one that failed; `check` is `account info`, `session stream info` or `embedded server health`, and `err` says whether it went unanswered, was refused or was not answered by the stream's leader"}
 	JetStreamProbeSucceeded = Record{"JetStream readiness probe succeeded again", slog.LevelInfo,
 		nil, "per change back to a readiness probe that succeeded"}
-	ServiceConnectionUnidentified = Record{"MQTT: the service connection reconnected but could not be identified; no CONNECT is accepted", slog.LevelError,
-		fields("err", Text), "per reconnect whose identity request fails; `/readyz` can answer `200 ready` once a JetStream observation begun after the reconnect succeeds"}
-	ServiceConnectionDroppedWhileIdentifying = Record{"MQTT: the service connection dropped while it was being re-identified; the account stays unknown", slog.LevelWarn,
-		nil, "per occurrence"}
-	ServiceAccountChanged = Record{"MQTT: the service connection reconnected into another account; disconnecting every auth-passthrough client", slog.LevelError,
-		fields("account", String, "previous_account", String), "per occurrence"}
+	ServiceConnectionAccountRefused = Record{"NATS service connection refused: the server put it in another account or named none", slog.LevelError,
+		fields("bound_account", String, "err", Text), "once per run of identical refusals, not per attempt; `/readyz` answers `503 nats disconnected` until the credential is back in `bound_account`"}
 	ConnectRefusedAccountUnknown = Record{"MQTT: refusing CONNECT: the service connection's account is not currently established", slog.LevelWarn,
 		nil, "per CONNECT refused for it"}
 	ConnectRefused = Record{"MQTT: refusing CONNECT", slog.LevelWarn,
@@ -302,8 +298,7 @@ var Records = []*Record{
 	&MQTTListenerStarted, &WebSocketListenerStarted,
 	&ShutdownSignalReceived, &DrainDelayWaiting,
 	&ServiceConnectionError, &ClientConnectionError, &JetStreamProbeFailed, &JetStreamProbeSucceeded,
-	&ServiceConnectionUnidentified,
-	&ServiceConnectionDroppedWhileIdentifying, &ServiceAccountChanged,
+	&ServiceConnectionAccountRefused,
 	&ConnectRefusedAccountUnknown, &ConnectRefused,
 	&TLSReloaded, &TLSReloadRefused, &TLSCertificateExpired,
 	&ServiceConnectionCloseTimedOut, &ServiceConnectionClosed,

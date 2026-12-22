@@ -433,7 +433,7 @@ func (s *Server) mqttHandleWill(c *client, sessionExpiry *uint32, sessGen string
 	// snapshot has to release c.mu before publishing, and revocation in that
 	// interval puts us back where we started: production connections reconnect
 	// without limit, so PublishMsg may buffer the Will and send it after
-	// REAUTHENTICATION, possibly into another account, or fail and silently lose a
+	// REAUTHENTICATION, possibly under other permissions, or fail and silently lose a
 	// QoS 0 Will that has no store to fall back on.
 	//
 	// So the branch is deleted rather than tightened. One path, carrying the

@@ -163,10 +163,8 @@ type mqttOwedDelayedWill struct {
 	props    []byte
 	user     string
 	fireAt   int64
-	// account is what the enqueue must write the record under, and what a recovery
-	// pass compares the current service account against. A pass under a DIFFERENT
-	// account discharges nothing: the original may yet return, so each entry is
-	// asked individually rather than the pass giving up on the first mismatch.
+	// account is what the enqueue must write the record under, and what its fence compares the
+	// service account against.
 	account         string
 	originSessSeq   uint64
 	originSessEpoch string

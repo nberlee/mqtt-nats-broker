@@ -1466,25 +1466,22 @@ bounded read per such packet: one read, no write, no retry, valid credentials re
 session-scoped occupancy cache would remove it and is deliberately not built (a second
 source of truth about which identifiers are occupied).
 
-**Residual 7 - the account check is a check, not a transaction, and this is a
-CLASS rather than one window.** Every gate, guard and Will discharge requires the service
-connection to be bound to the account the identity was discovered against, re-checked
-immediately before each durable write (the `$MQTT_msgs` store, the retained store, the
-derived Sparkplug publication and the QoS 2 hold CAS). No check is atomic with its write,
-and more than one layer can hold a write in between:
+**Residual 7 - what binding each NATS connection to one account does not cover.** A
+reconnect into another account is refused before anything is written
+(`docs/ARCHITECTURE.md`, "A NATS connection never changes account"). What remains:
 
-- nats.go's reconnect buffer on the service connection, which holds a publish across a
-  reconnect;
-- the JSA send queue (`mqttJSA.sendq`), drained later by the internal service client with
-  no record of the account that authorized each entry;
-- the per-client connections' own reconnect buffers, which can hold a live fan-out (not
-  durable state) across a reauthentication.
-
-So a write authorized against one account can in principle be emitted after the service
-connection has come back bound to a different one. Closing that needs the authorized
-account carried through the transport and checked at the socket: filed as
-[issue #87](https://github.com/nberlee/mqtt-nats-broker/issues/87) in `docs/ROADMAP.md`
-§8, with the stopping rule stated there.
+- **Accounts are compared by name** (the public key in operator mode). Two NATS systems
+  that are not connected and use the same account name are one account to the broker.
+- **Every server in `-nats`, and every one the cluster advertises, must put the credential
+  in the same account**, with auth passthrough off too. One that does not is refused, and
+  the broker moves on to the next.
+- **A refused reconnect loses nothing, but nats.go can still lose pending work with an
+  admitted server**: it discards its reconnect buffer when flushing it fails part-way. A
+  per-client connection's loss also closes its MQTT connection, whose teardown can drop
+  that connection's buffered live fan-out. Both lose a write rather than misdirect it, and
+  a delayed QoS 0 Will whose fan-out was lost that way can still be finalized.
+- **While the account is refused, the reconnect buffer is bounded** (16 MiB on the service
+  connection), and a shutdown in that state drops it, as in any outage.
 
 **Residual 8 - a Will can still be lost when its authorized account is
 unavailable, but only in the cases named here.** A Will refused because
@@ -1494,14 +1491,13 @@ UNKNOWN, not a DENY. What remains lost, each a deliberate bound:
 
 - **A broker restart or shutdown.** The retention is in memory, because the only durable
   park, `$MQTT_willq`, is what is unreachable while the service connection is down.
-  Shutdown reports every Will still held at error level rather than publishing it into an
-  account nobody has re-identified.
+  Shutdown reports every Will still held at error level rather than publishing it.
 - **The capacity bound.** A broker holds at most `mqttOwedWillMaxBytes` of Wills across an
   outage (a byte bound, since the cost is the payloads); beyond it the Will is refused and
   the loss is logged with a running count.
-- **An account that never comes back.** A Will whose account is replaced rather than
-  restored stays parked, is never published into the new one, and is released at shutdown
-  with a log line.
+- **An account that never comes back.** A Will whose account the service credential no
+  longer names stays parked, is never published into the new one, and is released at
+  shutdown with a log line.
 - **A delayed Will whose enqueue could not reach `$MQTT_willq` at all.** Narrowed: an
   enqueue refused because the service account is unestablished, or is not the one the Will
   was authorized against, is RETAINED and its ENQUEUE re-attempted when that account
@@ -1586,7 +1582,8 @@ judged.
 `deliverWillRecord` leaves a record whose `Account` is not the service connection's
 current account in `$MQTT_willq` rather than finalizing it, so a broker pointed back at
 the original account still fires it. An operator who permanently repoints the service
-credential at a different account leaves every record authorized against the old one
+credential at a different account and restarts the broker (a running one stays
+disconnected) leaves every record authorized against the old one
 retrying for as long as the stream keeps it: nothing publishes or deletes them. Dropping
 them would discard a Will the client was entitled to for what may be a transient
 misconfiguration. Every writer stamps its authorizing account, so a mismatch is a live
@@ -4744,13 +4741,9 @@ The probes, the exit status and the frozen records are one definition
 - **Every other record's text can change in any release**, the MQTT core's per-connection
   records included: they are printf text with the client label (`cid:N`) inside `msg`,
   and a `text` field's wording (an error, a reason) is not frozen either.
-- **`/readyz` reports connectivity and a JetStream observation, not identity.** A service
-  connection that reconnected and could not be identified answers `200 ready` again once
-  a JetStream observation begun after the reconnect succeeds, while every auth-passthrough
-  CONNECT is refused; only the `could not be identified` and `refusing CONNECT: the service
-  connection's account is not currently established` records show it.
 - **No record reports the service connection's disconnect or reconnect** as such; `/readyz`
-  answers `503 nats disconnected` while it is down. The two readiness-probe records report
+  answers `503 nats disconnected` while it is down. Only a reconnect refused for its account
+  has a record. The two readiness-probe records report
   the probe's outcomes, not the connection.
 - **A blocked stdout write can stall graceful shutdown.** The JSON handler serializes
   writes, so while one record is blocked, later records wait even if they would fit in the

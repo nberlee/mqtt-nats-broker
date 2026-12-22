@@ -74,25 +74,36 @@ const serviceInboxPrefix = "$MQTT.inbox"
 // connect to cfg.NATSURLs.
 func Connect(ctx context.Context, cfg *config.Config, inProcess nats.InProcessConnProvider, log *slog.Logger) (*Backend, error) {
 	closed := make(chan struct{})
-	opts := append(serviceOptions(cfg),
+	opts := append(serviceOptions(cfg), accountBoundOptions(cfg.NATSURLs, inProcess)...)
+	opts = append(opts,
 		nats.DrainTimeout(serviceDrainTimeout),
 		nats.ClosedHandler(func(*nats.Conn) { close(closed) }),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			var refused *accountRefusedError
+			if errors.As(err, &refused) {
+				if !refused.repeated {
+					operational.ServiceConnectionAccountRefused.Log(log, operational.Str(refused.bound), operational.Err(refused))
+				}
+				return
+			}
 			// Asynchronous errors had no handler at all, so a drain that timed out at
 			// shutdown — or a subscription that fell behind — was silent.
 			operational.ServiceConnectionError.Log(log, operational.Err(err))
 		}),
 	)
-	if inProcess != nil {
-		opts = append(opts, nats.InProcessServer(inProcess))
-	}
 	nc, err := nats.Connect(cfg.NATSURLs, opts...)
+	// The dialed server is judged on its INFO before any JetStream request: an unsupported
+	// server is named as such rather than failing later on whatever it lacks, or already on
+	// not naming the connection's account. A refusal is a configuration error, never waited on.
+	var unnamed *accountUnnamedError
+	if errors.As(err, &unnamed) {
+		if ferr := connectedServerMeetsFloor(unnamed.server.Version, unnamed.server.Headers, unnamed.server.MaxPayload); ferr != nil {
+			return nil, fmt.Errorf("unsupported NATS server: %w", ferr)
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
-	// The dialed server is judged on its INFO before any JetStream request: an unsupported
-	// server is named as such rather than failing later on whatever it lacks. A refusal is
-	// a configuration error, never waited on.
 	if err := connectedServerMeetsFloor(nc.ConnectedServerVersion(), nc.HeadersSupported(), nc.MaxPayload()); err != nil {
 		nc.Close()
 		return nil, fmt.Errorf("unsupported NATS server: %w", err)
@@ -230,22 +241,9 @@ func serviceOptions(cfg *config.Config) []nats.Option {
 		nats.Name(cfg.NATSName),
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(time.Second),
-		// The reconnect buffer is KEPT, and the reasoning is recorded because it was
-		// removed once and put back.
-		//
-		// Removing it was an attempt to make "an authorized write cannot cross a
-		// service-account epoch" absolute: a buffered publish can be accepted while
-		// the link is up and flushed after a reconnect, so if the connection came back
-		// bound to a different account the write lands somewhere it was never
-		// authorized for. But the buffer is only the outermost of several layers that
-		// can hold a write across a reconnect -- the JSA send queue behind it does the
-		// same -- so removing it narrowed nothing and COST something reachable: with no
-		// buffer, a service blip makes a QoS 0 Will's publish fail immediately, and the
-		// outbox worker then finalizes a Will that was never fanned out. An operator
-		// repointing credentials mid-flight is rare; a NATS blip is not.
-		//
-		// The cross-epoch window is therefore a stated residual rather than something
-		// this layer pretends to close. See docs/CONFORMANCE.md.
+		// The reconnect buffer keeps a service blip invisible: without it a QoS 0 Will's
+		// publish fails at once, and the outbox worker finalizes a Will that was never fanned
+		// out. What it holds cannot reach another account (accountBinding).
 		nats.ReconnectBufSize(16 * 1024 * 1024),
 		nats.CustomInboxPrefix(serviceInboxPrefix),
 	}
@@ -273,7 +271,8 @@ func (b *Backend) Conn() *nats.Conn { return b.nc }
 // MaxReconnects(-1) means this connection outlives an outage and RE-AUTHENTICATES
 // on each reconnect, possibly under changed permissions -- which is why the MQTT
 // layer ties its identity snapshot to this connection's liveness rather than
-// caching it for the session (see authz_identity.go).
+// caching it for the session (see authz_identity.go). It never re-authenticates into
+// another ACCOUNT: that reconnect is refused (accountBinding).
 func (b *Backend) DialClient(clientID, user, pass string) (*nats.Conn, error) {
 	if user == "" {
 		user, pass = b.cfg.DefaultUser, b.cfg.DefaultPass
@@ -291,9 +290,7 @@ func (b *Backend) DialClient(clientID, user, pass string) (*nats.Conn, error) {
 	if user != "" {
 		opts = append(opts, nats.UserInfo(user, pass))
 	}
-	if b.inProcess != nil {
-		opts = append(opts, nats.InProcessServer(b.inProcess))
-	}
+	opts = append(opts, accountBoundOptions(b.cfg.NATSURLs, b.inProcess)...)
 	nc, err := nats.Connect(b.cfg.NATSURLs, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("auth passthrough dial for client %q: %w", clientID, err)
@@ -323,6 +320,10 @@ const clientPermissionViolation = "NATS client connection permission violation"
 func (b *Backend) logClientConnectionError(clientID string, sub *nats.Subscription, err error) {
 	if sub != nil {
 		err = fmt.Errorf("%w on subscription %q", err, sub.Subject)
+	}
+	var refused *accountRefusedError
+	if errors.As(err, &refused) && refused.repeated {
+		return // nats.go retries every second
 	}
 	if errors.Is(err, nats.ErrPermissionViolation) {
 		b.log.Debug(clientPermissionViolation, slog.String("client_id", clientID), slog.String("err", err.Error()))

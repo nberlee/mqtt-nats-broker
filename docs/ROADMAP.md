@@ -2316,24 +2316,9 @@ operation can trigger correctness loss or unbounded resource growth.
   [issue #77](https://github.com/nberlee/mqtt-nats-broker/issues/77) and the shutdown
   closure certificates.
 
-- [ ] [issue #87](https://github.com/nberlee/mqtt-nats-broker/issues/87): Carry
-  the authorizing NATS account through the transport. The stopping rule for residual 7,
-  verbatim, because paraphrasing it would soften the atomicity requirement: *carry the
-  authorizing NATS account with every queued service and per-client write, including JSA
-  requests and live fan-out, and validate it atomically at final transport emission after
-  reconnect. Same-account reconnects must preserve pending work; changed or unknown
-  accounts must withhold it without finalizing durable obligations, including QoS 0
-  Wills.* This is the class residual 7 in `docs/CONFORMANCE.md` records, not a single
-  window: the pre-write account check is repeated before every durable write and is atomic
-  with none of them, and three layers can hold a write in between — nats.go's reconnect
-  buffer on the service connection, the JSA send queue (which carries no record of the
-  account that authorized each entry), and the per-client reconnect buffers. Removing one
-  layer does not help, which bounds any plan here: disabling the service reconnect buffer
-  narrows nothing, because the send queue behind it holds writes just the same, and it
-  makes a QoS 0 Will fail outright on an ordinary blip so the outbox finalizes a Will that
-  was never fanned out. The hazard needs an operator to repoint credentials mid-flight.
-  Post-alpha because it is a transport change, and the check-not-transaction gap is stated
-  rather than hidden.
+- [x] [issue #87](https://github.com/nberlee/mqtt-nats-broker/issues/87): bound every NATS
+  connection to one account at the transport, so no held write reaches another. Done
+  2026-12-23.
 
 - [ ] [issue #88](https://github.com/nberlee/mqtt-nats-broker/issues/88): Prove
   the Will authorization decision at the two discharge sites that no fixture reaches.

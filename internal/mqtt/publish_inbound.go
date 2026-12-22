@@ -1176,13 +1176,9 @@ func (s *Server) mqttIssuePublication(c *client, jsa *mqttJSA, pp *mqttPublish, 
 		return is
 	}
 
-	// Re-checked immediately before the durable write, not only at the gate. The
-	// gate ran before the live fan-out and the subs barrier, and the service epoch
-	// can have moved in between -- a write authorized against one incarnation of the
-	// service account must not be handed to another. This narrows the window to the
-	// store's own round trip; what remains is stated in docs/CONFORMANCE.md, because
-	// nats.go can buffer a publish across a reconnect and no check here can unsend
-	// it.
+	// Re-checked immediately before the durable write, not only at the gate: the gate ran
+	// before the live fan-out and the subs barrier, and the client's identity can have been
+	// revoked, or the service connection lost, in between.
 	// Test seam. Parks a publication that has ALREADY passed the authorization gate
 	// and is about to be written durably, which is the only window the final fence
 	// covers and the gate does not. Without it a mutation that drops the fence's
