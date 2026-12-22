@@ -413,6 +413,27 @@ func (e *testInflightEnv) peer(t *testing.T, node, clientID string) (*mqttAccoun
 	return asm, sess, c
 }
 
+// testCancelAsDrainStaging cancels the item as stageDrain does: the verdict is recorded, the
+// identifier excluded and the entry removed.
+func testCancelAsDrainStaging(e *testInflightEnv, it *mqttBatchAdmission, lic mqttDestroyLicence) {
+	e.sess.mu.Lock()
+	defer e.sess.mu.Unlock()
+	ack := e.sess.pendingPublish[it.pi]
+	e.sess.cancelRegPendingLocked(ack, lic)
+	e.sess.excludeIdentifierLocked(it.pi, e.sess.inflightSubjectLocked(it.pi), ack.regNonce)
+	e.sess.untrackPublishEntry(it.pi, mqttUntrackUnanswered)
+}
+
+// testAdmissionLandedAndReturned settles nonce's admission as its ladder does when its attempt landed
+// and it returned.
+func testAdmissionLandedAndReturned(e *testInflightEnv, nonce string) {
+	e.sess.mu.Lock()
+	gen := e.sess.gen
+	e.sess.custody.attemptLanded(gen, nonce, nil, nonce)
+	e.sess.mu.Unlock()
+	e.sess.finishAdmissionCustody(gen, nonce)
+}
+
 // testInflightAckSubject builds a JetStream ack reply subject for a (durable, sequence)
 // with a given delivery count, the shape trackPublish parses.
 func testInflightAckSubject(dur string, sseq uint64, deliveries int) string {
@@ -4498,20 +4519,20 @@ func TestMQTTInflightAbandonDropsAProvenSchedulingEntry(t *testing.T) {
 	}
 }
 
-// A verdict whose register was not seen is KEPT by the scan, and retired only when the
-// register finally lands and is deleted with proof.
+// A verdict whose register was not seen is KEPT by the scan while that register may still land, and
+// retired only when it finally lands and is deleted with proof.
 //
-// Scan-time absence cannot rule out a late create-only CAS: a superseded broker's store can
-// land after a takeover's resume has already walked the stream. A verdict retired on that
-// emptiness leaves the late register ordinary — an abandoned consumer's register nothing
-// anywhere calls void — and every later resume reserves its identifier. Kept, the verdict is
-// self-healing: the scan that finally sees the register deletes it and retires the verdict
-// against that proof.
+// The delivery was cancelled as a drain does, so only its open custody reservation says that its
+// admission may still write. A verdict retired on the scan's emptiness would leave the late register
+// ordinary — an abandoned consumer's register nothing anywhere calls void — and every later resume
+// would reserve its identifier. Kept, the verdict is self-healing: the scan that finally sees the
+// register deletes it and retires the verdict against that proof. A verdict no write can reach any
+// more is TestAResumeRetiresAVerdictNoRegisterCanCarry's.
 //
-// The one place absence IS provable retires its own verdict: a store that was cancelled
-// before any CAS was issued (releaseCancelledReservation) can never produce a register.
+// A store that was cancelled before any CAS was issued (releaseCancelledReservation) can never
+// produce a register, and retires its own verdict.
 //
-// Mutation checks: retire absent verdicts at scan (the removed cleanup) and the late
+// Mutation checks: retire absent verdicts whatever is still held and the late
 // register survives as an ordinary delivery; drop the no-CAS forget and a nonce no register
 // can carry stays on the record; drop the withdrawal's custody hint and the voided admission's
 // identifier stays held; release the holder in the withdrawal itself and no hinted re-read
@@ -4522,14 +4543,14 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 	e := testNewInflightEnv(t, clientID)
 	dur := e.sess.idHash + "_" + nuid.Next()
 
-	// The verdict of a register the scan has never seen (the takeover shape: the old
-	// broker's CAS is still in flight). A well-formed nonce, since an ill-formed one makes
-	// the register unreadable rather than voided.
-	nonce := mqttNewInflightNonce()
+	// The verdict of a register the scan has never seen, whose admission is still running.
+	e.acceptUnderServingAuthority(t)
 	e.sess.mu.Lock()
-	e.sess.voidRegNonceLocked(nonce)
-	pi := e.sess.bumpPI()
+	pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 4300, 1), mqttOfferOrigin{})
+	nonce := e.sess.pendingPublish[pi].regNonce
+	testOpenAdmissionLocked(t, e.sess, pi)
 	e.sess.mu.Unlock()
+	testCancelAsDrainStaging(e, &mqttBatchAdmission{pi: pi}, mqttTestLicence(e.sess, nil))
 	if !e.sess.persistVoidedRegs(e.c) {
 		t.Fatalf("the verdict must be durable")
 	}
@@ -4547,6 +4568,7 @@ func TestMQTTInflightAbsentVerdictSurvivesUntilItsRegisterLands(t *testing.T) {
 
 	// The late write lands — as production writes it, the admission batch (issue #107 7b)...
 	e.landAdmission(t, pi, 2, dur, 4300, nonce)
+	testAdmissionLandedAndReturned(e, nonce)
 	// The void's withdrawal ends the exchange durably and HINTS its lineage; it never releases the
 	// holder itself (hintCustody). The release is the exact re-read the hint schedules, on the
 	// dispatcher's goroutine, so the resume may return on either side of it. The dispatcher's seams

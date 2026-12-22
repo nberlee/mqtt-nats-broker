@@ -413,7 +413,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 			// Prove this fixture reaches the ordinary install route using
 			// the pre-C5 call shape, with no census argument at all.
 			e.forgetInMemory()
-			if _, err := e.sess.recoverInflightRegistersOnce(e.c, census); err != nil {
+			if _, err := e.sess.recoverInflightRegistersOnce(e.c, census, 0); err != nil {
 				t.Fatal(err)
 			}
 			assertRecovered("no-census baseline", before+1)
@@ -421,7 +421,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 			// Reconstruct again from durable state, so an existing pending
 			// entry cannot hide a census-dependent failure to install.
 			e.forgetInMemory()
-			if _, err := e.sess.recoverInflightRegistersOnce(e.c, census); err != nil {
+			if _, err := e.sess.recoverInflightRegistersOnce(e.c, census, 0); err != nil {
 				t.Fatal(err)
 			}
 			assertRecovered(mode, before+2)
@@ -457,7 +457,7 @@ func TestUnitCRecoveryLocalReadKeepsIncompleteness(t *testing.T) {
 		t.Fatal("local reconciliation cleared incompleteness, provenance or instance identity")
 	}
 	sess.mu.Unlock()
-	_, err = sess.recoverInflightRegistersOnce(f.e.c, nil)
+	_, err = sess.recoverInflightRegistersOnce(f.e.c, nil, 0)
 	sess.mu.Lock()
 	if err != nil {
 		t.Fatal(err)

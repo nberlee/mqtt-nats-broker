@@ -734,7 +734,7 @@ type mqttAccountSessionManager struct {
 	testInflightLoadMulti func(subjects []string) ([]*JSApiMsgGetResponse, error)
 	// testInflightEnumerateBounded, when non-nil, replaces the teardown reap's
 	// enumeration. Distinct from testInflightEnumerate because the reap needs the
-	// stream WATERMARK the resume walk deliberately discards: the resume walk removes
+	// stream WATERMARK this seam supplies and that one does not: the resume walk removes
 	// nothing by filter, so it has no purge to bound, while the reap's entitlement IS
 	// that watermark.
 	testInflightEnumerateBounded func(filter string) (map[string]uint64, uint64, error)

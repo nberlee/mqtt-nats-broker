@@ -1148,6 +1148,7 @@ var pendingStructureEscapes = map[string]int{
 	"recoverInflightRegistersOnce|ARG recoveryInstallRefusedLocked":     1,
 	"recoverInflightRegistersOnce|ARG recoveryRestoreRefusedLocked":     3,
 	"recoverInflightRegistersOnce|ARG setPendingLocked":                 11,
+	"quietVerdictsLocked|INLIT":                                         2, // the two maps, ranged over to read each entry's nonce
 	"recoveryPIHeldLocked|INLIT":                                        2,
 	"recoveryReleaseCurrentLocked|ARG mqttRecoveryReservation":          2,
 	"recoveryRestoreRefusedLocked|ARG recoveryInstallRefusedLocked":     1,

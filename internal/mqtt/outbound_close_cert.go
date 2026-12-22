@@ -436,7 +436,7 @@ func (sess *mqttSession) clearCertifiedTokensForResume(c *client) {
 	if err != nil || !whole || len(certs) == 0 {
 		return
 	}
-	subjects, eerr := as.enumerateInflightSubjects(mqttInflightWalkFilter(idHash, gen))
+	subjects, _, eerr := as.enumerateInflightSubjects(mqttInflightWalkFilter(idHash, gen))
 	if eerr != nil {
 		return
 	}

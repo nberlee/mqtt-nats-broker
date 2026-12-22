@@ -757,18 +757,19 @@ func mqttRefuseGenericFenceWrite(subject string, r *mqttInflightRecord) error {
 // enumerateInflightSubjects lists one incarnation's register subjects, honoring an
 // instance-scoped test seam.
 //
-// The stream's last sequence is discarded: this walk removes nothing by filter, so it
-// has no purge to bound. Every register delete it leads to already targets an exact
-// sequence (R4).
-func (as *mqttAccountSessionManager) enumerateInflightSubjects(filter string) (map[string]uint64, error) {
+// The stream's last sequence comes back beside the subjects. It bounds no purge here, since this walk
+// removes nothing by filter (every register delete it leads to targets an exact sequence, R4): it
+// says which records the listing cannot have missed (void_verdict_absence.go). The seam answers 0,
+// which covers none.
+func (as *mqttAccountSessionManager) enumerateInflightSubjects(filter string) (map[string]uint64, uint64, error) {
 	as.mu.RLock()
 	hook := as.testInflightEnumerate
 	as.mu.RUnlock()
 	if hook != nil {
-		return hook(filter)
+		subjects, err := hook(filter)
+		return subjects, 0, err
 	}
-	subjects, _, err := as.jsa.streamSubjects(mqttSessStreamName, filter)
-	return subjects, err
+	return as.jsa.streamSubjects(mqttSessStreamName, filter)
 }
 
 // enumerateInflightSubjectsBounded lists one incarnation's register subjects TOGETHER
@@ -2206,9 +2207,8 @@ func (sess *mqttSession) voidRegNonceLocked(nonce string) {
 // admission's register — issue #90. Whether an earlier, paused attempt can still land after the
 // fence is gone is issue #121's residual.) With no write attempted here there is nothing this
 // attempt could resurrect, so neither rung of the ladder is owed and the identifier is free —
-// and the VERDICT is retired on the same proof, or a nonce no register can ever carry would
-// sit in the record forever (recovery keeps verdicts whose register it has not seen, because
-// scan-time absence cannot rule out a late CAS; this is the one place absence is provable).
+// and the VERDICT is retired on the same proof, rather than left on the record for a later resume
+// to prove absent (void_verdict_absence.go).
 //
 // Every other settle point goes through confirmInflightRegister/abandonInflightRegister,
 // which release only against a proven durable rung (see releaseSettledVoidReservationsLocked).
@@ -10286,7 +10286,8 @@ func (sess *mqttSession) recoverInflightRegisters(c *client) (staged []mqttStage
 	// "displaced" outcome): the resume walks under THIS connection's accepted entitlement, and a
 	// takeover on another broker changes the authority without necessarily reaching this broker
 	// yet — so the authority is read, here and again immediately before apply.
-	if derr := sess.resumeEntitlementServes(c); derr != nil {
+	servingSeq, derr := sess.resumeServingAuthority(c)
+	if derr != nil {
 		return nil, derr
 	}
 	defer func() {
@@ -10324,7 +10325,7 @@ func (sess *mqttSession) recoverInflightRegisters(c *client) (staged []mqttStage
 	}
 	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
 		sess.resumeRetainedInstalled, sess.resumeRetainedUnowned = false, nil
-		staged, err = sess.recoverInflightRegistersOnce(c, census)
+		staged, err = sess.recoverInflightRegistersOnce(c, census, servingSeq)
 		if !errors.Is(err, errInflightReclassify) {
 			return installed(staged, err)
 		}
@@ -10387,12 +10388,22 @@ func (sess *mqttSession) retainedObligationsUnexcluded(census *mqttCustodyCensus
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) resumeEntitlementServes(c *client) error {
+	_, err := sess.resumeServingAuthority(c)
+	return err
+}
+
+// resumeServingAuthority is resumeEntitlementServes returning the sequence of the authority record that
+// serves the entitlement. The accept that made this connection is at or below it, and so is every
+// admission an earlier tenure landed.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) resumeServingAuthority(c *client) (uint64, error) {
 	ent, ok := c.outboundEntitlement()
 	if !ok {
-		return fmt.Errorf("the resume of %q runs under no accepted entitlement", sess.id)
+		return 0, fmt.Errorf("the resume of %q runs under no accepted entitlement", sess.id)
 	}
 	if sess.asm == nil {
-		return fmt.Errorf("session %q has no store to read its authority from", sess.id)
+		return 0, fmt.Errorf("session %q has no store to read its authority from", sess.id)
 	}
 	sess.asm.mu.RLock()
 	hook := sess.asm.testResumeAuthorityLoad
@@ -10404,14 +10415,14 @@ func (sess *mqttSession) resumeEntitlementServes(c *client) error {
 	case sess.jsa != nil:
 		load = sess.jsa.loadOutboundAuthority(sess.id, sess.asm.sessStreamEpoch)
 	default:
-		return fmt.Errorf("session %q has no store to read its authority from", sess.id)
+		return 0, fmt.Errorf("session %q has no store to read its authority from", sess.id)
 	}
 	if load.status != mqttOutboundValid || load.rec == nil || load.rec.State != mqttAuthorityServing ||
 		load.rec.Gen != ent.Gen || load.rec.Tenure != ent.Tenure {
-		return fmt.Errorf("the resume of %q under %q/%q was displaced: the outbound authority reads %v "+
+		return 0, fmt.Errorf("the resume of %q under %q/%q was displaced: the outbound authority reads %v "+
 			"and serves another tenure", sess.id, ent.Gen, ent.Tenure, load.status)
 	}
-	return nil
+	return load.seq, nil
 }
 
 // seedResumeLineage starts a custody rewrite's chain at the walk sequence, prefixed with
@@ -10428,7 +10439,9 @@ func (sess *mqttSession) seedResumeLineage(nonce string, walkSeq uint64) []uint6
 	return chain
 }
 
-func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCustodyCensus) (staged []mqttStagedRelease, err error) {
+// servingSeq is resumeServingAuthority's answer for this resume; zero leaves every verdict whose
+// register is not found on the record.
+func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCustodyCensus, servingSeq uint64) (staged []mqttStagedRelease, err error) {
 	defer sess.deferTerminalRetries()()
 	as := sess.asm
 	sess.mu.Lock()
@@ -10446,6 +10459,11 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	voidedNonces := make(map[string]bool, len(sess.voidedRegNonces))
 	for n := range sess.voidedRegNonces {
 		voidedNonces[n] = true
+	}
+	// The verdicts this walk may retire for want of a register, kept below only on an empty listing.
+	var unwritable map[string]struct{}
+	if servingSeq != 0 && !c.mqtt.experimentalSharedQoS2 {
+		unwritable = sess.quietVerdictsLocked()
 	}
 	sess.mu.Unlock()
 	if as == nil || idHash == _EMPTY_ || gen == _EMPTY_ {
@@ -10526,7 +10544,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// subjects, well under the JSMaxSubjectDetails truncation point, so this response is
 	// complete by construction. The sweep's account-wide walk has no such bound.
 	filter := mqttInflightWalkFilter(idHash, gen)
-	subjectCounts, serr := as.enumerateInflightSubjects(filter)
+	subjectCounts, listedThrough, serr := as.enumerateInflightSubjects(filter)
 	if serr != nil {
 		// EVERY failure, including a missing stream. Elsewhere — the orphan sweep, for
 		// instance — a stream-not-found is tolerated because it means "nothing to clean
@@ -10552,6 +10570,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	}
 	// Deterministic order, so a log line or a test does not depend on map iteration.
 	sort.Strings(subjects)
+	if len(subjects) != 0 || listedThrough < servingSeq {
+		unwritable = nil // a register stands, or the answering replica had not applied this resume's accept
+	}
 
 	loaded := make([]*StoredMsg, 0, len(subjects))
 	for start := 0; start < len(subjects); start += mqttInflightLoadBatch {
@@ -11805,7 +11826,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// standard the register walk's absence is settled on (observedPI): the filter is
 	// bounded by the 16-bit identifier, so the response is complete by construction.
 	markers := make(map[string]mqttMarkerLoad)
-	markerSubjects, merr := as.enumerateInflightSubjects(mqttInflightMarkerWalkFilter(idHash, gen))
+	markerSubjects, _, merr := as.enumerateInflightSubjects(mqttInflightMarkerWalkFilter(idHash, gen))
 	if merr != nil {
 		sess.setPISpaceIncomplete(c, fmt.Sprintf("the unsent markers could not be enumerated: %v", merr))
 		return nil, nil
@@ -12077,6 +12098,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		sess.mu.Unlock()
 		return nil, fmt.Errorf("the resume of %q was displaced by a newer connection on the same session "+
 			"object before it could install its in-flight state", sess.id)
+	}
+	for nonce := range unwritable {
+		sess.forgetVoidedRegLocked(nonce)
 	}
 	sess.applyDrainRegisterStateLocked(drainObs)
 	if sess.pendingPublish == nil {
@@ -12874,19 +12898,13 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		}
 		sess.settleRecoveryDropExclusion(cd.ref, cd.nonce, cd.dur, cd.sseq)
 	}
-	// A verdict whose register was NOT found is deliberately kept, not retired. Absence at
-	// this scan is not proof that no register will ever carry the nonce: R1 permits a
-	// superseded broker's create-only CAS to land LATE, after a takeover's resume has
-	// already run, and retiring the verdict on this scan's emptiness would leave that
-	// late register ordinary — an abandoned consumer's register nothing anywhere calls
-	// void, holding its identifier at every later resume. Kept, the verdict is
-	// self-healing instead: the scan that finally SEES the late register deletes it with
-	// proof (the loop above) and retires the verdict then. A store that never landed retires its
-	// own verdict where that is proven (retireNeverLandedVerdictLocked), on the broker that ran it;
-	// the residue is a nonce whose proof was never made or never saved (docs/CONFORMANCE.md).
-	//
-	// (This replaced an absence-based cleanup that a review showed to be exactly the
-	// late-CAS hazard above.)
+	// A verdict whose register was NOT found is retired only by the apply phase above, and only where
+	// no write of that register can still land (void_verdict_absence.go). Absence at this scan alone is
+	// not that proof, and a verdict retired without it would leave a register that lands late ordinary:
+	// an abandoned consumer's register nothing anywhere calls void, holding its identifier at every
+	// later resume. A verdict kept is self-healing: the scan that finally sees the register deletes it
+	// with proof (the loop above), and one that never landed goes where that is proven, on the broker
+	// that ran its admission (retireNeverLandedVerdictLocked) or at a later resume.
 	// Whatever the loops above changed should reach the record. Refused while the
 	// CONNECT holds the fence, which costs nothing: the resume's own save carries it.
 	sess.persistVoidedRegs(c)
