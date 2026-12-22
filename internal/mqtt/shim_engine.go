@@ -1051,14 +1051,9 @@ func (c *client) pubAllowedLocked(subject string) bool {
 	if !c.snapshotUsableLocked() {
 		return false
 	}
-	// The SERVICE connection's epoch, not this client's. While it is down nothing
-	// can be known about where a durable write would land: nats.go buffers the
-	// publish and flushes it on reconnect BEFORE the reconnect callback runs, so a
-	// callback that discovers the account changed discovers it after the effect has
-	// already been written into the new account. Refusing here is what stops the
-	// effect being buffered at all, and it costs little -- with the service
-	// connection down a JetStream store would time out anyway, so this is the same
-	// outcome reached sooner and said out loud.
+	// The SERVICE connection's state, not this client's. While it is down a durable
+	// write cannot be confirmed: a JetStream store would time out, so refusing here is
+	// the same outcome reached sooner and said out loud.
 	if acc, ok := c.srv.serviceAccount(); !ok || acc != c.authzSvcAccount {
 		return false
 	}

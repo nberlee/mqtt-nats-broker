@@ -117,11 +117,13 @@ and the startup `$JS.API.INFO` probe's answer on its API level. In a cluster tha
 comes only from the meta leader (`jsAccountInfoRequest` returns without answering on any
 other server), so the two checks reach the dialed server and the meta leader, at startup.
 Each refusal names the reported value and the floor, ends startup (exit 1), and is never
-waited on or retried, in either topology. What the checks do not reach stays an explicit
-deployment prerequisite: every other peer (the broker cannot enumerate peers without the
-system account, which the service identity does not hold), a later reconnect to another
-server or a meta-leader change (a snapshot, like the stream prerequisites), and
-`default_max_consumers`, which no client can read
+waited on or retried, in either topology. A server so old that it does not name a
+connection's account ("A NATS connection never changes account") already fails the
+connect, at its timeout, and is refused by the same check on the INFO it sent. What the
+checks do not reach stays an explicit deployment prerequisite: every other peer (the
+broker cannot enumerate peers without the system account, which the service identity does
+not hold), a later reconnect to another server or a meta-leader change (a snapshot, like
+the stream prerequisites), and `default_max_consumers`, which no client can read
 ([issue #97](https://github.com/nberlee/mqtt-nats-broker/issues/97)).
 
 The floor makes the `default_max_consumers` prerequisite
@@ -536,11 +538,9 @@ that has not served answers without waiting on nats.go's connection mutex. A sto
 probe reads the signal context itself, so no write can order itself before or after the
 signal, and a context that ends at the moment `Start` succeeds never answers `200 ready`.
 A failed start's unwinding, which `Start` completes before returning, answers `starting`:
-the broker has not served. `200 ready` claims connectivity and a current JetStream
-observation, not identity: a service connection that reconnected and could not be
-identified answers it again once an observation begun after the reconnect succeeds, while
-every auth-passthrough CONNECT is refused (the residual in `docs/CONFORMANCE.md`, "Only the
-named records are an operational interface").
+the broker has not served. A service connection whose credential names another account is
+not connected ("A NATS connection never changes account"), so it answers `503 nats
+disconnected`.
 
 **The JetStream observation**
 ([issue #188](https://github.com/nberlee/mqtt-nats-broker/issues/188)).
@@ -616,10 +616,10 @@ each a message, a level, typed fields and when it is written. A producer logs on
 a kind (`Str`, `Addr`, `Int`, `Uint`, `Flag`, `Dur`, `At`, `Reason`, `Err`), so a field's
 JSON type is the definition's: an address is its text, a duration its nanoseconds. A
 `text` field's wording (an error, a reason) is not part of the interface. The CONNECT
-refusals, the service identity's failures, the account change and the initialization
-retry are structured records for this reason: their facts used to be formatted into
-`msg`. Every other record, the core's per-connection printf records with their `cid:N`
-label included, is outside the interface.
+refusals, the service connection's account refusal and the initialization retry are
+structured records for this reason: their facts used to be formatted into `msg`. Every
+other record, the core's per-connection printf records with their `cid:N` label
+included, is outside the interface.
 
 **What keeps it true, and how far.** `internal/operational/testdata/interface.txt` is
 rendered from the definition (every `/readyz` combination, the exit statuses, the
@@ -17563,11 +17563,9 @@ does not match and the wait runs to its bound, with the same refusal. The barrie
 gates the reply: a reply is the answer whatever the barrier is doing, one already queued
 when the wait ends is still read, and a barrier whose flush fails gives no verdict. The
 refusal stays "unanswered" (server unavailable, below). The service connection's own
-identification keeps the plain bounded wait: it runs at Start and inside the reconnect
-callback, which is armed before Start's request, so two requests can overlap on one
-`LastError` slot, and a service identity denied the request is a misconfiguration that
-fails Start. The bound covers the wait only: the inbox registration's flush before it and
-a stalled socket write keep nats.go's own bounds.
+identification keeps the plain bounded wait: it runs once, at Start, which a service
+identity denied the request fails. The bound covers the wait only: the inbox
+registration's flush before it and a stalled socket write keep nats.go's own bounds.
 
 **Every asynchronous error nats.go reports for a per-client connection is a record in the
 JSON stream.** `backend.DialClient` installs an error handler, so nats.go's default, which
@@ -17643,35 +17641,15 @@ The cost is that an MQTT connection does not survive a transient NATS outage. Th
 fail-closed direction: the client's QoS 0 traffic would stop silently for the duration
 anyway.
 
-The service connection carries an epoch too, and it holds two things: the
-**account** it is bound to, and whether that is currently known. A disconnect
-marks it unknown; the reconnect handler re-asks and restores it only for the same
-account. Every snapshot records the account it was discovered against, and every
-publication gate, every delivery guard and every Will discharge requires that
-account to still be the current one, so an identity established for one account is
-not knowingly used to authorize a write into another, and a reconnect into a
-*different* account invalidates and closes every auth-passthrough client.
-
-That check is not, however, atomic with the write it guards, and this document must not
-claim it is. Between the check and the socket, a write can be held by the service
-connection's reconnect buffer, by the JSA send queue, or by a per-client reconnect buffer,
-and flushed after the connection has come back on a different account. Closing that
-absolutely needs the authorized account carried through the transport and validated at
-emission, which the broker does not do. It is a stated residual - `docs/CONFORMANCE.md`,
-residual 7 - and it requires an operator to repoint the service credentials while the
-broker runs; the remotely-reachable failures this section otherwise describes are closed.
-
-The binding is the ACCOUNT and deliberately not a per-reconnect incarnation. A
+The service connection's identity holds two things: the **account** it is bound to, and
+whether the connection is currently up. `Start` establishes the account, once; a
+disconnect marks it unknown and a reconnect restores it. Every snapshot records the
+account it was discovered against, and every publication gate, every delivery guard and
+every Will discharge requires that account to be the service connection's, currently
+known. The binding is the ACCOUNT and deliberately not a per-reconnect incarnation: a
 per-reconnect generation would advance on an ordinary same-account reconnect, refusing
 every live client's publications and withholding its deliveries permanently, with no event
-that would ever restore them. What the rule names is the account, so that is what is
-compared, and a reconnect into the same account is a non-event.
-
-Invalidating on the disconnect rather than on the reconnect is what makes this
-work at all: nats.go resends subscriptions and flushes its reconnect buffer
-**before** it queues the reconnect callback, so a callback that discovers an
-account change discovers it after the buffered effects have already landed in the
-new account.
+that would ever restore them.
 
 `UserInfo.Expires` is a remaining duration truncated to seconds. A **negative**
 value is an identity the server already considers expired and refuses the
@@ -17680,6 +17658,53 @@ CONNECT. **Zero** is refused by nothing, because it means both "no expiry" and
 arms a timer that invalidates the snapshot, and for zero the connection lifecycle
 above is what carries the guarantee - an identity that really expires loses its
 connection.
+
+### A NATS connection never changes account
+
+A write can be held after its check: by the reconnect buffer of the service connection or
+of a per-client one, or by the JSA send queue. So the check is not what keeps it in its
+account; the connection is
+([issue #87](https://github.com/nberlee/mqtt-nats-broker/issues/87)). Each `nats.Conn` the
+broker makes is bound to the account it was first admitted in, for its whole life
+(`accountBinding`, `internal/backend/account_bound_conn.go`), with auth passthrough on or
+off, and the binding is enforced on the physical connection:
+
+- nats.go re-authenticates on every reconnect, then resends its subscriptions and flushes
+  its reconnect buffer, and only then queues the reconnect callback. A callback therefore
+  learns of an account change after the effects have landed in the new account, and no
+  check above nats.go is atomic with the socket.
+- nats-server answers a connection's first PING with a PONG and, right after it, an INFO
+  with `connect_info` and the connection's `remote_account`. nats.go writes nothing but
+  CONNECT and PING before it has read that PONG. The fence withholds the PONG until it has
+  read that INFO and compared the account, and only then releases both.
+- Another account, no account, an INFO that does not come within the connect timeout, and
+  a handshake line or held data past 1 MiB fail the handshake's READ. nats.go then keeps
+  its reconnect buffer and tries again a second later. Failing a WRITE instead would lose
+  the buffer, which nats.go resets when flushing it fails.
+- One comparison per physical connection is enough, because nats-server does not move a
+  live connection: a configuration reload that moves its user closes it, and the one
+  setting that names an account for a connection without credentials, `no_auth_user`,
+  cannot be reloaded (`TestAccountChangeAlwaysClosesTheConnection` pins this on the linked
+  server).
+
+So a same-account reconnect replays what was pending, and while the credential names
+another account the connection stays down: `/readyz` answers `503 nats disconnected`, one
+`ERROR` record names the bound and the offered account, gates refuse, deliveries are
+withheld unacknowledged, Wills are held, and a delayed Will's record cannot reach `done`.
+It ends when the credential is back in the account, or with a restart, which binds anew.
+
+The fence reads NATS protocol lines, so nothing may encrypt or frame them between it and
+nats.go. The embedded server's in-process connection is wrapped directly. For a dialed one
+the broker supplies nats.go's dialer and negotiates TLS inside it, by nats.go's rules: TLS
+when a configured URL is `tls://` or the server requires it, after the server's first
+INFO, 1.2 at least, the system's trust store, the host name verified. The connect timeout
+bounds the first INFO, TLS and the rest of the handshake together. The INFO read before
+TLS is not authenticated, so the servers it names are removed before nats.go reads it. A
+server the cluster advertised as a bare IP usually has a certificate for a host name;
+nats.go verifies it against the name of the server that advertised it, which a dialer is
+not told, so the broker accepts a certificate valid for that IP, for a configured host
+name, or for a name it was already admitted under. WebSocket NATS URLs are refused at
+startup: nats.go frames them above the dialed connection, where the fence could not read.
 
 ### What a deployment must allow
 
@@ -18252,7 +18277,7 @@ an authorized Will.
 
 `will_blip_retry.go` closes it. A Will refused by the account fence is retained in
 memory with the account it was authorized against, and re-attempted when the
-service reconnect handler has rediscovered and revalidated that *same* account.
+service connection reconnects, which it only ever does into that *same* account.
 Four things about it are load-bearing:
 
 - **Only the fence's refusal is retried**, through the `errMQTTWillDestinationUnavailable`
@@ -18260,11 +18285,8 @@ Four things about it are load-bearing:
   nothing is partially applied and a later attempt duplicates nothing. Any other
   delivery error may follow a partial effect and is reported as a loss instead.
 - **`deliverWillRecord`'s fence stays the authority.** The queue does not decide
-  that a Will may be published; it only asks again, per record. A record whose
-  account is not the current one stays parked, so a broker that came back in a
-  *different* account publishes none of them and discards none of them either -
-  and a pass does not give up on the first refusal, because the refusals are
-  per-account.
+  that a Will may be published; it only asks again, per record, and a refused record
+  stays parked.
 - **One pass at a time, holding the pass lock across the publishes.** Each record stays in
   the queue, charged, until it is resolved, so the accounting is exact by construction: no
   capacity is handed out against records still in flight, and no discharge request is

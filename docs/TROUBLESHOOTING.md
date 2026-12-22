@@ -151,9 +151,10 @@ particular streams instead of `$JS.ACK.>`. Grant `$JS.ACK.>`
 - **Reason 0x8B (server shutting down):** the broker is stopping.
 - **Without a reason:** the client's own NATS connection dropped (each client has one
   under auth passthrough), or the client could not take a write within 10 s.
-- **Every client at once, with** `MQTT: the service connection reconnected into another
-  account; ...`: the broker's own NATS connection came back in another account, so no
-  identity checked against the old one stands.
+- **Publishing clients of a broker that logs** `NATS service connection refused: the server
+  put it in another account or named none`: the service credential now names another NATS
+  account than the one the broker started in. Put it back, or restart the broker to serve
+  the new account, whose broker state is separate.
 
 ## Broker state is lost when a NATS server fails
 

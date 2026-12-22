@@ -22,6 +22,27 @@ removed or given a new default, its replacement if any, and what an operator mus
   [nats-server#8894](https://github.com/nats-io/nats-server/pull/8894), so the
   2.15.3 consumer-info defect below no longer applies.
 
+### Changed
+
+- A broker whose NATS credential is moved to another account while it runs no longer
+  reconnects into that account: it stays disconnected (`/readyz` answers `503 nats
+  disconnected`) until the credential is back, or until a restart, which serves the new
+  account. Nothing written for the old account reaches the new one
+  ([issue #87](https://github.com/nberlee/mqtt-nats-broker/issues/87)).
+- **Log records.** Added: `NATS service connection refused: the server put it in another
+  account or named none`. Removed, because the broker no longer reaches these states:
+  `MQTT: the service connection reconnected but could not be identified; no CONNECT is
+  accepted`, `MQTT: the service connection dropped while it was being re-identified; the
+  account stays unknown` and `MQTT: the service connection reconnected into another
+  account; disconnecting every auth-passthrough client`. An alert on any of the three moves
+  to the new record.
+
+### Removed
+
+- `ws://` and `wss://` URLs in `-nats` (`MQTTNB_NATS_URLS`): the broker refuses to start
+  with one. Use the server's `nats://` or `tls://` listener. MQTT over WebSocket
+  (`-ws-port`) is unaffected.
+
 ## [0.1.0-alpha.1] - 2026-11-22
 
 The first published release.

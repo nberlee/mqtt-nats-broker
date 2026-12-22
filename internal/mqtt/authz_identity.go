@@ -13,8 +13,6 @@ import (
 	server "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
-
-	"github.com/nberlee/mqtt-nats-broker/internal/operational"
 )
 
 // The authenticated identity's NATS account and permissions, which the broker
@@ -252,10 +250,8 @@ var errMQTTIdentityRequestDenied = errors.New("publish denied")
 // whatever the barrier is doing, so the PONG is never a condition of admitting an identity,
 // and a barrier whose flush fails gives no verdict.
 //
-// The service connection's own identification (nc == replyOn) keeps the plain wait. It runs
-// at Start and inside the reconnect callback, which is armed before Start's own request, so
-// two requests on one LastError slot can overlap and a denial could not be attributed to
-// either; and a service identity denied the request is a misconfiguration that fails Start.
+// The service connection's own identification (nc == replyOn) keeps the plain wait: it runs
+// once, at Start, which a service identity denied the request fails.
 func mqttAwaitIdentityReply(nc, replyOn *nats.Conn, sub *nats.Subscription, before error) (*nats.Msg, error) {
 	if nc == replyOn {
 		return sub.NextMsg(mqttUserInfoTimeout)
@@ -558,12 +554,9 @@ func mqttHasWildcardToken(s string) bool {
 
 // serviceIdentity is what the broker knows about the connection its streams ride.
 //
-// It is an epoch, not a cached string, and for the same reason the per-client one
-// is: a disconnected service connection cannot tell us where a buffered write
-// would land. nats.go resends subscriptions and FLUSHES ITS RECONNECT BUFFER
-// before it queues the reconnect callback, so a callback that discovers an
-// account change discovers it AFTER the effects have already been written into
-// the new account. Only invalidating on the disconnect gets ahead of that.
+// The account is constant once Start established it: the backend refuses to reconnect into
+// another one (internal/backend, accountBinding). valid is whether the connection is up: a
+// disconnect clears it, so that an effect is refused, or a Will held, rather than buffered.
 type serviceIdentity struct {
 	mu      sync.Mutex
 	account string
@@ -572,16 +565,13 @@ type serviceIdentity struct {
 	// The service connection is the CALLER's, so the handlers armed on it are borrowed:
 	// what they replaced is kept here and put back when this server stops or fails to
 	// start (restoreServiceIdentityHandlers). Left installed, they would keep the stopped
-	// server reachable from a connection that outlives it and run its identity fetch on
-	// every later reconnect.
+	// server reachable from a connection that outlives it and run its Will passes on every
+	// later reconnect.
 	armed            bool
 	prevDisconnectCB nats.ConnErrHandler
 	prevReconnectCB  nats.ConnHandler
 }
 
-// serviceAccount returns the account the service connection is currently, and
-// provably, bound to. A false second result means the broker does not know --
-// which is refused, never assumed.
 // serviceAccount returns the account the service connection is currently, and
 // provably, bound to. A false second result means the broker does not know --
 // which is refused, never assumed.
@@ -666,78 +656,30 @@ func (s *Server) armServiceIdentityHandlers() {
 	}
 	s.svcID.mu.Unlock()
 	s.nrc.SetDisconnectErrHandler(func(*nats.Conn, error) {
-		// A disconnect IS the indeterminate case. Every publication gate and every
-		// delivery guard consults the epoch, so this is what stops an effect being
-		// produced at all -- rather than discovering on reconnect that it was
-		// buffered into the wrong account.
+		// Every publication gate and every delivery guard consults this, so an effect is
+		// refused at once rather than buffered for a reconnect that may not come.
 		s.svcID.mu.Lock()
 		s.svcID.valid = false
 		s.svcID.mu.Unlock()
 	})
-	s.nrc.SetReconnectHandler(func(nc *nats.Conn) {
-		id, err := mqttFetchIdentity(nc, nc)
-		if err != nil {
-			operational.ServiceConnectionUnidentified.Log(s.logger(), operational.Err(err))
-			return
-		}
-		// Re-checked before believing the answer. NATS serialises connection
-		// callbacks, so a disconnect that happens while this one is still running
-		// -- including during the request above -- has its handler QUEUED behind
-		// us: setting valid here without asking would revalidate a connection that
-		// is already gone, and publication gates would accept the stale account
-		// until the queued handler finally ran.
-		if !nc.IsConnected() {
-			operational.ServiceConnectionDroppedWhileIdentifying.Log(s.logger())
-			return
-		}
+	s.nrc.SetReconnectHandler(func(*nats.Conn) {
+		// A service connection that reconnected is in the account it had at Start: the backend
+		// refuses the handshake of any other one (internal/backend, accountBinding). So there is
+		// nothing to ask, only validity to restore, and only if Start established an account.
 		s.svcID.mu.Lock()
-		was := s.svcID.account
-		same := was == id.account
-		if same {
-			// The same account is the same destination, so nothing a live client
-			// was authorized against has changed and none of them is disturbed.
-			s.svcID.valid = true
-		}
+		established := s.svcID.account != _EMPTY_
+		s.svcID.valid = established
 		s.svcID.mu.Unlock()
-		if same {
-			// The destination is back and unchanged, so any Will held across the
-			// outage may now be published. It takes its own admission token rather
-			// than running inline here, because this callback can complete long
-			// after shutdown closed the dispatch gate. See will_blip_retry.go.
-			s.kickOwedImmediateWills()
-			s.kickOwedDelayedWills()
+		if !established {
 			return
 		}
-		// Not a routine event: the broker's streams are account-scoped, so a
-		// different account is a different broker. Existing clients are cut loose
-		// rather than left writing into it.
-		operational.ServiceAccountChanged.Log(s.logger(), operational.Str(id.account), operational.Str(was))
-		s.invalidateAuthPassthroughClients()
+		// The destination is back, so any Will held across the outage may now be published. The
+		// kicks take their own admission tokens rather than running inline here, because this
+		// callback can complete long after shutdown closed the dispatch gate. See
+		// will_blip_retry.go.
+		s.kickOwedImmediateWills()
+		s.kickOwedDelayedWills()
 	})
-}
-
-// invalidateAuthPassthroughClients revokes every per-client snapshot and closes
-// those sockets. Refusing only NEW connects would leave the already-connected
-// ones publishing into streams that are no longer the ones they were authorized
-// against.
-func (s *Server) invalidateAuthPassthroughClients() {
-	s.mu.Lock()
-	clients := make([]*client, 0, len(s.clients))
-	for _, c := range s.clients {
-		clients = append(clients, c)
-	}
-	s.mu.Unlock()
-	for _, c := range clients {
-		c.mu.Lock()
-		affected := c.mqttAuthzApplies()
-		if affected {
-			c.authzValid = false
-		}
-		c.mu.Unlock()
-		if affected {
-			c.closeTransport()
-		}
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -878,9 +820,8 @@ var mqttTestPublishGatePauseV atomic.Pointer[func()]
 // AND is the same incarnation this client's snapshot was taken against.
 //
 // Called immediately before a durable write, because the authorization gate ran
-// earlier and the epoch can move in between. It does not make the write atomic
-// with the check -- nats.go may buffer a publish across a reconnect, and nothing
-// on this side can unsend it -- so the residual is stated rather than implied.
+// earlier and the connection can have dropped in between. A write already past it
+// stays in its account: the transport refuses any other (serviceIdentity).
 func (c *client) serviceEpochStillOurs() bool {
 	if !c.mqttAuthzApplies() {
 		return true

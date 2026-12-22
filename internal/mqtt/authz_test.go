@@ -1262,12 +1262,9 @@ func loadQoS2HoldForAuthz(t *testing.T, c *client, subject string) *mqttQoS2Reco
 // TestServiceEpochInvalidOnDisconnectRefusesPublication covers the half of the
 // epoch that belongs to the SERVICE connection rather than to any client.
 //
-// It has to be invalidated on the DISCONNECT, not on the reconnect, and that is
-// not a stylistic preference: nats.go resends subscriptions and flushes its
-// reconnect buffer BEFORE it queues the reconnect callback, so a callback that
-// discovers the account changed discovers it after the buffered effects have
-// already been written into the new account. Invalidating on the disconnect is
-// what stops an effect being buffered at all.
+// It is invalidated on the DISCONNECT, so an effect is refused at once rather than
+// buffered for a reconnect that may not come. That a buffered one stays in its account
+// is the transport's (internal/backend, accountBinding).
 //
 // The discriminating observable is the REFUSAL, not the absence: with the epoch
 // invalid the publisher is refused deterministically (a 3.1.1 client by having
@@ -1420,7 +1417,7 @@ func TestSameAccountServiceReconnectDoesNotStrandClients(t *testing.T) {
 		t.Fatalf("publisher: %v", err)
 	}
 
-	// Simulate the reconnect handler's same-account outcome directly. Bouncing a
+	// Simulate the reconnect handler's outcome directly. Bouncing a
 	// real service connection would also tear down the JetStream assets and the
 	// delivery subscriptions, which is a different failure and would mask this one.
 	srv.svcID.mu.Lock()
@@ -1797,9 +1794,7 @@ func TestAuthorizedWillSurvivesAServiceBlip(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Withheld while the destination is unknown. Publishing it here would be the
-	// other failure -- into whatever account the connection is on, which nobody has
-	// re-identified.
+	// Withheld while the destination is unknown.
 	select {
 	case m := <-got:
 		t.Fatalf("the Will was published while its authorized destination was unknown (%q)", m.Payload())
@@ -1964,9 +1959,8 @@ func TestOwedWillQueueHonoursItsByteBoundUnderConcurrentParks(t *testing.T) {
 // TestOwedWillDischargeRefusedAfterShutdownGateCloses pins that the reconnect-driven
 // discharge is admitted like every other Will worker.
 //
-// A reconnect callback can finish identity discovery long after shutdown closed the
-// dispatch gate and after willWorkerWG observed zero. An unadmitted discharge could
-// then take the queue out from under discardOwedImmediateWills and publish through
+// A reconnect callback can run long after shutdown closed the dispatch gate and after
+// willWorkerWG observed zero. An unadmitted discharge could then take the queue out from under discardOwedImmediateWills and publish through
 // infrastructure being torn down -- or after shutdown reported completion.
 func TestOwedWillDischargeRefusedAfterShutdownGateCloses(t *testing.T) {
 	broker, _, _, srv := authzBrokerTrackingDials(t, authzConfOneAccount)

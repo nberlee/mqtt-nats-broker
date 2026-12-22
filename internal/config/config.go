@@ -342,7 +342,7 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.NATSURLs) == "" {
 		return fmt.Errorf("at least one NATS URL is required")
 	}
-	if err := validateNATSURLsCarryNoCredentials(c.NATSURLs); err != nil {
+	if err := validateNATSURLs(c.NATSURLs); err != nil {
 		return err
 	}
 	if c.MQTTPort <= 0 || c.MQTTPort > 65535 {
@@ -440,7 +440,7 @@ func validatePprofAddr(addr string) error {
 	return nil
 }
 
-// validateNATSURLsCarryNoCredentials refuses a NATS URL holding userinfo (user:password,
+// validateNATSURLs refuses a WebSocket NATS URL and a NATS URL holding userinfo (user:password,
 // or a token). nats.go presents a URL's userinfo in place of any credentials passed as
 // options, and every per-client auth-passthrough connection dials these same URLs, so a
 // credential here would authenticate every MQTT client as that one identity. It would
@@ -451,7 +451,7 @@ func validatePprofAddr(addr string) error {
 // dropped, and a scheme assumed when "://" is absent, since a scheme-less
 // "user:pass@host:4222" still carries userinfo there. Errors name the entry by position,
 // never by content: url.Parse's error quotes the whole URL, credential included.
-func validateNATSURLsCarryNoCredentials(urls string) error {
+func validateNATSURLs(urls string) error {
 	const flags = "nats (MQTTNB_NATS_URLS)"
 	n := 0
 	for _, entry := range strings.Split(urls, ",") {
@@ -471,6 +471,12 @@ func validateNATSURLsCarryNoCredentials(urls string) error {
 			return fmt.Errorf("%s URL #%d (%s://%s) carries credentials, which would replace every "+
 				"auth-passthrough client's own; give the service identity with nats-user/nats-pass "+
 				"(MQTTNB_NATS_USER/MQTTNB_NATS_PASS) or nats-creds (MQTTNB_NATS_CREDS)", flags, n, u.Scheme, u.Host)
+		}
+		// nats.go frames WebSocket above the connection the account fence reads
+		// (internal/backend, accountBinding), so the fence could not see who it was bound to.
+		if u.Scheme == "ws" || u.Scheme == "wss" {
+			return fmt.Errorf("%s URL #%d (%s://%s) is a WebSocket URL, which the broker does not support; "+
+				"use nats:// or tls://", flags, n, u.Scheme, u.Host)
 		}
 	}
 	return nil

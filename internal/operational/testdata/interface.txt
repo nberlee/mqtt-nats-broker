@@ -104,15 +104,10 @@ record "JetStream readiness probe failed" level=WARN
   when "per change, while the broker serves, from a readiness probe that succeeded (or none yet) to one that failed; `check` is `account info`, `session stream info` or `embedded server health`, and `err` says whether it went unanswered, was refused or was not answered by the stream's leader"
 record "JetStream readiness probe succeeded again" level=INFO
   when "per change back to a readiness probe that succeeded"
-record "MQTT: the service connection reconnected but could not be identified; no CONNECT is accepted" level=ERROR
+record "NATS service connection refused: the server put it in another account or named none" level=ERROR
+  field bound_account string
   field err text
-  when "per reconnect whose identity request fails; `/readyz` can answer `200 ready` once a JetStream observation begun after the reconnect succeeds"
-record "MQTT: the service connection dropped while it was being re-identified; the account stays unknown" level=WARN
-  when "per occurrence"
-record "MQTT: the service connection reconnected into another account; disconnecting every auth-passthrough client" level=ERROR
-  field account string
-  field previous_account string
-  when "per occurrence"
+  when "once per run of identical refusals, not per attempt; `/readyz` answers `503 nats disconnected` until the credential is back in `bound_account`"
 record "MQTT: refusing CONNECT: the service connection's account is not currently established" level=WARN
   when "per CONNECT refused for it"
 record "MQTT: refusing CONNECT" level=WARN
