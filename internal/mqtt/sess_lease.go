@@ -618,10 +618,12 @@ func (asm *mqttAccountSessionManager) runRetirementProof(sess *mqttSession,
 // parked action from the capsule rather than from the session, which by now names
 // a fresh incarnation and a nil client.
 //
-// The Will disposition is the same rule the fenced form applies, with the same
-// issue #86 ordering: a licensed disposal (a successor held in hand) discards, a parked
-// action outranks a live Will because parking is what MOVED the Will off the
-// connection, and otherwise a live connection's Will is consumed.
+// The Will disposition is the fenced form's rule plus the licence, which only this
+// disposal takes (issue #86): a licensed disposal (a successor held in hand) settles a
+// live connection's Will as a takeover (mqttSettleWillOnTakeover: an armed Will is
+// discarded, an owed one is not), a parked action outranks a live Will because parking
+// is what MOVED the Will off the connection, and otherwise a live connection's Will is
+// consumed.
 //
 // The caller holds the client-ID gate; sess.mu is not held.
 func (asm *mqttAccountSessionManager) disposeCaptured(sess *mqttSession,
