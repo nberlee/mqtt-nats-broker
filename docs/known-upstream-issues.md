@@ -35,16 +35,18 @@ Corrected and adopted: CALLOUT-CONN-TYPES (v2.15.2), CONSUMERINFO-NONODE-NOTFOUN
 (v2.15.4) and DRAIN-ACROSS-RECONNECT (nats.go v1.56.0, the client pin since 2026-11-17).
 The witness of issue #112 stops reproducing from v2.15.3 without an upstream correction
 (its section); every other issue still reproduces. INPROCESS-REFUSAL was re-run again on
-2026-12-22, on the pin and on both projects' `main` (its section).
+2026-12-22, on the pin and on both projects' `main` (its section). Upstream reports filed
+independently by third parties and found on 2026-12-22 are linked from the sections they
+extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 
 ## Index
 
 | ID | One line | Upstream | Blocks | Status |
 |---|---|---|---|---|
 | MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every admitted QoS 1/2 register in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.4 |
-| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
+| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632); adjacent: issue [#9062](https://github.com/nats-io/nats-server/issues/9062) (third party, open) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
-| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | To be filed | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Not yet filed; the witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused), while a per-subject lookup that fails still reads as an empty subject |
+| [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party, open) with fix PR [#9073](https://github.com/nats-io/nats-server/pull/9073) (open) | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; #9073 not witness-tested here |
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: to be reported by the owner (ROADMAP section 8) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); #9046 not witness-tested here |
 | PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
@@ -214,6 +216,25 @@ maintainer comment there (2026-09-22) treats a checksum failure as lost data.
 `firstMatchingMulti` changed: the enumeration skips the damaged record with no error and no
 gap, and the control delivers both.
 
+**An adjacent report: nats-server issue
+[#9062](https://github.com/nats-io/nats-server/issues/9062)** (filed by a third party on
+2026-12-18 against v2.15.3, open). On a `MaxMsgsPerSubject: 1` stream holding a record that
+fails its checksum, with `index.db` trusted, it reports this issue's behaviour (consumers
+skip the record, a direct get answers 404) and two more: an explicit delete of the record
+fails (500, 10057, because `removeMsgFromBlock` reads it first), and a new publish on the
+subject is stored and then fails, because `storeRawMsg` returns the `errBadMsg` of
+`removeMsgViaLimits` after the new record is written, leaving the subject counting two. The
+write-then-fail order is unchanged in v2.15.4 (`storeRawMsg`, `server/filestore.go`, read
+on 2026-12-22); the report's witness has not been run here. That shape is this broker's
+`MaxMsgsPer:1` registers in the `$MQTT.inflight.` space: an advance over a damaged register
+could land while its publish reports an error, and an exact delete of it would be refused.
+The maintainer (MauriceVanVeen) took it up for the 2.16 line on 2026-12-18, pointing at PR
+[#8945](https://github.com/nats-io/nats-server/pull/8945) (2.16, open), which verifies
+records when a block is loaded instead of on first lookup. A later comment there (another
+third party, 2026-12-20) reports that a `jsck: true` stream snapshot on v2.15.4 completes
+without error while dropping a record that fails its checksum. This issue's own report
+remains #8632; when a correction ships, it is witness-tested before the pin moves.
+
 ## issue #111: a point-read failure reads as absence
 
 The broker-side face of the same store conflation: an individual subject's read
@@ -245,7 +266,8 @@ that reads back `message not found`), so a create-only CAS does not establish th
 the subject was empty. This refuted
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s original
 substrate premise. Reproduced
-against `v2.15.0` on 2026-09-21. Upstream issue to be filed after alpha.
+against `v2.15.0` on 2026-09-21. Reported upstream since as nats-server issue #9072
+(below).
 
 **Re-run on v2.15.1 (2026-10-11): reproduces.** The create-only publish is admitted at a new
 sequence over the unreadable occupant, which is gone afterwards and stays gone across a
@@ -265,10 +287,31 @@ correction of the conflation, and the issue stays open:
 
 - `LoadLastSeq` discards the error of its per-subject lookup (`lastSeqLocked`) and reports
   "not found", so a create-only write over a subject whose per-subject state cannot be loaded
-  or recalculated is still admitted. That is a source reading; no witness reaches it yet.
+  or recalculated is still admitted. This repository has it from source only; no witness of
+  ours reaches it, while nats-server issue #9072 (below) reports one.
 - The server now answers the damaged subject both ways: the expectation check reports the
   occupant at sequence 1 while every read of it answers `message not found` (issue #110 and
   issue #111, which still reproduce).
+
+**Upstream: nats-server issue [#9072](https://github.com/nats-io/nats-server/issues/9072)**
+(filed by a third party on 2026-12-20, open). It reports the remaining case above with a
+witness on v2.15.4 and names the same discarded error (`_, seq, _ :=
+fs.lastSeqLocked(subject)` in `LoadLastSeq`, `server/filestore.go`, read again here on
+2026-12-22). With a KV history of five, a create-only publish (KV `Create`) is admitted over
+an existing key whose block cannot be read: with the block unreadable (`permission denied`)
+on one server, and on all three servers of an R3 stream; and with a compressed block that
+fails to decompress, on one server. With a history of one and the block unreadable, the
+write instead fails: on one server JetStream is disabled and the client gets no reply; on
+three servers with the block unreadable only on the leader, the leader disables JetStream
+and the client times out, yet both other servers store the new value and drop the old one,
+which the new leader then serves. The fix PR
+[#9073](https://github.com/nats-io/nats-server/pull/9073) (open, unmerged on 2026-12-22)
+makes `LoadLastSeq` return the lookup's error and read `""` / `>` through `msgForSeq`
+rather than `LoadLastMsg`. Neither the report's witness nor the PR has been run here. #9072
+replaces the report this section deferred: this broker's evidence (its create-only
+writers, listed in `docs/CONFORMANCE.md` as far as named so far and to be audited as
+complete first) goes to the owner as a comment there, not as a new issue. The item closes
+when a release carries a correction and the pin moves onto it.
 
 ## INPROCESS-REFUSAL: a refused in-process connect waits out the write deadline
 
