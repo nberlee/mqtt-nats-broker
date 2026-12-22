@@ -377,6 +377,7 @@ func TestVoidVerdictsDurableIgnoresRetirement(t *testing.T) {
 	}
 	e.sess.mu.Lock()
 	nonce := e.sess.pendingPublish[pi].regNonce
+	testOpenAdmissionLocked(t, e.sess, pi) // its store is out
 	e.sess.voidRegistrationsLocked(dur, mqttTestLicenceLocked(e.sess, nil))
 	rev := e.sess.voidedRegsRev
 	e.sess.mu.Unlock()

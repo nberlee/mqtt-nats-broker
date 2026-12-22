@@ -70,6 +70,9 @@ type mqttCustodyAdmission struct {
 	// attempts carries. The admission still reserves its identifier until it settles, but it
 	// no longer stands for a live obligation, so it licenses no projection (holdsAdmission).
 	lineageEnded bool
+	// scopeRetired: some attempt was dropped because its scope retired, which says nothing about
+	// whether it committed. Sticky: such an admission is never proven never-landed.
+	scopeRetired bool
 	unsettled    []mqttCustodyAttempt
 	// committed keeps every attempt that settled LANDED, handle and lineage: the LANDING PROOF an
 	// admission continuity record carries past this reservation's removal (issue #114, 3.6), so an
@@ -255,13 +258,13 @@ func (l *mqttCustodyLedger) attemptLanded(gen, nonce string, h *mqttTransitionHa
 
 // attemptNeverLanded records that the attempt positively never committed. It drops that
 // attempt only; it never touches an exchange entry, whatever lineage the attempt wrote.
-func (l *mqttCustodyLedger) attemptNeverLanded(gen, nonce string, h *mqttTransitionHandle) bool {
+func (l *mqttCustodyLedger) attemptNeverLanded(gen, nonce string, h *mqttTransitionHandle) mqttAdmissionRemoval {
 	if !l.forGen(gen) {
-		return false
+		return mqttAdmissionRemoval{}
 	}
 	adm := l.heldAdmissions[nonce]
 	if adm == nil {
-		return false
+		return mqttAdmissionRemoval{}
 	}
 	l.dropAttempt(adm, h)
 	return l.tryRemoveAdmission(nonce)
@@ -275,6 +278,7 @@ func (l *mqttCustodyLedger) attemptRetired(gen, nonce string, h *mqttTransitionH
 		return
 	}
 	if adm := l.heldAdmissions[nonce]; adm != nil {
+		adm.scopeRetired = true
 		l.dropAttempt(adm, h)
 		l.tryRemoveAdmission(nonce)
 	}
@@ -282,13 +286,13 @@ func (l *mqttCustodyLedger) attemptRetired(gen, nonce string, h *mqttTransitionH
 
 // finishAdmission marks the admission's ladder returned and removes the reservation when
 // nothing it submitted is still unsettled. Deferred on every return of admitInflightPublish.
-func (l *mqttCustodyLedger) finishAdmission(gen, nonce string) bool {
+func (l *mqttCustodyLedger) finishAdmission(gen, nonce string) mqttAdmissionRemoval {
 	if !l.forGen(gen) {
-		return false
+		return mqttAdmissionRemoval{}
 	}
 	adm := l.heldAdmissions[nonce]
 	if adm == nil {
-		return false
+		return mqttAdmissionRemoval{}
 	}
 	adm.ladderDone = true
 	return l.tryRemoveAdmission(nonce)
@@ -306,19 +310,36 @@ func (l *mqttCustodyLedger) dropAttempt(adm *mqttCustodyAdmission, h *mqttTransi
 	}
 }
 
+// mqttAdmissionRemoval is what a ledger call that may remove an admission's reservation reports.
+// The zero value is a call that removed nothing.
+type mqttAdmissionRemoval struct {
+	// freed: the removal freed capacity. Not when an attempt landed, whose exchange entry still
+	// holds the slot.
+	freed bool
+	// neverLanded: NO REGISTER OF THIS ALLOCATION EXISTS OR EVER WILL. The ladder returned, so no
+	// attempt will start, and every attempt it submitted (possibly none) positively never landed.
+	// The removal is the only point where that is whole: an abandonment inside the ladder cannot
+	// see an attempt the reconciler settles later, and once the reservation is gone its absence
+	// proves nothing.
+	neverLanded bool
+}
+
 // tryRemoveAdmission applies the admission removal rule: the ladder returned and nothing it
 // submitted is unsettled. Every submitted attempt is then Landed (and its exchange carries
-// the charge) or positively NeverLanded, so the admission's own charge is no longer needed.
-// It reports whether the removal FREED capacity: not when an attempt landed, whose exchange
-// entry still holds the slot.
-func (l *mqttCustodyLedger) tryRemoveAdmission(nonce string) bool {
+// the charge), positively NeverLanded, or of a retired scope, so the admission's own charge is no
+// longer needed.
+func (l *mqttCustodyLedger) tryRemoveAdmission(nonce string) mqttAdmissionRemoval {
 	adm := l.heldAdmissions[nonce]
 	if adm == nil || !adm.ladderDone || len(adm.unsettled) != 0 {
-		return false
+		return mqttAdmissionRemoval{}
 	}
 	delete(l.heldAdmissions, nonce)
 	l.dropPI(adm.pi, true)
-	return !adm.landed
+	_, exchange := l.heldExchanges[nonce] // a create's allocation nonce is its lineage
+	return mqttAdmissionRemoval{
+		freed:       !adm.landed,
+		neverLanded: !adm.landed && !adm.scopeRetired && !exchange,
+	}
 }
 
 // admissionLadderLive reports whether an admission of nonce is held whose ladder has NOT returned,

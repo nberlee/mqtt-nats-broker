@@ -258,9 +258,10 @@ func (sess *mqttSession) settleCustodyAttemptAdmitting(gen, nonce string, a mqtt
 		return true
 	case mqttTransitionNeverLanded:
 		sess.mu.Lock()
-		released := sess.custody.attemptNeverLanded(gen, nonce, a.handle)
+		removal := sess.custody.attemptNeverLanded(gen, nonce, a.handle)
+		sess.retireNeverLandedVerdictLocked(nonce, removal)
 		sess.mu.Unlock()
-		if released {
+		if removal.freed {
 			sess.releaseDeferredAfterCustody()
 		}
 	case mqttTransitionRetired:
@@ -279,10 +280,23 @@ func (sess *mqttSession) settleCustodyAttemptAdmitting(gen, nonce string, a mqtt
 // Session lock NOT held on entry.
 func (sess *mqttSession) finishAdmissionCustody(gen, nonce string) {
 	sess.mu.Lock()
-	released := sess.custody.finishAdmission(gen, nonce)
+	removal := sess.custody.finishAdmission(gen, nonce)
+	sess.retireNeverLandedVerdictLocked(nonce, removal)
 	sess.mu.Unlock()
-	if released {
+	if removal.freed {
 		sess.releaseDeferredAfterCustody()
+	}
+}
+
+// retireNeverLandedVerdictLocked retires the void verdict of an allocation whose admission's
+// removal proved that no register of it exists or ever will (mqttAdmissionRemoval.neverLanded):
+// there is nothing left for the verdict to call void, and no later scan could retire it. Called in
+// the critical section of the ledger call that removed the reservation.
+//
+// Lock held on entry.
+func (sess *mqttSession) retireNeverLandedVerdictLocked(nonce string, removal mqttAdmissionRemoval) {
+	if removal.neverLanded {
+		sess.forgetVoidedRegLocked(nonce)
 	}
 }
 

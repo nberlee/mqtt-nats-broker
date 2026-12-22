@@ -2305,9 +2305,14 @@ operation can trigger correctness loss or unbounded resource growth.
 
 - [ ] [issue #50: Split the in-flight stabilization
 follow-ups](https://github.com/nberlee/mqtt-nats-broker/issues/50).
-  Schedule the stale-metadata cleanup and settlement-fence work independently. The one
-  alpha-time part, deciding the compatibility-sensitive schema names, is in §1 ("In-flight
-  verdict schema names").
+  Open: retiring a void-register verdict because a resume scan finds no register for it.
+  That needs a fence a late create-only CAS cannot pass, for every class of register: today
+  a slot-only create names no authority, a persisted nonce names no class, and a tenure
+  fence does not exclude an admission ladder of the same tenure. What stays on the record
+  until then is stated in `docs/CONFORMANCE.md`. Done on 2026-12-22: an admission proven
+  never to have landed retires its own verdict, and a retired source whose consumer is gone
+  is shown to end with its exchange. The one alpha-time part, deciding the
+  compatibility-sensitive schema names, is in §1 ("In-flight verdict schema names").
 
 - [x] [issue #65: Send a CONNACK before closing an unauthorized
   CONNECT](https://github.com/nberlee/mqtt-nats-broker/issues/65): moved to §0.5 on
