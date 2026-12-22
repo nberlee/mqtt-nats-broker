@@ -1234,14 +1234,14 @@ restoreSession:
 			// at s1Seq under an authority SERVING at s1Gen, or chose the discard arm, or refused
 			// (issue #107 8b; displacedRetireTargets). Nothing here re-decides it.
 			if displaced != nil {
-				// Quiesce the QoS 2 move and release fences exactly as destroy does — a move or a
-				// release admitted before this point performs JetStream round trips, so draining
-				// them here is what stops one landing after the record has moved. Capture the
+				// Quiesce the QoS 2 move fence exactly as destroy does — a move admitted before
+				// this point performs JetStream round trips, so draining it here is what stops
+				// one landing after the record has moved. (No inbound release is executing: the
+				// permit drained their leases.) Capture the
 				// retirement targets, then re-mint the object as a FRESH incarnation while KEEPING
 				// seq at the predecessor's, because the handoff CAS is conditioned on it. No record
 				// and no resource is deleted on this path.
 				es.closeQ2AffAndDrain()
-				es.closeQoS2ReleaseAndDrain()
 				es.mu.Lock()
 				var durs []string
 				for sid, cc := range es.cons {
@@ -1257,7 +1257,6 @@ restoreSession:
 				durs = append(durs, es.drainDurablesLocked()...)
 				es.resetForReuseLocked(capsule.permit, mqttNewSessGen(), s1Seq)
 				es.mu.Unlock()
-				es.reopenQoS2ReleaseFence()
 				// The retiring incarnation's parked ingress is resolved now that the object has
 				// been re-minted, exactly as destroy's deferred resolveRetired does.
 				capsule.permit.tr.resolveRetired()

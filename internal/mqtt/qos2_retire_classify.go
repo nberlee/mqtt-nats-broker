@@ -34,9 +34,9 @@
 // sample below takes the RECORD TRANSACTION, under which an unresolved write of ours refuses.
 //
 // Taking that fence here cannot deadlock against a local destruction, and the argument is
-// structural rather than incidental. The apparent cycle is that a PUBREL holds the release
-// op and waits for the record transaction while clear() holds the record transaction and
-// waits for the release-op drain. It cannot become live because every local destruction
+// structural rather than incidental. The apparent cycle is that a PUBREL holds its lease
+// and waits for the record transaction while clear() holds the record transaction and
+// waits for the lease drain. It cannot become live because every local destruction
 // CLOSES AND DRAINS the incarnation tracker before prepareClear acquires the transaction:
 // this PUBREL's packet lease keeps the destroyer out of the transaction while the handler
 // runs, and a destroyer that closed the tracker first makes packet admission park or
@@ -126,9 +126,8 @@ func (sess *mqttSession) classifyQoS2ReleaseAgainstRetirement(asm *mqttAccountSe
 
 	// The fence. A refusal is not a verdict: a local writer holds it, or it is reserved
 	// for an announced blocking writer, and in neither case has anything been arbitrated.
-	// Never the blocking form — this runs on the client's readLoop with a release op
-	// outstanding, and a bounded wait here would hold that op across another writer's
-	// JetStream round trip.
+	// Never the blocking form — this runs with the release's lease held, and a bounded wait
+	// here would hold that lease across another writer's JetStream round trip.
 	tok, ok := sess.tryBeginRecordTx()
 	if !ok {
 		return mqttQoS2RetireUnresolved, fmt.Errorf("the session record fence is held, so the retirement question cannot be sampled")

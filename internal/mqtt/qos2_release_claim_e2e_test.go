@@ -349,29 +349,3 @@ func TestQoS2DupPublishWhileClaimedStillAnswersPubRec(t *testing.T) {
 		t.Fatalf("the claim must be untouched by a DUP PUBLISH: cur=%+v err=%v", cur, err)
 	}
 }
-
-// TestQoS2ClearRefusesReleaseOnTheSameBroker pins the in-process fence. Across
-// brokers the durable claim is the only arbiter, but a discard on THIS broker can
-// refuse to admit a release rather than race it — so no delivery can straddle the
-// discard locally.
-//
-// Mutation: remove the gate from mqttProcessPubRel and the message is delivered
-// after the session was discarded.
-func TestQoS2ClearRefusesReleaseOnTheSameBroker(t *testing.T) {
-	t.Parallel()
-	b := testQoS2Setup(t, "relclaim-fence")
-	pi := uint16(38)
-
-	testMQTTPublishV5(t, b.cp, 2, pi, b.topic, []byte("fenced-payload"))
-	testMQTTReadPubRecV5(t, b.rp, pi)
-
-	sess := testMQTTGetClient(t, b.s, b.pubID).mqtt.sess
-	sess.closeQoS2ReleaseAndDrain()
-	t.Cleanup(sess.reopenQoS2ReleaseFence)
-
-	testQoS2SendPubRel(t, b.cp, pi)
-	if reason, _ := testMQTTReadPubCompV5(t, b.rp, pi); reason != mqttReasonPacketIDNotFound {
-		t.Fatalf("PUBCOMP reason = 0x%x, want 0x%x", reason, mqttReasonPacketIDNotFound)
-	}
-	testQoS2ExpectNoDelivery(t, b)
-}

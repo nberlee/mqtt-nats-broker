@@ -964,56 +964,6 @@ func TestQoS2ClearWaitsOutACompletingRelease(t *testing.T) {
 	}
 }
 
-// TestQoS2ReleaseFenceRefusesDuringDiscard pins the in-process fence. Across
-// brokers the durable claim is the only arbiter, but on THIS broker a discard can
-// refuse to admit a release it would otherwise have to race — and it must reopen
-// the fence afterwards, because two callers reuse the session object as a fresh
-// session.
-func TestQoS2ReleaseFenceRefusesDuringDiscard(t *testing.T) {
-	t.Parallel()
-	e := testNewRelClaimEnv(t, "fence")
-
-	if !e.sess.beginQoS2ReleaseOp() {
-		t.Fatal("a live session must admit a release")
-	}
-	e.sess.endQoS2ReleaseOp()
-
-	// clear() drains and then reopens, so a reused session works again.
-	if err := e.sess.clear(false); err != nil {
-		t.Fatalf("sess.clear: %v", err)
-	}
-	if !e.sess.beginQoS2ReleaseOp() {
-		t.Fatal("clear() left the release fence closed; every later exchange on a reused session would answer 0x92")
-	}
-	e.sess.endQoS2ReleaseOp()
-
-	// While the fence is closed nothing is admitted, and a close waits for what it
-	// already admitted.
-	if !e.sess.beginQoS2ReleaseOp() {
-		t.Fatal("a live session must admit a release")
-	}
-	drained := make(chan struct{})
-	go func() {
-		e.sess.closeQoS2ReleaseAndDrain()
-		close(drained)
-	}()
-	select {
-	case <-drained:
-		t.Fatal("closeQoS2ReleaseAndDrain returned while a release was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	e.sess.endQoS2ReleaseOp()
-	select {
-	case <-drained:
-	case <-time.After(time.Second):
-		t.Fatal("closeQoS2ReleaseAndDrain did not return after the in-flight release finished")
-	}
-	if e.sess.beginQoS2ReleaseOp() {
-		t.Fatal("a closed fence admitted a release")
-	}
-	e.sess.reopenQoS2ReleaseFence()
-}
-
 // TestQoS2GenerationlessSessionIsRejected pins the reason the legacy hash-only
 // path was removed rather than left partially arbitrated.
 //

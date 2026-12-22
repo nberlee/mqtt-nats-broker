@@ -697,7 +697,7 @@ func TestMQTTInboundPipeErrorExitCompletesEarlierPackets(t *testing.T) {
 
 // TestMQTTInboundPipeAbortKeepsAClaimedRelease: a connection that aborts while the issuer is
 // inside a release's ordered step (its onward store already submitted) does not drop the
-// release: the release keeps its lease and release op and completes, awaiting the store and
+// release: the release keeps its lease and completes, awaiting the store and
 // committing the terminal state (implementation-time test, holistic round H1; M22 drops it).
 func TestMQTTInboundPipeAbortKeepsAClaimedRelease(t *testing.T) {
 	f := newInboundPipeFix(t, "pipe-abort-claimed", nil)
@@ -1469,8 +1469,15 @@ func TestMQTTInboundPipeLeases(t *testing.T) {
 		event  string
 		owners int
 	}
+	// Every subtest needs the QUEUED driver for its release, which a packet sent behind it in
+	// the same write gives only when the server reads both at once.
+	forceQueued := func(t *testing.T) {
+		mqttTestInboundForceQueuedV.Store(true)
+		t.Cleanup(func() { mqttTestInboundForceQueuedV.Store(false) })
+	}
 	t.Run("in FIFO order", func(t *testing.T) {
 		f := newInboundPipeFix(t, "pipe-lease-a", nil)
+		forceQueued(t)
 		f.send(f.pub(2, 7))
 		f.expect(mqttPacketPubRec, 7)
 		leaseA := f.pauseAt(mqttInboundQoS1, 1, "lease")
@@ -1534,13 +1541,14 @@ func TestMQTTInboundPipeLeases(t *testing.T) {
 	})
 	t.Run("a started job owns one", func(t *testing.T) {
 		f := newInboundPipeFix(t, "pipe-lease-b", nil)
+		forceQueued(t)
 		f.send(f.pub(2, 7))
 		f.expect(mqttPacketPubRec, 7)
 		fences := f.pauseAt(mqttInboundPubRel, 7, "fences")
-		readyAt := make(chan time.Time, 4)
+		ready := make(chan struct{}, 4)
 		setInboundHook(t, &mqttTestInboundResponseReadyV, func(j *mqttInboundJob) {
 			if f.mine(j) && j.pi == 7 {
-				readyAt <- time.Now()
+				ready <- struct{}{}
 			}
 		})
 		f.send(f.rel(7), f.pub(1, 1))
@@ -1569,26 +1577,203 @@ func TestMQTTInboundPipeLeases(t *testing.T) {
 		if owners < 1 {
 			t.Fatalf("the retirement's drain evaluation counted %d owners while a started release was in its fences", owners)
 		}
+		// Not a timestamp comparison with the response-ready hook: markReady releases the
+		// lease before it runs that hook, so correct code may complete the takeover first.
 		select {
 		case <-conn2:
 			t.Fatal("the takeover completed while a started release held no lease")
-		default:
+		case <-time.After(time.Second):
 		}
 		fences.release()
-		var ready time.Time
 		select {
-		case ready = <-readyAt:
+		case <-ready:
 		case <-time.After(15 * time.Second):
 			t.Fatal("the release never completed")
 		}
 		select {
-		case done := <-conn2:
-			if done.Before(ready) {
-				t.Fatal("the takeover completed before the release's lease was released")
+		case <-conn2:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the takeover never completed")
+		}
+	})
+
+	// A release held INSIDE its lease, past its claim and issuance with its onward store
+	// unanswered, holds a takeover's retirement off until it completes, on either driver.
+	// This is what keeps a local release out of the discard walk (sess_lease.go); with the
+	// release the only owner, a release that let go of its lease early is a retirement
+	// that completes while the store is held.
+	heldOff := func(t *testing.T, f *inboundPipeFix, store *inboundGate) {
+		t.Helper()
+		events := make(chan ev, 64)
+		setInboundHook(t, &mqttTestTrackerEventV, func(_ *mqttIncarnationTracker, e string, owners int) {
+			events <- ev{e, owners}
+		})
+		// The takeover's CONNACK body (flags, reason): only an accepted one with no session
+		// present is a retirement that completed rather than one that gave up as busy.
+		conn2 := make(chan [2]byte, 1)
+		go func() {
+			c, err := net.Dial("tcp", net.JoinHostPort(f.o.MQTT.Host, strconv.Itoa(f.o.MQTT.Port)))
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { c.Close() })
+			if _, err := c.Write(mqttV5CreateConnect(&mqttV5ConnInfo{clientID: f.cid, cleanStart: true})); err != nil {
+				return
+			}
+			if pt, body, err := inboundAckBenchReadPacket(bufio.NewReader(c)); err == nil &&
+				pt&mqttPacketMask == mqttPacketConnectAck && len(body) >= 2 {
+				conn2 <- [2]byte{body[0], body[1]}
+			}
+		}()
+		owners := -1
+		for sawWait := false; !sawWait; {
+			select {
+			case e := <-events:
+				switch e.event {
+				case "eval":
+					owners = e.owners
+				case "wait":
+					sawWait = true
+				}
+			case <-conn2:
+				t.Fatal("the takeover completed while the release's onward store was unanswered")
+			case <-time.After(15 * time.Second):
+				t.Fatal("the takeover never began its retirement")
+			}
+		}
+		if owners < 1 {
+			t.Fatalf("the retirement's drain evaluation counted %d owners while a release awaited its onward store", owners)
+		}
+		select {
+		case <-conn2:
+			t.Fatal("the takeover completed while the release's onward store was unanswered")
+		case <-time.After(time.Second):
+		}
+		store.release()
+		select {
+		case ack := <-conn2:
+			if ack[0]&0x1 != 0 || ack[1] != mqttConnAckRCConnectionAccepted {
+				t.Fatalf("the takeover answered flags %#x reason %#x, want an accepted clean start", ack[0], ack[1])
 			}
 		case <-time.After(30 * time.Second):
 			t.Fatal("the takeover never completed")
 		}
+	}
+	// deliveredOnce subscribes to the released message's live subject before the PUBREL and
+	// returns the check that it was fanned out, and stored, exactly once.
+	deliveredOnce := func(t *testing.T, f *inboundPipeFix) func() {
+		t.Helper()
+		nc, js := jsClientConnect(t, f.s)
+		t.Cleanup(nc.Close)
+		live, err := mqttTopicToNATSPubSubject([]byte(f.topic(7)))
+		if err != nil {
+			t.Fatalf("topic: %v", err)
+		}
+		sub, err := nc.SubscribeSync(string(live))
+		if err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		return func() {
+			t.Helper()
+			if _, err := sub.NextMsg(15 * time.Second); err != nil {
+				t.Fatalf("the released message was never fanned out: %v", err)
+			}
+			if m, err := sub.NextMsg(time.Second); err == nil {
+				t.Fatalf("the released message was fanned out twice (second: %q)", m.Data)
+			}
+			si, err := js.StreamInfo(mqttStreamName, &nats.StreamInfoRequest{SubjectsFilter: f.subject(7)})
+			if err != nil {
+				t.Fatalf("stream info: %v", err)
+			}
+			if n := si.State.Subjects[f.subject(7)]; n != 1 {
+				t.Fatalf("the released message was stored %d times, want once", n)
+			}
+		}
+	}
+	driverOf := func(t *testing.T, f *inboundPipeFix) <-chan bool {
+		direct := make(chan bool, 4)
+		setInboundHook(t, &mqttTestInboundSwitchV, func(c *client, kind mqttInboundKind, pi uint16, d bool) {
+			if c.mqtt != nil && c.mqtt.cid == f.cid && kind == mqttInboundPubRel {
+				direct <- d
+			}
+		})
+		return direct
+	}
+	requireDriver := func(t *testing.T, direct <-chan bool, want bool) {
+		t.Helper()
+		select {
+		case d := <-direct:
+			if d != want {
+				t.Fatalf("the release ran direct=%v, want %v", d, want)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the release was never dispatched")
+		}
+	}
+	t.Run("a queued release owns its lease until it completes", func(t *testing.T) {
+		f := newInboundPipeFix(t, "pipe-lease-c", nil)
+		f.send(f.pub(2, 7))
+		f.expect(mqttPacketPubRec, 7)
+		forceQueued(t)
+		direct := driverOf(t, f)
+		done := make(chan mqttInboundResp, 4)
+		setInboundHook(t, &mqttTestInboundResponseReadyV, func(j *mqttInboundJob) {
+			if f.mine(j) && j.kind == mqttInboundPubRel && j.err == nil {
+				done <- j.resp
+			}
+		})
+		delivered := deliveredOnce(t, f)
+		store := f.holdStoreResult(nil, 7)
+		f.send(f.rel(7))
+		requireDriver(t, direct, false)
+		store.wait(t, "the release's onward store")
+		// The PINGREQ's drain wait follows the end of the PUBREL's readLoop iteration and
+		// precedes the PINGREQ's own packet lease, so past it the release's job lease is the
+		// only owner.
+		drainWait := make(chan struct{}, 1)
+		setInboundHook(t, &mqttTestInboundWaitV, func(c *client, which string) {
+			if c.mqtt != nil && c.mqtt.cid == f.cid && which == "drain" {
+				select {
+				case drainWait <- struct{}{}:
+				default:
+				}
+			}
+		})
+		f.send([]byte{mqttPacketPing, 0})
+		select {
+		case <-drainWait:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the PINGREQ never waited for the pipe to drain")
+		}
+		heldOff(t, f, store)
+		select {
+		case r := <-done:
+			if r.pt != mqttPacketPubComp || r.reason != mqttReasonSuccess {
+				t.Fatalf("the release answered %#x reason %#x, want a success PUBCOMP", r.pt, r.reason)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the release never completed")
+		}
+		delivered()
+	})
+	t.Run("a direct release owns its packet lease until it completes", func(t *testing.T) {
+		f := newInboundPipeFix(t, "pipe-lease-d", nil)
+		f.send(f.pub(2, 7))
+		f.expect(mqttPacketPubRec, 7)
+		direct := driverOf(t, f)
+		delivered := deliveredOnce(t, f)
+		store := f.holdStoreResult(nil, 7)
+		f.send(f.rel(7))
+		requireDriver(t, direct, true)
+		store.wait(t, "the release's onward store")
+		heldOff(t, f, store)
+		// The direct driver writes the PUBCOMP under its packet lease, so it precedes the
+		// close the takeover's retirement waited behind.
+		f.expect(mqttPacketPubComp, 7)
+		delivered()
 	})
 }
 

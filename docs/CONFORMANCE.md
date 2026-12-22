@@ -3266,8 +3266,8 @@ Residuals:
     is published.** No durable intent exists for an owed-now Will, so a crash in between
     loses it. PRE-EXISTING; since
     [issue #86](https://github.com/nberlee/mqtt-nats-broker/issues/86) every
-    RECORD-DERIVED disposal discharges a parked Will, so only the licensed takeover drops
-    one, by design. Whether the window is net wider is not established. Closing it needs a
+    disposal discharges a parked Will, the takeover's included. Whether the window is net
+    wider is not established. Closing it needs a
     durable, cluster-visible Will intent (Will-outbox scope); recorded as a candidate
     follow-up.
   - A crash in the EXPIRY window, after a failed best-effort disconnect save, can leave a
@@ -4443,8 +4443,10 @@ The deviations that remain:
   classifier, observable there because the teardown claim makes the generation
   noncurrent before any deletion), and exclusivity is per-occupancy, made harmless by the
   marker's fence ([issue #66](https://github.com/nberlee/mqtt-nats-broker/issues/66)).
-  A discard that observes a claim waits briefly, and an in-process fence closes the
-  window on the same broker, but a broker that dies mid-release cannot be waited out.
+  A discard that observes a claim waits briefly, and on the same broker the window does
+  not exist (a release holds its incarnation's completion lease until it completes, and
+  the teardown runs only over a drained tracker), but a broker that dies mid-release
+  cannot be waited out.
 - **A discarded session leaves one small claim record per inbound QoS 2 exchange
   that was in flight** (roughly 150 bytes, on a subject scoped to the retiring
   incarnation): the `discarded` marker is the only durable proof a late releaser must

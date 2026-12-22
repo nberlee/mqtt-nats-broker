@@ -102,9 +102,10 @@
 // committed, and its live core-NATS fan-out may reach subscribers after the
 // discard released the session record. A discard that observes a claim waits
 // briefly (awaitQoS2Release), which closes the window whenever the releasing
-// broker is alive, and closeQoS2ReleaseAndDrain closes it outright on the same
-// broker — but a broker that dies mid-release cannot be waited out. See
-// docs/CONFORMANCE.md.
+// broker is alive, and on the same broker the window does not exist: a release runs
+// under its incarnation's completion lease until it completes, and a teardown runs only
+// under a retirement permit over a drained tracker (sess_lease.go). A broker that dies
+// mid-release cannot be waited out. See docs/CONFORMANCE.md.
 //
 // What is no longer true: a PUBREL that had merely read the hold record before an
 // unarbitrated purge went on to deliver, and its finalize read the resulting
@@ -145,82 +146,6 @@ const (
 	mqttQoS2DiscardWaitBudget   = 300 * time.Millisecond
 	mqttQoS2DiscardWaitInterval = 100 * time.Millisecond
 )
-
-// qos2RelCondLocked returns the release fence's condition variable, created on
-// first use. sess.mu must be held.
-func (sess *mqttSession) qos2RelCondLocked() *sync.Cond {
-	if sess.qos2RelCond == nil {
-		sess.qos2RelCond = sync.NewCond(&sess.mu)
-	}
-	return sess.qos2RelCond
-}
-
-// beginQoS2ReleaseOp admits one inbound QoS 2 release, or refuses because this
-// session is being discarded. Every caller that is admitted must call
-// endQoS2ReleaseOp.
-//
-// This is the in-process half of the serialization. The durable claim is what
-// arbitrates across brokers, but on THIS broker a discard can do better than
-// compete: it can refuse to admit a release it would then have to race.
-func (sess *mqttSession) beginQoS2ReleaseOp() bool {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.qos2RelClosing {
-		return false
-	}
-	sess.qos2RelInFlight++
-	return true
-}
-
-// endQoS2ReleaseOp releases a release admitted by beginQoS2ReleaseOp.
-func (sess *mqttSession) endQoS2ReleaseOp() {
-	sess.mu.Lock()
-	if sess.qos2RelInFlight > 0 {
-		sess.qos2RelInFlight--
-	}
-	if sess.qos2RelInFlight == 0 && sess.qos2RelClosing {
-		sess.qos2RelCondLocked().Broadcast()
-	}
-	sess.mu.Unlock()
-}
-
-// closeQoS2ReleaseAndDrain closes the release fence and waits for every admitted
-// release to finish. Called by clear() BEFORE it captures state, so that by the
-// time the discard walks the hold subjects no release on this broker can still be
-// between its claim and its fan-out.
-//
-// The fence must stay closed for the WHOLE of clear(), not merely across the
-// drain, which is why the caller pairs it with a deferred reopenQoS2ReleaseFence
-// rather than reopening beside the other per-connection resets: a release admitted
-// while the walk is running would be arbitrated correctly by the durable claim, but
-// then the same-broker case would be no better than the cross-broker one and the
-// fence would not be closing anything it uniquely can.
-//
-// sess.mu not held on entry.
-func (sess *mqttSession) closeQoS2ReleaseAndDrain() {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	sess.qos2RelClosing = true
-	for sess.qos2RelInFlight > 0 {
-		sess.qos2RelCondLocked().Wait()
-	}
-}
-
-// reopenQoS2ReleaseFence admits releases again. clear() is not only a teardown: two
-// paths REUSE the session object as a fresh session, and a permanently closed fence
-// would make every later inbound QoS 2 exchange on it answer 0x92. Safe because of
-// the incarnation lease together with the re-mint: a release is leased from before it
-// derives its hold subject until it ends and the fence closes over a drained tracker,
-// so a release admitted after the reopen derived its subject from the re-minted
-// generation, which this teardown cannot name. An intact return deletes nothing and
-// needs no re-mint.
-//
-// sess.mu not held on entry.
-func (sess *mqttSession) reopenQoS2ReleaseFence() {
-	sess.mu.Lock()
-	sess.qos2RelClosing = false
-	sess.mu.Unlock()
-}
 
 // mqttQoS2RelClaim is the release-claim record.
 //

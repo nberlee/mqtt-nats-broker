@@ -371,7 +371,7 @@ func (p *mqttInboundPipe) run(j *mqttInboundJob, more bool) error {
 		j.kind == mqttInboundAnswer && j.resp.send:
 		p.countLocked(j)
 	}
-	direct := p.emptyLocked() && (!more || j.kind == mqttInboundAnswer)
+	direct := p.emptyLocked() && (!more || j.kind == mqttInboundAnswer) && !mqttTestInboundForceQueuedV.Load()
 	if h := mqttTestInboundSwitchV.Load(); h != nil {
 		(*h)(p.c, j.kind, j.pi, direct)
 	}
@@ -755,8 +755,8 @@ func (p *mqttInboundPipe) runRelease(j *mqttInboundJob) {
 	for !j.issued {
 		if j.taken {
 			// The issuer claimed it: its onward delivery may already be submitted, so this
-			// release keeps its lease and its release op and completes it (awaiting the store,
-			// committing the terminal state) whatever the abort says. The issuer's step is
+			// release keeps its lease and completes (awaiting the store, committing the
+			// terminal state) whatever the abort says. The issuer's step is
 			// bounded and abort-aware, and it broadcasts when it is done.
 			if p.aborted() {
 				mqttTestInboundPause(j, "kept")
@@ -772,7 +772,6 @@ func (p *mqttInboundPipe) runRelease(j *mqttInboundJob) {
 			// The pre-store checkpoint, reached only while the issuer has NOT claimed the
 			// release: nothing onward was submitted, so the hold and the claim stay, exactly as
 			// an unresolved release leaves them.
-			j.rel.end()
 			p.drop(j)
 			return
 		}
@@ -1033,6 +1032,9 @@ var (
 	mqttTestInboundJoinedV         atomic.Pointer[func(c *client)]
 	mqttTestInboundDispatchV       atomic.Pointer[func(c *client, pt byte, drain bool, pending bool)]
 	mqttTestInboundPauseV          atomic.Pointer[func(j *mqttInboundJob, step string)]
+	// mqttTestInboundForceQueuedV queues a job run() would have run inline: which driver the
+	// first packet into an empty pipe takes depends on socket read boundaries otherwise.
+	mqttTestInboundForceQueuedV atomic.Bool
 	// mqttTestInboundWaitV runs, with p.mu held, when the readLoop is about to block in a
 	// pipeline wait ("space" or "drain"); it must not block.
 	mqttTestInboundWaitV atomic.Pointer[func(c *client, which string)]
