@@ -9288,19 +9288,32 @@ The invariants, in the order they matter:
   staged at all and its entry goes with the cancellation, the identifier excluded until its
   subject is read absent (`admissionNeverOpenedLocked`, `holdCancelledLocked`). The
   slot-only (experimental affine) store takes no reservation and has only its own
-  no-CAS-issued exit (`releaseCancelledReservation`). A scan that fails
-  to FIND the register deliberately keeps the verdict, because scan-time absence cannot
-  rule out a create-only CAS landing late: a slot-only create names no authority while a
-  persisted nonce names no class, so the scan cannot tell which verdicts an authority
-  advance would protect, and a tenure fence does not exclude an admission ladder still
-  running under the same tenure. Kept, the verdict is
-  self-healing — the scan that finally sees the register deletes it and retires the
-  verdict then, including a register found already TOMBSTONED, which is proof in hand
-  rather than an absence question. Proof-keyed retirement is also what keeps `VoidedRegs`
-  bounded across a client that subscribes and unsubscribes forever; what can stay is stated
-  in `docs/CONFORMANCE.md` ("The reclamation pass reclaims IDENTIFIERS, not VERDICTS").
-  Only a fence against a late CAS could license retiring such a verdict on absence, and a
-  time-based fence would rest a correctness invariant on a timing assumption.
+  no-CAS-issued exit (`releaseCancelledReservation`).
+  **A resume retires the verdicts it holds when its register listing names no register
+  at all and no write of their registers can still land** (`void_verdict_absence.go`,
+  [issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)); an empty listing
+  alone would leave a register that lands later ordinary. Every register create commits
+  in a batch that swaps the outbound authority under its writer's generation and tenure,
+  so one of an earlier tenure is below the resume's accept or refused. The listing
+  samples the stream's last sequence before its subjects, so one whose last sequence
+  reaches an authority record already serving this tenure names every register an
+  earlier tenure left; a responder that has not applied the accept answers less and
+  proves nothing. A listing that names any register retires nothing: which nonce that
+  register carries takes a second read, and that read brings no proof that its responder
+  had applied the accept. This tenure's own attempts run in this process, each under a
+  custody reservation that opens only on a scheduling entry of its nonce, so a nonce
+  with neither has no attempt outstanding and can start none. That is asked BEFORE the
+  listing: asked at apply, a ladder that landed and returned in between would read as
+  quiet beside a listing that missed its register. The retirement is in memory under the
+  apply's lock and rides the revision machinery below; a crash before the save repeats
+  the proof at the next resume. A connection with experimental shared QoS 2 enabled
+  retires nothing this way: a slot-only create names no authority, and a persisted nonce
+  names no class.
+  Otherwise the verdict is kept, and is self-healing: the scan that finally sees the
+  register deletes it and retires the verdict then, including a register found already
+  TOMBSTONED, which is proof in hand rather than an absence question. What can stay is
+  stated in `docs/CONFORMANCE.md` ("The reclamation pass reclaims IDENTIFIERS, not
+  VERDICTS").
 - **Its durability is a tracked revision, not an assumed save.** The verdict is often
   recorded by a delivery goroutine while the UNSUBSCRIBE that caused it holds the record
   fence, and that transaction may already have marshalled its record — so the addition

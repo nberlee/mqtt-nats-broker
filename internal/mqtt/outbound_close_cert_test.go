@@ -540,7 +540,7 @@ func TestResumeClearsEveryCertifiedToken(t *testing.T) {
 			}
 		}
 	})
-	subjects, err := s.e.asm.enumerateInflightSubjects(mqttInflightWalkFilter(s.e.sess.idHash, s.e.sess.gen))
+	subjects, _, err := s.e.asm.enumerateInflightSubjects(mqttInflightWalkFilter(s.e.sess.idHash, s.e.sess.gen))
 	if err != nil || len(subjects) != 4 {
 		t.Fatalf("the fixture needs four registers, has %d (%v)", len(subjects), err)
 	}

@@ -70,17 +70,6 @@ func testCancelWithHold(e *testInflightEnv, it *mqttBatchAdmission, lic mqttDest
 	e.sess.setPendingLocked(mqttPendingPublishMap, it.pi, mqttExpectExactly(ack), mqttNewCancelledHold(it.nonce))
 }
 
-// testCancelAsDrainStaging cancels the item as stageDrain does: the verdict is recorded, the
-// identifier excluded and the entry removed.
-func testCancelAsDrainStaging(e *testInflightEnv, it *mqttBatchAdmission, lic mqttDestroyLicence) {
-	e.sess.mu.Lock()
-	defer e.sess.mu.Unlock()
-	ack := e.sess.pendingPublish[it.pi]
-	e.sess.cancelRegPendingLocked(ack, lic)
-	e.sess.excludeIdentifierLocked(it.pi, e.sess.inflightSubjectLocked(it.pi), ack.regNonce)
-	e.sess.untrackPublishEntry(it.pi, mqttUntrackUnanswered)
-}
-
 func testOwedWithdrawal(e *testInflightEnv, lin string) *mqttWithdrawOwed {
 	e.sess.mu.Lock()
 	defer e.sess.mu.Unlock()

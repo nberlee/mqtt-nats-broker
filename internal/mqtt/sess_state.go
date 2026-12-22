@@ -951,11 +951,10 @@ type mqttPersistedSession struct {
 	// genuine later delivery. A
 	// nonce is minted with the allocation and never reused.
 	//
-	// WHAT DOES NOT REMOVE AN ENTRY, which is the part worth stating because this comment
-	// once claimed the opposite: a resume scan that merely FAILED TO FIND a register
-	// carrying it. No such removal exists, and its absence is deliberate — scan-time
-	// absence cannot rule out a late create-only CAS landing afterwards, so the scan KEEPS
-	// the verdict ("an absence is not a fact").
+	// WHAT DOES NOT REMOVE AN ENTRY BY ITSELF: a resume scan that merely FAILED TO FIND a register
+	// carrying it. A write still out could land after the scan, so the scan retires a verdict only
+	// where it lists no register and no such write can exist (void_verdict_absence.go), and
+	// otherwise keeps it.
 	//
 	// What DOES remove one is always a positive fact that makes the verdict unnecessary or
 	// not ours to hold: the register was never created and never will be (the admission that would
