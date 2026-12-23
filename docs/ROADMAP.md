@@ -2330,20 +2330,11 @@ operation can trigger correctness loss or unbounded resource growth.
   operators must perform a whole-bundle reset before leaving the experiment, and detecting
   or repairing incompatible experimental state is unsupported.
 
-- [ ] Consolidate embedded NATS servers across the fork-repair test fixtures. **Test
-  infrastructure, not a broker gap, and not an alpha blocker.** `sess_fork_repair_test.go`
-  starts one embedded server per subtest through `testNewInflightEnv`/`runNATS`, roughly
-  37 for the file. Sharing one server per top-level test would cut ~25 of them, but it is
-  NOT a harmless count optimization; the constraints a plan must answer, recorded in
-  [issue #29](https://github.com/nberlee/mqtt-nats-broker/issues/29)'s implementation
-  record: a fresh `Server`+account-manager+connection+node name per subtest (a shared asm
-  lets `dropPersistObservations` installs clobber each other, and the hard-coded `node1`
-  would make managers read each other's `Origin` writes as local), per-subtest quit
-  channels so one sibling's cleanup cannot stop the shared server, a durable-name audit
-  within each sharing group, and lingering watch/retained consumers accumulating in the
-  shared streams up to the 5-minute inactivity threshold. Any fixture change re-runs
-  [issue #29](https://github.com/nberlee/mqtt-nats-broker/issues/29)'s full mutation
-  table, since shared state can mask a discriminator whose assertions are unchanged.
+- [x] Decided not to consolidate the embedded NATS servers of the fork-repair test fixtures,
+  2026-12-23: each fixture keeps its own server, because fixtures sharing one would be peer
+  brokers over the same streams and could mask what a test discriminates. One server per
+  top-level test would remove only 16 of 58 server starts, and the flaky timing test that
+  motivated the item was replaced by a deterministic barrier in e1eab95.
 
 - [ ] Force two session-record proposals into the clustered pre-proposal window.
   **Test infrastructure, not a broker gap, not an alpha blocker, and deliberately not a
