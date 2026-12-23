@@ -2315,10 +2315,7 @@ operation can trigger correctness loss or unbounded resource growth.
   refused takeover, fixed with it: a CONNECT whose record and ownership reads straddle a
   rival for its client ID reads the record again and takes the session over.
 
-- [ ] After alpha, write an ADR for or against a schedule-backed delayed-Will timer.
-  A schedule may publish only into its own stream, so the ADR must preserve
-  [issue #35](https://github.com/nberlee/mqtt-nats-broker/issues/35)'s
-  atomic `$MQTT_sess` record/authority acceptance batch and must not claim cross-stream
-  cancellation. The broker, not the scheduler, remains responsible for MQTT publish
-  semantics. See the
-  [platform audit](https://github.com/nberlee/mqtt-nats-broker/issues/132).
+- [x] Decided against a schedule-backed delayed-Will timer, 2026-12-23: a JetStream message
+  schedule would replace only the wake-up, and the claim scan stays for its other duties
+  (`docs/ARCHITECTURE.md`, "Decision: a delayed Will's timer is not a JetStream message
+  schedule"; [platform audit](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
