@@ -817,12 +817,11 @@ func authzBrokerTrackingDials(t *testing.T, conf string) (broker string, dialed 
 // connection re-authenticates on every reconnect and may come back with different
 // permissions -- so the MQTT connection goes with it.
 //
-// But the Will must still fire. Every site that discharges a Will runs on the
-// teardown path, after the snapshot has been invalidated, so a broker that asked
-// "may this client publish?" there would suppress an AUTHORIZED Will on every
-// NATS blip. That is why the decision is captured at CONNECT and merely read
-// later, and this test is what makes that falsifiable: with the capture removed
-// and the epoch consulted instead, the Will vanishes and only this fails.
+// But the Will must still fire. By the time it is discharged the snapshot may
+// already be invalid, as it is on this trigger, so a broker that asked "may this
+// client publish?" there would suppress an AUTHORIZED Will on every NATS blip. That
+// is why the decision is captured at CONNECT and merely read later: with the epoch
+// consulted instead, the Will vanishes and this fails.
 func TestPerClientNATSLossClosesTheConnectionAndStillFiresAnAuthorizedWill(t *testing.T) {
 	t.Parallel()
 	broker, dialed, _, _ := authzBrokerTrackingDials(t, authzConfOneAccount)
@@ -877,8 +876,8 @@ func TestPerClientNATSLossClosesTheConnectionAndStillFiresAnAuthorizedWill(t *te
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("an AUTHORIZED Will must still fire when the snapshot is invalidated: " +
-			"the decision was captured at CONNECT precisely because every discharge site " +
-			"runs after the connection is gone")
+			"the decision was captured at CONNECT precisely because a discharge can run " +
+			"after the connection is gone")
 	}
 }
 
@@ -1451,7 +1450,7 @@ func TestSameAccountServiceReconnectDoesNotStrandClients(t *testing.T) {
 // TestWillOutboxRecordIsRefusedForAnotherAccount pins the destination binding on
 // the persisted delayed Will.
 //
-// A delayed Will is published long after its connection is gone, by an internal
+// A delayed Will can be published long after its connection is gone, by an internal
 // client with no identity of its own, so the RECORD is the decision. A decision
 // taken for one account cannot license a publication into another - and the
 // comparison is exact rather than "differs if set", because every writer of an
@@ -1624,14 +1623,10 @@ func TestNoDerivedSparkplugEffectAfterInvalidation(t *testing.T) {
 // TestDeniedWillIsNotPublishedUnderAuthPassthrough is the DENY half of the Will
 // decision, and until it existed the half was unfalsifiable.
 //
-// The decision is captured at CONNECT and only read on the teardown path, because
-// every discharge site runs after the snapshot is invalidated -- that much is
-// covered by the allowed-Will fixture above, which fails if the capture is replaced
-// by a live check. Nothing failed if the capture was replaced by the constant TRUE:
-// a census plus a mutation run confirmed that `c.willAuthorized = true` survived the
-// entire suite, tagged and untagged. The one denied-Will fixture in the tree is an
-// upstream cluster reference test on a broker with no client dialer, so mqttAuthzApplies
-// is false there and it never reaches this decision at all.
+// The decision is captured at CONNECT and only read at discharge, because the snapshot
+// may be invalid by then -- that much is covered by the allowed-Will fixture above,
+// which fails if the capture is replaced by a live check. This one fails if the
+// immediate site's verdict, or the capture itself, is replaced by the constant TRUE.
 //
 // Both arms run on ONE broker and are triggered the same way, so the control is not
 // merely a different test that happens to pass: it is the same mechanism, the same

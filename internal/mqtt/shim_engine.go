@@ -58,7 +58,7 @@ func (rf readCacheFlag) isSet(c readCacheFlag) bool { return rf&c != 0 }
 // ---------------------------------------------------------------------------
 
 // mqttClientOrigin distinguishes a real MQTT client from an internal
-// continuation acting on a decision taken earlier and recorded durably.
+// continuation acting on a decision taken earlier.
 //
 // It carries only the distinction that cannot be derived. Whether a real client
 // is governed by an identity at all depends on whether the broker has per-client
@@ -75,9 +75,10 @@ const (
 	mqttOriginClient mqttClientOrigin = iota //nolint:unused // the ordinary client origin is the zero value every unstamped construction takes, named so the strict arm reads as chosen
 	// mqttOriginCapturedDecision is an internal continuation -- a replayed Will,
 	// or anything else createInternalAccountClient builds. It carries no snapshot
-	// and never will; its authority is the decision taken at capture, which the
-	// durable record embodies. Stamped POSITIVELY, because inferring it from an
-	// absent snapshot would turn every missing snapshot into a grant.
+	// and never will; its authority is the decision taken at capture, which a
+	// persisted record embodies where the continuation replays one. Stamped
+	// POSITIVELY, because inferring it from an absent snapshot would turn every
+	// missing snapshot into a grant.
 	mqttOriginCapturedDecision
 )
 
@@ -733,10 +734,10 @@ func (s *Server) closeConnSetupGate() {
 func (s *Server) createInternalAccountClient() *client {
 	// mqttOriginCapturedDecision: this client has no identity of its own and never
 	// will. Everything it publishes -- a replayed Will above all -- acts on a
-	// decision taken while a real client's snapshot was valid and recorded
-	// durably, so asking it for a snapshot would refuse every internal
-	// continuation. It is stamped positively rather than inferred from the absent
-	// snapshot, because inferring it would make every missing snapshot a grant.
+	// decision taken while a real client's snapshot was valid, so asking it for a
+	// snapshot would refuse every internal continuation. It is stamped positively
+	// rather than inferred from the absent snapshot, because inferring it would make
+	// every missing snapshot a grant.
 	return &client{srv: s, acc: s.globalAccount(), nrc: s.nrc, kind: 0, origin: mqttOriginCapturedDecision}
 }
 
@@ -896,15 +897,14 @@ type client struct {
 	// lifetime for the identity. Stopped in closeConnection alongside
 	// connectTimer, for the same reason.
 	authzExpiry *time.Timer
-	// willAuthorized records, at CONNECT and while the snapshot is provably
-	// valid, whether this connection's Will may be published -- over its FULL
-	// effective-subject set, derived certificate subject included.
+	// willAuthorized records, at CONNECT and with the snapshot's usability checked as
+	// part of the decision, whether this connection's Will may be published -- over its
+	// FULL effective-subject set, derived certificate subject included.
 	//
 	// It is captured rather than re-derived because every site that discharges a
-	// Will runs AFTER the connection is gone: the delayed and takeover gates, the
-	// uncertainty-parked gate, and the immediate path all execute inside
-	// mqttHandleClosedClient, by which time the epoch above is already invalid.
-	// Asking there would suppress an authorized Will on every NATS blip.
+	// Will -- the delayed and takeover gates, the uncertainty-parked gate, and the
+	// immediate path -- can run after the epoch above has been invalidated. Asking
+	// there would suppress an authorized Will on every NATS blip.
 	willAuthorized bool
 }
 
@@ -953,12 +953,12 @@ func (c *client) isClosed() bool { return c.closed.Load() }
 //
 // Two ways it does not, and they are different in kind. An internal continuation
 // is stamped mqttOriginCapturedDecision at construction and acts on a decision
-// already taken and durably recorded -- that has to be a POSITIVE property,
-// because inferring it from an absent snapshot would make every failure to take
-// one a grant. Whereas "this broker has no per-client identities at all" is a
-// property of the SERVER, not of the client: with no dialer configured, every
-// client rides the service connection and IS the service credential, so there is
-// nothing per-client to enforce and nothing to snapshot.
+// already taken -- that has to be a POSITIVE property, because inferring it from an
+// absent snapshot would make every failure to take one a grant. Whereas "this broker
+// has no per-client identities at all" is a property of the SERVER, not of the
+// client: with no dialer configured, every client rides the service connection and IS
+// the service credential, so there is nothing per-client to enforce and nothing to
+// snapshot.
 //
 // Deriving the second from s.dialClient rather than stamping it on each client
 // keeps one fact in one place, and it does not weaken anything: where a dialer IS
@@ -1005,10 +1005,9 @@ func (c *client) snapshotUsableLocked() bool {
 // transient outage into a silently discarded Will.
 //
 // It reads the decision captured at CONNECT rather than asking now, because every
-// caller runs on the teardown path: the delayed and takeover gates, the
-// uncertainty-parked gate and the immediate path all execute after the connection
-// is gone and its snapshot has been invalidated, so asking would refuse every
-// Will rather than the denied ones.
+// caller -- the delayed and takeover gates, the uncertainty-parked gate and the
+// immediate path -- can run after its snapshot has been invalidated, so asking would
+// refuse authorized Wills along with the denied ones.
 //
 // Where no identity governs, there was nothing to capture and nothing to refuse.
 // Reading the captured flag unconditionally would drop EVERY Will on a broker

@@ -1590,17 +1590,6 @@ misconfiguration. Every writer stamps its authorizing account, so a mismatch is 
 operational change, not a persisted shape from an earlier build (the compatibility
 boundary in `docs/ARCHITECTURE.md`).
 
-**Residual 12 - two of the four Will discharge sites read the authorization decision
-without a fixture that proves it.** The decision is captured at CONNECT and read at the
-immediate path, the delayed-outbox gate, the lost-session-gate route
-(`mqttPublishOwedWill`) and the uncertainty-parked gate in `sess_uncertain.go`. Under a
-per-site mutation census (each verdict forced to `true`, whole suite tagged and untagged)
-the immediate and delayed-outbox sites fail their paired fixtures; **the other two
-(`mqttPublishOwedWill` and `sess_uncertain.go`) survive it**, so their claim rests on
-reading the code. Reaching them needs a record-derived eviction or a session-record
-ambiguity, neither drivable from a connection. Filed as
-[issue #88](https://github.com/nberlee/mqtt-nats-broker/issues/88) in `docs/ROADMAP.md`.
-
 **Residual 11 - a group message offered to a denied member has no delivery deadline while
 that member stays in the group.** A group message offered to a member the account denies
 (a deny entry, or a subject outside every allow entry) is handed back paced on the
