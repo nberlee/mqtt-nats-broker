@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,12 +87,18 @@ func TestOrdinaryAdmissionRefusesQoS1BeforeAnyWrite(t *testing.T) {
 	e := testOrdinaryAdmissionReady(t, "ordinary-admission-qos1")
 	writes := testCountAdmitWrites(t, e, nil)
 	o := testObserveJSA(t, &e.asm.jsa)
-	every := func(string) bool { return true }
 
 	pi, nonce := testAllocateOrdinary(t, e, testRealPubRelSrcSeq)
 	e.sess.mu.Lock()
-	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
+	idHash := e.sess.idHash
+	subject := mqttInflightSubject(idHash, e.sess.gen, pi)
 	e.sess.mu.Unlock()
+	// Every request but the broker's own background walks (the Will claim loop polls throughout),
+	// whose filters name no session.
+	every := func(target string) bool {
+		filter, walk := strings.CutPrefix(target, testJSAWalkTarget)
+		return !walk || strings.Contains(filter, idHash)
+	}
 	m := o.mark()
 	if e.sess.admitInflightPublish(e.c, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil) {
 		t.Fatal("an ordinary QoS 1 delivery was admitted")
