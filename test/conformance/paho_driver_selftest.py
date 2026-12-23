@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for paho_driver.py's CONNACK widening, against the pinned suite.
+"""Self-test for paho_driver.py's changes to the pinned suite.
 
 Usage:
   paho_driver_selftest.py <interop_dir>
@@ -19,14 +19,23 @@ sends nothing. The test requires that:
      a receiver thread may be reading that socket and a timeout is the socket's;
   6. undoing the widening restores the original behaviour.
 
-A suite revision that renames or moves getPacket or Client.connect fails here
-rather than silently dropping the widening. Exit status 0 on success, 1 otherwise.
+And of the SUBACK wait, with client b subscribed after client a's SUBACK arrived:
+
+  7. the suite's own wait on client a's list returns before client b's SUBACK;
+  8. the driver's returns only once client b's SUBACK is there;
+  9. the driver's gives up within twice the limit when client b's SUBACK never comes;
+  10. a wait on another list is not extended.
+
+A suite revision that renames or moves getPacket, Client.connect, Client.subscribe or
+Test.waitfor fails here rather than silently dropping a change. Exit status 0 on
+success, 1 otherwise.
 """
 import os
 import socket
 import sys
 import threading
 import time
+import types
 
 CONNACK_DELAY = 1.0
 # The timeout the suite's getPacket sets before every read.
@@ -77,6 +86,54 @@ def _answer(conn, stop):
                 pass
         except OSError:
             return
+
+
+def _check_suback_wait(paho_driver, failures):
+    """Checks 7 to 10. No broker: a SUBACK is an entry in the client's callback."""
+    import client_test5 as suite  # noqa: E402  (path set by main)
+    import mqtt.clients.V5 as mqtt_client  # noqa: E402
+    import mqtt.clients.V5.main as client_main  # noqa: E402
+    import mqtt.formats.MQTTV5 as MQTTV5  # noqa: E402
+
+    delay = 0.7
+
+    def wait(queue_name="subscribeds", limit=3, answered=True):
+        """Returns whether client b's SUBACK had come when the wait ended, and its length."""
+        suite.callback, suite.callback2 = suite.Callbacks(), suite.Callbacks()
+        suite.callback.subscribeds.append((1, None))
+        suite.callback.messages.append(None)
+        b = mqtt_client.Client(b"paho-driver-selftest-b")
+        b.registerCallback(suite.callback2)
+        b.sock = None  # the suite's send ignores a socket error
+        b._Client__receiver = types.SimpleNamespace(outMsgs={})  # read to mint an identifier
+        msgid = b.subscribe(["t"], [MQTTV5.SubscribeOptions(2)])
+        subacks = suite.callback2.subscribeds
+        timer = threading.Timer(delay, subacks.append, args=((msgid, None),))
+        if answered:
+            timer.start()
+        began = time.monotonic()
+        suite.Test("test_basic").waitfor(getattr(suite.callback, queue_name), 1, limit)
+        came, took = bool(subacks), time.monotonic() - began
+        if answered:
+            timer.join()
+        return came, took
+
+    if wait()[0]:
+        failures.append("the suite's own wait covered client b's SUBACK: the driver's is not needed")
+    originals = (client_main.Client.subscribe, suite.Test.waitfor)
+    undo = paho_driver.await_the_last_suback(suite)
+    try:
+        if not wait()[0]:
+            failures.append("the driver's wait ended before client b's SUBACK")
+        came, took = wait(limit=1, answered=False)
+        if came or not 0.9 <= took < 2.5:
+            failures.append("a SUBACK that never comes held a 1 s wait for %.2f s" % took)
+        if wait(queue_name="messages")[0]:
+            failures.append("a wait for a message was extended to client b's SUBACK")
+    finally:
+        undo()
+    if (client_main.Client.subscribe, suite.Test.waitfor) != originals:
+        failures.append("the SUBACK wait survived its undo")
 
 
 def main(argv):
@@ -164,11 +221,14 @@ def main(argv):
         stop.set()
         listener.close()
 
+    _check_suback_wait(paho_driver, failures)
+
     for f in failures:
         print("selftest: " + f, file=sys.stderr)
     if failures:
         return 1
-    print("paho_driver selftest: CONNACK read widened to %.1f s, other reads unchanged"
+    print("paho_driver selftest: CONNACK read widened to %.1f s, other reads unchanged; "
+          "a SUBACK wait covers the last SUBSCRIBE"
           % paho_driver.CONNACK_READ_TIMEOUT)
     return 0
 

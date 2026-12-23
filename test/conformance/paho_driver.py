@@ -26,12 +26,20 @@ Reads outside ``Client.connect`` are untouched: several tests use the 0.3 s time
 to show that a packet does NOT arrive. paho_driver_selftest.py checks both halves
 against the pinned suite revision.
 
+A test's wait for a SUBACK also waits for the SUBACK of the last SUBSCRIBE sent.
+test_subscribe_options and test_request_response subscribe client b, wait for
+client a's SUBACK, which is already there, and publish from client a at once. MQTT
+orders nothing across two connections, so a broker that reads the PUBLISH first owes
+client b no copy, and on a busy machine both tests failed on that. What they check,
+a delivery to an established subscription, is unchanged.
+
 Exit status: 0 if the single test passed, 1 otherwise (failure, error, or an
 unknown test name). ``--list`` always exits 0.
 """
 import inspect
 import sys
 import threading
+import time
 import unittest
 
 # How long Client.connect waits for the CONNACK, in seconds.
@@ -120,11 +128,50 @@ def widen_connack_read():
     return undo
 
 
+def await_the_last_suback(suite):
+    """Make the suite's waits for a SUBACK cover the last SUBSCRIBE sent; return an undo.
+
+    Only a wait on one of the suite's two ``subscribeds`` lists is extended, by at most
+    its own limit again. Every other wait, and a SUBSCRIBE no wait follows, is the
+    suite's own. A SUBACK that never comes ends the wait and is left to the test's
+    assertions.
+    """
+    import mqtt.clients.V5.main as client_main
+
+    orig_subscribe = client_main.Client.subscribe
+    orig_waitfor = suite.Test.waitfor
+    last = []
+
+    def subscribe(self, *args, **kwargs):
+        msgid = orig_subscribe(self, *args, **kwargs)
+        last[:] = [(self.callback, msgid)]
+        return msgid
+
+    def waitfor(self, queue, depth, limit):
+        orig_waitfor(self, queue, depth, limit)
+        if not last or not any(queue is cb.subscribeds for cb in (suite.callback, suite.callback2)):
+            return
+        callback, msgid = last[0]
+        deadline = time.monotonic() + limit
+        while all(acked != msgid for acked, _ in callback.subscribeds) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    client_main.Client.subscribe = subscribe
+    suite.Test.waitfor = waitfor
+
+    def undo():
+        client_main.Client.subscribe = orig_subscribe
+        suite.Test.waitfor = orig_waitfor
+
+    return undo
+
+
 def _load(interop_dir, host, port):
     sys.path.insert(0, interop_dir)
     import client_test5  # noqa: E402  (path set above)
 
     widen_connack_read()
+    await_the_last_suback(client_test5)
 
     # setData() declares host/port global but does not assign them; set them here
     # so they survive into setUpClass. topic_prefix is likewise only assigned in
