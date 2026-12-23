@@ -4241,7 +4241,10 @@ and residuals:
   reading the anchor. A whole-bundle reset deletes `$MQTT_willq` and every queued Will.
 - **A slow store defers a Will, never wedges one.** An unanswered authority read defers
   the Will to lease expiry and a later claimant; it is never lost or spuriously
-  published.
+  published. It also ends that claim pass, so the due Wills behind it, one already
+  licensed to publish included, wait for the next pass (5 s) or for their own broker's
+  timer. A terminal record whose anchor cannot be discharged does not end the pass: while
+  `$MQTT_sess` does not answer, each one costs the pass up to four request timeouts.
 - **Early cancellation is eager, never authoritative.** The claim pass may suppress a
   not-yet-due Will once its anchor shows a qualifying `minAt` (monotone); "nothing
   qualifies" never licenses a publication before `FireAt`. The phase is budgeted and
