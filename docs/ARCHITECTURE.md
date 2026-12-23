@@ -2335,6 +2335,53 @@ Operational constraints for the coupled streams:
   stream that merely looked right — one subject space, or batches disabled — would
   fail every CONNECT at the accept batch rather than degrade quietly.
 
+### Decision: a delayed Will's timer is not a JetStream message schedule
+
+**Decided 2026-12-23: against.** The enqueuing broker arms a local timer for `FireAt`,
+and every broker's claim scan of `$MQTT_willq` finds a due record that no timer fired.
+JetStream can hold such a timer itself, as a message schedule
+([ADR-51](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-51.md)).
+The outbox does not use one.
+
+*What a schedule could be.* A schedule publishes only to a subject of its own stream, so
+it could store a "Will due" message on `$MQTT_willq` for a broker to consume. It could not
+carry the decision. A Will is suppressed by its anchor's `minAt`, which the accepting
+CONNECT lowers on `$MQTT_sess` in the one atomic batch that commits its record and its
+authority ([issue #35](https://github.com/nberlee/mqtt-nats-broker/issues/35),
+[issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)), and no batch on that
+stream can cancel a schedule on another. So a broker would still claim the record, read the
+anchor, license the outcome, publish under the recorded authorization and commit `done`.
+
+*Why not.*
+
+- **It replaces only the wake-up, and the scan stays.** This reason decides it. The scan
+  also recovers a claim whose lease has lapsed, finishes terminal records, reports refused
+  ones, releases local timers whose record is gone, and cancels a superseded Will before it
+  falls due. The last one frees capacity: a client's authority holds at most
+  `mqttMaxWillAnchors` anchors, and a CONNECT that needs another is refused. A schedule
+  would add persisted state beside that scan and remove none of it.
+- **A one-shot schedule is purged when it fires.** A Will record that was its own schedule
+  would leave its subject empty before `done` is committed and the anchor discharged. A
+  late enqueue meets a standing record or a discharged anchor today; in that gap it would
+  meet neither, and fire the Will again. A separate schedule message closes the gap, at the
+  price of a second message to create, cancel and reconcile with the first.
+- **It needs rollup headers.** Enabling schedules enables `AllowRollup`, and schedules
+  cannot be disabled afterwards. Every broker-owned stream refuses `AllowRollup` (see
+  "Stream prerequisites"). MQTT identities are denied the namespace anyway, so what is lost
+  is a second line of defense.
+- **It is a format break.** `$MQTT_willq` would have a shape and messages that a broker of
+  the current format version refuses.
+
+*What declining costs.* Every scan reads every standing record, one request each, on every
+broker, due or not. A Will whose enqueuing broker is gone waits for a peer's scan to reach
+it: a scan starts every `mqttWillClaimInterval` (5 s), and a long walk, a failed request or
+an unexpired lease adds to that.
+
+*What would reopen it.* A deployment where that lateness or that scan is measured to
+matter. Two candidates keep the stream's shape and should be weighed first: arming local
+timers for the pending records a scan reads, and an observer consumer like the
+session-record watch. Neither has been evaluated.
+
 ### Two frontends taking over one session from the same base
 
 The session record is the sole arbitration. Two BROKER-AUTHORED CONDITIONAL writes taken
