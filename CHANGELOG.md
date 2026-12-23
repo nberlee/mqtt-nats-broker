@@ -43,6 +43,12 @@ removed or given a new default, its replacement if any, and what an operator mus
   with one. Use the server's `nats://` or `tls://` listener. MQTT over WebSocket
   (`-ws-port`) is unaffected.
 
+### Fixed
+
+- Two CONNECTs racing for one client ID: the later one takes the session over. It was
+  refused, and its connection closed, when the other's session was created or torn down
+  between its own reads of the session's state.
+
 ## [0.1.0-alpha.1] - 2026-11-22
 
 The first published release.

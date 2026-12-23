@@ -2310,23 +2310,10 @@ operation can trigger correctness loss or unbounded resource growth.
   top-level test would remove only 16 of 58 server starts, and the flaky timing test that
   motivated the item was replaced by a deterministic barrier in e1eab95.
 
-- [ ] Force two session-record proposals into the clustered pre-proposal window.
-  **Test infrastructure, not a broker gap, not an alpha blocker, and deliberately not a
-  §0.2 blocker.** Its
-  subject is the SAME-TERM clustered admission/apply window, which still exists: the
-  in-process per-subject map refusing the second same-base write with 10164 is exactly
-  what it targets. The CROSS-ELECTION consequence once attributed to it is retired (the
-  same-base boundary in `docs/CONFORMANCE.md`); retiring this bullet would need its own
-  audit of what a test here could still observe. `TestMQTTTakeoverCreateRaceReplicated`
-  asserts the property on a real Replicas=3 stream — one winner, a definite loser, the
-  winner's bytes surviving — but a barrier only makes both goroutines runnable, so it
-  cannot hold one proposal between clustered admission and apply and release a second into
-  that window. The mechanism itself is owned and tested upstream
-  (`jetstream_batching.go:777-782`, with `jetstream_batching_test.go:1576-1586` and
-  `jetstream_cluster_4_test.go:5158-5164`), which is why this is a limit on what a test
-  HERE can observe rather than a conformance residual. Closing it needs a seam in
-  nats-server, so an upstream issue is the likelier route than anything in this
-  repository.
+- [x] Held two session-record writes in the clustered pre-proposal window by withholding the
+  test cluster's routes, no nats-server seam needed, 2026-12-23. The CONNECT form found a
+  refused takeover, fixed with it: a CONNECT whose record and ownership reads straddle a
+  rival for its client ID reads the record again and takes the session over.
 
 - [ ] After alpha, write an ADR for or against a schedule-backed delayed-Will timer.
   A schedule may publish only into its own stream, so the ADR must preserve

@@ -2353,15 +2353,15 @@ including with an in-process write of any kind. And the pre-proposal check enrol
 write in the clustered in-process contention checks, which is what makes a concurrent
 create fail rather than silently interleave.
 
-That last clause is a **dependency contract, and the evidence for it lives upstream**:
-nats-server rejects a write whose subject is already in process
-(`jetstream_batching.go:777-782`) and tests that guard directly
-(`jetstream_batching_test.go:1576-1586`) and on a replicated stream
-(`jetstream_cluster_4_test.go:5158-5164`). This broker's own replicated tests assert the
-property that follows — from an empty subject exactly one create is admitted, the loser
-is definitely rejected, and the winner's bytes survive — but cannot force two proposals
-into the pre-proposal window, because no seam holds a proposal between admission and
-apply. That is a limit on what a test here can observe, not on what the broker does.
+That last clause is a **dependency contract**: nats-server refuses a conditional write
+whose subject is already in process (`checkMsgHeadersPreClusteredProposal`) and tests that
+guard itself. This broker's replicated tests pin what follows for its own writes. Admission
+needs only the stream leader and an apply needs a quorum, so a test that withholds the bytes
+between the nodes keeps the first write admitted and unapplied while the second arrives.
+Two record writes from one base, creates and updates alike, then give one 10164 and one
+winner whose bytes survive, and two CONNECTs whose acceptance batches meet the same way are
+both answered, the refused one by taking the session over (the `MeetBeforeApply` tests).
+They cover one leader's term, not a leader change.
 
 **A superseded teardown claim re-drives; it never proceeds at base 0.** `clear()` resets
 the sequence to 0, so a CONNECT that read a superseded claim as a completed discard would
@@ -11162,6 +11162,20 @@ derived budget bounds the compositions); so does a moved shared shard (below), a
 authority is read once more; an authority and shared shards still as frozen with the batch
 refused by a record CAS means the record moved, and the CONNECT reads it again
 (`errMQTTAcceptRecordMoved`).
+
+**A refused composition whose reads moved.** A CONNECT reads its session record first,
+then the authority it will displace, then what that authority names (the registry shard,
+the QoS 1 checkpoint, the closing ledger). A rival for the same client ID that lands
+between two of those reads makes them contradict each other: an authority serving a
+generation whose record read absent, a closed generation whose record read present, a
+Clean Start's retirement targets naming a generation already displaced. So no refusal to
+compose is final until the CONNECT has read the record again, and after it the ownership
+(`acceptReadsMoved`). Either one moved means a rival, and the CONNECT re-drives from the
+restore (`errMQTTAcceptRecordMoved`), within its bounded cycles. The record alone cannot
+decide it: a rival that created the session and tore it down leaves the record absent
+again. Of the registry shard only this client's own entries count, active and retiring,
+since every other client's creation moves the shard. With nothing moved, or a read that
+fails, the refusal stands.
 
 **A frozen batch against a moved shared shard** (`internal/mqtt/frozen_shared_members.go`,
 [issue #186](https://github.com/nberlee/mqtt-nats-broker/issues/186)). Two batch families

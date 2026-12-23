@@ -3929,12 +3929,14 @@ What it does NOT do:
   it carries a noncurrent generation**: R3 by construction, R4 only when the survivor
   carries one. Every pair of creates concedes, and no interleaving produces a FALSE fork
   between two creates.
-- **The Raft window itself is not reproduced by any test.** The tests stage the DURABLE
-  OUTCOME (two records off one parent, the later surviving under `MaxMsgsPer: 1`) with an
-  unconditional store. Not reproduced: pre-proposal admission against stale applied state,
-  the cleared in-process map, two success PubAcks to distinct brokers, and a second
-  election. The replicated-JetStream tests pin only that the pair survives Raft, a broker
-  handoff and a node restart.
+- **The cross-election Raft window is not reproduced by any test.** Within one leader's term
+  two broker-authored writes are held in the admission window together
+  (`TestMQTTTakeoverRecordWritesMeetBeforeApplyReplicated`). For the fork the tests stage
+  the DURABLE OUTCOME (two records off one parent, the later surviving under
+  `MaxMsgsPer: 1`) with an unconditional store. Not reproduced: a new leader's admission
+  against stale applied state, the cleared in-process map, two success PubAcks to distinct
+  brokers, and a second election. The replicated fork tests pin only that the pair
+  survives Raft, a broker handoff and a node restart.
 - **A drain whose consumer another broker decided is NOT reinstated, and what only it
   carried is lost
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)).** Fork repair
