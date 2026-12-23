@@ -47,8 +47,8 @@ extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 | [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632); adjacent: issue [#9062](https://github.com/nats-io/nats-server/issues/9062) (third party, open) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) and [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) affine cleanup | Filed; reproduces on v2.15.4 |
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
 | [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party), closed by PR [#9073](https://github.com/nats-io/nats-server/pull/9073), merged to `main` on 2026-12-22, not in a release | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; the correction is on nats-server `main`, unreleased and not witness-tested here |
-| INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: to be reported by the owner (ROADMAP section 8) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); #9046 not witness-tested here |
-| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | To be reported by the owner | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); same source on `main` |
+| INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: PR [#2336](https://github.com/nats-io/nats.go/pull/2336) (the owner's, open) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); neither fix PR is witness-tested here |
+| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | PR [#8906](https://github.com/nats-io/nats-server/pull/8906) (the owner's, approved, open) | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); #8906 not witness-tested here |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
 | BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
@@ -369,9 +369,11 @@ missing credentials, a denying auth callout and the server's connection limit
 also to an account's connection limit, the witness's second case, which those tests do not
 cover; the witness above has not been run against it. The nats.go half (the handshake's
 writes bounded by `FlusherTimeout` rather than by the deadline `processConnectInit` sets)
-matched no report in searches of nats.go's issues and pull requests on 2026-12-22
-(`InProcessServer`, closed pipe, `FlusherTimeout`, in-process); the owner reports it
-(`docs/ROADMAP.md` section 8).
+is the owner's PR [#2336](https://github.com/nats-io/nats.go/pull/2336) (2026-12-23,
+open): no write extends the handshake's deadline, and a failed handshake closes the
+connection at once instead of flushing first. Read from the source, that alone ends a
+refused in-process connect at the connect timeout, still without the server's error, which
+needs the nats-server half. The witness has not been run against it either.
 
 **Here.** Embedded mode with auth passthrough refuses a wrong MQTT credential about 10 s
 late, and a wrong service credential fails startup after the same delay with the pipe
@@ -404,11 +406,18 @@ interest channel), so a message selected just after the last subscriber's UNSUB 
 to nobody.
 
 **Where.** `server/consumer.go` `didNotDeliver` and `loopAndGatherMsgs`, v2.15.2 and
-`main` (checked 2026-11-04). No existing upstream issue found. Witness (outside this repository):
+`main` (checked 2026-11-04). Witness (outside this repository):
 a racing publisher, the subscription drained before resubscribing; 6 of 200 rounds are
 redelivered only at AckWait. Re-run on 2026-12-16 with the versions interleaved: 24 of 600
 rounds on v2.15.2 and 17 of 600 on v2.15.4, every late one at AckWait; `didNotDeliver` is
 unchanged in v2.15.4.
+
+**Upstream.** The owner's PR [#8906](https://github.com/nats-io/nats-server/pull/8906)
+(2026-11-17; approved and open on 2026-12-23): when a push delivery fails and no delivery
+interest is left, not counting closed subscriptions, a still-pending message goes on the
+redelivery queue and is sent once interest returns. A delivery that fails while interest
+is left, and a message that has reached `MaxDeliver`, are left to AckWait. The witness has
+not been run against it.
 
 **Here.** The remaining part of a QoS 1/2 offer racing its subscriber's detach
 (`docs/CONFORMANCE.md`). The broker never sees a reply subject for such a push and does
