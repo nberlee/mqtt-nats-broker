@@ -48,9 +48,9 @@ extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
 | [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party), closed by PR [#9073](https://github.com/nats-io/nats-server/pull/9073), merged to `main` on 2026-12-22, not in a release | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; the correction is on nats-server `main`, unreleased and not witness-tested here |
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: PR [#2336](https://github.com/nats-io/nats.go/pull/2336) (the owner's, open) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); neither fix PR is witness-tested here |
-| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | PR [#8906](https://github.com/nats-io/nats-server/pull/8906) (the owner's, approved, open) | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (17 of 600 rounds wait for AckWait on v2.15.4); #8906 not witness-tested here |
+| PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | PR [#8906](https://github.com/nats-io/nats-server/pull/8906) (the owner's), merged to `main` on 2026-12-23, not in a release | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (16 of 600 rounds wait for AckWait on v2.15.4, and 16 of 600 on #8906's parent commit against 0 of 600 on #8906, 2026-12-23) |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
-| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | To be reported by the owner | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` |
+| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | PR [#9095](https://github.com/nats-io/nats-server/pull/9095) (the owner's, open): syncs only with `sync_interval: always` | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` (2026-12-23); #9095 not witness-tested here |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
 
 ## MAXMSGSPER-REVIVAL: a limit-evicted record revives on raw-block recovery
@@ -405,19 +405,23 @@ interest asynchronously (`loopAndGatherMsgs` gates on `o.active`, updated from t
 interest channel), so a message selected just after the last subscriber's UNSUB is routed
 to nobody.
 
-**Where.** `server/consumer.go` `didNotDeliver` and `loopAndGatherMsgs`, v2.15.2 and
-`main` (checked 2026-11-04). Witness (outside this repository):
+**Where.** `server/consumer.go` `didNotDeliver` and `loopAndGatherMsgs`, v2.15.2 to
+v2.15.4. Witness (outside this repository):
 a racing publisher, the subscription drained before resubscribing; 6 of 200 rounds are
 redelivered only at AckWait. Re-run on 2026-12-16 with the versions interleaved: 24 of 600
 rounds on v2.15.2 and 17 of 600 on v2.15.4, every late one at AckWait; `didNotDeliver` is
-unchanged in v2.15.4.
+unchanged in v2.15.4. Run on 2026-12-23 against the correction, two versions side by side:
+16 of 600 rounds waited for AckWait on v2.15.4 and none of 600 on `main` at `16441874`;
+16 of 600 on #8906's parent commit `a62908a9` and none of 600 on its merge commit
+`a4604496`.
 
-**Upstream.** The owner's PR [#8906](https://github.com/nats-io/nats-server/pull/8906)
-(2026-11-17; approved and open on 2026-12-23): when a push delivery fails and no delivery
-interest is left, not counting closed subscriptions, a still-pending message goes on the
-redelivery queue and is sent once interest returns. A delivery that fails while interest
-is left, and a message that has reached `MaxDeliver`, are left to AckWait. The witness has
-not been run against it.
+**Upstream.** Corrected on `main`, not in a release. The owner's PR
+[#8906](https://github.com/nats-io/nats-server/pull/8906) (merged 2026-12-23): when a push
+delivery fails and no delivery interest is left, not counting closed subscriptions, a
+still-pending message goes on the redelivery queue and is sent once interest returns. A
+delivery that fails while interest is left, and a message that has reached `MaxDeliver`,
+are left to AckWait. It closes when a release with the correction is adopted under the
+ordinary reviewed-bump procedure.
 
 **Here.** The remaining part of a QoS 1/2 offer racing its subscriber's detach
 (`docs/CONFORMANCE.md`). The broker never sees a reply subject for such a push and does
@@ -484,14 +488,33 @@ A batch that times out says how far the broker's send loop had recorded its comm
 publication at expiry, with the time on each side: a wait that expired before publication
 began was the broker's, while the recorded handoff bounds nothing on the store's side.
 
-**Upstream.** To be reported by the owner; no matching issue was found in a search on
-2026-11-17 (#8810, group commit for `sync_interval: always`, is adjacent). The same
-ordering is on `main` at `fc69bed`, and in v2.15.4 (`readyForCommit`, `newBatchStore` and
-`FlushAllPending` are unchanged; a 2026-12-16 run on a memory-backed filesystem shows the
-waits on both versions but cannot measure a sync). When a release syncs outside the
-stream-wide locks,
-the pin moves onto it and CONNECT latency is re-measured: a correction cannot by itself
-guarantee that a CONNECT's own batch syncs finish within 300 ms.
+**Upstream.** The owner's PR [#9095](https://github.com/nats-io/nats-server/pull/9095)
+(2026-12-23, open): the staging store syncs before the commit only when the server runs
+with `sync_interval: always`; otherwise the commit still writes the staged messages out
+but does not sync them. The unconditional sync came with PR
+[#8539](https://github.com/nats-io/nats-server/pull/8539) in v2.15.0. The PR's own
+benchmark, plain publishes beside four connections committing two-message batches on an R1
+file stream, takes the median from 10.6 ms to 0.62 ms and p99 from 22.0 ms to 2.3 ms with
+the default sync interval, and leaves both about the same with `sync_interval: always`.
+The witness above has not been run against it. (#8810, group commit for
+`sync_interval: always`, is adjacent.) Until it lands the ordering is unchanged:
+`readyForCommit`, `newBatchStore` and `FlushAllPending` are the same in v2.15.4 as in
+v2.15.2 (a 2026-12-16 run on a memory-backed filesystem shows the waits on both versions
+but cannot measure a sync), and `main` at `16441874` still syncs unconditionally.
+
+**What adopting it changes.** Two things to settle in the bump that ships it:
+
+- **Power loss.** Without `sync_interval: always`, a power loss during a commit can leave
+  an R1 batch partially applied, as before v2.15.0 (the PR states this). The broker relies
+  on a batch being indivisible (`docs/ARCHITECTURE.md`, "JetStream behaviors this design
+  depends on"), so the bump states that exposure there and in `docs/CONFORMANCE.md`.
+- **`sync_interval: always` keeps the wait.** The sync stays under the stream's locks
+  there, so this defect stays open for that setting.
+
+CONNECT latency is re-measured on the release that ships it, and only that decides what is
+left of the residual: that the CI waits are this sync is consistent with the evidence, not
+proven, and a correction cannot by itself guarantee that a CONNECT's own batches finish
+within 300 ms.
 
 ## STREAMINFO-NOTFOUND-AFTER-CREATE: a just-created stream is reported not found
 

@@ -3396,8 +3396,10 @@ atomic batches on `$MQTT_sess` before its CONNACK, and nats-server v2.15.4 syncs
 batch's staging store under the stream's locks, so a CONNECT can wait for other clients'
 session-stream commits, background reclamation included, as well as its own staging
 sync. The broker gives no bound on
-CONNECT latency on such a store. Not an alpha blocker: it closes when a nats-server
-release syncs outside the stream-wide locks and CONNECT latency is re-measured on it.
+CONNECT latency on such a store. Not an alpha blocker. The open fix PR
+[#9095](https://github.com/nats-io/nats-server/pull/9095) drops that sync unless the
+server runs with `sync_interval: always`; what remains of this gap is decided by
+re-measuring CONNECT latency on a release that ships it.
 
 ### A reconnect racing its own DISCONNECT
 
@@ -3514,8 +3516,9 @@ offer reached any broker callback. These remain:
 
 - **A push JetStream routes to no subscriber.** A message selected under stale interest,
   or routed after the UNSUB, reaches no subscriber, and push-mode `didNotDeliver` does not
-  requeue it, so it is redelivered only at AckWait (pinned v2.15.4 and `main`;
-  `docs/known-upstream-issues.md`, PUSH-DIDNOTDELIVER; fix PR #8906 is open). The
+  requeue it, so it is redelivered only at AckWait (pinned v2.15.4; corrected on
+  nats-server `main`, not in a release; `docs/known-upstream-issues.md`,
+  PUSH-DIDNOTDELIVER). The
   remaining failing rounds are consistent with this; they are not individually attributed.
 - **A late NAK can duplicate.** A NAK decided before the successor mapped the same routed
   offer is published after it: on the durable path, one extra copy with the same packet
