@@ -162,10 +162,14 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 			DisplacedMarker: sess.displacedMarker, WillDelayCapable: willDelayCapable,
 			ForkCkPinned: sess.forkCkPinned, ForkCkSeq: sess.forkCkSeq,
 		}
+		read := mqttSessSaveDetail{domainTk: sess.domainTk, cidHash: sess.idHash, baseSeq: sess.seq}
 		sess.mu.Unlock()
 		ca, cerr := jsa.composeAcceptance(r, al, reg)
 		mqttAcceptReadToSend(id, "accept")
 		if cerr != nil {
+			if !errors.Is(cerr, errMQTTForkFenceMoved) && sess.acceptReadsMoved(jsa, read, id, epoch, al, reg) {
+				cerr = fmt.Errorf("%v: %w", cerr, errMQTTAcceptRecordMoved)
+			}
 			return _EMPTY_, _EMPTY_, _EMPTY_, nil, fmt.Errorf("the acceptance of %q cannot be composed: %w", id, cerr)
 		}
 		// THE RECORD CARRIES THE GENERATION THE AUTHORITY INSTALLS. A resume keeps it; a
@@ -338,14 +342,56 @@ func (sess *mqttSession) resolveAcceptance(jsa *mqttJSA, detail mqttSessSaveDeta
 	}
 }
 
-// recordMovedFrom reports whether the session record is no longer at the base the failed
-// acceptance expected.
+// recordMovedFrom reports whether the session record is no longer at the base an acceptance was
+// composed over. A read that fails reports no movement: it proves none, and the caller refuses.
 func (sess *mqttSession) recordMovedFrom(jsa *mqttJSA, detail mqttSessSaveDetail) bool {
 	smsg, err := jsa.loadSessionMsg(detail.domainTk, detail.cidHash)
 	if err != nil {
 		return !isErrorOtherThan(err, JSNoMessageFoundErr) && detail.baseSeq != 0
 	}
 	return smsg == nil || smsg.Sequence != detail.baseSeq
+}
+
+// acceptReadsMoved reports whether a rival for this client ID moved what a refused composition read,
+// so that the CONNECT decides again from the restore; false makes the refusal final.
+//
+// NO REFUSAL IS FINAL UNTIL ITS READS ARE KNOWN TO HAVE STOOD TOGETHER. A CONNECT reads its record,
+// then the authority, then what that authority names, and a rival that lands between two of them
+// makes them contradict each other in ways a consistent store never does. THE OWNERSHIP IS READ
+// AGAIN AFTER THE RECORD, never the record alone: a rival that created the session and tore it down
+// leaves the record absent, as it was first read. Of the registry shard only this client's own
+// entries count, active and retiring, since every other client's creation moves the shard. A read
+// that fails proves no movement.
+func (sess *mqttSession) acceptReadsMoved(jsa *mqttJSA, read mqttSessSaveDetail, id, epoch string,
+	al mqttAuthorityLoad, reg mqttRegistryLoad) bool {
+
+	readable := func(s mqttOutboundLoadStatus) bool { return s == mqttOutboundValid || s == mqttOutboundAbsent }
+	if !readable(al.status) {
+		return false
+	}
+	if sess.recordMovedFrom(jsa, read) {
+		return true
+	}
+	now := jsa.loadOutboundAuthority(id, epoch)
+	if !readable(now.status) {
+		return false
+	}
+	if now.status != al.status || now.seq != al.seq {
+		return true
+	}
+	if al.status != mqttOutboundAbsent || !readable(reg.status) {
+		return false
+	}
+	h := getHash(id)
+	shard := jsa.loadLifecycleRegistryShard(epoch, mqttLifecycleRegistryShardFor(h))
+	if !readable(shard.status) {
+		return false
+	}
+	wasActive, hadActive := reg.rec.Active[h]
+	active, hasActive := shard.rec.Active[h]
+	wasRetiring, hadRetiring := reg.rec.Retiring[h]
+	retiring, hasRetiring := shard.rec.Retiring[h]
+	return hadActive != hasActive || wasActive != active || hadRetiring != hasRetiring || wasRetiring != retiring
 }
 
 // errMQTTAcceptanceLost reports that this CONNECT's pending acceptance was superseded or
