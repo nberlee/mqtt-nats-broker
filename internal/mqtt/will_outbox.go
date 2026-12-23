@@ -865,12 +865,15 @@ func (as *mqttAccountSessionManager) willClaimLoop(s *Server, closeCh chan struc
 // scanWillOutbox walks every outbox record for the account and acts per state:
 // a due pending record (or a publishing record whose lease expired) is claimed
 // via CAS pending/publishing->publishing and dispatched to a worker; a terminal
-// record (cancelled/done) is deleted. A tryFireWill that returns willScanAbort
-// (a transient or global failure to read the evidence: the acceptance cutoff or an
-// acceptance fact) stops the scan, leaving the record as it found it, so a $MQTT_sess
-// outage costs at most one JSA timeout per SCAN rather than one per due record; the
-// next interval retries. willClaimStopCh is checked between records so Phase-2
-// shutdown does not continue a long scan.
+// record (cancelled/done) is deleted. willClaimStopCh is checked between records so
+// Phase-2 shutdown does not continue a long scan.
+//
+// A tryFireWill that returns willScanAbort stops the scan: reading a due record's
+// evidence failed, and each further due record would cost a claim and one more
+// request timeout. No one record holds the head of the line. Its claim moved it
+// behind every record standing then, so the next pass reaches the others first. A
+// terminal record whose anchor cannot be discharged does NOT stop the scan, because
+// nothing moves it: every later pass would stop there too.
 func (as *mqttAccountSessionManager) scanWillOutbox(s *Server) {
 	// Captured BEFORE the walk, for the same reason the per-client capture was: a
 	// completed walk only proves no record was pending while it ran, and an enqueue
@@ -936,10 +939,9 @@ walk:
 			stillPending[smsg.Subject] = struct{}{}
 			if !rec.leaseValid(now) {
 				// Crashed-publisher recovery. Its abort result is tested for the same
-				// reason the pending arm's is, and NOT testing it was the defect: a
-				// transient outage reading the acceptance evidence costs one JetStream
-				// timeout per expired record instead of one per pass, and a backlog of
-				// expired records turns a brief outage into a scan that never finishes.
+				// reason the pending arm's is. A reclaim rewrites the record at the
+				// tail, so a walk that ignored it could meet the same records again once
+				// their leases lapse, and not end while the reads keep failing.
 				if as.tryFireWill(s, smsg.Subject, rec, smsg.Sequence) == willScanAbort {
 					break walk
 				}
@@ -1057,8 +1059,7 @@ ahead:
 func mqttWillAheadBudget() time.Duration { return mqttWillClaimInterval.Get() / 2 }
 
 // willScanResult tells scanWillOutbox whether to keep walking records after a
-// claim attempt, or to stop because a transient/global failure reading the
-// acceptance evidence would otherwise cost one JSA timeout per record.
+// claim attempt, or to stop because reading the record's evidence failed.
 type willScanResult int
 
 const (
@@ -1195,8 +1196,8 @@ func mqttWillTimingInvariant(lease, interval, jsaTimeout time.Duration) error {
 //     renewing the claim, and license the outcome with one CAS — publish (staying
 //     publishing, with a refreshed lease) or cancel (straight to cancelled).
 //
-// Returns willScanAbort only for a transient, GLOBAL failure, so a stream outage
-// costs one JetStream timeout per pass rather than one per record.
+// Returns willScanAbort only when a read of the evidence FAILED (mqttAnchorDeferPass).
+// Evidence that was answered and settles nothing defers this record alone.
 //
 // It samples its OWN clock rather than taking one from the caller. A scan can spend
 // its whole budget on one record's acceptance-fact walk, so a timestamp handed down
@@ -1233,10 +1234,12 @@ func (as *mqttAccountSessionManager) tryFireWill(s *Server, subject string, rec 
 	// the revision it was read at is persisted with the decision as its evidence.
 	stop := as.claimStopChans(s)
 	verdict, rev := as.decideFromAnchor(&claimed)
-	if verdict == mqttAnchorDefer {
-		// Unreadable evidence. Act not at all: the record stays publishing and lease expiry
-		// re-drives it.
+	switch verdict {
+	// Undecided. Act not at all: the record stays publishing and lease expiry re-drives it.
+	case mqttAnchorDefer:
 		return willScanContinue
+	case mqttAnchorDeferPass:
+		return willScanAbort
 	}
 	if mqttStopSignalled(stop) {
 		return willScanContinue

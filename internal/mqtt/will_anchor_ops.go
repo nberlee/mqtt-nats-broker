@@ -124,8 +124,11 @@ func (as *mqttAccountSessionManager) runAnchorTransition(clientID string, ref mq
 type mqttAnchorVerdict uint8
 
 const (
-	// mqttAnchorDefer: the evidence could not be read; act not at all.
+	// mqttAnchorDefer: the evidence does not settle the anchor; act not at all.
 	mqttAnchorDefer mqttAnchorVerdict = iota
+	// mqttAnchorDeferPass: reading the evidence failed. Act not at all, and spend no further
+	// request on another record of this pass: the read that failed is most likely to fail again.
+	mqttAnchorDeferPass
 	// mqttAnchorPublish: no acceptance after the Will's anchor came before its fire time.
 	mqttAnchorPublish
 	// mqttAnchorCancel: an acceptance came before the fire time, or the anchor was discharged,
@@ -137,8 +140,11 @@ const (
 type mqttAnchorReading uint8
 
 const (
-	// mqttAnchorUnread: the evidence could not be read, or does not settle the anchor.
+	// mqttAnchorUnread: the evidence was answered and does not settle the anchor: a corrupt
+	// record, an anchor its authority never allocated, or a lifecycle not yet retired.
 	mqttAnchorUnread mqttAnchorReading = iota
+	// mqttAnchorReadFailed: a read of the evidence failed, so it says nothing about the anchor.
+	mqttAnchorReadFailed
 	// mqttAnchorStanding: the anchor stands; anchor carries it.
 	mqttAnchorStanding
 	// mqttAnchorDischarged: the authority carries the anchor's lifecycle, which allocated the
@@ -181,6 +187,9 @@ func (as *mqttAccountSessionManager) readWillAnchor(clientID, willID string) (mq
 	case al.status == mqttOutboundValid || al.status == mqttOutboundAbsent:
 		shard := mqttLifecycleRegistryShardFor(getHash(clientID))
 		rl := as.jsa.loadLifecycleRegistryShard(as.sessStreamEpoch, shard)
+		if rl.status == mqttOutboundIndeterminate {
+			return mqttAnchorReadFailed, mqttWillAnchor{}, 0
+		}
 		if rl.status != mqttOutboundValid && rl.status != mqttOutboundAbsent {
 			return mqttAnchorUnread, mqttWillAnchor{}, 0
 		}
@@ -188,6 +197,8 @@ func (as *mqttAccountSessionManager) readWillAnchor(clientID, willID string) (mq
 			return mqttAnchorLifecycleRetired, mqttWillAnchor{}, 0
 		}
 		return mqttAnchorUnread, mqttWillAnchor{}, 0
+	case al.status == mqttOutboundIndeterminate:
+		return mqttAnchorReadFailed, mqttWillAnchor{}, 0
 	default:
 		return mqttAnchorUnread, mqttWillAnchor{}, 0
 	}
@@ -210,6 +221,8 @@ func (as *mqttAccountSessionManager) decideFromAnchor(rec *mqttWillOutbox) (mqtt
 		return mqttAnchorCancel, rev
 	case mqttAnchorLifecycleRetired:
 		return mqttAnchorCancel, 0
+	case mqttAnchorReadFailed:
+		return mqttAnchorDeferPass, 0
 	default:
 		return mqttAnchorDefer, 0
 	}

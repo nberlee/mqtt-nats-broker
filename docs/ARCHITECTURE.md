@@ -2145,8 +2145,19 @@ Two refinements keep the guarantee tight:
   3. Otherwise decide from the anchor, and license the outcome with one CAS at the
      record's current sequence: publish (staying `publishing`, lease refreshed) or cancel
      (straight to `cancelled` — there is no licensed-cancel `publishing` state, which
-     would be a state with two meanings). An unreadable anchor acts not at all: the record
+     would be a state with two meanings). An undecided anchor acts not at all: the record
      stays `publishing` and lease expiry re-drives it.
+
+  *A failed evidence read ends the claim scan's pass; unsettled evidence does not.* When
+  the authority or registry read fails (`mqttAnchorDeferPass`), each further due record
+  would cost a claim and one more request timeout, and a walk that went on could meet its
+  own rewritten claims again and not end. The next pass retries. No one record holds the
+  others back: its claim moved it to the stream's tail, so the next pass reaches them
+  first. Evidence that was answered and settles nothing (a corrupt authority, a lifecycle
+  still retiring) defers its own record only. The bound covers these claims alone: a
+  terminal record's anchor discharge and the early cancellation make reads of their own,
+  and a failed discharge does not end the pass, because nothing moves that record and
+  every later pass would stop at it.
 
   `Decision`/`DecisionCutoff` are persisted BY the licensing CAS and are immutable once
   set, because a fresh decision per claimant is destructive without needing any leader
