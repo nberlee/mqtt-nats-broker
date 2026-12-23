@@ -1255,6 +1255,13 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   durable residue on a replica: each member goes separately to `StoreRawMsg`. Recovery
   skips the stored members and applies the remainder, so the post-recovery state is the
   whole batch — convergence, not the absence of residue.
+
+  On an R1 file-backed stream there is no Raft log to recover from. The remainder comes
+  from the batch's staging store, which the commit deletes on return, before the stream's
+  file is synced unless `sync_interval: always` is set. A power loss after that can keep a
+  partial batch for good: indivisibility there holds across a process kill, not across a
+  power loss (`docs/CONFORMANCE.md`, "A power loss can leave an R1 batch partially
+  applied").
 - **`MaxMsgsPer: 1`** turns a subject into a single-slot register: a new record
   evicts the old one, so a stream sequence names a record, never a subject.
 - **Every store receives a fresh sequence, assigned before the proposal and applied

@@ -3401,6 +3401,19 @@ CONNECT latency on such a store. Not an alpha blocker. The open fix PR
 server runs with `sync_interval: always`; what remains of this gap is decided by
 re-measuring CONNECT latency on a release that ships it.
 
+### A power loss can leave an R1 batch partially applied — UPSTREAM
+
+On an R1 file-backed stream without `sync_interval: always`, a power loss or operating
+system crash can keep only part of an acknowledged atomic batch. nats-server v2.15.4
+deletes a batch's staging copy when the commit returns, before the stream's own file is
+synced (`docs/known-upstream-issues.md`, BATCH-SYNC-UNDER-STREAM-LOCK, "Power loss", with
+the measurements). The broker writes session, ownership and in-flight records in such
+batches and relies on each being whole; it does not detect or repair a partial one, and
+what each partial batch does to its session has not been analyzed. A nats-server process
+that stops while the operating system keeps running does not lose written data this way.
+`sync_interval: always` showed no partial batch in 11 runs, and keeps the CONNECT wait
+above. Replicated streams were not measured.
+
 ### A reconnect racing its own DISCONNECT
 
 [issue #44](https://github.com/nberlee/mqtt-nats-broker/issues/44): a takeover that finds
