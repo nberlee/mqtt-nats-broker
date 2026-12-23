@@ -762,9 +762,7 @@ func TestRefusedFreshSessionHandsAWorkersRecordToAFreshRead(t *testing.T) {
 	if _, _, ok := testExpiryEntry(e.asm, e.h); ok {
 		t.Fatal("fixture: the worker armed the record although the session was resident")
 	}
-	// The acceptance goes on and refuses on its own: the peer's serving authority stands, and
-	// this CONNECT's fresh object has no record behind it.
-	e.refuseAndExpectTheRecordRead(t, func() { finish(nil) }, c, seq2, stamp, 5)
+	e.refuseAndExpectTheRecordRead(t, func() { finish(errTestRefusedConnect) }, c, seq2, stamp, 5)
 }
 
 // The same fresh object, with the peer's finite disconnect delivered after the publication: the
@@ -786,7 +784,7 @@ func TestRefusedFreshSessionHandsAnEvictionsRecordToAFreshRead(t *testing.T) {
 	evicted := e.awaitEvictionDecision(t)
 	e.asm.deliverSessionRecordObservation(e.h, seq, ps, false)
 	testAwaitRecordExpiry(t, evicted, "the eviction's deferral on the held gate")
-	e.refuseAndExpectTheRecordRead(t, func() { finish(nil) }, c, seq, stamp, 5)
+	e.refuseAndExpectTheRecordRead(t, func() { finish(errTestRefusedConnect) }, c, seq, stamp, 5)
 }
 
 // The release's fresh read starts at once, whatever backoff the entry it replaces had built up
