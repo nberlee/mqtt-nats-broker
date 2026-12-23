@@ -30,16 +30,14 @@
 // committed first, a failed delete cannot leave a re-fireable publishing record —
 // the scanner reaps the done record instead. See finalizeWillPublish.
 //
-// Takeover suppression is decided from the PERMANENT CONNECT ACCEPTANCE FACTS on
-// $MQTT_sess (sess_accept_fact.go), not from a cancellation watermark and not from
-// a reconnect-time cancel. Both of those are gone, and both for the same reason:
-// neither could say WHEN the acceptance happened. MQTT 5.0 suppresses a delayed
-// Will only for a reconnect that happens during the Will Delay ([MQTT-3.1.3-9]);
-// once the delay has elapsed the Will is owed and must be published
-// ([MQTT-3.1.2-8]). A claimant therefore scans this client's acceptance facts,
-// bounded by the cutoff it sampled and persisted, and suppresses only for an
-// acceptance that is this incarnation's, this exact client's, strictly newer than
-// the connection that created the Will, and dated BEFORE the Will became due.
+// Takeover suppression is decided from the Will's ANCHOR in the client's authority on
+// $MQTT_sess (will_anchor.go, issue #133), not from a cancellation watermark and not
+// from a reconnect-time cancel: neither could say WHEN the acceptance happened. MQTT 5.0
+// suppresses a delayed Will only for a reconnect that happens during the Will Delay
+// ([MQTT-3.1.3-9]); once the delay has elapsed the Will is owed and must be published
+// ([MQTT-3.1.2-8]). The anchor's minAt is the earliest acceptance after the anchor's
+// own, so a claimant decides from it: suppressed iff minAt is set and below FireAt
+// (decideFromAnchor).
 //
 // Residual (why literal exactly-once remains impossible):
 //   - at-least-once duplicate. The boundary is EXTERNAL PUBLICATION WITH NO DURABLE
@@ -126,9 +124,9 @@ type mqttWillOutbox struct {
 	WillID       string `json:"wid"`
 	ClientIDHash string `json:"cid"`
 	// ClientID is the EXACT client identifier, of which ClientIDHash is only the
-	// routing token. Suppression is decided by comparing this against an acceptance
-	// fact's client id, because two distinct clients can share a hash and one
-	// client's reconnect must never destroy another's delayed Will. Both durable
+	// routing token. It selects the authority whose anchor decides this Will,
+	// because two distinct clients can share a hash and one client's reconnect
+	// must never destroy another's delayed Will. Both durable
 	// enqueue routes have the exact identity in hand; a record without one is an
 	// unsupported shape and is refused.
 	ClientID   string        `json:"cidx"`
@@ -154,9 +152,8 @@ type mqttWillOutbox struct {
 	// OriginSessionSeq and OriginSessEpoch identify the accepted generation that
 	// created this delayed Will: the persisted session-record stream sequence and
 	// the $MQTT_sess incarnation epoch captured at the disconnect (mqttHandleWill, will_disposition.go).
-	// A sequence is comparable only within one incarnation, so the fence compares
-	// OriginSessionSeq against a watermark/session sequence only when the epochs are
-	// equal. Every record carries a nonzero sequence and a valid epoch; a zero
+	// They are provenance: validated, and compared by no decision, since WillID names
+	// the anchor. Every record carries a nonzero sequence and a valid epoch; a zero
 	// sequence or empty/malformed epoch is unsupported and refused at decode (there
 	// is no legacy/migrated compatibility path in the first release). See
 	// validateWillOutboxBody.
@@ -171,7 +168,7 @@ type mqttWillOutbox struct {
 	// It existed so the DISPLACED-broker cancel could scope itself to the Wills its
 	// own evicted connection enqueued. That cancel is DELETED — a reconnect-time
 	// cancel cannot say when the acceptance happened, which is the whole point of the
-	// dated facts — so nothing reads this field today. It is still written and still
+	// anchor's minAt — so nothing reads this field today. It is still written and still
 	// validated, and it is called out here as a field whose reader is gone rather
 	// than quietly left to look load-bearing.
 	Gen string `json:"gen"`
@@ -213,7 +210,7 @@ const (
 // combination is a claim about the protocol that the protocol does not make:
 //
 //	pending     decision unset, cutoff absent   (nothing licensed yet)
-//	publishing  unset+absent, or publish+cutoff (scanning, or licensed to publish)
+//	publishing  unset+absent, or publish+cutoff (deciding, or licensed to publish)
 //	cancelled   cancel + cutoff                 (a suppression was licensed)
 //	done        publish + cutoff                (a publication was licensed)
 //
@@ -252,7 +249,7 @@ func validateWillDecisionShape(state mqttWillState, dec mqttWillDecision, cut *u
 }
 
 // licensedToPublish reports whether this record carries the exact shape the
-// claimant entry branch may EXECUTE without scanning. Phrased on publish
+// claimant entry branch may EXECUTE without reading the anchor. Phrased on publish
 // specifically: a cancel decision is terminal, so no record a claimant could
 // execute ever carries one.
 func (r *mqttWillOutbox) licensedToPublish() bool {
@@ -337,10 +334,9 @@ func validateWillOutboxBody(rec *mqttWillOutbox) error {
 	if !mqttWillIdentTk(rec.ClientIDHash) {
 		return fmt.Errorf("client id hash %q is not a single subject token", rec.ClientIDHash)
 	}
-	// The exact client identity, and its binding to the routing token. Suppression
-	// compares this against an acceptance fact's client id, so a record whose two
-	// identities disagree could be suppressed by — or survive — the wrong client's
-	// reconnect.
+	// The exact client identity, and its binding to the routing token. The decision
+	// reads this client's authority, so a record whose two identities disagree could
+	// be suppressed by — or survive — the wrong client's reconnect.
 	if rec.ClientID == _EMPTY_ {
 		return fmt.Errorf("record carries no exact client id")
 	}
@@ -764,8 +760,8 @@ func (as *mqttAccountSessionManager) earlyCancelIfSuperseded(s *Server, subject 
 	as.cancelIfSuperseded(s, subject, rec, seq, time.Time{})
 }
 
-// cancelIfSuperseded is the POSITIVE-ONLY suppression: it scans this Will's
-// acceptance facts and, if one qualifies, licenses a cancel straight from pending
+// cancelIfSuperseded is the POSITIVE-ONLY suppression: it reads this Will's anchor
+// and, if that already suppresses it, licenses a cancel straight from pending
 // with a single CAS. It never publishes and never persists a negative verdict.
 //
 // It takes no claim, and that is not an omission. A claim exists so that a claimant
@@ -773,7 +769,7 @@ func (as *mqttAccountSessionManager) earlyCancelIfSuperseded(s *Server, subject 
 // this path never publishes, and its single CAS at the pending sequence is its own
 // exclusion — a concurrent claimant either moves the record first (and this CAS
 // fails) or does not (and this cancel is what it finds). Claiming here would also
-// leave a publishing record behind whenever no fact qualified, and the recovery arm
+// leave a publishing record behind whenever the Will was not suppressed, and the recovery arm
 // fires a publishing record regardless of FireAt: a best-effort optimization would
 // have become a way to publish a Will before it was due.
 //
@@ -781,7 +777,7 @@ func (as *mqttAccountSessionManager) earlyCancelIfSuperseded(s *Server, subject 
 // claimant at FireAt remains the authority.
 //
 // bound caps the whole call. A caller that has its own budget passes it, and the
-// effective deadline is the EARLIER of the two: a nested scan that could run to its
+// effective deadline is the EARLIER of the two: a call that could run to its
 // own budget would make the caller's meaningless. The zero value means "no caller
 // bound", used by the enqueue-time route, which runs on the disconnecting
 // connection's own goroutine rather than on the claim loop.
@@ -908,10 +904,10 @@ walk:
 			break walk
 		}
 		seq = smsg.Sequence + 1
-		// Sampled PER RECORD, never once for the walk. A single acceptance-fact scan
-		// can consume the whole scan budget, so a timestamp taken at the top would by
-		// then be minutes old — and it decides two things that must not be stale:
-		// whether a record is due, and whether a claim's lease has expired.
+		// Sampled PER RECORD, never once for the walk. Each record can cost several
+		// JetStream requests, so a timestamp taken at the top could be long stale by
+		// the last one — and it decides two things that must not be stale: whether a
+		// record is due, and whether a claim's lease has expired.
 		now := time.Now()
 		rec, ok := as.decodeScannedWillOutbox(s, smsg)
 		if !ok {
@@ -929,8 +925,8 @@ walk:
 				}
 				continue
 			}
-			// Not due. Its fate cannot be settled here — "no acceptance qualifies" is
-			// an UNSTABLE verdict, since a later reconnect can still add one — so it is
+			// Not due. Its fate cannot be settled here — "not suppressed" is an
+			// UNSTABLE verdict, since a later reconnect can still lower minAt — so it is
 			// deferred to the budgeted phase below, which only ever acts on the stable
 			// half of the predicate.
 			stillPending[smsg.Subject] = struct{}{}
@@ -986,23 +982,23 @@ type futureWill struct {
 	seq     uint64
 }
 
-// cancelSupersededAhead suppresses not-yet-due Wills for which a qualifying
-// acceptance ALREADY exists, rather than waiting for FireAt.
+// cancelSupersededAhead suppresses not-yet-due Wills whose anchor a later
+// acceptance ALREADY suppresses, rather than waiting for FireAt.
 //
-// It is sound because the suppression predicate is MONOTONE: every operand is fixed
-// for a pending record (the fact's date and client, the epochs, the two sequences)
-// and a fact is never rewritten or removed, so a QUALIFYING verdict reached now is
-// the verdict FireAt would reach. The converse is not true, which is why this phase
-// is positive-only: "nothing qualifies" is unstable — a later reconnect can add a
-// fact — so it is never persisted and never licenses a publication.
+// It is sound because the suppression predicate is MONOTONE: a pending record's
+// FireAt is fixed and its anchor's minAt, once set, is never raised, so a cancel
+// verdict reached now is the verdict FireAt would reach. The converse is not true,
+// which is why this phase is positive-only: "not suppressed" is unstable — a later
+// reconnect can set or lower minAt — so it is never persisted and never licenses a
+// publication.
 //
-// It is not a second decision mechanism. There is one suppression fact, one
-// predicate and one licensing shape; the enqueue-time early cancel, this phase and
-// the FireAt claimant are three CADENCES of the same positive test, and all three
-// go through cancelIfSuperseded.
+// It is not a second decision mechanism. There is one anchor, one predicate
+// (decideFromAnchor) and one licensing shape; the enqueue-time early cancel, this
+// phase and the FireAt claimant are three CADENCES of the same test, and the first
+// two go through cancelIfSuperseded.
 //
-// Why it runs AFTER the walk rather than inline: a fact scan may consume up to the
-// scan budget, and one taken inline for a Will due in a year would delay publishing
+// Why it runs AFTER the walk rather than inline: each record costs JetStream
+// requests, and those spent inline on a Will due in a year would delay publishing
 // a Will that is owed now. The phase has its own pass-wide budget, and a per-account
 // cursor so successive passes make progress round-robin instead of restarting at the
 // same records forever.
@@ -1040,11 +1036,9 @@ ahead:
 			done++
 			continue
 		}
-		// The OUTER deadline is threaded in, not merely checked between records. A
-		// budget that bounds only the loop and not the work each iteration starts is
-		// not a budget: one client with a long acceptance history would hold the claim
-		// loop for a full scan budget, and every Will that fell due meanwhile would
-		// fire late on every replica without a local timer.
+		// The OUTER deadline is threaded in, not merely checked between records, so a
+		// slow anchor read that outlives it licenses nothing. It does not cut the
+		// read itself short: every Will that fell due meanwhile waits for that request.
 		as.cancelIfSuperseded(s, f.subject, f.rec, f.seq, deadline)
 		done++
 	}
@@ -1093,13 +1087,12 @@ func (as *mqttAccountSessionManager) loadFenceSession(cidHash string) (*mqttPers
 	return ps, smsg.Sequence, nil
 }
 
-// claimStopChans are the signals a claimant's fact scan must abandon on. Resolved
+// claimStopChans are the signals after which a claimant licenses nothing. Resolved
 // per manager rather than read straight off the Server, so a test that QUIETS this
 // account's background claim loop — by closing the server's willClaimStopCh — can
-// still drive a claimant directly instead of having every scan defer at once. Without
+// still drive a claimant directly instead of having every decision deferred. Without
 // it a claimant test shares its account with a live loop that can reclaim any record
-// whose lease has expired, which is precisely what every budget-exhaustion test
-// leaves behind (the budget is two leases, so the lease always expires first).
+// whose lease has expired.
 func (as *mqttAccountSessionManager) claimStopChans(s *Server) []<-chan struct{} {
 	as.mu.RLock()
 	override := as.testClaimStop
@@ -1125,17 +1118,15 @@ func (as *mqttAccountSessionManager) claimLease() time.Duration {
 	return d
 }
 
-// scanBudget bounds the whole of one claimant's fact scan. A claimant that reaches it
-// licenses NOTHING and defers: it leaves the record publishing and lets lease expiry
-// re-drive. Two leases is deliberately generous — the budget is a backstop against a
-// pathological scan, not the mechanism that keeps a scan short.
+// scanBudget is how long after its start one cancelIfSuperseded may still license a
+// cancel. It is checked before the anchor read and before the write, so it does not
+// shorten a request in flight. Two leases is deliberately generous: a caller with a
+// budget of its own passes a nearer deadline.
 func (as *mqttAccountSessionManager) scanBudget() time.Duration { return 2 * as.claimLease() }
 
 // mqttWillTimingInvariant asserts the relationships the claim protocol depends on,
 // rather than leaving them as properties of whatever the constants happen to be:
 //
-//   - the renewal cadence must be strictly below the lease, or a renewal never
-//     precedes expiry and a scanning claimant is reclaimed underneath itself;
 //   - the JetStream request timeout must be below the lease, so no SINGLE request can
 //     by itself consume an entire ownership window. That is the whole of what this
 //     inequality delivers, and it is deliberately weaker than "a request completes
@@ -1165,9 +1156,6 @@ func (as *mqttAccountSessionManager) scanBudget() time.Duration { return 2 * as.
 // tests shorten the lease per-manager, and a two-second lease against a five-second
 // request timeout is their intent rather than a misconfiguration.
 func mqttWillTimingInvariant(lease, interval, jsaTimeout time.Duration) error {
-	if c := lease / 3; c >= lease {
-		return fmt.Errorf("renewal cadence %v is not below the claim lease %v", c, lease)
-	}
 	if jsaTimeout >= lease {
 		return fmt.Errorf("the JetStream request timeout %v is not below the claim lease %v", jsaTimeout, lease)
 	}
@@ -1181,7 +1169,7 @@ func mqttWillTimingInvariant(lease, interval, jsaTimeout time.Duration) error {
 //
 // The order is CLAIM FIRST, then decide, and that is the correction this protocol
 // exists for. Deciding first and claiming afterwards leaves the decision unowned:
-// two claimants can reach opposite verdicts from cutoffs that straddle one
+// two claimants can reach opposite verdicts from reads that straddle one
 // acceptance, and the loser's verdict is not even recorded anywhere to be
 // contradicted. Deciding under a claim, and PERSISTING the decision with the very
 // CAS that licenses it, makes the decision a property of the Will generation rather
@@ -1190,18 +1178,18 @@ func mqttWillTimingInvariant(lease, interval, jsaTimeout time.Duration) error {
 //  1. Claim or reclaim (pending -> publishing, or publishing -> publishing at the
 //     scanned sequence), carrying Decision and DecisionCutoff forward unchanged.
 //  2. If the claimed record is already LICENSED TO PUBLISH, execute that decision.
-//     No cutoff is sampled, no fact is read, and whatever acceptances have landed
-//     since are irrelevant: the decision was taken and it is not re-taken.
-//  3. Otherwise sample a cutoff, scan this Will's acceptance facts within it while
-//     renewing the claim, and license the outcome with one CAS — publish (staying
-//     publishing, with a refreshed lease) or cancel (straight to cancelled).
+//     No anchor is read, and whatever acceptances have landed since are irrelevant:
+//     the decision was taken and it is not re-taken.
+//  3. Otherwise decide from this Will's anchor (decideFromAnchor), and license the
+//     outcome with one CAS — publish (staying publishing, with a refreshed lease) or
+//     cancel (straight to cancelled).
 //
 // Returns willScanAbort only when a read of the evidence FAILED (mqttAnchorDeferPass).
 // Evidence that was answered and settles nothing defers this record alone.
 //
-// It samples its OWN clock rather than taking one from the caller. A scan can spend
-// its whole budget on one record's acceptance-fact walk, so a timestamp handed down
-// from the top of a pass would mint a lease that had ALREADY expired — and a claim
+// It samples its OWN clock rather than taking one from the caller. A pass can spend
+// longer than a lease on the records before this one, so a timestamp handed down
+// from its top could mint a lease that had ALREADY expired — and a claim
 // whose lease is in the past is reclaimable by a peer the instant it lands, which
 // would put two brokers on one licensed publish. That is a defect rather than the
 // sanctioned duplicate, and the distinction is not that a crash did or did not happen:
@@ -1277,7 +1265,7 @@ func (as *mqttAccountSessionManager) tryFireWill(s *Server, subject string, rec 
 // dispatchWillPublish hands a record LICENSED to publish to a worker, through the
 // shutdown-aware admission gate. A closed gate leaves the record publishing and
 // licensed, which is exactly what post-restart recovery is meant to find: the
-// decision survives, so the recovering claimant executes it without rescanning.
+// decision survives, so the recovering claimant executes it without re-deciding.
 func (as *mqttAccountSessionManager) dispatchWillPublish(s *Server, subject string, rec *mqttWillOutbox, seq uint64) {
 	if !s.admitWillWorker() {
 		return
@@ -1285,7 +1273,7 @@ func (as *mqttAccountSessionManager) dispatchWillPublish(s *Server, subject stri
 	go as.willPublishWorker(s, subject, rec, seq)
 }
 
-// storeWillClaimCAS performs a claim, renewal or licensing CAS, honoring an
+// storeWillClaimCAS performs a claim or licensing CAS, honoring an
 // instance-scoped test seam. Nil seam in production delegates straight to the JSA.
 // Routed separately from the enqueue and finalize stores so an injected failure on
 // one leg of the protocol never perturbs the others.

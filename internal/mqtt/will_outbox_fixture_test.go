@@ -95,7 +95,7 @@ func testLicenseWill(rec *mqttWillOutbox, state mqttWillState, dec mqttWillDecis
 func testFarFuture() int64 { return time.Now().Add(time.Hour).UnixNano() }
 
 // testShortenWillLease shortens ONE account manager's claim lease (and with it the
-// derived renewal cadence and scan budget).
+// derived scan budget).
 //
 // Instance-scoped deliberately: the package variable is read by every live claim
 // loop on its own goroutine, so a test that assigned it would be racing every other

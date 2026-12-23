@@ -964,10 +964,9 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 				if verr := validateSessStream(si, as.domainTk, replicas); verr != nil {
 					// $MQTT_sess MINTS the account's recovery epoch, so recreating it
 					// alone leaves every other stream stamped with an incarnation that
-					// no longer exists — and takes every permanent CONNECT acceptance
-					// fact with it, since those live on this stream, so no delayed Will
-					// enqueued beforehand can be suppressed by the acceptance entitled
-					// to suppress it. The recovery is the whole bundle.
+					// no longer exists — and takes every client's authority with it, so
+					// an undecided delayed Will enqueued beforehand finds no anchor and
+					// is deferred for good. The recovery is the whole bundle.
 					return stopAll(verr, mqttSessStreamName, "session-record")
 				}
 				return nil
@@ -986,7 +985,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 				// Adopt the authoritative recovery epoch, already validated by
 				// validateSessStream on this exact snapshot. Every accepted CONNECT and
 				// every native Will record is stamped with this identity, and so is
-				// every other broker-owned stream. See will_cancel.go.
+				// every other broker-owned stream.
 				//
 				// From the RE-READ (si), never from sessCfg: the config carries the
 				// value this broker ASKED for, and a create-race loser's ask is

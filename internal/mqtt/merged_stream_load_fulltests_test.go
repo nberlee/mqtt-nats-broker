@@ -33,9 +33,9 @@ import (
 
 // The merged-stream load measurement runs, at once and against one broker, the four
 // activities whose interaction the session stream now carries in one place: QoS 1 traffic
-// (in-flight register writes), fresh-identifier CONNECT churn (session records, acceptance
-// facts, receipts and authority transitions), delayed Wills coming due (the acceptance-fact
-// scan and its cutoff), and the sweep tick driven back to back (the session-record walk among
+// (in-flight register writes), fresh-identifier CONNECT churn (session records and authority
+// transitions), delayed Wills coming due (the claim scan and its anchor
+// reads), and the sweep tick driven back to back (the session-record walk among
 // it). It reports CONNECT latency, sweep pass duration, how late each Will was published
 // after it fell due, and how far the stream moved while one session-record walk ran (the tail
 // that walk must cover).

@@ -33,7 +33,7 @@ import (
 // [MQTT-4.4.0-1].
 //
 // It runs on the ACCEPT token, after the accepted-CONNECT batch has already committed
-// (saveAcceptWithOwnership), so it splits no batch and rolls back no acceptance fact.
+// (saveAcceptShape), so it splits no batch and rolls back no acceptance.
 //
 // A non-nil error refuses the CONNECT: the caller aborts the accepted resume. That is the
 // right disposition even though the conversion is the only thing that failed, because a

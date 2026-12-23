@@ -421,7 +421,7 @@ var censusInterpreters = map[string]string{
 	"storeWillOutboxCAS": "create-only enqueue then state-advance CAS on the delayed-Will outbox; a validation failure falls back to immediate publication rather than persisting a shape it cannot interpret",
 	"loadWillOutbox":     "reads an outbox record; a refused record is never claimed, published, cancelled or deleted",
 	"scanWillOutbox":     "the claim scan; re-reads every extant record each interval, which is why a refused backlog has a running cost",
-	"willPublishWorker":  "publishes a due Will under a claim whose renewal deadline belongs to the claim rather than to a pass",
+	"willPublishWorker":  "publishes a due Will under a claim whose lease belongs to the claim rather than to a pass",
 
 	// ---- PUBREL / QoS 2 second phase ----------------------------------------
 	"releaseFences":              "the inbound release's branches L..W: load, corrupt and done arms, claim, proof and retirement classification; every arm that frees the identifier confirms its cleanup first (invariant 3), and every unresolved arm withholds the PUBCOMP",
@@ -535,7 +535,7 @@ var censusInterpreters = map[string]string{
 	"saveWithDetail":                       "the classified record save: landed, definitely failed, or ambiguous, and the ambiguous arm keeps the attempted bytes for re-attempt",
 	"enqueueDelayedWill":                   "enqueues a delayed Will, validating before persisting and falling back to immediate publication rather than storing a shape it cannot interpret",
 	"storeWillEnqueueCAS":                  "the outbox create-only enqueue",
-	"storeWillClaimCAS":                    "the outbox publish claim, whose renewal deadline belongs to the claim rather than to a scan pass",
+	"storeWillClaimCAS":                    "the outbox publish claim, whose lease belongs to the claim rather than to a scan pass",
 	"storeWillFinalizeCAS":                 "the outbox terminal advance",
 	"finalizeWillPublish":                  "finalizes a Will publication, recording the decision against a cutoff it was entitled to decide on",
 	"armDelayedWillTimer":                  "arms the local fire timer, which is the latency path; the periodic scan is the backstop",

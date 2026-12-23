@@ -24,8 +24,7 @@ func testInflightSpace(stream, subject string) bool {
 	return stream == mqttSessStreamName && strings.HasPrefix(subject, mqttInflightStreamSubjectPrefix)
 }
 
-// testSessionFamily reports a read or write of the session-record family: the session
-// records, the acceptance facts, the handoff outcomes and the teardown receipts.
+// testSessionFamily reports a read or write of the session records.
 func testSessionFamily(stream, subject string) bool {
 	return stream == mqttSessStreamName && subject != _EMPTY_ &&
 		!strings.HasPrefix(subject, mqttInflightStreamSubjectPrefix) &&

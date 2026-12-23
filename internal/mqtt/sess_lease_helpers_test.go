@@ -25,8 +25,8 @@ func mqttTestRetireBound(t *testing.T, asm *mqttAccountSessionManager, sess *mqt
 // testInstallFixtureTenure gives a fixture session that never went through a CONNECT the
 // tenure an acceptance would have, and INSTALLS it on the generation's ledger — the production
 // shape since issue #107 8b, where only an installation creates a ledger and a join never does. A
-// session that adopted an acceptance fact mints exactly as the CONNECT does; one that did not
-// gets a well-formed synthetic tenure.
+// session that was accepted already carries its tenure; one that was not
+// gets a well-formed synthetic one.
 func testInstallFixtureTenure(t *testing.T, sess *mqttSession) mqttSharedTenure {
 	t.Helper()
 	sess.mu.Lock()

@@ -69,8 +69,8 @@ func TestMQTTSessionDeleteAlreadyDeletedReplicated(t *testing.T) {
 		if si.Config.Replicas != 3 {
 			return fmt.Errorf("Config.Replicas=%d, want 3", si.Config.Replicas)
 		}
-		// The stream carries the permanent acceptance fact below the record, and the
-		// in-flight records (the CONNECT's authority transitions) beside it. What the
+		// The stream carries the CONNECT's authority and lifecycle registry records
+		// around the record. What the
 		// fixture needs is that, once everything at or below the record is removed,
 		// the stale sequence sits BELOW FirstSeq; the check after the deletes asserts
 		// exactly that.
@@ -83,12 +83,10 @@ func TestMQTTSessionDeleteAlreadyDeletedReplicated(t *testing.T) {
 	// Remove the record out from under the broker, then wait until the stale
 	// sequence really is below the head on the replicated view.
 	//
-	// The permanent acceptance facts and the earlier in-flight records sit BELOW the
+	// The acceptance's authority sits BELOW the
 	// record on this same stream, so deleting the record alone would leave the head
 	// where it is and the stale sequence still above it — the 10043 "removed nothing"
-	// path, not the one under test. They are removed here as a fixture manipulation; no
-	// broker operation ever deletes a fact, which is exactly what
-	// TestSessionTeardownLeavesAcceptFactsIntact pins.
+	// path, not the one under test. It is removed here as a fixture manipulation.
 	for i := uint64(1); i < seq; i++ {
 		if derr := js.DeleteMsg(mqttSessStreamName, i); derr != nil {
 			t.Logf("fixture: no message at %d to remove (%v)", i, derr)

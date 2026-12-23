@@ -94,8 +94,6 @@ func setMQTTTestVoidHandoffPreAttemptHook(h func(sess *mqttSession)) func() {
 	return mqttTestRestoreOnce(func() { mqttTestVoidHandoffPreAttemptHookV.Store(prev) })
 }
 
-// ---- from sess_accept_fact.go ----
-
 // ---- from sess_clear.go ----
 
 func setMQTTTestClearWindowHook(h func(sess *mqttSession, window string)) func() {

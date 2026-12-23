@@ -33,13 +33,9 @@ func TestValidateSessStream(t *testing.T) {
 	good := func() *StreamInfo {
 		return &StreamInfo{Config: StreamConfig{
 			Name: mqttSessStreamName,
-			// SIX subject spaces: the session records, the permanent CONNECT
-			// acceptance facts an accepted CONNECT commits atomically with its
-			// record, issue #107's permanent handoff outcomes, which the same batch
-			// carries because a handoff's metadata half must be decidable from a
-			// record that exists rather than from the record's absence, the
-			// per-generation teardown receipts, the in-flight and outbound records,
-			// and the shared-group lifecycle records.
+			// THREE subject spaces: the session records, the in-flight and outbound
+			// records (the authorities and lifecycle registry among them), and the
+			// shared-group lifecycle records.
 			Subjects:           testSessStreamSubjects(),
 			Storage:            FileStorage,
 			Retention:          LimitsPolicy,
@@ -890,8 +886,8 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		// Round-3 Q2.1: the incarnation epoch is a REAL prerequisite carried in
 		// Metadata, validated by the composed callback on the same snapshot.
 		// The commons waiver said "the owner never emits batch headers". This owner
-		// now does: an accepted CONNECT commits its record and its permanent
-		// acceptance fact in ONE atomic batch, a PUBLISH-phase register commits with
+		// now does: an accepted CONNECT commits its record and its
+		// authority in ONE atomic batch, a PUBLISH-phase register commits with
 		// its unsent marker, every outbound authority transition is a batch, and a
 		// shared-group join commits the group record with the ledger — so the
 		// capability is a prerequisite of operations rather than an inert setting.

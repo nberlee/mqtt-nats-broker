@@ -195,12 +195,12 @@ type mqttAccountSessionManager struct {
 	// manager only (instance-scoped, 0 = the package default). Set/read under mu.
 	// It exists because the package variable is read by every live claim loop on its
 	// own goroutine: a test that assigned it would be racing them, not configuring
-	// itself. The renewal cadence and the scan budget are derived from whatever this
-	// resolves to. Zero in production. See claimLease.
+	// itself. The scan budget is derived from whatever this resolves to. Zero in
+	// production. See claimLease.
 	testClaimLease time.Duration
 
-	// testClaimStop, when non-nil, replaces the stop channels a claimant's fact scan
-	// watches, for THIS account manager only (instance-scoped). Set/read under mu. A
+	// testClaimStop, when non-nil, replaces the stop channels a claimant checks
+	// before it licenses, for THIS account manager only (instance-scoped). Set/read under mu. A
 	// test that quiets this account's background claim loop by closing the server's
 	// willClaimStopCh supplies an EMPTY set here, so the claimant it drives directly
 	// still runs. Nil in production. See claimStopChans.
@@ -229,11 +229,10 @@ type mqttAccountSessionManager struct {
 
 	// sessStreamEpoch is the $MQTT_sess incarnation identity resolved once at
 	// account-manager init from the stream's mqtt_sess_epoch metadata (form
-	// "nuid:<NUID>"). It stamps every acceptance fact (SessEpoch), every retirement
-	// watermark and every native Will record (OriginSessEpoch); a sequence is only
-	// comparable across them when the epochs are equal. Immutable after init (read
-	// without lock). If a valid epoch cannot be resolved, the account manager is not
-	// published. See validateSessStream, sess_accept_fact.go.
+	// "nuid:<NUID>"). It stamps every authority, every lifecycle registry shard and
+	// every Will record (OriginSessEpoch), so none is read as another incarnation's.
+	// Immutable after init (read without lock). If a valid epoch cannot be resolved,
+	// the account manager is not published. See validateSessStream.
 	sessStreamEpoch string
 	// sharedVerdictSeen is the previous verdict sweep's reading of each session record's
 	// release verdicts, keyed by record subject: a verdict is executed by the sweep only once
@@ -252,10 +251,9 @@ type mqttAccountSessionManager struct {
 	// production. See storeWillEnqueueCAS / enqueueDelayedWill.
 	testEnqueueStore func(subject string, expectSeq uint64, rec *mqttWillOutbox) (uint64, error)
 
-	// testClaimStore, when non-nil, replaces the claim / renewal / licensing CAS for
-	// THIS account manager only (instance-scoped). Set/read under mu. It is the seam
-	// the renewal and licensing tests need in both directions: to fail a renewal
-	// mid-scan, and to COUNT licensing attempts — "the claimant did not publish" is
+	// testClaimStore, when non-nil, replaces the claim / licensing CAS for
+	// THIS account manager only (instance-scoped). Set/read under mu. A test fails
+	// one with it, or COUNTS licensing attempts — "the claimant did not publish" is
 	// also what a stale final CAS produces, so only the attempt count discriminates.
 	// Nil in production. See storeWillClaimCAS.
 	testClaimStore func(subject string, expectSeq uint64, rec *mqttWillOutbox) (uint64, error)

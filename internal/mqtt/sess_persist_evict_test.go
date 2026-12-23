@@ -386,9 +386,9 @@ func TestMQTTPersistEvictForkedSiblingBound(t *testing.T) {
 // verdict, because "somebody took the session over" is not the question a Will
 // turns on — and on this route it is not a question this broker could answer anyway.
 // A reconnect after the Will Delay has elapsed leaves the Will owed
-// ([MQTT-3.1.2-8]), and this path has no idea whether it did. The claimant decides,
-// at FireAt, against the permanent acceptance facts, which only a genuinely accepted
-// CONNECT writes.
+// ([MQTT-3.1.2-8]), and this path has no idea whether it did. The outbox decides,
+// from the Will's anchor, which only a genuinely accepted
+// CONNECT dates.
 func TestMQTTPersistEvictDisplacementPreservesWill(t *testing.T) {
 	t.Parallel()
 	e := testNewEvictEnv(t, "pevtake")

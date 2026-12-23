@@ -6,8 +6,8 @@
 //
 // The takeover used to discard every Will it found that was not owed immediately, with no
 // date test, so a delay that had already run out was destroyed. A takeover now destroys
-// only an armed Will and consumes an owed-delayed one into the outbox, where the
-// acceptance facts decide it: suppressed by a reconnect accepted before its deadline,
+// only an armed Will and consumes an owed-delayed one into the outbox, where its
+// anchor decides it: suppressed by a reconnect accepted before its deadline,
 // published otherwise. Every interleaving below is FORCED with seams, because the window
 // is a few statements wide and the fixture that first tested it excluded exactly the
 // ordering that breaks it. Spec5 [3.1.2.5], [MQTT-3.1.2-8], [MQTT-3.1.3-9].
@@ -269,8 +269,8 @@ func TestMQTTTakeoverOwedDelayedWill(t *testing.T) {
 	})
 
 	// Not elapsed: the reconnect is accepted during the delay, so the Will is suppressed —
-	// by the outbox's fact scan, against a record written with the DISPLACED incarnation's
-	// baseline, not by a discard.
+	// by the outbox, from the DISPLACED connection's anchor,
+	// not by a discard.
 	t.Run("not elapsed, resume takeover suppresses through the outbox", func(t *testing.T) {
 		const topic, id = "wtod/t3", "wtod3"
 		f := testNewOwedDelayedFixture(t, topic)
