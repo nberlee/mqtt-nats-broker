@@ -16,9 +16,6 @@ import (
 // Helpers
 // ---------------------------------------------------------------------------
 
-// testPlantAcceptFact writes one well-formed acceptance fact directly, bypassing
-// the accept batch. Used where the test needs a fact at a chosen TIME or a chosen
-// stream position rather than whatever a real CONNECT would produce.
 // testSessStreamSubjects is the exact subject set $MQTT_sess must carry: the
 // session records, the teardown receipts, the in-flight and outbound records (the
 // authorities and lifecycle registry among them), and the shared-group lifecycle records.

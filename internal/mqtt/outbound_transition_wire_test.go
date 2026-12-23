@@ -84,8 +84,8 @@ func testNewEnv(t *testing.T, clientID string) (*testOutboundEnv, func()) {
 // A production CONNECT now mints a SERVING outbound authority (issue #107 rows 1-9), but the
 // substrate tests each build their OWN authority state from a clean client — a first
 // reservation, a bootstrapped serving tenure, a standing predecessor. They cannot
-// opClaimClient over a subject the harness already minted. The mint's OTHER batch members —
-// the acceptance fact, the COMMITTED receipt, the session record — predate the flip and are
+// opClaimClient over a subject the harness already minted. The mint's OTHER batch member —
+// the session record — predates the flip and is
 // the state these tests have always started from, so only the authority subject is purged.
 // Purge and not deleteMsg because a transition may leave more than one revision on the
 // subject (a RESERVING superseded by a SERVING), and reading back the latest after deleting

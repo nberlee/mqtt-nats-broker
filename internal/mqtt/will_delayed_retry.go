@@ -15,8 +15,8 @@ import (
 // Will across a service-connection blip, but their terminal actions are opposites:
 // the immediate queue PUBLISHES on recovery (dischargeOwedImmediateWills ->
 // publishWillRecord), which for a delayed Will is exactly the bypass the discharge
-// path exists to close. A due delayed Will published on recovery skips the
-// acceptance-fact arbitration, so a reconnect that genuinely occurred during the
+// path exists to close. A due delayed Will published on recovery skips its
+// anchor's arbitration, so a reconnect that genuinely occurred during the
 // Will Delay is ignored; and a still-FUTURE one would go out before its FireAt.
 // So this queue RE-ATTEMPTS THE ENQUEUE and never publishes.
 //

@@ -249,25 +249,17 @@ func mqttFrameBatchWrite(seq uint64, body []byte, batchID string, batchSeq int, 
 	return bb.Bytes(), hdr
 }
 
-// mqttAcceptAttempt marks a save as an ACCEPTED CONNECT's, and carries the two
-// identities the permanent acceptance fact is built from. It is a struct rather
-// than a boolean deliberately: a boolean at this boundary would be one flag away
-// from any of the seven other saves minting a fact, and only one save in a
-// connection's life may — the CONNECT-internal save after the grant point must not.
+// mqttAcceptAttempt marks a save as an ACCEPTED CONNECT's, and carries the
+// transition it commits with. Only one save in a connection's life is one: the
+// CONNECT-internal save after the grant point must not be.
 type mqttAcceptAttempt struct {
-	// clientID is the EXACT client identifier, of which the record subject carries
-	// only the hash. Suppression is decided on it.
-	clientID string
-	// sessEpoch is the incarnation this acceptance belongs to, so a fact is never
-	// comparable against sequences of another one.
-	sessEpoch string
 	// ownJSA is the ownership protocol's deadline view, used for the metadata commit when
 	// ownProposal is set, so that commit honours the CONNECT's one deadline like every other
 	// request of the protocol (issue #107 8a). nil means the session's own assistant.
 	ownJSA *mqttJSA
 	// shape, when set, makes this accept one batch of an acceptance shape (accept_shapes.go):
 	// the authority transition the CONNECT composed, completed here with the fenced record
-	// member and the acceptance fact, and committed as one act. It replaces ownProposal's
+	// member, and committed as one act. It replaces ownProposal's
 	// reserve-then-metadata-then-finalize sequence.
 	shape *mqttAuthorityTransition
 }
@@ -283,17 +275,14 @@ func (sess *mqttSession) saveWithDetail(tok recordTx) (mqttSessSaveDetail, error
 }
 
 // saveAcceptShape is the accepting CONNECT's save under the acceptance shapes: the composed
-// transition, the acceptance fact and the session record land as ONE atomic batch through the
+// transition and the session record land as ONE atomic batch through the
 // fenced boundary every session record write uses (lineage, void accounting, the
 // ambiguous-write refusal, the record-tx fence). Lock not held on entry.
-func (sess *mqttSession) saveAcceptShape(jsa *mqttJSA, tok recordTx, clientID, sessEpoch string,
-	shape *mqttAuthorityTransition) (mqttSessSaveDetail, error) {
-	return sess.persistRecord(tok, &mqttAcceptAttempt{
-		clientID: clientID, sessEpoch: sessEpoch, ownJSA: jsa, shape: shape,
-	})
+func (sess *mqttSession) saveAcceptShape(jsa *mqttJSA, tok recordTx, shape *mqttAuthorityTransition) (mqttSessSaveDetail, error) {
+	return sess.persistRecord(tok, &mqttAcceptAttempt{ownJSA: jsa, shape: shape})
 }
 
-// commitAcceptShape completes the composed acceptance with the fenced record and fact members
+// commitAcceptShape completes the composed acceptance with the fenced record member
 // and commits it. On success it adopts exactly as a committed metadata batch does.
 func (sess *mqttSession) commitAcceptShape(accept *mqttAcceptAttempt, detail mqttSessSaveDetail,
 	recSubj string) (mqttSessSaveDetail, error) {
@@ -402,12 +391,8 @@ func (sess *mqttSession) persistRecord(tok recordTx, accept *mqttAcceptAttempt) 
 		// reject the client's own next reconnect. Record the attempted write's
 		// identity so a readback can classify it.
 		//
-		// For an acceptance batch the rejection is classified BEFORE the marker is
-		// armed. The marker gates serving on the claim "the subject moved", and a
-		// batch rejection does not carry that claim on its own: it names the first
-		// failed precondition and nothing else, so the proof has to come from the
-		// acceptance fact — absent means the batch never committed and the record CAS
-		// is what was refused. See sess_rejected_write.go.
+		// An acceptance batch never comes here: commitAcceptShape returned above, and
+		// resolveAcceptance classifies its failure.
 		armMarker := mqttIsRecordCASRejection(err)
 		sess.mu.Lock()
 		if mqttIsRecordCASRejection(err) {

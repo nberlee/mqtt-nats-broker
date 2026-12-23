@@ -1007,8 +1007,8 @@ func TestMQTTRejectedRecordCloseStampsDisconnect(t *testing.T) {
 	// And the record says disconnected, which is what the stamp is FOR: a newer record
 	// that carries a disconnect time is not a reconnect, and the Will owed by the
 	// incarnation that just closed is still owed. (Nothing reads that record to decide
-	// a Will any more — suppression is decided from the permanent acceptance facts,
-	// which a closing connection does not write — so the assertion is on the bytes.)
+	// a Will any more — suppression is decided from the Will's anchor,
+	// which a closing connection does not date — so the assertion is on the bytes.)
 	ps, _, lerr := e.asm.loadFenceSession(e.idHash)
 	if lerr != nil || ps == nil {
 		t.Fatalf("load the record: ps=%v err=%v", ps, lerr)
@@ -1536,8 +1536,8 @@ func (e *testRejectionEnv) bindSocketOver(t *testing.T, proto byte, out *testWir
 		// The EXACT client id, as a real CONNECT leaves it. Without it the delayed-Will
 		// enqueue hashes an empty string and lands its outbox record on a subject no
 		// assertion about THIS session can find — a fixture that cannot reach the route it
-		// names. Suppression also compares this field against an acceptance fact's client
-		// id, and two clients can share a hash, so the id and not the hash is what belongs
+		// names. The id also selects the authority whose anchor decides suppression,
+		// and two clients can share a hash, so the id and not the hash is what belongs
 		// here.
 		cid: e.clientID,
 	}

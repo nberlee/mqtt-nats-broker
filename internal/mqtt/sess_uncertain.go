@@ -965,7 +965,7 @@ const (
 	// mqttWillActionSettleOnTakeover: a demonstrated takeover owns the Will's fate, and
 	// applies its whole rule (mqttSettleWillOnTakeover): an armed Will is discarded, an
 	// owed-now one is too late to cancel, and an owed-delayed one goes to the outbox for
-	// the acceptance facts to decide.
+	// its anchor to decide.
 	mqttWillActionSettleOnTakeover
 	// mqttWillActionConsumeLive: the bound connection's own Will takes ordinary handling —
 	// published now, or enqueued on the outbox against its delay.
@@ -1281,9 +1281,8 @@ const (
 // commit leaves no such interval, so there is nothing to restore.
 //
 // The baseline (sess.seq, sess.gen) is sampled in the same section that proves
-// sess.c == c, which is what makes it sound: this connection's own acceptance fact
-// sorts below its confirmed accept record, which is at or below the sample, and no
-// successor can have rebound yet, so its acceptance lands above.
+// sess.c == c, which is what makes it sound: no successor can have rebound yet, so it
+// names this connection's own incarnation, at or above its confirmed accept record.
 //
 // ungated is the caller that does not hold the ownership gate: its park is
 // conditional on the session still being uncertain and still bound. The gated caller
@@ -2005,8 +2004,8 @@ func (s *Server) dischargeDeferredWill(asm *mqttAccountSessionManager, sess *mqt
 		seq = sess.seq
 	}
 	sess.mu.Unlock()
-	// The EXACT client id, not its hash: suppression compares it against an
-	// acceptance fact's client id, and two clients can share a hash.
+	// The EXACT client id, not its hash: it selects the authority whose anchor
+	// decides suppression, and two clients can share a hash.
 	// action.willAccount, captured at park, NOT the current service account. The
 	// enqueue signature takes it because the record is written under it and
 	// deliverWillRecord refuses a record naming a different one at fire time --

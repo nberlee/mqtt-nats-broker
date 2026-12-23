@@ -32,8 +32,8 @@ import (
 // closes the old connection). Observing the connection close is what makes the
 // Will owed, and an owed Will is never a takeover's to destroy: an owed immediate
 // Will has no delay left in which a reconnect could cancel it, and an owed delayed
-// one is suppressed only by an acceptance dated before its deadline, which the
-// outbox's acceptance-fact scan decides (mqttSettleWillOnTakeover).
+// one is suppressed only by an acceptance dated before its deadline, which its
+// anchor decides at the outbox (mqttSettleWillOnTakeover).
 // Spec5 [3.1.2.5], [3.14.4], [MQTT-3.1.2-8].
 type mqttWillDisposition uint8
 
@@ -125,7 +125,7 @@ func (c *client) mqttDiscardWillLocked() {
 // a Will publication trigger, and it is the takeover that closes this connection, so
 // an armed Will goes away with it. An OWED Will is not the takeover's to destroy: an
 // owed-now one has no delay left in which a reconnect could cancel it, and an
-// owed-delayed one is decided by the acceptance facts, which alone can say whether a
+// owed-delayed one is decided by its anchor, which alone can say whether a
 // reconnect happened before the delay ran out (see mqttSettleWillOnTakeover).
 // Spec5 [3.1.2.5], [MQTT-3.1.2-8].
 //
@@ -147,8 +147,8 @@ func (c *client) mqttDiscardArmedWill() {
 // displaces, applied by the party that holds both connections and the ownership gate:
 // an armed Will is discarded (mqttDiscardArmedWill), an owed-now one is left for the
 // displaced teardown's mqttPublishOwedWill, and an OWED-DELAYED one is consumed into
-// the durable outbox with its close-anchored deadline, so the acceptance facts
-// arbitrate it.
+// the durable outbox with its close-anchored deadline, so its anchor
+// arbitrates it.
 //
 // It used to discard the owed-delayed Will too, on the reasoning that a reconnect
 // within the Will Delay cancels it. That is the rule, but this was the wrong place
@@ -167,8 +167,8 @@ func (c *client) mqttDiscardArmedWill() {
 // fence is the RETIRING incarnation's baseline when the session object has been
 // re-minted under this takeover (a clean start); nil means sample sess, which still
 // carries the displaced connection's incarnation on a resume. Either way the sample
-// precedes this CONNECT's acceptance batch, so the successor's fact sorts above it
-// and the displaced connection's own fact below.
+// precedes this CONNECT's acceptance batch, so it names the displaced connection's
+// incarnation and not the successor's.
 //
 // The ownership gate is held on entry; no lock is.
 func (c *client) mqttSettleWillOnTakeover(asm *mqttAccountSessionManager, sess *mqttSession, f *mqttWillFence) {
@@ -327,8 +327,8 @@ func (s *Server) mqttHandleWill(c *client, sessionExpiry *uint32, sessGen string
 		props := mqttWillForwardProps(will.props)
 		user := c.opts.Username
 		// The EXACT client id, read under c.mu with everything else this frame needs:
-		// suppression is decided by comparing it against an acceptance fact's client
-		// id, and two clients can share a hash.
+		// it selects the authority whose anchor decides suppression, and two clients
+		// can share a hash.
 		clientID := c.mqtt.cid
 		// A delayed Will cannot re-check publish permissions at fire time, so the
 		// decision taken at CONNECT is what governs -- and it is READ here, not
@@ -481,9 +481,9 @@ func (s *Server) mqttHandleWill(c *client, sessionExpiry *uint32, sessGen string
 //
 // Only an immediate Will is published here. A delayed one is the takeover tail's or
 // the disposal's to consume: they hold a baseline this exit cannot sample, because the
-// session it would read is already the successor's. The tail enqueues it, and the
-// acceptance fact the reconnect records decides it at FireAt, suppressing only if that
-// acceptance predates the Will falling due. Spec5 [3.1.2.5].
+// session it would read is already the successor's. The tail enqueues it, and its
+// anchor, whose minAt the reconnect's acceptance lowers, decides it: suppressed only
+// if that acceptance predates the Will falling due. Spec5 [3.1.2.5].
 //
 // Publication goes through the account's internal client rather than this dying
 // one, whose NATS connection the concurrent takeover close may be tearing down

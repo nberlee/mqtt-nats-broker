@@ -343,7 +343,7 @@ type mqttSession struct {
 	// subtracts exactly what was charged and only once. In-memory only. Spec5 [4.8.2].
 	sharedCharged map[string]int
 	// sharedTenure is WHICH CONNECT of this generation may acquire shared group durables: the
-	// stream sequence of this acceptance's own create-only fact, and the authority tenure the
+	// acceptance's ordinal in its lifecycle plus one, and the authority tenure the
 	// acceptance was finalized under — one tenure, named in both records (issue #107 8b). Fixed for
 	// the connection; every join and fence it composes names exactly this, and every acceptance
 	// installs it on the generation's acquisition ledger before it reconciles or serves. See
@@ -837,7 +837,7 @@ type mqttSession struct {
 	// NEVER-EXPIRING session too, which was a delayed-Will fix: a record fence read a
 	// newer record with DisconnectedAt == 0 as a live newer connection and cancelled a
 	// Will that session was owed. THAT FENCE IS GONE — suppression is decided from the
-	// permanent acceptance facts and reads no session record — so on a never-expiring
+	// Will's anchor and reads no session record — so on a never-expiring
 	// session the stamp is currently inert, every remaining reader being an expiry path
 	// that pre-filters on mqttSessionNeverExpire. Retained rather than removed; see
 	// docs/CONFORMANCE.md, which says so rather than restating the old rationale.

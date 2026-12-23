@@ -16,8 +16,8 @@ import (
 // Why a second queue rather than reusing the immediate one, which already retains a
 // Will across a service-connection blip: their terminal actions are opposites. The
 // immediate queue PUBLISHES on recovery, and for a delayed Will that is exactly the
-// bypass the discharge path exists to close — a due one would skip the
-// acceptance-fact arbitration, so a reconnect that genuinely occurred during the Will
+// bypass the discharge path exists to close — a due one would skip its
+// anchor's arbitration, so a reconnect that genuinely occurred during the Will
 // Delay is ignored, and a still-FUTURE one would go out before its FireAt.
 //
 // These fixtures need auth passthrough and a NONEMPTY service account: with the
@@ -430,8 +430,8 @@ func errorsIsWillDestinationUnavailable(err error) bool {
 // reconnect arriving after the deadline must not suppress an already-owed Will. That
 // is right about the rule and wrong about who enforces it: an elapsed delay does not
 // extinguish a reconnect's entitlement, it decides WHICH reconnects qualify — and
-// only the acceptance-fact scan can tell, because the qualifying reconnect may have
-// happened on a broker this one never observed. Publishing directly skipped that scan
+// only the Will's anchor can tell, because the qualifying reconnect may have
+// happened on a broker this one never observed. Publishing directly skipped that read
 // entirely.
 //
 // Anchoring the deadline to the close makes the bypass MORE reachable, since more
@@ -487,7 +487,7 @@ func TestADueDeferredDelayedWillIsEnqueuedNotPublishedDirectly(t *testing.T) {
 		}
 	default:
 		t.Fatal("a due delayed Will never reached the outbox: it was published DIRECTLY, which skips the " +
-			"acceptance-fact scan, so a reconnect during the Will Delay on another broker is ignored")
+			"anchor read, so a reconnect during the Will Delay on another broker is ignored")
 	}
 }
 

@@ -24,8 +24,9 @@ import (
 // the Will's fire time. The acceptance facts answered that by being scanned, and could never be
 // reclaimed because a deleted fact reads exactly like no reconnect. An anchor answers it from
 // one record instead. Every delay-capable connection's acceptance allocates an anchor in its own
-// batch, and every LATER acceptance lowers the anchor's minAt to its own time in its batch, so
-// the claimant decides from one read: suppressed iff some later acceptance came before FireAt.
+// batch, and a LATER acceptance sets the anchor's minAt to its own time in its batch unless an
+// earlier one stands, so the claimant decides from the authority (and the lifecycle registry when
+// the authority no longer carries the anchor's lifecycle): suppressed iff minAt is before FireAt.
 //
 // The anchor is allocated ARMED at acceptance, not at close. Allocating it at close would lose
 // an acceptance that arrived between the close and the allocation, would let the lifecycle

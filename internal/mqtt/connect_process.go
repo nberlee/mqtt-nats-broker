@@ -1520,8 +1520,8 @@ restoreSession:
 
 	es.mu.Lock()
 	es.rmax = rmax
-	// A new connection cancels any pending delayed Will (the acceptance fact the
-	// save below commits suppresses it); drop its persisted copy with that save.
+	// A new connection cancels a delayed Will that is not yet due (the acceptance the
+	// save below commits dates its anchor); drop its persisted copy with that save.
 	// Spec5 [MQTT-3.1.2-8].
 	es.will = nil
 	es.mu.Unlock()
@@ -1534,18 +1534,17 @@ restoreSession:
 	// always in case we are running in cluster mode. This will notify other
 	// running servers that this session is being used.
 	//
-	// This is the ONE save in a connection's life that records the permanent fact of the
-	// acceptance, committed in the same atomic batch as the record. It is therefore also
-	// the last place a delayed-Will suppression has to be arranged: there is no watermark
-	// to advance, no CONNACK gate on a second write, and no rollback for that write to
-	// fail — the fact either commits with the record or neither exists. Every later save
-	// on this CONNECT, the grant point's included, is an ordinary one. See
-	// sess_accept_fact.go.
+	// This is the ONE save in a connection's life that records the acceptance: the
+	// authority and the record commit in one atomic batch. It is therefore also the last
+	// place a delayed-Will suppression has to be arranged, because that batch dates every
+	// standing Will anchor (mqttAcceptAnchors): no second write, no CONNACK gate on one
+	// and no rollback of one. Every later save on this CONNECT, the grant point's
+	// included, is an ordinary one.
 	//
 	// THE ACCEPTED CONNECT MINTS A SERVING OUTBOUND AUTHORITY (issue #107 cutover, row 9). The
 	// ownership protocol drives
 	// reserve -> commit-metadata(fenced) -> finalize, and the metadata commit is
-	// saveAcceptWithOwnership, which writes the acceptance fact, the COMMITTED receipt AND the
+	// saveAcceptShape, which writes the authority AND the
 	// session record as ONE fenced batch through persistRecord — so the record's lineage, the
 	// void-register accounting, the ambiguous-write refusal and the record-tx fence all hold.
 	// The authority generation IS the session generation (es.gen): a resume preserves it, a
@@ -1580,7 +1579,7 @@ restoreSession:
 		if sessp {
 			es.flushFastCheckpointBeforeAccept()
 		}
-		ogen, otenure, ononce, oanchor, oerr := es.acceptOwnership(acceptTok, cid, asm.sessStreamEpoch,
+		ogen, otenure, ononce, oanchor, oerr := es.acceptOwnership(acceptTok,
 			!sessp, driveTargets, ownBudget, retryOK, stepAllow, mqttWillIsDelayed(c.mqtt.proto, cp.will, expiry))
 		if oerr == nil {
 			acceptNonce = ononce
@@ -1685,8 +1684,8 @@ restoreSession:
 		return ierr
 	}
 	tl.begin("bind")
-	// The connection is now accepted, and the permanent fact of that acceptance is
-	// durable with it. NOTHING further is done here to suppress a prior delayed Will,
+	// The connection is now accepted, and every earlier Will anchor carries this
+	// acceptance's time or an earlier one's. NOTHING further is done here to suppress a prior delayed Will,
 	// and the two writes that used to be are both gone:
 	//
 	//   - the cancellation watermark, because a single-slot marker is regressible and
@@ -1695,10 +1694,8 @@ restoreSession:
 	//     term for whether the Will had already become due. A reconnect after the Will
 	//     Delay has elapsed does not suppress: the Will is owed ([MQTT-3.1.2-8]).
 	//
-	// The claimant reads the acceptance facts when the Will becomes due and applies
-	// the dated predicate. That is later than a direct cancel, and it is the only
-	// point at which the question "was this acceptance before the Will was owed?" can
-	// be answered at all. See sess_accept_fact.go and will_outbox.go.
+	// The outbox decides from the Will's anchor, which compares this acceptance's time
+	// with the Will's deadline (decideFromAnchor, will_anchor_ops.go).
 	//
 	// Cancel any pending session-expiry timer: this connection has resumed
 	// (or replaced) the session before it expired. Spec5 [3.1.2.11.2].

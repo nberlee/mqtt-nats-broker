@@ -95,7 +95,7 @@ func TestMQTTWillOutboxReconnectCancelsCrossReplica(t *testing.T) {
 	})
 
 	// Reconnect the same client ID on broker B (the other replica) before the
-	// delay: its acceptance fact must suppress it.
+	// delay: its acceptance must suppress it.
 	cw2, rw2 := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "rcxpub", cleanStart: true}, oB.MQTT.Host, oB.MQTT.Port)
 	defer cw2.Close()
 	testMQTTReadConnAckV5(t, rw2)
@@ -1009,7 +1009,7 @@ func TestMQTTWillOutboxTakeoverLateEnqueue(t *testing.T) {
 		t.Fatal("A's enqueue was never reached after disconnect")
 	}
 
-	// Take over the same client on B. B's acceptance fact is committed before this
+	// Take over the same client on B. B's acceptance is committed before this
 	// CONNACK, while the outbox is still empty, so nothing has a pending record to cancel.
 	cwB, rwB := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "tlepub", cleanStart: false,
 		props: mqttV5ConnPropsSessionExpiry(60)}, oB.MQTT.Host, oB.MQTT.Port)
@@ -1017,11 +1017,11 @@ func TestMQTTWillOutboxTakeoverLateEnqueue(t *testing.T) {
 	testMQTTReadConnAckV5(t, rwB)
 
 	// A's observation is dropped (above), so no cancel of A's can race the released
-	// enqueue: B's acceptance fact is already committed, and the outbox is still empty.
+	// enqueue: B's acceptance is already committed, and the outbox is still empty.
 
 	// Release A's real create: it lands pending carrying A's (older) OriginSessionSeq,
-	// and enqueueDelayedWill's earlyCancelIfSuperseded finds B's later acceptance fact and
-	// cancels it.
+	// and enqueueDelayedWill's early cancel (cancelIfSuperseded) finds the anchor B's later
+	// acceptance dated and cancels it.
 	doRelease()
 	// The real create landed: from here "record absent" means cancelled-then-reaped.
 	select {
@@ -1394,10 +1394,10 @@ func TestMQTTWillOutboxTimerShutdownDrains(t *testing.T) {
 // long, a timer is armed, the client reconnects inside the delay, and nothing is
 // published past FireAt.
 //
-// The reconnect only writes an acceptance fact; it does not stop the timer, and
+// The reconnect only dates the Will's anchor; it does not stop the timer, and
 // with the scan pinned long no claim pass suppresses the record first. So the
 // callback DOES run at FireAt, and what keeps the Will unpublished is tryFireWill
-// finding the qualifying fact and cancelling the record (and releasing the timer).
+// reading that anchor and cancelling the record (and releasing the timer).
 // TestMQTTWillOutboxTimerOnCancelledRecord covers a callback on an already
 // cancelled record, and TestMQTTWillOutboxTimerReleasedOnCancel covers the release
 // by the claim pass.
@@ -1431,7 +1431,7 @@ func TestMQTTWillOutboxTimerReconnectCancels(t *testing.T) {
 		return nil
 	})
 
-	// Reconnect well inside the delay: this records the acceptance fact that
+	// Reconnect well inside the delay: this dates the anchor, which
 	// supersedes the pending record.
 	cw2, rw2 := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "trcpub", cleanStart: false,
 		props: mqttV5ConnPropsSessionExpiry(60)}, o.MQTT.Host, o.MQTT.Port)
@@ -1439,7 +1439,7 @@ func TestMQTTWillOutboxTimerReconnectCancels(t *testing.T) {
 	testMQTTReadConnAckV5(t, rw2)
 
 	// Wait past the original FireAt and confirm nothing is published. The timer
-	// fires, and tryFireWill cancels the record on the acceptance fact instead of
+	// fires, and tryFireWill cancels the record on its dated anchor instead of
 	// publishing; the scan is pinned to 30s, so it cannot deliver it either.
 	time.Sleep(3 * time.Second)
 	testMQTTExpectNothing(t, rs)
@@ -1457,7 +1457,7 @@ func TestMQTTWillOutboxTimerReconnectCancels(t *testing.T) {
 // "released when it fired", which is exactly the trap the short-delay
 // cancellation test above falls into. A 300-second delay does that on its own, so
 // the claim interval is left at its normal value — deliberately, because the claim
-// pass is now WHAT RELEASES the timer: the reconnect writes an acceptance fact and
+// pass is now WHAT RELEASES the timer: the reconnect dates the Will's anchor and
 // the next pass's early-cancellation phase suppresses the not-yet-due Will and
 // releases its timer. A long interval would only be testing the clock.
 func TestMQTTWillOutboxTimerReleasedOnCancel(t *testing.T) {
@@ -1496,7 +1496,7 @@ func TestMQTTWillOutboxTimerReleasedOnCancel(t *testing.T) {
 // TestMQTTWillOutboxTimerOnCancelledRecord covers the fire path on a record that
 // was cancelled without its timer being released. Suppression through
 // cancelIfSuperseded (the enqueue-time check, or the claim pass after a reconnect
-// writes its acceptance fact) also untracks the timer; here the record is
+// dates its anchor) also untracks the timer; here the record is
 // CAS-cancelled directly, bypassing it, so the timer stays armed and the callback
 // really does execute after FireAt. It must publish nothing and release its own token.
 //

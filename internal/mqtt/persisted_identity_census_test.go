@@ -431,18 +431,6 @@ func censusManifest() map[string]map[string]censusDisposition {
 		"Started": {kind: container, elems: "mqttPersistedDrainSeq", encoding: encJSON, reason: "one entry per started delivery; the elements carry the identities and are dispositioned under their own type"},
 	}
 
-	m["mqttAcceptFact"] = map[string]censusDisposition{
-		"ClientID": {kind: notAnIdentity, encoding: encJSON, reason: "the client ID this acceptance belongs to; the subject addresses it"},
-		// LOCAL, not cross-stream: an acceptance fact is stored ON $MQTT_sess, and this
-		// is that same stream's incarnation identity, compared against the epoch this
-		// account adopted from it. No other stream issues it and no other stream's
-		// recreation invalidates it. It is an identity rather than a forensic stamp
-		// because it decides whether the fact is comparable and usable at all.
-		"SessEpoch": {kind: identityLocal, encoding: encJSON, reason: "the $MQTT_sess incarnation epoch, on a record that lives on $MQTT_sess: it is what makes an acceptance comparable at all, and it is issued by the stream holding it"},
-		"AcceptID":  {kind: identityLocal, encoding: encJSON, reason: "this acceptance's own identity, minted per accepted CONNECT"},
-		"At":        {kind: notAnIdentity, encoding: encJSON, reason: "a wall-clock stamp"},
-	}
-
 	m["mqttQoS2RelClaim"] = map[string]censusDisposition{
 		"State": {kind: notAnIdentity, encoding: encJSON, reason: "the claim's phase"},
 		// Both LOCAL, not cross-stream — but for TWO DIFFERENT reasons, and collapsing them
@@ -576,7 +564,7 @@ func censusManifest() map[string]map[string]censusDisposition {
 		"FireAt":       {kind: notAnIdentity, encoding: encJSON, reason: "the absolute delay deadline"},
 		"State":        {kind: notAnIdentity, encoding: encJSON, reason: "the outbox record's phase, advanced by CAS"},
 		"ClaimOwner":   {kind: notAnIdentity, encoding: encJSON, reason: "the broker holding the publish claim; a lease holder, not a durable identity anything arbitrates by equality"},
-		"ClaimUntil":   {kind: notAnIdentity, encoding: encJSON, reason: "the claim's renewal deadline"},
+		"ClaimUntil":   {kind: notAnIdentity, encoding: encJSON, reason: "the claim's lease expiry"},
 		"Account":      {kind: notAnIdentity, encoding: encJSON, reason: "the NATS account, for the publish"},
 		"OriginSessionSeq": {kind: identityComposite, compos: "origin interval", encoding: encJSON,
 			reason: "see the composite oracle: paired with OriginSessEpoch"},

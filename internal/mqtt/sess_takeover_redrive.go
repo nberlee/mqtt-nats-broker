@@ -211,7 +211,7 @@ func (asm *mqttAccountSessionManager) discardTakenOverClient(c *client, ec *clie
 	es *mqttSession, fence *mqttWillFence) {
 	asm.beforeTakeoverDiscard(cid)
 	// Settle the existing client's Will before closing it: an armed one goes, an owed
-	// one does not, and an owed-delayed one goes to the outbox for the acceptance facts
+	// one does not, and an owed-delayed one goes to the outbox for its anchor
 	// to decide. See mqttSettleWillOnTakeover.
 	ec.mqttSettleWillOnTakeover(asm, es, fence)
 	asm.mu.Lock()

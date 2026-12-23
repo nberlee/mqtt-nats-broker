@@ -98,7 +98,7 @@ func Test8bOneTenurePerAcceptance(t *testing.T) {
 
 // T2: after a LOST RESPONSE to the metadata commit — the batch landed, its acknowledgement did
 // not, and the acceptance adopted it from the resolved commit — the tenure is still the
-// acceptance fact's. Mutation S1b.
+// one that acceptance installed. Mutation S1b.
 func Test8bTenureSurvivesALostResponse(t *testing.T) {
 	const cid = "f105-8b-t2"
 	s, asm, epoch, _, done := testCleanStartEnv(t, cid)

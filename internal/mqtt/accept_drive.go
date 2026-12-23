@@ -70,7 +70,7 @@ func mqttAcceptReadToSend(id, stage string) {
 // acceptance nonce it installed. retryOK charges the CONNECT's create-retry allowance for a
 // re-send after same-subject contention (10164); stepAllow charges its per-CONNECT allowance of
 // re-attempts for every other re-send or recomposition, which a re-drive does not replenish.
-func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch string, cleanStart bool,
+func (sess *mqttSession) acceptOwnership(tok recordTx, cleanStart bool,
 	targets mqttCleanStartRetireTargets, budget *mqttOwnershipBudget, retryOK, stepAllow func() error,
 	willDelayCapable bool) (gen, tenure, nonce string, anchor *mqttWillAnchorRef, err error) {
 
@@ -186,7 +186,7 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, clientID, sessEpoch strin
 		}
 		composed = true
 		sentT = ca.T
-		detail, serr := sess.saveAcceptShape(jsa, tok, clientID, sessEpoch, ca.T)
+		detail, serr := sess.saveAcceptShape(jsa, tok, ca.T)
 		if serr == nil {
 			landedHere = true
 			sess.kickRetirementAfterAcceptance(ca.T)
@@ -460,9 +460,9 @@ func (sess *mqttSession) bindAcceptance(budget *mqttOwnershipBudget, nonce strin
 	return fmt.Errorf("binding the acceptance of %q did not land within %d attempts", id, fg.budget(mqttForegroundAcquireAttempts))
 }
 
-// observeAcceptanceCommit fires the accepted-CONNECT store observation seam (sess_accept_fact.go)
-// for an acceptance batch: the fact, the record, and the authority in the receipt's place, since
-// the authority is what now records which acceptance won. Built only when there is an observer.
+// observeAcceptanceCommit fires the accepted-CONNECT store observation seam
+// (accept_store_observer.go) for an acceptance batch: the record, and the authority, which
+// is what records which acceptance won. Built only when there is an observer.
 func (jsa *mqttJSA) observeAcceptanceCommit(phase mqttAcceptStorePhase, batchID string,
 	t *mqttAuthorityTransition, seq uint64) error {
 

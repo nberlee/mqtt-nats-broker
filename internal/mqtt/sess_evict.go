@@ -336,8 +336,8 @@ func (as *mqttAccountSessionManager) evictDecideOnce(cIDHash string, st *session
 // fork: that route is closed for two broker-authored conditional writes (the same-base
 // boundary, docs/CONFORMANCE.md), and what remains reachable is an unconditional foreign
 // write. And THIS path cancels no delayed Will on either verdict — see the block below,
-// where that was deliberately removed in favour of the claimant deciding against the
-// permanent acceptance facts. The verdict's Will consequence lives on the BOUND
+// where that was deliberately removed in favour of the claimant deciding from the
+// Will's anchor. The verdict's Will consequence lives on the BOUND
 // REJECTION path (sess_rejected_write.go) — where, since issue #86, BOTH arms consume the
 // Will: neither demonstrates a successor, and only a displacement this broker holds both
 // ends of may suppress one.
@@ -538,15 +538,14 @@ func (as *mqttAccountSessionManager) evictDisplacedOnRemotePersist(s *Server, cI
 			}
 			// No delayed-Will cancel here any more, on either verdict. The
 			// displaced incarnation's Will is decided where every other one is:
-			// by the claimant, when it becomes due, against the permanent
-			// acceptance facts. A cancel issued here could only say "somebody
+			// by the claimant, from the Will's anchor (decideFromAnchor).
+			// A cancel issued here could only say "somebody
 			// reconnected", which is not the question — a reconnect after the
 			// Will Delay has elapsed leaves the Will owed ([MQTT-3.1.2-8]) — and
 			// it had to be scoped by generation AND origin sequence precisely
 			// because it could otherwise land after a LATER incarnation's
 			// enqueue and destroy that Will instead. Both problems are the same
 			// problem: an undated cancel cannot name the Will it is entitled to.
-			// See sess_accept_fact.go.
 		case evictFresher:
 			continue
 		}
