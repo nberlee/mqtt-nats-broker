@@ -1523,7 +1523,8 @@ issue #112's witness stops reproducing without an upstream correction
 client's CONNECT missing the Paho suite's 0.3 s CONNACK read, moved here from section 2 on
 2026-11-17 by the owner: an R1 atomic batch syncs its staging store under the stream's
 locks, so a CONNECT waits for other writers' syncs. Its record is
-`docs/known-upstream-issues.md` (BATCH-SYNC-UNDER-STREAM-LOCK); it is not an alpha blocker.
+`docs/known-upstream-issues.md` (BATCH-SYNC-UNDER-STREAM-LOCK), with the owner's fix PR
+[#9095](https://github.com/nats-io/nats-server/pull/9095) (open); it is not an alpha blocker.
 
 [issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184), a clustered broker
 exiting at startup because nats-server answered "stream not found" for a stream it had
