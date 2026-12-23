@@ -83,8 +83,14 @@ CI gates on *new* failures only:
 the test's 1 s wait (see "The SUBSCRIBE-time replay has no arrival bound" under "Retained
 delivery through the manifest";
 [issue #156](https://github.com/nberlee/mqtt-nats-broker/issues/156)). It is not
-baselined: it has not failed on CI's storage, and a baseline entry would hide a regression
-there.
+baselined: it has not failed for this on CI's storage, and a baseline entry would hide a
+regression there.
+
+`test_subscribe_options` and `test_request_response` subscribe client b, wait for client
+a's SUBACK instead of b's, and publish from client a at once. MQTT orders nothing across
+two connections: a PUBLISH the broker reads before the SUBSCRIBE is not owed to client b,
+and both tests have failed on CI for that. Our driver makes a wait for a SUBACK cover the
+last SUBSCRIBE sent, so they check delivery to a subscription that exists.
 
 The suite reads every packet with a 0.3 s socket timeout. Our driver
 (`test/conformance/paho_driver.py`) widens only the CONNACK read of a `Client.connect`

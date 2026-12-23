@@ -231,9 +231,9 @@ run_paho() {
   : > "$RESULTS/paho.log"
   : > "$RESULTS/paho.failures"
 
-  # The driver widens the suite's CONNACK read (paho_driver.py); its self-test, against
-  # this revision of the suite, proves the widening took and left every other read at
-  # the suite's 0.3 s. A failed self-test fails the suite rather than running it unwidened.
+  # The driver changes two of the suite's waits (paho_driver.py); its self-test, against
+  # this revision of the suite, proves both changes took and left every other read and
+  # wait alone. A failed self-test fails the suite rather than running it unchanged.
   # Under its own timeout: a regression that leaves a read blocking must fail here, not hang.
   if ! timeout 60 python3 -B "$HERE/paho_driver_selftest.py" "$interop" >> "$RESULTS/paho.log" 2>&1; then
     warn "paho_driver self-test failed (see $RESULTS/paho.log)"
