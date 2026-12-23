@@ -19287,8 +19287,9 @@ mode is answered late (about 10 s with one server and both sides' default deadli
 the server-unavailable CONNACK (0x03 / 0x88) rather than the bad-credential one: the
 broker reports what the dependency told it. Recorded in `docs/known-upstream-issues.md`
 (INPROCESS-REFUSAL, [issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201);
-the nats-server half is upstream issue #9045 with an open fix PR, #9046) and stated in
-`docs/CONFORMANCE.md`; the broker does not work around it.
+the nats-server half is upstream issue #9045 with an open fix PR, #9046, and the nats.go
+half has the open fix PR #2336) and stated in `docs/CONFORMANCE.md`; the broker does not
+work around it.
 
 ## The Helm chart
 

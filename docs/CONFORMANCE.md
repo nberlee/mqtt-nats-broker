@@ -3509,8 +3509,8 @@ offer reached any broker callback. These remain:
 - **A push JetStream routes to no subscriber.** A message selected under stale interest,
   or routed after the UNSUB, reaches no subscriber, and push-mode `didNotDeliver` does not
   requeue it, so it is redelivered only at AckWait (pinned v2.15.4 and `main`;
-  `docs/known-upstream-issues.md`, PUSH-DIDNOTDELIVER). The remaining failing rounds are
-  consistent with this; they are not individually attributed.
+  `docs/known-upstream-issues.md`, PUSH-DIDNOTDELIVER; fix PR #8906 is open). The
+  remaining failing rounds are consistent with this; they are not individually attributed.
 - **A late NAK can duplicate.** A NAK decided before the successor mapped the same routed
   offer is published after it: on the durable path, one extra copy with the same packet
   identifier and DUP set. A fast-path QoS 1 allocation absorbs it ("The QoS 1 fast path").
@@ -5248,8 +5248,9 @@ server's error. Witnessed against the pin for a wrong password and for an accoun
 connection limit, each refused over TCP within milliseconds with the real error. Recorded
 in `docs/known-upstream-issues.md` (INPROCESS-REFUSAL,
 [issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)); the nats-server
-half is upstream issue #9045, whose fix PR #9046 is open, and this gap stays while the pin
-carries the defect. The broker does not work around it.
+half is upstream issue #9045, whose fix PR #9046 is open, the nats.go half has the open fix
+PR #2336, and this gap stays while the pins carry the defect. The broker does not work
+around it.
 
 What it costs here, stated for the observed default configuration, one server with both
 sides' default deadlines (not a universal bound: whichever deadline expires first decides
