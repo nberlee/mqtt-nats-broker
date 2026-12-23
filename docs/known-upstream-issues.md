@@ -463,7 +463,8 @@ stream's `isolateMu`, `mu` and batch lock (`processJetStreamAtomicBatchMsg`,
 `server/stream.go`) and, still holding them, calls `readyForCommit`, whose
 `FlushAllPending` syncs the staging store. Every other writer of the stream, a plain
 publish included, waits for that sync. The sync itself is purposeful: at restart a
-committed batch's unapplied tail is replayed from the staging store.
+committed batch's unapplied tail is replayed from the staging store. It protects only
+until the commit returns, because the staging store is deleted then ("Power loss" below).
 
 **Why it matters here.** A CONNECT commits atomic batches on `$MQTT_sess` (ownership,
 acceptance and bind), as do other clients' CONNECTs and background reclamation. In CI a
@@ -502,14 +503,34 @@ The witness above has not been run against it. (#8810, group commit for
 v2.15.2 (a 2026-12-16 run on a memory-backed filesystem shows the waits on both versions
 but cannot measure a sync), and `main` at `16441874` still syncs unconditionally.
 
-**What adopting it changes.** Two things to settle in the bump that ships it:
+**Power loss.** Without `sync_interval: always`, a power loss can leave an R1 batch
+partially applied on v2.15.4 already, after its acknowledgement. The commit deletes the
+staging store as soon as the members are applied (`cleanupLocked`), while the stream's own
+file waits for the background sync (2 minutes by default); once the delete is on disk and
+only part of the batch is, nothing is left to complete it from. The owner measured it in a
+VM on ext4, cutting the power so that unsynced data was dropped, with five-message batches
+on v2.15.4 and on #9095:
 
-- **Power loss.** Without `sync_interval: always`, a power loss during a commit can leave
-  an R1 batch partially applied, as before v2.15.0 (the PR states this). The broker relies
-  on a batch being indivisible (`docs/ARCHITECTURE.md`, "JetStream behaviors this design
-  depends on"), so the bump states that exposure there and in `docs/CONFORMANCE.md`.
-- **`sync_interval: always` keeps the wait.** The sync stays under the stream's locks
-  there, so this defect stays open for that setting.
+| Setup | Power cut | v2.15.4 | #9095 |
+|---|---|---|---|
+| Default sync, stream file forced to disk after message 2 of 5 (3 runs per point) | During the commit | recovered | partial |
+| The same | 0, 1 or 4 s after the acknowledgement | recovered | partial |
+| The same | 8 or 20 s after it | partial | partial |
+| The same | 40 s after it | whole | whole |
+| Default sync, under load | At 34-44 s | partial in 18 of 30 runs | partial in 3 of 30 |
+| Default sync, under load | At 3-8 s | 0 of 20 | 0 of 20 |
+| `sync_interval: 1s`, under load | At 1.5-5 s | 0 of 20 | 0 of 20 |
+| `sync_interval: always`, all runs | Both kinds | 0 of 11 | 0 of 11 |
+
+So #9095 does not introduce the exposure: it extends it to the commit and the first
+seconds after the acknowledgement, where v2.15.4 still completes the batch from the staging
+store (on #9095 that file is empty after the reboot). The runs under load show no increase
+with it. `docs/CONFORMANCE.md` states the exposure ("A power loss can leave an R1 batch
+partially applied").
+
+**What adopting it changes.** The commit and the seconds after it join that exposure. With
+`sync_interval: always` the sync stays under the stream's locks, so this defect stays open
+for that setting.
 
 CONNECT latency is re-measured on the release that ships it, and only that decides what is
 left of the residual: that the CI waits are this sync is consistent with the evidence, not
