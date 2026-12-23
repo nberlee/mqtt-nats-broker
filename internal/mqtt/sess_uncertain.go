@@ -211,15 +211,15 @@ type mqttDeferredDisconnect struct {
 	// will means there is nothing owed.
 	//
 	// Publish permission is not evaluated here and must not be: it was decided at
-	// CONNECT, while the connection's identity snapshot was valid, and this runs on
-	// the teardown path where that snapshot has already been invalidated. A denied
-	// Will is therefore never captured, so it can never be replayed. issue #81.
+	// CONNECT, while the connection's identity snapshot was valid, and by the time
+	// this runs that snapshot may already have been invalidated. A denied Will is
+	// therefore never captured, so it can never be replayed. issue #81.
 	will      *mqttWill
 	willProps []byte
 	willUser  string
 	// willAccount is the SERVICE account this Will's authorization was decided
 	// against, captured here for the same reason the Will itself is: by discharge
-	// time the connection is gone. Reading the live account at discharge instead
+	// time the connection may be gone. Reading the live account at discharge instead
 	// would answer a different question -- where the broker is pointing NOW -- so a
 	// Will authorized against one account could be published into another, which is
 	// precisely what deliverWillRecord's fence exists to stop. Capturing it is also
@@ -1340,10 +1340,9 @@ func (c *client) mqttTakeWillIntoActionLocked(action *mqttDeferredDisconnect, no
 		delayed = mqttWillIsDelayed(c.mqtt.proto, will, action.expiryInterval)
 	}
 	if !c.willPublishAuthorized() {
-		// The decision is the one taken at CONNECT and READ here: this runs on the
-		// teardown path, where the connection's snapshot has already been
-		// invalidated, so asking again would drop every Will rather than the denied
-		// ones. issue #81.
+		// The decision is the one taken at CONNECT and READ here: the connection's
+		// snapshot may already have been invalidated, so asking again would drop
+		// authorized Wills along with the denied ones. issue #81.
 		anchorAsm.dropWillAnchor(anchorCID, anchor)
 		return
 	}
@@ -1972,7 +1971,7 @@ func (s *Server) dischargeDeferredWill(asm *mqttAccountSessionManager, sess *mqt
 	// deadlines are already past by the time a parked action discharges -- which is
 	// why the two changes belong to one item.
 	//
-	// The publishing client is long gone, so an immediate Will goes through the
+	// The publishing client may be long gone, so an immediate Will goes through the
 	// outbox's client-free publisher rather than the immediate path (which writes into
 	// c.mqtt.pp). Same publish core, same bounding.
 	if !action.willDelayed {

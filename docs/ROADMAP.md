@@ -2320,19 +2320,9 @@ operation can trigger correctness loss or unbounded resource growth.
   connection to one account at the transport, so no held write reaches another. Done
   2026-12-23.
 
-- [ ] [issue #88](https://github.com/nberlee/mqtt-nats-broker/issues/88): Prove
-  the Will authorization decision at the two discharge sites that no fixture reaches.
-  **Test coverage, not a known broker gap.** The decision is captured at CONNECT and read
-  at four sites; a per-site mutation census (forcing each site's verdict `true` and
-  running the whole suite) shows the immediate path and the delayed-outbox gate each fail
-  their paired fixture, while `mqttPublishOwedWill` (the lost-session-gate route) and the
-  uncertainty-parked gate in `sess_uncertain.go` survive. Reaching those two needs a
-  record-derived eviction and a session-record ambiguity respectively, neither drivable
-  from a connection, so both want a seam-driven arm with the service identity established
-  (`svcID.account`/`valid` plus the client's `authzSvcAccount`) and `willAuthorized` set
-  on each side. An arm is only worth having if its own mutation kills it: one can pass
-  with a live control and still reach the IMMEDIATE site. Stated as CONFORMANCE residual
-  12 meanwhile.
+- [x] [issue #88](https://github.com/nberlee/mqtt-nats-broker/issues/88): proved the Will
+  authorization decision at the two discharge sites no fixture reached, the teardown whose
+  session was rebound and the close parked on an unresolved record write. Done 2026-12-23.
 
 - [x] [issue #53: Provide operator recovery for unreadable affine
   claims](https://github.com/nberlee/mqtt-nats-broker/issues/53): parked, not fixed

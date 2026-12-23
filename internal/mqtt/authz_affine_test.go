@@ -867,20 +867,15 @@ func TestPlainDenyOnResumeFreesTheRestoredIdentifier(t *testing.T) {
 	}
 }
 
-// TestDeniedWillNeverReachesTheDurableOutbox and its sibling below cover the two
-// discharge sites the immediate-Will fixture in authz_test.go does not reach.
+// TestDeniedWillNeverReachesTheDurableOutbox covers the delayed discharge site. The captured
+// decision is read at four, and a fixture proves only the one it reaches: the immediate site is
+// TestDeniedWillIsNotPublishedUnderAuthPassthrough's, and the rebound and parked teardowns are
+// TestDeniedWillIsNotPublishedByATeardownThatCannotFinish's.
 //
-// A per-site mutation census established that it reaches exactly ONE of the four:
-// forcing the immediate site's verdict true fails it, while forcing the
-// delayed-outbox, takeover and uncertainty-parked sites' verdicts true all survived.
-// That is what these arms are for -- "the decision is read at every discharge site"
-// is four claims, and a fixture that reaches one of them proves one of them.
-//
-// This arm is the DELAYED one, and its observable is durable rather than delivered:
-// a denied Will must never be written to $MQTT_willq at all. Asserting non-delivery
-// instead would pass against a broker that enqueued the record and refused it later,
-// which is a different guarantee -- the record is read by every replica's claim
-// loop, so a denied Will parked there is a denied Will that any other broker may
+// Its observable is durable rather than delivered: a denied Will must never be written to
+// $MQTT_willq at all. Asserting non-delivery instead would pass against a broker that enqueued
+// the record and refused it later, which is a different guarantee -- the record is read by every
+// replica's claim loop, so a denied Will parked there is a denied Will that any other broker may
 // still decide to publish.
 func TestDeniedWillNeverReachesTheDurableOutbox(t *testing.T) {
 	_, srv := authzBroker(t, authzConfOneAccount)

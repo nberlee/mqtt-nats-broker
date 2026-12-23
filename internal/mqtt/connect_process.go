@@ -426,15 +426,15 @@ func (s *Server) mqttProcessConnect(c *client, cp *mqttConnectProto, trace bool)
 	// unless the identity's own NATS account is the service account, which is the
 	// v1 same-account constraint docs/ARCHITECTURE.md states. issue #82.
 	//
-	// Capture the Will's authorization HERE, while the snapshot is provably valid
-	// and the connection still exists. Every site that discharges a Will -- the
+	// Capture the Will's authorization HERE, at CONNECT, with the snapshot's usability
+	// checked as part of the decision. Every site that discharges a Will -- the
 	// delayed and takeover gates, the uncertainty-parked gate, and the immediate
-	// path -- runs inside mqttHandleClosedClient, long after the connection has
-	// gone and therefore after the snapshot has been invalidated. Asking at those
-	// sites would suppress an AUTHORIZED Will on every NATS blip, which is the
-	// opposite of what an authorization fix should do. Recording the answer once,
-	// at the only moment it is well defined, is also why the durable outbox record
-	// can be read as evidence: it now embodies a decision that was actually taken.
+	// path -- can run after the snapshot has been invalidated, normally because the
+	// connection is gone. Asking at those sites would suppress an AUTHORIZED Will on
+	// every NATS blip, which is the opposite of what an authorization fix should do.
+	// Recording the answer once, at the only moment it is well defined, is also why
+	// the durable outbox record can be read as evidence: it now embodies a decision
+	// that was actually taken.
 	//
 	// Over the FULL effective-subject set, so a Will on a Sparkplug birth topic is
 	// judged on its derived certificate subject too. Spec5 [3.1.3.2].

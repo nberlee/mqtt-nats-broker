@@ -143,7 +143,7 @@ type mqttWillOutbox struct {
 	ClaimOwner string        `json:"owner,omitempty"` // node name of the current publisher
 	ClaimUntil int64         `json:"until,omitempty"` // unix nanoseconds publish lease expiry
 	// Account is the NATS SERVICE ACCOUNT this Will's authorization was decided
-	// against, and it is load-bearing rather than diagnostic. A delayed Will is
+	// against, and it is load-bearing rather than diagnostic. A delayed Will can be
 	// published long after its connection is gone, by an internal client that has
 	// no identity of its own, so the record IS the decision -- and a decision taken
 	// for one account cannot license a publication into another. deliverWillRecord

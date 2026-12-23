@@ -332,17 +332,16 @@ func (s *Server) mqttHandleWill(c *client, sessionExpiry *uint32, sessGen string
 		clientID := c.mqtt.cid
 		// A delayed Will cannot re-check publish permissions at fire time, so the
 		// decision taken at CONNECT is what governs -- and it is READ here, not
-		// re-derived. By this point the connection is gone and its snapshot has been
-		// invalidated, so re-deriving would refuse every Will rather than the denied
-		// ones. See the capture in mqttProcessConnect. issue #81.
+		// re-derived. By this point the connection's snapshot may already be invalid,
+		// so re-deriving would refuse authorized Wills along with the denied ones. See
+		// the capture in mqttProcessConnect. issue #81.
 		willAllowed := c.willPublishAuthorized()
 		// The authorized DESTINATION, captured under c.mu in the same frame as the
 		// client id and the authorization decision. Sampling it after the unlock is
 		// the same class of bug as re-deriving willPublishAuthorized there, which
-		// issue #81 already fixed on this exact frame: by then the connection's snapshot
-		// is invalidated. The enqueue compares it against the current service
-		// account and refuses a mismatch, which moves deliverWillRecord's own fire-
-		// time fence earlier.
+		// issue #81 already fixed on this exact frame. The enqueue compares it against
+		// the current service account and refuses a mismatch, which moves
+		// deliverWillRecord's own fire-time fence earlier.
 		willAccount, _ := c.willDestinationAccount()
 		c.mu.Unlock()
 		// Record the Will on the durable outbox ($MQTT_willq) so a surviving
@@ -403,12 +402,10 @@ func (s *Server) mqttHandleWill(c *client, sessionExpiry *uint32, sessGen string
 	// pp is the shared publish struct; replace any properties left over from
 	// the client's last PUBLISH with the Will's own. Spec5 [3.1.3.2].
 	pp.props = mqttWillForwardProps(will.props)
-	// The IMMEDIATE Will is not one of the three capture gates and writes no
-	// outbox record, so "the record embodies the decision" says nothing about it:
-	// it needs the decision read directly. Unlike the other three its core publish
-	// does ride c.nrc and so is dropped by NATS -- but its persistence and, for a
-	// Sparkplug birth topic, its derived certificate effect do not, which is
-	// exactly the bypass. issue #81.
+	// The IMMEDIATE Will writes no outbox record, so "the record embodies the
+	// decision" says nothing about it: it needs the decision read directly. Where an
+	// identity governs, it is published below through the service connection, which
+	// NATS does not filter by that identity, so this is the only check. issue #81.
 	allowed := c.willPublishAuthorized()
 	c.mu.Unlock()
 	if !allowed {
@@ -503,9 +500,8 @@ func (s *Server) mqttPublishOwedWill(c *client, asm *mqttAccountSessionManager) 
 	user := c.opts.Username
 	// The internal account client publishes with authority of its own, so this
 	// Will is governed by the decision captured at CONNECT and read here. Asking
-	// now would refuse every Will rather than the denied ones: this runs on the
-	// teardown path, where the dying connection's snapshot is already invalid.
-	// issue #81.
+	// now would refuse authorized Wills along with the denied ones: the dying
+	// connection's snapshot may already be invalid. issue #81.
 	allowed := will != nil && c.willPublishAuthorized()
 	c.mu.Unlock()
 	if will == nil || !allowed {

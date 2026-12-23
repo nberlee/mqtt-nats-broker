@@ -17856,9 +17856,9 @@ Where the gate sits:
 - **Wills** - decided ONCE, at CONNECT, and only read afterwards.
 
 The Will is the one publication whose authorizing identity is expected to be gone
-by the time it happens, so it cannot be gated where it is discharged: every
-discharge site runs inside `mqttHandleClosedClient`, after the snapshot has been
-invalidated, and asking there would suppress an authorized Will on any NATS blip.
+by the time it happens, so it cannot be gated where it is discharged: whichever
+path discharges it, the snapshot may already be invalid by then, and asking there
+would suppress an authorized Will on any NATS blip.
 The decision is therefore computed while the connection still exists - over the
 Will's full effective-subject set - and recorded on the connection; the delayed,
 takeover, uncertainty-parked and immediate paths all READ it. A denied Will is
