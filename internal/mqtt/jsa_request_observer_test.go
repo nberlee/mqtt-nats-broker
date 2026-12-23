@@ -14,9 +14,9 @@ import (
 // A send is observed before it is published, so what a reply answers is always known by the time
 // the reply arrives.
 //
-// Requests are matched by their TARGET: for a message GET, the subject it reads (or "seq:N" for a
-// read by sequence), since every message GET on one stream shares one API subject; for anything
-// else, the API subject itself.
+// Requests are matched by their TARGET: for a message GET, the subject it reads ("next:" and the
+// filter for a walk, "seq:N" for a read by sequence), since every message GET on one stream shares
+// one API subject; for anything else, the API subject itself.
 type testJSAObserver struct {
 	jsa    *mqttJSA
 	mu     sync.Mutex
@@ -34,11 +34,17 @@ func testJSARequestTarget(ev mqttJSARequestEvent) string {
 			if req.LastFor != _EMPTY_ {
 				return req.LastFor
 			}
+			if req.NextFor != _EMPTY_ {
+				return testJSAWalkTarget + req.NextFor
+			}
 			return fmt.Sprintf("seq:%d", req.Seq)
 		}
 	}
 	return ev.Subject
 }
+
+// testJSAWalkTarget prefixes the filter a walk's next-message GET reads.
+const testJSAWalkTarget = "next:"
 
 func testObserveJSA(t *testing.T, jsa *mqttJSA) *testJSAObserver {
 	t.Helper()

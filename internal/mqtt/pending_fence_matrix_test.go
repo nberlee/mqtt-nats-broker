@@ -474,6 +474,12 @@ func (a *t36Affine) affineSettled(t *testing.T) {
 	}
 	rec, smsg := a.register(t)
 	marker, _ := a.e.loadMarker(t, a.pi)
+	if smsg == nil && marker != nil && marker.Nonce == a.nonce {
+		// The cleanup confirms the register's delete and only sends the marker's, so the marker
+		// may still be read here; a pair that stays split fails the wait.
+		a.e.waitMarkerAbsent(t, a.pi)
+		marker = nil
+	}
 	switch {
 	case smsg != nil && rec != nil && rec.Nonce == a.nonce:
 		if !mqttDurIsSlotOnlyClass(rec.Dur) {
