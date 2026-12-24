@@ -2013,16 +2013,23 @@ fast-path QoS 1 allocation is sent at most once per connection" names), reach on
 subscriber at roughly 25-100 messages per second, against several hundred for stock
 nats-server's MQTT listener on the same storage. Shared QoS 1 deliberately stays on this
 register-backed route (owner decision, issue #244 stage 2), measured at about 55 messages
-per second on a serial MQTT 5 backlog. The cost is the design's: each delivery is
-admitted through the outbound obligation authority (docs/ARCHITECTURE.md, "The outbound
-obligation authority"; fresh deliveries are admitted and acquired several per batch, "A
-subscription's fresh deliveries are admitted in batches"), and every such delivery still
-makes one atomic commit of its own at its completion (one per PUBACK, on the client's read
-loop), followed by serial reads, the source settlement and the register reclamation.
-Standalone the completion's atomic commit is a substantial part (about 7 of the 19 ms a
-PUBACK held the read loop; atomic batches measured about 6 ms against 0.36 ms for a plain
-store write); on R3 the write measured 1.3 ms and the write boundary's sequential member
-reads made up most of the time.
+per second on a serial MQTT 5 backlog. The number of commits is the design's:
+each delivery is admitted through the outbound obligation authority (docs/ARCHITECTURE.md,
+"The outbound obligation authority"; fresh deliveries are admitted and acquired several
+per batch, "A subscription's fresh deliveries are admitted in batches"), and every such
+delivery still makes one atomic commit of its own at its completion (one per PUBACK, on
+the client's read loop), followed by serial reads, the source settlement and the register
+reclamation. Standalone the completion's atomic commit is a substantial part (about 7 of
+the 19 ms a PUBACK held the read loop; atomic batches measured about 6 ms against 0.36 ms
+for a plain store write); on R3 the write measured 1.3 ms and the write boundary's
+sequential member reads made up most of the time.
+
+On an R1 file store without `sync_interval: always`, much of what each commit costs is
+nats-server's: v2.15.4 syncs a batch's staging store before the commit ("CONNECT latency on
+an R1 file-backed session stream" below). In the owner's comparison on 2026-12-24, on a
+local NVMe disk, removing only that sync (the open fix PR
+[#9095](https://github.com/nats-io/nats-server/pull/9095)) took QoS 2 to one subscriber
+from 47.7 to 212.2 msg/s and shared-subscription QoS 1 from 120.8 to 424.1 msg/s.
 
 Measured with `make bench-outbound` on 2026-10-28 (one machine, embedded JetStream on local
 disk; burst published and acknowledged before the subscribers read; every message
@@ -3398,8 +3405,11 @@ session-stream commits, background reclamation included, as well as its own stag
 sync. The broker gives no bound on
 CONNECT latency on such a store. Not an alpha blocker. The open fix PR
 [#9095](https://github.com/nats-io/nats-server/pull/9095) drops that sync unless the
-server runs with `sync_interval: always`; what remains of this gap is decided by
-re-measuring CONNECT latency on a release that ships it.
+server runs with `sync_interval: always`; with its commit on v2.15.4, on a local NVMe
+disk, the median CONNECT with 8 clients fell from 90.8 ms to 11.6 ms. What remains of this
+gap is decided by re-measuring on a release that ships it. The same sync limits QoS 2 and
+shared-subscription QoS 1 delivery on such a store ("Outbound QoS 1/2 delivery rate per
+subscriber: a measured ceiling").
 
 ### A power loss can leave an R1 batch partially applied — UPSTREAM
 

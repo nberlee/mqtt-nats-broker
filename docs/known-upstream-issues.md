@@ -50,7 +50,7 @@ extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: PR [#2336](https://github.com/nats-io/nats.go/pull/2336) (the owner's, open) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); neither fix PR is witness-tested here |
 | PUSH-DIDNOTDELIVER | A push consumer that fails to route a delivery does not requeue it (the pull branch does), so it waits for AckWait | PR [#8906](https://github.com/nats-io/nats-server/pull/8906) (the owner's), merged to `main` on 2026-12-23, not in a release | a QoS 1/2 offer racing a subscriber's detach ([issue #170](https://github.com/nberlee/mqtt-nats-broker/issues/170)), a stated residual, not a blocker | Reproduced on v2.15.2 and v2.15.4 with an embedded-server witness (16 of 600 rounds wait for AckWait on v2.15.4, and 16 of 600 on #8906's parent commit against 0 of 600 on #8906, 2026-12-23) |
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
-| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | PR [#9095](https://github.com/nats-io/nats-server/pull/9095) (the owner's, open): syncs only with `sync_interval: always` | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` (2026-12-23); #9095 not witness-tested here |
+| BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | PR [#9095](https://github.com/nats-io/nats-server/pull/9095) (the owner's, open): syncs only with `sync_interval: always` | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), and QoS 2 and shared-subscription QoS 1 delivery rates there, a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` (2026-12-23); with #9095's commit on v2.15.4, CONNECT p50 with 8 clients falls from 90.8 to 11.6 ms |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
 
 ## MAXMSGSPER-REVIVAL: a limit-evicted record revives on raw-block recovery
@@ -497,11 +497,29 @@ but does not sync them. The unconditional sync came with PR
 benchmark, plain publishes beside four connections committing two-message batches on an R1
 file stream, takes the median from 10.6 ms to 0.62 ms and p99 from 22.0 ms to 2.3 ms with
 the default sync interval, and leaves both about the same with `sync_interval: always`.
-The witness above has not been run against it. (#8810, group commit for
+(#8810, group commit for
 `sync_interval: always`, is adjacent.) Until it lands the ordering is unchanged:
 `readyForCommit`, `newBatchStore` and `FlushAllPending` are the same in v2.15.4 as in
 v2.15.2 (a 2026-12-16 run on a memory-backed filesystem shows the waits on both versions
 but cannot measure a sync), and `main` at `16441874` still syncs unconditionally.
+
+**Measured through the broker.** The owner compared v2.15.4 with v2.15.4 plus
+only #9095's commit, without `sync_interval: always`, R1 file storage on a local NVMe
+disk, medians of the runs:
+
+| Case | v2.15.4 | With #9095's commit | Runs per build |
+|---|---|---|---|
+| CONNECT p50 / p99, 1 client | 12.9 / 17.2 ms | 3.0 / 5.2 ms | 3 |
+| CONNECT p50 / p99, 8 clients | 90.8 / 173.9 ms | 11.6 / 15.0 ms | 3 |
+| QoS 2 delivery, 1 subscriber | 47.7 msg/s | 212.2 msg/s | 5 |
+| QoS 1 delivery, shared subscription | 120.8 msg/s | 424.1 msg/s | 3 |
+| QoS 1 delivery, 1 subscriber | 24,599 msg/s | 24,705 msg/s | 5 |
+| QoS 1 delivery, 4 subscribers (total) | 39,073 msg/s | 38,867 msg/s | 5 |
+
+The slowest CONNECT with 8 clients fell from 208 ms to 16 ms. Ordinary QoS 1 delivery and
+publishing to the broker commit no atomic batches and do not change. The change is R1 only;
+one R3 run per build shows nothing either way. #9095's own branch, which is based on
+`main`, was not run.
 
 **Power loss.** Without `sync_interval: always`, a power loss can leave an R1 batch
 partially applied on v2.15.4 already, after its acknowledgement. The commit deletes the
