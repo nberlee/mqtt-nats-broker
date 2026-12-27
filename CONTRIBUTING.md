@@ -60,6 +60,15 @@ is red:
 If the newest release has the vulnerability too, it needs a new release: the weekly scan
 covers `main`, not what is already published.
 
+### Workflow permissions
+
+A workflow's `permissions` give its jobs `contents: read` and nothing else. A job that
+needs more has its own `permissions` block; the block replaces the workflow's, so it
+lists everything the job uses, `contents: read` for a checkout included. Add the job to
+`TestWorkflowJobsHoldOnlyTheirTokenPermissions`, which holds each block to its exact
+scopes. Nothing runs `release.yml` before a tag, so a scope missing there shows only as
+a release that stops halfway.
+
 ### Pinned CI dependencies
 
 CI and the release run with this repository's credentials, and a tag or a branch is

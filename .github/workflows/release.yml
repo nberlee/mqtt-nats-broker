@@ -4,9 +4,9 @@ on:
   push:
     tags: ['v*']
 
+# A job that publishes has its own block, which replaces this one: it lists all the job uses.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # One run per tag at a time, never cancelled: a second run for the same tag (a tag moved
 # and pushed again) starts only once the first has finished, and its first check then
@@ -51,6 +51,9 @@ jobs:
   image:
     name: build & push multi-arch image
     needs: version
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     # The chart job checks its default image against these.
     outputs:
@@ -98,6 +101,9 @@ jobs:
   image-embedded:
     name: build & push multi-arch embedded-NATS image
     needs: version
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     outputs:
       tags: ${{ steps.meta.outputs.tags }}
@@ -189,6 +195,9 @@ jobs:
     # /charts the chart is ghcr.io/<owner>/charts/mqtt-nats-broker, never the images'
     # repository, whose version tags it would overwrite. GHCR names are lowercase.
     needs: [version, image, image-embedded]
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -217,6 +226,10 @@ jobs:
     # here and not in the changelog. A version with a pre-release part (v0.1.0-alpha.1) is
     # a GitHub pre-release, as the images leave `latest` to releases without one.
     needs: [version, image, image-embedded, chart, binaries]
+    # packages: the chart's digest is read from the registry with this job's token.
+    permissions:
+      contents: write
+      packages: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -268,6 +281,8 @@ jobs:
     # by retrying a rejected push against what landed instead. The wiki repository exists
     # only once its first page has been created in the web UI.
     needs: version
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
