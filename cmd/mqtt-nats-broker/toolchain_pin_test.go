@@ -37,7 +37,7 @@ func TestEveryBuildUsesTheGoModToolchain(t *testing.T) {
 	}
 	want := string(line[1])
 
-	images := regexp.MustCompile(`(?m)^FROM\s.*\bgolang:(\S+)`).FindAllSubmatch(read(filepath.Join(root, "Dockerfile")), -1)
+	images := regexp.MustCompile(`(?m)^FROM\s.*\bgolang:([^\s@]+)`).FindAllSubmatch(read(filepath.Join(root, "Dockerfile")), -1)
 	if len(images) == 0 {
 		t.Error("the Dockerfile has no golang build stage")
 	}

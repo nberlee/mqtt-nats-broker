@@ -6,6 +6,9 @@
 /charts/mqtt-nats-broker/charts/
 *.exe
 
+# markdownlint-cli and its packages (make lint-md; package-lock.json pins them)
+/.github/markdownlint/node_modules/
+
 # Test / coverage
 *.out
 coverage.*

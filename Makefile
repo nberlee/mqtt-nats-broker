@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 IMAGE   ?= ghcr.io/nberlee/mqtt-nats-broker
 
-.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard experimental-shared-qos2-tests cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke bench-inbound bench-jspaths bench-outbound depproof vulncheck config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
+.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard experimental-shared-qos2-tests cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke mqtt-conformance bench-inbound bench-jspaths bench-outbound depproof vulncheck config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
 
 # Paired soak knobs (see the `soak` target).
 SOAK_RUNS ?= 20
@@ -29,9 +29,13 @@ KUBECTL_SHA256_arm64 := 922df28df248cc00a9e025f947704f1d1482de64ece54cfe57e61f19
 HELM_ENV := HELM_CACHE_HOME=$(CURDIR)/bin/helm-home/cache HELM_CONFIG_HOME=$(CURDIR)/bin/helm-home/config HELM_DATA_HOME=$(CURDIR)/bin/helm-home/data
 # The chart's NATS dependency is fetched from a GitHub release download, which answers a
 # transient 5xx now and then (a 504 failed two CI runs on 2026-11-09). Three attempts, 15 s
-# apart; a persistent failure still fails the target.
+# apart; a persistent failure still fails the target. The archive is packaged into the
+# released chart and Chart.lock pins only its version, so its bytes are checked here: an
+# archive that is not NATS_CHART_SHA256, or a second one, fails the target.
+NATS_CHART_SHA256 := b209c62784b1b24c714d5ff6503b4c7dd948ec187d4222beee16b579f1258cc1
 HELM_DEP_BUILD = for i in 1 2 3; do $(HELM_ENV) bin/helm dependency build $(HELM_CHART) \
-	&& break; [ $$i -lt 3 ] || exit 1; echo "helm dependency build failed, retrying in 15 s" >&2; sleep 15; done
+	&& break; [ $$i -lt 3 ] || exit 1; echo "helm dependency build failed, retrying in 15 s" >&2; sleep 15; done \
+	&& echo "$(NATS_CHART_SHA256)  $$(echo $(HELM_CHART)/charts/*)" | sha256sum -c
 HELM_CHART := charts/mqtt-nats-broker
 # A pinned tool's install resolves its whole dependency graph outside go.sum, so every module
 # is checked against the checksum database, which answered with HTTP/2 INTERNAL_ERRORs for
@@ -72,10 +76,15 @@ lint-go: ## Run golangci-lint over production, the default tests and both tagged
 	golangci-lint run --build-tags=mqtt_fulltests ./...
 	golangci-lint run --build-tags=mqtt_fulltests,mqtt_experimental_shared_qos2 ./...
 
-lint-md: ## Run markdownlint over the project's own Markdown
-	@command -v markdownlint >/dev/null || { \
-		echo "markdownlint not found: install with 'npm i -g markdownlint-cli'"; exit 1; }
-	markdownlint '**/*.md'
+# markdownlint-cli and every package under it come from the committed lock file, which holds
+# their hashes; the install repeats only when that file changes.
+MARKDOWNLINT := .github/markdownlint/node_modules
+$(MARKDOWNLINT)/.package-lock.json: .github/markdownlint/package.json .github/markdownlint/package-lock.json
+	npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund
+	@touch $@
+
+lint-md: $(MARKDOWNLINT)/.package-lock.json ## Run markdownlint over the project's own Markdown (needs npm)
+	$(MARKDOWNLINT)/.bin/markdownlint '**/*.md'
 
 full-suite: ## Run the mqtt_fulltests build: the upstream MQTT suite and the harness-based broker tests.
 	go test -tags mqtt_fulltests -timeout 60m ./internal/mqtt/
@@ -259,6 +268,20 @@ WIKI_OUT ?= $(shell mktemp -d)
 wiki: ## Render the GitHub Wiki from docs/ for a local preview (WIKI_OUT=<absent or empty dir>; docs/WIKI.md lists the pages)
 	go run ./cmd/wikigen render -out '$(WIKI_OUT)'
 
+
+# The OASIS conformance suite CI runs, at one commit, and the Rust it is built with. Move the
+# commit deliberately, and re-run the baseline.
+MQTTCONFORMANCE_REF := e15945187a48796e8243d4be673f6095d0d5b211
+RUST_VERSION        := 1.101.0
+
+mqtt-conformance: ## Build the pinned vibesrc/mqttconformance into bin/mqtt-conformance (needs rustup)
+	rustup toolchain install $(RUST_VERSION) --profile minimal --no-self-update
+	src=$$(mktemp -d) && trap 'rm -rf "$$src"' EXIT && \
+	git -C "$$src" init --quiet && \
+	git -C "$$src" fetch --quiet --depth 1 https://github.com/vibesrc/mqttconformance $(MQTTCONFORMANCE_REF) && \
+	git -C "$$src" checkout --quiet FETCH_HEAD && \
+	cargo +$(RUST_VERSION) build --release --locked --manifest-path "$$src/Cargo.toml" && \
+	install -D -m 0755 "$$src/target/release/mqtt-conformance" bin/mqtt-conformance
 
 conformance: ## Run the MQTT conformance suites against a running broker+NATS
 	./test/conformance/run.sh

@@ -28,7 +28,9 @@ vulnerabilities"). The scan does not cover:
   (`docs/PROVENANCE.md`). An advisory against nats-server names nats-server's module, so
   the scan cannot see that the same code is here. Each nats-server advisory has to be
   checked against `internal/mqtt` by hand;
-- the container base images and the tools CI installs.
+- the container base images and the tools CI installs. They are pinned (`CONTRIBUTING.md`,
+  "Pinned CI dependencies"), which keeps them from changing unseen, not from having a
+  known vulnerability.
 
 ## Supported versions
 

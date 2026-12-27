@@ -36,7 +36,8 @@ place they can reach the mechanisms they measure:
 ./run.sh --broker              # the two broker sentinels and their own mutations
 ```
 
-`run.sh` clones the pinned tags into `$DEPPROOF_DIR` (default
+`run.sh` unpacks each nats-server version from its Go module, which the Go checksum
+database authenticates, into `$DEPPROOF_DIR` (default
 `${TMPDIR:-/tmp}/mqtt-depproof`), copies the fixtures in, applies the named
 mutations, runs the tests and reverts. Nothing is written to this repository, and
 concurrent invocations serialize on a lock in the work directory - they would

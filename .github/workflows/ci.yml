@@ -16,13 +16,19 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The two images docker's actions would otherwise pull by a moving tag: the BuildKit that
+# does every build, and the scanner that writes the SBOM.
+env:
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+  SBOM_SCANNER: docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+
 jobs:
   build-test:
     name: build & test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -43,7 +49,7 @@ jobs:
       # verification ledger).
       - name: upload the untagged race log
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: untagged-race-log
           path: untagged-race.log
@@ -66,8 +72,8 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -95,8 +101,8 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -118,8 +124,8 @@ jobs:
     # and TestMQTTAckReplyLayoutV2Replicated is the witness that the broker
     # parses and acknowledges it; single-node tests keep the pin's v1 default.
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -140,7 +146,7 @@ jobs:
     # would have missed a hand-written dependency bump, and then the push to main after
     # it -- which is exactly the change that must not land without the canary.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - name: decide whether this change can invalidate the canary
@@ -165,7 +171,7 @@ jobs:
           else
             echo 'run=false' >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.gate.outputs.run == 'true'
         with:
           go-version-file: go.mod
@@ -177,7 +183,7 @@ jobs:
       # job log shows only an excerpt of a row that did not match.
       - name: upload the canary logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: depproof-logs
           path: /tmp/mqtt-depproof/*.txt
@@ -187,8 +193,8 @@ jobs:
     name: lint (go, markdown)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -204,37 +210,63 @@ jobs:
       # (v2.14.0 and v2.15.0 alike) are built with Go 1.27.0, whose importer cannot read the
       # export data Go 1.27.3 and later write ("export data version 5 is greater than maximum supported
       # version 4"), so the release binary type-checks nothing on the go.mod toolchain.
-      - uses: golangci/golangci-lint-action@v9
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
           install-mode: goinstall
           install-only: true
       - name: golangci-lint (four passes)
         run: make lint-go
-      # Same linter and configuration as `make lint-md`, so a docs change that
-      # passes locally cannot fail here (or the reverse).
       - name: markdownlint
-        run: |
-          npm install -g markdownlint-cli
-          markdownlint '**/*.md'
+        run: make lint-md
 
-  # Cross-compiles both platforms from one amd64 builder, the way release.yml builds
-  # them. The native legs below do not exercise that path, so this job stays.
+  # Builds both platforms from one amd64 builder with the attestations, the way release.yml
+  # and commit-images publish them, and checks what the export holds. The native legs below
+  # do not exercise that path, and nothing else does before a merge.
   docker:
-    name: docker image builds
+    name: docker image builds (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: external, target: '' }
+          - { variant: embedded, target: embedded }
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - name: build multi-arch (no push)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: false
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar
           build-args: |
             VERSION=ci-${{ github.sha }}
+          provenance: true
+          sbom: generator=${{ env.SBOM_SCANNER }}
+      - name: both platforms, each with its SBOM and provenance
+        run: |
+          mkdir "$RUNNER_TEMP/oci"
+          tar -xf "$RUNNER_TEMP/image.tar" -C "$RUNNER_TEMP/oci"
+          cd "$RUNNER_TEMP/oci"
+          blob() { echo "blobs/${1/://}"; }
+          index=$(blob "$(jq -er 'select(.manifests | length == 1) | .manifests[0].digest' index.json)")
+          jq . "$index"
+          jq -e '[.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)/\(.platform.architecture)"]
+            | sort == ["linux/amd64", "linux/arm64"]' "$index"
+          attestations=$(jq -r '.manifests[]
+            | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest' "$index")
+          test "$(echo "$attestations" | wc -w)" -eq 2
+          for digest in $attestations; do
+            jq -e '[.layers[].annotations["in-toto.io/predicate-type"]]
+              | any(. == "https://spdx.dev/Document") and any(startswith("https://slsa.dev/provenance/"))' \
+              "$(blob "$digest")"
+          done
 
   kubernetes-manifest:
     name: kubernetes manifest render
@@ -244,8 +276,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -260,8 +292,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -283,8 +315,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -302,13 +334,13 @@ jobs:
     env:
       TAG: v1.2.3-alpha.4
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
       - id: external
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           context: workflow
@@ -317,7 +349,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
             type=semver,pattern={{major}},value=${{ env.TAG }}
       - id: embedded
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           context: workflow
@@ -352,10 +384,11 @@ jobs:
       - name: authenticated registry
         run: |
           mkdir -p "$RUNNER_TEMP/auth"
-          docker run --rm --entrypoint htpasswd httpd:2.4 -Bbn ci ci-password > "$RUNNER_TEMP/auth/htpasswd"
+          docker run --rm --entrypoint htpasswd httpd:2.4.72@sha256:1d8c9f08f254f0c26dd44956602919754ee47cc82290f6ab57ea8b89ee9490fc -Bbn ci ci-password > "$RUNNER_TEMP/auth/htpasswd"
           docker run -d --name registry -p 5000:5000 -v "$RUNNER_TEMP/auth:/auth:ro" \
             -e REGISTRY_AUTH=htpasswd -e REGISTRY_AUTH_HTPASSWD_REALM=ci \
-            -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd registry:2.8.3
+            -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd \
+            registry:2.8.3@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
       - name: package, push and check, as the release does
         env:
           HELM_REGISTRY_PASSWORD: ci-password
@@ -393,14 +426,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - name: build (load, no push)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -429,14 +464,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - name: build (load, no push)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: embedded
@@ -461,7 +498,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: external
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           context: workflow
@@ -473,7 +510,7 @@ jobs:
             type=semver,pattern={{major}},value=v1.2.3
             type=raw,value=latest
       - id: embedded
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           context: workflow
@@ -506,11 +543,10 @@ jobs:
     # Baseline is 0 failures (124/124 v3.1.1, 106/106 v5); run.sh gates on
     # regressions vs test/conformance/baseline/conformance-v{3,5}.txt.
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version-file: go.mod, cache: true }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         # run.sh's floor check decodes /varz with python3 rather than pattern-matching
         # it. This job runs no Python suite, but it does run that check.
         with: { python-version: '3.x' }
@@ -532,9 +568,8 @@ jobs:
         run: go build -o mqtt-nats-broker ./cmd/mqtt-nats-broker
       - name: build mqtt-conformance
         run: |
-          git clone --depth 1 https://github.com/vibesrc/mqttconformance /tmp/mc
-          (cd /tmp/mc && cargo build --release)
-          echo "/tmp/mc/target/release" >> "$GITHUB_PATH"
+          make mqtt-conformance
+          echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: run broker
         run: |
           ./mqtt-nats-broker -nats nats://127.0.0.1:4222 -stream-replicas 1 -port 1883 -auth-passthrough=false -log-level warn \
@@ -542,13 +577,16 @@ jobs:
           echo $! > broker.pid
           for _ in $(seq 1 30); do (exec 3<>/dev/tcp/127.0.0.1/1883) 2>/dev/null && break; sleep 1; done
       - name: run conformance suites
-        run: ./test/conformance/run.sh
+        # run.sh passes over a suite whose binary it does not find.
+        run: |
+          command -v mqtt-conformance
+          ./test/conformance/run.sh
       # Every run keeps its per-test output and the broker's log: run.sh prints only the
       # regression names, which is not enough to diagnose an intermittent failure, and a
       # green run's slow-CONNECT lines are the near misses a later red is compared with.
       - name: upload conformance results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: conformance-results
           path: |
@@ -567,10 +605,10 @@ jobs:
     # test/nosubscribe (test_subscribe_failure). run.sh gates on regressions vs
     # test/conformance/baseline/paho.txt.
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with: { go-version-file: go.mod, cache: true }
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.x' }
       - name: start NATS with JetStream + deny ACL
         # Digest-pinned at the 2.15.4 floor, same image, for the same reason as the job above;
@@ -607,7 +645,7 @@ jobs:
       # green run's slow CONNECTs are logged.
       - name: upload Paho results
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: paho-results
           path: |
@@ -656,18 +694,19 @@ jobs:
           - { variant: embedded, target: embedded, suffix: '-embedded' }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - name: Log in to ghcr.io
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           # latest=false: on the default branch the action would otherwise add `latest`.
@@ -677,7 +716,7 @@ jobs:
           tags: |
             type=sha,prefix=sha-,format=short
       - name: Build and push
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: ${{ matrix.target }}
@@ -688,7 +727,7 @@ jobs:
           build-args: |
             VERSION=main-${{ github.sha }}
           provenance: true
-          sbom: true
+          sbom: generator=${{ env.SBOM_SCANNER }}
 
   commit-images-main:
     name: commit images (move main)
@@ -710,9 +749,11 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     steps:
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
       - name: Log in to ghcr.io
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
