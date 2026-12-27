@@ -200,7 +200,7 @@ func TestQoS12FrameRequiresActionByClass(t *testing.T) {
 		{"ordinary QoS 1, named slot", 1, "$MQTT_ord", "$MQTT.inflight.x", true},
 		{"ordinary QoS 2, EMPTY slot subject", 2, "$MQTT_ord", "", true},
 		{"ordinary QoS 1, EMPTY slot subject", 1, "", "", true},
-		{"affine QoS 2 (chapter P)", 2, affine, "$MQTT.inflight.y", false},
+		{"affine QoS 2 (issue #300)", 2, affine, "$MQTT.inflight.y", false},
 		{"QoS 0", 0, "$MQTT_ord", "$MQTT.inflight.z", false},
 	} {
 		var tok mqttSendToken

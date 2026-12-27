@@ -30,8 +30,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: check the tag
         run: printf '%s\n' "$GITHUB_REF_NAME" | make -s release-version
-      # The release's notes are its CHANGELOG.md entry, committed before the tag
-      # (docs/ROADMAP.md, "Release documentation"): a tag without one publishes nothing.
+      # The release's notes are its CHANGELOG.md entry, committed before the
+      # tag: a tag without one publishes nothing.
       # A tag already released is not published again (.github/check_unreleased.sh); every
       # job that pushes to the registry repeats the check, since re-running one job alone
       # does not re-run this one.

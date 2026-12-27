@@ -10,7 +10,7 @@ import (
 )
 
 // An exchange this broker has decided complete is not admitted again, and a terminal cleanup
-// carries the observation it acts on (the §0.4 "three broker defects the ledger reds traced").
+// carries the observation it acts on (one of three broker defects traced from issue #136).
 // Every schedule here is sequenced by the test through real PUBREC, PUBREL and PUBCOMP handling on
 // the real store: the PUBCOMP's terminal advance is held open through asm.testAckAdvance, which
 // runs after the handler converted the entry into its terminal reservation and before the slot
@@ -491,7 +491,7 @@ func TestMQTTPubCompDelegatedToAnAcquiredRedeliveryWritesNothing(t *testing.T) {
 	testAnsweredConverged(t, f, "the delegated drain finishes the answered exchange")
 }
 
-// The delegated arm for the slot-only class (experimental affine, chapter P), pinned structurally:
+// The delegated arm for the slot-only class (experimental affine, issue #300), pinned structurally:
 // a delegation over the identifier's send hold marks its live action, and write entry then refuses
 // it.
 //

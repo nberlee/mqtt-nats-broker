@@ -644,7 +644,7 @@ func TestForcedLeaveRefusalTerminatesTheRestoreVerdict(t *testing.T) {
 //
 // Those fixtures were not wrong: until the pre-CONNACK refusal signal was generalised, a refusal
 // inside the CONNECT wrote no packet at all, and several of them said so in a comment naming the
-// roadmap item that would change it. This helper is that change applied to them — it asserts
+// work item that would change it. This helper is that change applied to them — it asserts
 // STRICTLY MORE than they did before (a refusal reason AND Session Present 0 AND the close),
 // never less.
 func testMQTTExpectRefusalThenDisconnect(t testing.TB, c net.Conn, r *mqttReader) byte {

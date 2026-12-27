@@ -24,7 +24,7 @@ import (
 // outstanding at once and how long each waits (the request observer), the server's JetStream API
 // counter, and wall time — under connect, subscribe, publish, reconnect, retained-message and
 // session-recovery loads, plus a broker start and one sweep tick, against a standalone broker and
-// one on a three-node cluster. It is the measurement the roadmap's query-path changes are judged
+// one on a three-node cluster. It is the measurement query-path changes are judged
 // by: a change that claims to remove requests must move the census; one that claims to overlap
 // them must move the observer's depth and leave the census unchanged.
 //

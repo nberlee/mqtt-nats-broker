@@ -633,8 +633,8 @@ func TestMQTTAFailedCompanionReclaimCleansUpBothHalves(t *testing.T) {
 }
 
 // TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers is producer R2 END TO END, and
-// the reason it exists rather than another synthetic fixture: the roadmap now marks
-// this route closed, and a hand-built fixture cannot establish that a RESUME produces
+// the reason it exists rather than another synthetic fixture: this route is
+// recorded as closed, and a hand-built fixture cannot establish that a RESUME produces
 // the state the reclaim is being credited with repairing.
 //
 // The whole path runs: disconnect, reconnect, restoreDrains' own processQOS12Sub

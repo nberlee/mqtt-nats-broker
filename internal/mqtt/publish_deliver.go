@@ -1590,7 +1590,7 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 		// this far: its bytes are exactly the output the authority never authorized.
 		return
 	case act != nil:
-		// A slot-only holder (experimental affine, chapter P) keeps the raw emitter. It reports
+		// A slot-only holder (experimental affine, issue #300) keeps the raw emitter. It reports
 		// no result, so its attempt keeps its PUBCOMP unit whatever happened: the conservative
 		// side, a reservation rather than a freed identifier (issue #118).
 		possiblyEmitted = true
@@ -1721,7 +1721,7 @@ type mqttPreparedPublish struct {
 	header []byte
 	// out and requireAction bind the frame to its send section's acquisition (issue #107 row 2):
 	// requireAction marks every QoS 1/2 frame that is not on a slot-only (experimental affine,
-	// chapter P) slot, which is written only through the authorized boundary and only for out's
+	// issue #300) slot, which is written only through the authorized boundary and only for out's
 	// clean acquisition. Unset for QoS 0 and for slot-only QoS 1/2.
 	out           *mqttPublishOutput
 	requireAction bool

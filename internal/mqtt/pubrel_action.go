@@ -222,7 +222,7 @@ func (sess *mqttSession) authorityContentionWait() {
 }
 
 // intendPubRelSlotOnly records the intent on the slot alone, for the classes that have no
-// exchange (experimental affine, chapter P).
+// exchange (experimental affine, issue #300).
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) intendPubRelSlotOnly(c *client, ack *mqttPending) mqttPubRelIntentOutcome {
@@ -799,7 +799,7 @@ func (sess *mqttSession) mqttAcquirePubRelAction(c *client, ref mqttInflightSlot
 	var ok bool
 	var landed *mqttOutboundAction
 	if mqttDurIsSlotOnlyClass(ref.dur) {
-		// AN AFFINE SLOT keeps the slot machine's own CAS until chapter P converts its
+		// AN AFFINE SLOT keeps the slot machine's own CAS until issue #300 converts its
 		// admission: it has no exchange for the authority to arbitrate. A scope boundary, not a
 		// fallback — an ordinary slot never takes this arm.
 		seq, ok = sess.casInflightSlot(c, ref, mqttInflightPubRelReady, mqttSlotAcquireAction,
@@ -962,7 +962,7 @@ func (sess *mqttSession) acquirePubRelThroughAuthority(c *client, ref mqttInflig
 // ORDINARY holder must also hold the exact acquisition it landed through the authority — its
 // record's packet, generation, lineage, counter and identifier matching the holder — and have been
 // an execution cell acquired for THIS connection; without an acquisition it refuses, since its bytes
-// would be output the authority never authorized. A slot-only holder (experimental affine, chapter P) has
+// would be output the authority never authorized. A slot-only holder (experimental affine, issue #300) has
 // no authority record, and none is invented.
 //
 // On success the holder is writing, ONCE, and the returned ticket is the only thing the writer
@@ -3322,7 +3322,7 @@ func (sess *mqttSession) acquireActionFromPublish(c *client, ref mqttInflightSlo
 	var ok bool
 	var landed *mqttOutboundAction
 	if mqttDurIsSlotOnlyClass(ref.dur) {
-		// Affine: the slot machine's own CAS until chapter P (see mqttAcquirePubRelAction).
+		// Affine: the slot machine's own CAS until issue #300 (see mqttAcquirePubRelAction).
 		seq, ok = sess.casInflightSlot(c, ref, ref.state, mqttSlotAcquireAction,
 			func(next *mqttInflightRecord) {
 				// THE DIRECT RACE ARROW, and it now moves the phase to `pubrel_ready`

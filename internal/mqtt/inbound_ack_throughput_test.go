@@ -25,7 +25,7 @@ import (
 // The inbound acknowledgement benchmark measures how many QoS 1 and QoS 2 exchanges an MQTT
 // connection completes per second, and how long each waits for its acknowledgement, against
 // a standalone broker and against one on a three-node JetStream cluster. It is the
-// measurement the roadmap's evaluation of a pipelined acknowledgement path rests on, and it
+// measurement the choice of a pipelined acknowledgement path rests on (issue #132), and it
 // is a test rather than a Go benchmark because the cluster harness is *testing.T-only and
 // because a number is reported only for a run whose effects checked out.
 //

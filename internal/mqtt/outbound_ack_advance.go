@@ -448,7 +448,7 @@ type mqttAckExchangeClass uint8
 
 const (
 	// mqttAckSlotOnly: an experimental affine slot. No exchange exists for that class (its
-	// conversion is chapter P's), so the slot's own arrow is the whole record of the answer.
+	// conversion is issue #300's), so the slot's own arrow is the whole record of the answer.
 	mqttAckSlotOnly mqttAckExchangeClass = iota + 1
 	// mqttAckExchange: an ordinary obligation standing beside its exchange. The answer is one
 	// fact about both records, so both move in ONE atomic batch.
@@ -491,7 +491,7 @@ func (sess *mqttSession) ackExchangeFor(cur *mqttInflightRecord, gen string) (mq
 
 // mqttDurIsSlotOnlyClass is the class half of ackExchangeFor, stated once: the EXPERIMENTAL
 // affine source durable, which has no exchange (its conversion and storeInflightRegister's final
-// deletion are chapter P's). A shared-group durable is not in it: since 7a a shared QoS 1 delivery
+// deletion are issue #300's). A shared-group durable is not in it: since 7a a shared QoS 1 delivery
 // is admitted through the authority and is ordinary everywhere (outbound_shared_acq.go). Callers
 // holding only a slot REFERENCE (the terminal-cleanup dispositions) ask it directly rather than
 // restating the prefix; an ordinary slot answers false whatever its exchange read would say, so an

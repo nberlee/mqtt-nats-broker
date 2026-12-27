@@ -508,7 +508,7 @@ func mqttRecoveredProvenUnsent(rv mqttRecoveredInflightReg) bool {
 // mqttRecoveredOutputAuthority reports whether a recovered ORDINARY PUBLISH-phase register carries
 // an output token: an acquisition whose holder may still record intent and write. Scoped to the
 // authority-backed acquisition, which commits the token atomically under the acquirer's accepted
-// entitlement; the slot-only class (chapter P) takes its token by a standalone CAS and is not
+// entitlement; the slot-only class (issue #300) takes its token by a standalone CAS and is not
 // covered.
 func mqttRecoveredOutputAuthority(rec *mqttInflightRecord) bool {
 	return rec != nil && rec.State == mqttInflightPublish && !rec.Retired && rec.ActionToken != _EMPTY_ &&
@@ -2436,7 +2436,7 @@ func mqttSplitNewlyRetired(in []mqttRecoveredInflightReg) (live, newlyRetired []
 // sweep's affine arm — can consult nothing. It retains a register that CARRIES a
 // cancellation, but a verdict held only in a non-resident session's persisted
 // VoidedRegs is invisible to it and that register is still deleted. That is issue #92,
-// filed under docs/ROADMAP.md §P: the arm that strands a verdict needs a register carrying
+// part of issue #300: the arm that strands a verdict needs a register carrying
 // both Q2AffClaim and Q2AffCopy, which the supported default never creates, so the
 // population is experimental-only rather than an alpha blocker.
 //
@@ -2986,7 +2986,7 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 			}
 			return done(false)
 		}
-		// SLOT-ONLY (experimental affine: no exchange exists for it; chapter P). THROUGH THE
+		// SLOT-ONLY (experimental affine: no exchange exists for it; issue #300). THROUGH THE
 		// ONE AUDITED WRITER OF THIS ARROW, so `publish -> publish_terminal` has a single
 		// definition however the acknowledgement reaches it.
 		live := mqttSlotRefFromRecord(ref.name.subject, smsg.Sequence, cur)
@@ -6579,9 +6579,9 @@ type mqttAdmissionExtension func(attempts int, lastErr error) bool
 // storeInflightRegister is the pre-issue #107 admission: it makes a freshly allocated identifier
 // durable through the standalone register-and-marker write, with no authority, exchange or
 // resource edges beside it. It runs the shared ladder (runInflightAdmission) with the pair/CAS
-// writer. Its sole remaining production caller is the experimental affine route (chapter P); the ordinary and shared QoS 1/2 routes are
-// converted onto admitInflightPublish, which runs the SAME ladder with the authority-carrying
-// write.
+// writer. Its sole production caller is the experimental affine route (issue #300). Ordinary QoS 2 and
+// shared QoS 1 run the SAME ladder with the authority-carrying write (admitInflightPublish,
+// admitSharedInflightPublish); retained and fast-path QoS 1 deliveries have admissions of their own.
 func (sess *mqttSession) storeInflightRegister(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce, q2AffClaim, q2AffCopy string) bool {
 	return sess.runInflightAdmission(c, pi, qos, jsDur, sseq, nonce, q2AffClaim, q2AffCopy, mqttInflightStoreAttempts,
 		func(regExpect, markerExpect uint64, registerOnly bool, _, rec *mqttInflightRecord, subject string) (uint64, bool, error) {
@@ -7823,7 +7823,7 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 	var seq uint64
 	// THE ROUTE IS THE CLASS OF THE SLOT JUST READ, through the one statement of it every
 	// acknowledgement arrow also asks (mqttDurIsSlotOnlyClass). An affine slot has no
-	// exchange (its conversion is chapter P's) and keeps the standalone CAS below — a scope
+	// exchange (its conversion is issue #300's) and keeps the standalone CAS below — a scope
 	// boundary, not a fallback: an ORDINARY slot never takes it, whatever the authority says.
 	if tok.out != nil {
 		tok.out.lin = cur.Lin
@@ -7948,9 +7948,9 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 		}
 		seq = seqMsg.Sequence
 	} else {
-		// THE PRE-issue #107 STANDALONE SLOT CAS. The shared-group and affine send paths are not
-		// converted (chapter P), and a register they stored carries no outbound exchange, so their
-		// acquisition installs the token by a direct register CAS, exactly as before.
+		// THE PRE-issue #107 STANDALONE SLOT CAS, for the experimental affine route only (issue #300):
+		// its register carries no outbound exchange, so its acquisition installs the token by a direct
+		// register CAS. Shared-group QoS 1 acquires through the authority batch above.
 		ref := mqttSlotRefFromRecord(tok.slot.name.subject, smsg.Sequence, cur)
 		if ref == nil {
 			return false

@@ -1492,7 +1492,7 @@ func TestMQTTInflightSendSectionSurvivesTheDiscard(t *testing.T) {
 //
 // The second clause is not decoration. The verdict set lives on a session, so a caller
 // with none resident can consult nothing however well it knows the nonce — which is
-// issue #92, filed under docs/ROADMAP.md §P, and why one allow-list entry below reads as it
+// issue #92, part of issue #300, and why one allow-list entry below reads as it
 // does.
 //
 // Three separate reviews each found one more stranding delete site — the affine sweep,

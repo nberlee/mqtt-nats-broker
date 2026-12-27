@@ -40,9 +40,9 @@ var errMQTTReplacementDepsNotReady = errors.New("the pair replacement's dependen
 // place of the bare register/marker pair.
 //
 // Both writes are wired: the create (opAdmitPublish) and the same-delivery replacement
-// (opReplacePublish, register-only or pair). Every supported QoS 1/2 delivery — ordinary and, since
-// 7a, shared-group QoS 1 (admitSharedInflightPublish) — is admitted here. storeInflightRegister's
-// sole remaining production caller is the experimental affine route, whose conversion is chapter P's.
+// (opReplacePublish, register-only or pair). Ordinary QoS 2 is admitted here, shared-group QoS 1 by
+// admitSharedInflightPublish, retained QoS 1/2 by admitRetainedCopyOnce and ordinary QoS 1 by the fast
+// path (qos1_fast.go). storeInflightRegister admits only the experimental affine route (issue #300).
 //
 // life is the delivery callback's lifecycle (mqttDeliveryLifecycle): the ladder stops at the head
 // of any attempt after the first once it has ended. Nil outside a delivery callback.

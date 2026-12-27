@@ -41,7 +41,7 @@ func testRecordConsAbsent(t *testing.T, ps *mqttPersistedSession, key, sid strin
 }
 
 // TestMQTTQoS0DowngradeReleasesTheConsumerReference is T1: the ordinary single-occurrence
-// downgrade, with nothing started, is the population the roadmap bullet named and the one
+// downgrade, with nothing started, is the population the finding named and the one
 // that reaches the destructive arm through stageDrain's empty-cpending refusal.
 func TestMQTTQoS0DowngradeReleasesTheConsumerReference(t *testing.T) {
 	t.Parallel()

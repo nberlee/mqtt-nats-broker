@@ -54,7 +54,7 @@ type reattemptRow struct {
 	budgets   []string // every assignment to an identifier named budget, rendered
 	class     string
 	exhausted string // what exhaustion costs, and whether this session's background writers can cause it
-	done      string // CONVERTED, LEFT (why), or OWED (the follow-up roadmap item)
+	done      string // CONVERTED, LEFT (why), or OWED (the follow-up issue)
 }
 
 var reattemptCensus = map[string]reattemptRow{
@@ -123,9 +123,9 @@ var reattemptCensus = map[string]reattemptRow{
 		exhausted: "by entrance: see admitThroughAuthority and storeInflightRegister",
 		done:      "CONVERTED via its budget parameter"},
 	"inflight_register.go:(mqttSession).storeInflightRegister": {store: 1, fg: 0, fors: nil, budgets: nil,
-		class:     "CHAPTER-P: the experimental affine route's standalone pair write, unreachable from the production command",
+		class:     "EXPERIMENTAL: the affine route's (issue #300) standalone pair write, unreachable from the production command",
 		exhausted: "unspaced, three attempts; exhaustion re-offers at AckWait",
-		done:      "LEFT: chapter P is not alpha work"},
+		done:      "LEFT: issue #300, not a supported route"},
 	"outbound_admission_batch.go:(mqttSession).attemptAdmissionBatch": {store: 0, fg: 1, fors: []string{"attempt := 0; ; attempt++", "i, it := range items", "_, it := range items", "_, it := range items", "k, it := range items"}, budgets: []string{"budget := fg.budget(mqttForegroundAcquireAttempts)", "budget = attempt + 1"},
 		class:     "FG-AUTHORITY: a subscription's batched creates (opAdmitPublishes), announced for the whole batch by admitInflightPublishBatch; spaces only an attempt that reached its commit, before re-reading the batch's register subjects; the range headers build the attempt, locate an occupied slot and abandon an unresolved verdict's participants, they bound nothing",
 		exhausted: "as admitThroughAuthority for the same writers; a batch whose every attempt lost to a stale expectation with every slot empty is EXTENDED while its connection serves (mqttDeliveryContentionExtension), an occupied slot splits it in order, an unresolved verdict abandons every participant, a cancelled one queuing the withdrawal it may owe (abandonAdmissionOwingWithdrawal), a spent receipt budget releases every participant unsent under the pressure gate (receipt_pressure.go), any other refusal hands its head to the single ladder; exhaustion, and the delivery callback's lifecycle ending at the head of any attempt after the first (mqttDeliveryLifecycle), abandon every participant and re-offer at AckWait",

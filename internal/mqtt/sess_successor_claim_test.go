@@ -709,8 +709,9 @@ func TestDeferredWillImmediatePublishFailureIsLoggedNotReparked(t *testing.T) {
 // Round 1 found the three post-CONNACK forced-leave arms calling the plain
 // disposeForeignSessionLocked wrapper while acceptTok was still open. That wrapper runs
 // phase 2 and the notification INLINE, so the Will action happened inside the record
-// transaction and the notification before the ownership gate released — the exact ordering
-// the plan, docs/ARCHITECTURE.md and the roadmap all claim landed. A behavioral fixture for
+// transaction and the notification before the ownership gate released. The required order is
+// the opposite: the record transaction ends, the Will action runs, the ownership gate is
+// released, and only then is the client notified and closed. A behavioral fixture for
 // it would have to observe a fence held across an enqueue's retries, which is a timing
 // property; the durable fact is that every disposing arm of mqttProcessConnect goes through
 // the one helper that hands phase 2 to the defers.

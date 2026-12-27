@@ -1188,7 +1188,7 @@ func TestRetirementLetsALandedBatchSettle(t *testing.T) {
 // returns, or tests whether the callback's lifecycle still lasts before any fresh work of its own,
 // or does only settlement of a decision it already made (an acknowledgement of a declined offer, a
 // withheld record, an abandonment, a log line, a test seam). The collector's plain flush, which
-// reports nothing, does not appear at all. The chapter P affine move is the one exception.
+// reports nothing, does not appear at all. The issue #300 affine move is the one exception.
 func TestDeliveryOfferStartsNoWorkAfterAStoppingFlush(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "publish_deliver.go", nil, 0)

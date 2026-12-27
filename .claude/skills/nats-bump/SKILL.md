@@ -12,7 +12,7 @@ The pin (what `go.mod` builds and CI tests) and the floor (what every JetStream 
 run) move together, flat: `docs/ARCHITECTURE.md` "Compatibility boundary" allows no
 version-conditional text and no mixed-version fleet. A bump is also **an assessment**: if
 `NEW` breaks a contract this broker rests on, the outcome is "assessed and not adopted"
-(as v2.15.3 was, `docs/ROADMAP.md` "NATS platform follow-ups"), not a workaround. CLAUDE.md
+(as v2.15.3 was, for CONSUMERINFO-NONODE-NOTFOUND), not a workaround. CLAUDE.md
 "An upstream bug belongs upstream" applies throughout.
 
 Scope is nats-server, nats.go, and whatever `NEW`'s own `go.mod` forces (Go directive or
@@ -115,8 +115,8 @@ owner, do not port it here.
   and actual for each.
 - A witness that stops reproducing closes its row only together with an identified upstream
   correction in the step 4 diff. Otherwise it is a lead to investigate.
-- A correction that ships in `NEW` closes the corresponding ROADMAP item and
-  `docs/known-upstream-issues.md` row, and removes any "not OLD" operator guidance
+- A correction that ships in `NEW` closes the corresponding issue (`Closes #N` in the pull
+  request) and `docs/known-upstream-issues.md` row, and removes any "not OLD" operator guidance
   and the CONFORMANCE residual it justified.
 - Re-measure `default_max_consumers` on the `NEW` binary (`-js` alone, `nats.conf`,
   `nats-plain.conf`).
@@ -129,8 +129,6 @@ owner, do not port it here.
   `#### The vOLD → vNEW audit` subsection stating **only the upstream delta** and what it
   reaches. A broker consequence is a finding (an issue), not a paragraph.
 - `docs/known-upstream-issues.md`: the Pin paragraph and every row's step 5 result.
-- `docs/ROADMAP.md`: tick the bump item as one line (what, date, issue), and any item the
-  correction closes. CLAUDE.md: a checked item is one line.
 - `docs/CONFORMANCE.md`: floor, image text, and any residual the correction removes.
 - Operator docs: `README.md`, `CHANGELOG.md` (Unreleased), `docs/INSTALLATION.md`,
   `docs/MIGRATION.md`, `docs/AUTHENTICATION.md`, `docs/TROUBLESHOOTING.md`,

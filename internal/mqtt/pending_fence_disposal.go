@@ -50,7 +50,7 @@ import "sync/atomic"
 // generation, and nothing here may read a transient state as retirement.
 //
 // The slot-only (experimental affine) class has no authority to advance, and keeps its plain
-// disposal; its cancellation durability is chapter P's.
+// disposal; its cancellation durability is issue #300's.
 
 // mqttTestPendingFenceDisposalHookV observes each decision for a test: whether an advance was
 // committed and the result. Nil in production.

@@ -40,7 +40,7 @@ import (
 // A THIRD subtest covered the record-absent create, which read the retirement watermark's
 // rwid. It was DELETED with that field: the identity it proved was not inherited no longer
 // exists, so there is nothing for an implementation to inherit and the subtest could only
-// pass vacuously. See docs/ROADMAP.md's vanished-record bullet.
+// pass vacuously. See docs/ARCHITECTURE.md, "A vanished record".
 //
 // Each is staged so that a non-empty identity IS available at the moment of the create.
 // That is what makes the assertion a measurement rather than an absence: an

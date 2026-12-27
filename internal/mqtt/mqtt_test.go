@@ -5839,8 +5839,8 @@ func BenchmarkMQTT_QoS1_PubSub2___1K_Payload(b *testing.B) {
 
 // ---------------------------------------------------------------------------
 // A duplicate plain filter that downgrades and then upgrades in ONE SUBSCRIBE
-// packet. docs/ROADMAP.md's "closed-but-present delivery subscription under a
-// live cons[sid]"; mechanism in docs/ARCHITECTURE.md under the deferred
+// packet, which once left a closed-but-present delivery subscription under a
+// live cons[sid]; mechanism in docs/ARCHITECTURE.md under the deferred
 // teardown.
 //
 // Every membership and consumer assertion below uses NATS SUBJECTS, not wire

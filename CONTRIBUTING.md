@@ -158,7 +158,7 @@ The cheap R3 smoke test (`TestMQTTWillOutboxReplicatedStream`) runs in the norma
 `MQTTNB_CLUSTER_FAILOVER_TESTS=1`:
 
 ```sh
-make cluster-failover-tests   # MQTTNB_CLUSTER_FAILOVER_TESTS=1 go test -tags mqtt_fulltests -race -run '^TestMQTTWillOutboxReplicated' ./internal/mqtt/
+make cluster-failover-tests   # the set CI's cluster failover job runs
 ```
 
 One canary sits outside all of these, because its subject is the dependency rather
