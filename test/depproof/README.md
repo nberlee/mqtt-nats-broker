@@ -105,7 +105,7 @@ requires, or one carrying a marker the row forbids, is `OFFTARGET`.
 | PASS | v2.14.3 | all | none | the control generation: the older-term write is ADMITTED, and still does not survive |
 | PASS | pinned | R-batch | none, requiring `ACCEPT-BATCH-PREFIX-BUFFERED` and FORBIDDING `ACCEPT-BATCH-PREFIX-STORED` | every replica committed and processed a batch prefix that has no commit entry, with its applied watermark withheld for retained batch state, and no member reached the store — before and after the leader change that abandons it. Deliberately NOT "the entries are buffered": a mutant that kept the batch id, count and `maxApplied` while dropping the retained `CommittedEntry` containers would emit the marker, pass both store assertions and still reach CLFS 10 after `StepDown`, so this row does not distinguish it |
 | FAIL | pinned | R-batch | `m-batch-apply-eager`, requiring `ACCEPT-BATCH-PREFIX-STORED` | the buffering is what keeps the prefix out of the store: applying each member as it is committed puts an uncommitted batch's messages on the subject. **Both this mutation and its fixture are version-shaped**: through v2.14.5 the batch-apply state hung off the stream (`mset.batchApply`) with its own mutex, so the fixture read the buffered member count directly and the mutation had to release that mutex across the eager apply. From v2.15.0-preview.1 it is a monitor-goroutine LOCAL with no mutex and no field on `*stream`. The barrier is therefore expressed at the RAFT layer: every replica must have no inflight proposals, must have advanced its `pindex` PAST the index captured before `ProposeMulti` (that capture matters — `ProposeMulti` only enqueues, and `runAsLeader` drains the queue before `pindex` moves, so `prop.len() == 0` with `pindex == processed` also describes the log before the batch existed), must have `pindex == processed`, and must have **`applied < processed`**, which is how retained batch state shows at that layer. **The barrier proves committed-and-PROCESSED with the applied watermark withheld, not that the prefix or its member containers are retained, and not that the members were unapplied** — `m-batch-apply-eager` applies each member without touching `batch.maxApplied`, so the watermark stays withheld and the barrier passes under the mutation; every one of its kills comes from the store assertions. The two are separate evidence: the barrier makes the store assertions non-racy, and the store assertions establish non-application. Re-pinning below v2.15.0 needs both forms reverted. |
-| PASS | pinned | upstream batch contract | none | the dependency's own `AllowAtomicPublish` suite, unmutated, so a bump that breaks batch atomicity outright fails the canary rather than silently invalidating the rows above |
+| PASS | pinned | upstream batch contract | none; `setup-stream-ready` in the test setup | the dependency's own `AllowAtomicPublish` suite, its server and its assertions unmodified, so a bump that breaks batch atomicity outright fails the canary rather than silently invalidating the rows above |
 | PASS | working tree | broker sentinel | none | the broker's own writes go through the contract, over a real 3-node cluster |
 | FAIL | working tree | broker sentinel | unconditional store | the sentinel reaches the EXTERNAL consequence: a Will published once, `done` committed, and then published a SECOND time (the harness requires the count, not just the phrase) |
 | PASS | working tree | accept sentinel | none | the accepted CONNECT's fact and record are both on a real R3 `$MQTT_sess` at the moment its batch is acknowledged, and the acknowledged sequence names the record |
@@ -121,6 +121,18 @@ are scored on PASS rows as well as FAIL rows, because the clean R-batch row's co
 is as much "nothing was stored" as "every replica committed and processed the prefix",
 and a PASS accepted
 without reading the markers enforces neither.
+
+`setup-stream-ready` is not a mutation. The upstream suite publishes as soon as a stream
+create is answered, through a random server of the cluster. That answer travels on the
+system account's route and the new stream's interest on another, so the answer can arrive
+first, and the test's first request then fails with "no responders" before it has published
+a batch. Delaying only the interest by 1 ms makes the suite fail in this way almost every
+time. The row therefore has the helper `jsStreamCreate` wait until the client's server
+reaches the stream, with a request the stream refuses before it stores or proposes anything
+(`testdata/stream_ready_test.go`). The canary stops if the helper's text changes.
+
+A row that does not match prints the tests that failed, with what they logged, and the end
+of its log. CI uploads every log of a failed run as the artifact `depproof-logs`.
 
 One mutation exists but is NOT a matrix row, because it does not discriminate what its
 name suggests, and the measurement is worth keeping:
