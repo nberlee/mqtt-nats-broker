@@ -264,6 +264,17 @@ apply_mutation() {
       edit "$tree/server/raft.go" 1 \
         'if n.observer || n.scaleUp || n.paused || n.processed < n.commit {' 'if n.observer || n.scaleUp {'
       ;;
+    setup-stream-ready)
+      # NOT a mutation: the server and every assertion stay as they are. It closes a race in
+      # the setup of the upstream tests, whose helper returns from a stream create before the
+      # client's server may route the stream's subjects (see stream_ready_test.go, which the
+      # row installs with it).
+      edit_in_funcs "$tree/server/jetstream_helpers_test.go" 1 \
+        '	return &resp.Config, nil' \
+        '	depproofWaitStreamReady(t, nc, &resp.Config)
+	return &resp.Config, nil' \
+        jsStreamCreate
+      ;;
     *) die "unknown mutation: $name" ;;
   esac
 }
@@ -281,12 +292,45 @@ revert() {
   rm -f "$tree/server/willq_terminal_routes_test.go" \
     "$tree/server/willq_adapter_term_test.go" \
     "$tree/server/willq_adapter_noterm_test.go" \
-    "$tree/server/acceptbatch_partial_test.go"
+    "$tree/server/acceptbatch_partial_test.go" \
+    "$tree/server/stream_ready_test.go"
   dirty=$(git -C "$tree" status --porcelain 2>&1) \
     || die "cannot read the checkout at $tree: $dirty"
   [ -z "$dirty" ] || die "the checkout at $tree is not clean after revert, so the next
 run would inherit this one's mutations:
 $dirty"
+}
+
+# mismatch explains a row that did not come out as the table says: each test that failed or
+# was skipped, with everything it logged, then the end of the log, which is where a panic, a
+# timeout or a build failure shows. An excerpt: CI uploads the whole log.
+mismatch() {
+  local want=$1 log=${2#* -> }
+  echo "  ^ expected $want; from $log:"
+  python3 - "$log" <<'PY' | cut -c1-400 | sed 's/^/    /'
+import re, sys
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+results, logged, current = [], {}, None
+for line in lines:
+    # `go test -v` prints what a test logs under its last "=== RUN" or "=== NAME" line, and
+    # its result only when its top-level test ends.
+    if m := re.match(r"=== (?:RUN|NAME|CONT)\s+(\S+)", line):
+        current = m.group(1)
+    elif m := re.match(r"\s*--- (PASS|FAIL|SKIP): (\S+)", line):
+        current = None
+        if m.group(1) != "PASS":
+            results.append((m.group(2), line.strip()))
+    elif current:
+        logged.setdefault(current, []).append(line)
+for name, result in results[:20]:
+    print(result)
+    for line in logged.get(name, [])[-20:]:
+        print("  " + line)
+if len(results) > 20:
+    print(f"... and {len(results) - 20} more")
+print("--- end of the log")
+print("\n".join(lines[-20:]))
+PY
 }
 
 # one_run prints PASS or FAIL for a single configuration and leaves the checkout
@@ -460,7 +504,7 @@ broker_matrix() {
     echo "$line"
     case $line in
       "$want "*) ;;
-      *) echo "  ^ expected $want"; failures=$((failures + 1)) ;;
+      *) mismatch "$want" "$line"; failures=$((failures + 1)) ;;
     esac
   done
   [ "$failures" -eq 0 ] || return 1
@@ -576,7 +620,7 @@ accept_matrix() {
     echo "$line"
     case $line in
       "$want "*) ;;
-      *) echo "  ^ expected $want"; failures=$((failures + 1)) ;;
+      *) mismatch "$want" "$line"; failures=$((failures + 1)) ;;
     esac
   done
   [ "$failures" -eq 0 ] || return 1
@@ -606,10 +650,11 @@ matrix() {
     "PASS $pinned ^TestJetStreamAcceptBatchPrefixStoresNothing +acceptbatch_partial_test.go @ACCEPT-BATCH-PREFIX-BUFFERED !ACCEPT-BATCH-PREFIX-STORED"
     "FAIL $pinned ^TestJetStreamAcceptBatchPrefixStoresNothing +acceptbatch_partial_test.go @ACCEPT-BATCH-PREFIX-STORED m-batch-apply-eager"
 
-    # The dependency's OWN batch contract, unmutated. Nothing here asserts it, and a
+    # The dependency's OWN batch contract: its server and its assertions unmodified, its
+    # test setup waiting until a created stream is reachable. Nothing here asserts it, and a
     # bump that broke batch atomicity outright would otherwise leave the rows above
     # measuring a mechanism that no longer exists -- which is the canary's stated job.
-    "PASS $pinned ^TestJetStreamAtomicBatchPublish"
+    "PASS $pinned ^TestJetStreamAtomicBatchPublish +stream_ready_test.go setup-stream-ready"
   )
   for row in "${rows[@]}"; do
     # shellcheck disable=SC2086
@@ -619,7 +664,7 @@ matrix() {
     echo "$line"
     case $line in
       "$want "*) ;;
-      *) echo "  ^ expected $want" ; failures=$((failures + 1)) ;;
+      *) mismatch "$want" "$line"; failures=$((failures + 1)) ;;
     esac
   done
 
