@@ -168,7 +168,7 @@ check_regressions() {
 
 run_conformance() {
   if ! command -v mqtt-conformance >/dev/null 2>&1; then
-    warn "mqtt-conformance not found; build from https://github.com/vibesrc/mqttconformance (cargo build --release)"
+    warn "mqtt-conformance not found; build it with 'make mqtt-conformance' and add bin/ to PATH"
     return 0
   fi
   # vibesrc/mqttconformance CLI: `run -H host -p port -v 3|5` (verbose -V lists

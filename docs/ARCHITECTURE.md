@@ -19574,8 +19574,9 @@ its artifacts: `ghcr.io/<owner>/charts/mqtt-nats-broker:<version>`, an OCI artif
   resolves it with `path.Join`, not an image repository), logs in with the same helm
   configuration the push reads, pushes, pulls the chart back at exactly that version and
   checks it again. `Chart.lock` pins the dependency's
-  version, not its bytes, and the archive is not byte-reproducible (helm records
-  modification times): re-running a release replaces the tag. The chart is not signed.
+  version, not its bytes; the Makefile's `NATS_CHART_SHA256` pins those, and every target
+  that fetches the dependency checks it. The packaged archive is not byte-reproducible (helm
+  records modification times): re-running a release replaces the tag. The chart is not signed.
 
 CI's `helm-publish` job runs the same target against an authenticated `registry:2` on the
 runner, with the image tags metadata-action derives from a synthetic tag, the refusals of

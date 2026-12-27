@@ -1,0 +1,7 @@
+{
+  "name": "markdownlint",
+  "private": true,
+  "devDependencies": {
+    "markdownlint-cli": "0.50.1"
+  }
+}

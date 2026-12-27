@@ -28,7 +28,6 @@ set -u -o pipefail
 repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 fixtures="$repo_root/test/depproof/testdata"
 work=${DEPPROOF_DIR:-${TMPDIR:-/tmp}/mqtt-depproof}
-upstream=${DEPPROOF_UPSTREAM:-https://github.com/nats-io/nats-server.git}
 
 # The control version predates the term-carrying proposal (nats-io/nats-server#8370,
 # v2.14.4). It is NOT supported by this broker; it exists to prove the fixture reaches
@@ -52,19 +51,28 @@ pinned_version() {
 
 die() { echo "depproof: $*" >&2; exit 2; }
 
-# checkout prints the path of a worktree at $1, creating the clone and the worktree
-# on first use. Checkouts are cached across runs; nothing here writes to the repo.
+# checkout prints the path of nats-server $1's source tree, unpacking it on first use.
+# The source is the Go module of that version, which the checksum database
+# authenticates; a git tag is whatever it points at today. The tree is a git repository
+# whose one commit is that source, which is what revert restores and checks against.
+# Trees are cached across runs; nothing here writes to the repo.
 checkout() {
-  local version=$1 src="$work/src" tree="$work/$version"
+  local version=$1 tree="$work/module-$1" info dir
   mkdir -p "$work" || die "cannot create $work"
-  if [ ! -d "$src" ]; then
-    git clone --quiet --no-checkout --filter=blob:none "$upstream" "$src" \
-      || die "clone failed"
-  fi
   if [ ! -d "$tree" ]; then
-    git -C "$src" fetch --quiet --tags origin || die "fetch failed"
-    git -C "$src" worktree add -q --detach "$tree" "$version" \
-      || die "no such nats-server version: $version"
+    # From /, outside any module, so that the download has no go.sum to add to.
+    info=$(cd / && go mod download -json "github.com/nats-io/nats-server/v2@$version") \
+      || die "cannot download nats-server $version: $info"
+    dir=$(printf '%s' "$info" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Dir"])') \
+      || die "no module directory for nats-server $version"
+    # Unpacked under another name first: an interrupted copy must not pass for the tree.
+    rm -rf "$tree.partial"
+    { cp -R "$dir" "$tree.partial" && chmod -R u+w "$tree.partial" \
+        && git -C "$tree.partial" init --quiet \
+        && git -C "$tree.partial" add --all --force \
+        && git -C "$tree.partial" -c user.name=depproof -c user.email=depproof@localhost \
+          -c commit.gpgsign=false commit --quiet --no-verify -m "nats-server $version" \
+        && mv "$tree.partial" "$tree"; } >&2 || die "cannot unpack nats-server $version"
   fi
   echo "$tree"
 }

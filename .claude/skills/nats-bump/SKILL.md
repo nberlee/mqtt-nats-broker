@@ -41,7 +41,8 @@ Unrelated dependency refreshes are a separate change unless the user asks.
   `appVersion` is still below `NEW`, the image override in `charts/mqtt-nats-broker/values.yaml`
   and `docs/deploy/nats-chart-shared-pod/values.yaml` stays and moves to `NEW`; if a chart
   at or above `NEW` exists, moving the chart dependency and dropping the override is a
-  decision to put to the user.
+  decision to put to the user. A moved chart dependency moves `NATS_CHART_SHA256` in the
+  `Makefile` with `Chart.lock`.
 - Write `<scratchpad>/inventory.md`: one row per module, action, `FROM`, image and chart
   touched, with current, target, and disposition (bump / keep + why).
 - Locate the upstream defect witnesses named in `docs/known-upstream-issues.md` (each
@@ -57,7 +58,7 @@ Unrelated dependency refreshes are a separate change unless the user asks.
 - `go get github.com/nats-io/nats-server/v2@v<NEW> github.com/nats-io/nats.go@<latest>`,
   then `go mod tidy` and `go mod verify`. Re-read `go.mod`.
 - If `NEW` requires a newer Go than `go.mod`'s `go` line, move `go.mod`, the `Dockerfile`
-  builder and `CONTRIBUTING.md` together; the workflows read `go.mod`. CI builds golangci-lint
+  builder (tag and digest) and `CONTRIBUTING.md` together; the workflows read `go.mod`. CI builds golangci-lint
   with the job's Go (`install-mode: goinstall`, `ci.yml` comment near the lint job) because
   release binaries can lag the toolchain; keep that.
 - Assert the selected versions equal the inventory targets.
@@ -73,7 +74,7 @@ list. At minimum:
   floor comment; `docker-compose.yml` image.
 - `ci.yml` conformance launches (digest) and their comments.
 - `test/imagesmoke/docker_test.go` `natsImage`; `test/helmsmoke/cluster_test.go`
-  `thirdPartyImages`.
+  `thirdPartyImages` (name and digest).
 - Chart override (`values.yaml`, its README section) and the shared-pod example.
 - Code comments naming the pin (e.g. `internal/mqtt/jsa.go`, `test/depproof/`).
 - Startup floor check in the broker, if the floor is encoded there (grep the old version
@@ -139,9 +140,8 @@ owner, do not port it here.
 
 `make lint` needs `golangci-lint` at the CI-pinned version (`ci.yml`, built with the local
 Go: `GOBIN=<scratchpad>/tools/bin go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version>`)
-and `markdownlint` (`markdownlint-cli`; without npm, a wrapper running
-`docker run ... node:lts npx --yes markdownlint-cli`). Put them on `PATH` for the run; a
-lint that exits 127 has not linted anything.
+on `PATH`, and npm, with which `make lint-md` installs the locked markdownlint-cli. A lint
+that exits 127 has not linted anything.
 
 - `make test`, `make vet`, `make lint`
 - `make full-suite`

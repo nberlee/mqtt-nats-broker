@@ -28,7 +28,9 @@ production only (`--tests=false`, the only pass that reports a declaration nothi
 tests still reaches), the default tests, and both tagged builds (`mqtt_fulltests`, and
 with `mqtt_experimental_shared_qos2`); each must be clean. Markdown rules live in
 `.markdownlint.jsonc`; vendored third-party docs are excluded via `.markdownlintignore`,
-since their style is upstream's decision. CI runs the same linter and configuration: it
+since their style is upstream's decision. `make lint-md` needs npm: it installs the
+markdownlint-cli of `.github/markdownlint/package-lock.json` beside that file and runs
+that one. CI runs the same linters and configuration: it
 builds the pinned golangci-lint with the module's Go and runs `make lint-go`. Build it the
 same way locally (`GOTOOLCHAIN=go1.27.5 go install
 github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`): the release binaries are
@@ -47,8 +49,9 @@ It scans with exactly the Go of `go.mod`'s `go` line. CI, the release and the im
 with that same version, and `TestEveryBuildUsesTheGoModToolchain` keeps them there. When it
 is red:
 
-- **The standard library:** raise the `go` line and the `golang` tag in the `Dockerfile`
-  together. Dependabot proposes only the `Dockerfile` half, which that test refuses alone.
+- **The standard library:** raise the `go` line and the `golang` tag and digest in the
+  `Dockerfile` together. Dependabot proposes only the `Dockerfile` half, which that test
+  refuses alone.
 - **A dependency:** move it to the fixed version. For nats-server that also moves the
   deployment floor.
 - **No fixed version exists:** the job stays red. Remove the call path or the dependency.
@@ -56,6 +59,41 @@ is red:
 
 If the newest release has the vulnerability too, it needs a new release: the weekly scan
 covers `main`, not what is already published.
+
+### Pinned CI dependencies
+
+CI and the release run with this repository's credentials, and a tag or a branch is
+whatever its owner points it at today. So what they run is named by a commit, a digest, a
+lock file or a version whose checksum is verified. `TestCIRunsOnlyPinnedThirdPartyCode`
+checks the actions, the images the workflows and the `Dockerfile` name, the two
+conformance suites' commits and the chart's checksum, and refuses the usual unpinned
+installs (`npm install`, `npx`, `pip install`, `git clone`, `@latest`). It catches a slip,
+not a command written to get past it: it matches text and does not parse shell. It does not
+read the scripts and Go tests the targets run either. Both are for the review to see.
+
+| Pin | Where | Moved by |
+|---|---|---|
+| Actions: commit, version in the comment | `.github/workflows/` | Dependabot |
+| Go builder image: tag and digest | `Dockerfile` | Dependabot, with `go.mod` by hand (above) |
+| markdownlint-cli and its packages | `.github/markdownlint/` | Dependabot |
+| BuildKit and the SBOM scanner: tag and digest | `env` of `ci.yml`, `release.yml`, `pr-images.yml` | by hand, the same in all three |
+| The test registry and `htpasswd` images | `ci.yml`, job `helm-publish` | by hand |
+| The NATS images the tests run | `ci.yml`, `test/conformance`, `test/imagesmoke`, `test/helmsmoke` | by hand, with the NATS floor |
+| The NATS chart archive: SHA-256 | `Makefile`, `NATS_CHART_SHA256` | by hand, with `Chart.lock` |
+| mqttconformance and its Rust | `Makefile` | by hand, re-running the baseline |
+| The Paho suite | `test/conformance/run.sh`, `PAHO_REF` | by hand, re-running the baseline |
+| Go tools, golangci-lint, kubectl | `Makefile`, `ci.yml` | by hand |
+
+Move the ones moved by hand when preparing a release, BuildKit and the scanner first: they
+make every published image. `docker buildx imagetools inspect <image>:<tag>` prints the
+digest; use the index's, which covers both architectures. A pull request runs the release's
+build, but not `release.yml`, `pr-images.yml` or the publishing jobs of `ci.yml`: check a
+new commit of an action only they use against its tag.
+
+Not pinned, because GitHub supplies it: the runner images (`ubuntu-latest`) with the
+Docker, Buildx, npm, rustup and `gh` on them, and the Python 3 that `setup-python`
+installs. `setup-buildx-action` uses the runner's Buildx and would download the latest one
+only on a runner without it.
 
 The documents `docs/WIKI.md` lists are also published as the GitHub Wiki, and
 `make test` renders them: a broken link or anchor fails it, and so does Markdown outside

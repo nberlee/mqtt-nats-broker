@@ -120,11 +120,14 @@ func runWithCluster(m *testing.M, external, embedded string) (int, error) {
 	// platforms, then fails on a digest that is not in the archive.
 	platform := "linux/" + runtime.GOARCH
 	for i, img := range thirdPartyImages {
-		if _, err := run(ctx, nil, "docker", "pull", "--platform", platform, img); err != nil {
+		if _, err := run(ctx, nil, "docker", "pull", "--platform", platform, img.pinned); err != nil {
+			return 0, err
+		}
+		if _, err := run(ctx, nil, "docker", "tag", img.pinned, img.name); err != nil {
 			return 0, err
 		}
 		archive := filepath.Join(dir, fmt.Sprintf("image-%d.tar", i))
-		if _, err := run(ctx, nil, "docker", "save", "--platform", platform, "-o", archive, img); err != nil {
+		if _, err := run(ctx, nil, "docker", "save", "--platform", platform, "-o", archive, img.name); err != nil {
 			return 0, err
 		}
 		if _, err := run(ctx, nil, env.kind, "load", "image-archive", archive, "--name", env.cluster); err != nil {
@@ -136,8 +139,12 @@ func runWithCluster(m *testing.M, external, embedded string) (int, error) {
 
 // thirdPartyImages are the images the NATS chart runs here: the server at the 2.15.4 floor
 // (chart 2.15.1's default nats:2.15.1-alpine is below it, so the values override its tag)
-// and chart 2.15.1's config reloader.
-var thirdPartyImages = []string{"nats:2.15.4-alpine", "natsio/nats-server-config-reloader:0.24.0"}
+// and chart 2.15.1's config reloader. Each is pulled by digest, since its tag can be moved, and
+// then given the name the chart renders.
+var thirdPartyImages = []struct{ name, pinned string }{
+	{"nats:2.15.4-alpine", "nats@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523"},
+	{"natsio/nats-server-config-reloader:0.24.0", "natsio/nats-server-config-reloader@sha256:d758a82a9c20337e46c2f7356a413faa52cf4d6b02497c3ad81f72f1ba106464"},
+}
 
 func randSuffix() string {
 	b := make([]byte, 4)

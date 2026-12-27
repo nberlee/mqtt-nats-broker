@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1
-
 # ---- build stage ----
 # Cross-compiles for the target platform selected by buildx (linux/amd64, linux/arm64).
-# The exact version of go.mod's go line, which `make vulncheck` scans with.
-FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
+# The exact version of go.mod's go line, which `make vulncheck` scans with. Only this stage
+# runs anything, and it runs on the build platform, so a multi-platform build needs no
+# emulation; a RUN in a runtime stage would.
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS build
 
 ARG TARGETOS
 ARG TARGETARCH
