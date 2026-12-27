@@ -30,7 +30,9 @@ const helmChartName = "mqtt-nats-broker"
 
 // TestHelmChartPackage judges a packaged chart: MQTTNB_HELM_PACKAGE is the archive, or an
 // oci:// reference pulled at exactly MQTTNB_HELM_PACKAGE_VERSION (pulling without the
-// version would fetch whatever is newest and prove nothing about what was pushed).
+// version would fetch whatever is newest and prove nothing about what was pushed). What is
+// pulled must have the digest MQTTNB_HELM_PACKAGE_DIGEST, the one the push reported and the
+// release signs.
 func TestHelmChartPackage(t *testing.T) {
 	bin := helmBin(t)
 	ref, version := os.Getenv("MQTTNB_HELM_PACKAGE"), os.Getenv("MQTTNB_HELM_PACKAGE_VERSION")
@@ -46,6 +48,10 @@ func TestHelmChartPackage(t *testing.T) {
 			t.Fatalf("helm %v: %v", args, err)
 		} else {
 			t.Logf("%s", out)
+			pushed := os.Getenv("MQTTNB_HELM_PACKAGE_DIGEST")
+			if pushed == "" || !slices.Contains(strings.Split(string(out), "\n"), "Digest: "+pushed) {
+				t.Errorf("version %s names another chart than the one pushed, digest %q", version, pushed)
+			}
 		}
 		archive = filepath.Join(dir, helmChartName+"-"+version+".tgz")
 	}

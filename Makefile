@@ -231,6 +231,8 @@ chart-registry-check:
 	@printf '%s\n' '$(CHART_REGISTRY)' | grep -Eqx '$(CHART_REGISTRY_RE)' \
 		|| { echo 'not a canonical chart registry: "$(CHART_REGISTRY)" (want oci://<host>/<path>, lowercase OCI path components, no empty or dot segments, no trailing slash)' >&2; exit 1; }
 
+# The digest helm push reports is written to bin/helm-package/digest: it is what the release
+# signs, and the chart pulled back by its version must have it.
 helm-publish: chart-registry-check helm-package ## Push the packaged chart to CHART_REGISTRY (oci://...) and check the chart pulled back
 	@v=$$(printf '%s\n' '$(TAG)' | $(MAKE) -s release-version) || exit 1; \
 	if [ -n '$(HELM_REGISTRY_USER)' ]; then \
@@ -238,9 +240,15 @@ helm-publish: chart-registry-check helm-package ## Push the packaged chart to CH
 		printf '%s' "$$HELM_REGISTRY_PASSWORD" | $(HELM_ENV) bin/helm registry login "$$host" $(HELM_PUSH_FLAGS) \
 			--username '$(HELM_REGISTRY_USER)' --password-stdin || exit 1; \
 	fi; \
-	$(HELM_ENV) bin/helm push bin/helm-package/mqtt-nats-broker-$$v.tgz '$(CHART_REGISTRY)' $(HELM_PUSH_FLAGS) && \
+	pushed=$$($(HELM_ENV) bin/helm push bin/helm-package/mqtt-nats-broker-$$v.tgz '$(CHART_REGISTRY)' $(HELM_PUSH_FLAGS) 2>&1) \
+		|| { printf '%s\n' "$$pushed" >&2; exit 1; }; \
+	printf '%s\n' "$$pushed"; \
+	digest=$$(printf '%s\n' "$$pushed" | sed -n 's/^Digest: //p'); \
+	expr "$$digest" : 'sha256:[0-9a-f]\{64\}$$' > /dev/null \
+		|| { echo "helm push reported no digest: \"$$digest\"" >&2; exit 1; }; \
+	printf '%s\n' "$$digest" > bin/helm-package/digest; \
 	$(HELM_ENV) MQTTNB_HELM=$(CURDIR)/bin/helm MQTTNB_HELM_PACKAGE='$(CHART_REGISTRY)/mqtt-nats-broker' \
-		MQTTNB_HELM_PACKAGE_VERSION="$$v" MQTTNB_HELM_CHART_REGISTRY='$(CHART_REGISTRY)' MQTTNB_HELM_REGISTRY_FLAGS='$(HELM_PUSH_FLAGS)' \
+		MQTTNB_HELM_PACKAGE_VERSION="$$v" MQTTNB_HELM_PACKAGE_DIGEST="$$digest" MQTTNB_HELM_CHART_REGISTRY='$(CHART_REGISTRY)' MQTTNB_HELM_REGISTRY_FLAGS='$(HELM_PUSH_FLAGS)' \
 		go test -count=1 -v -run '^TestHelmChartPackage$$' ./cmd/mqtt-nats-broker/
 
 helm-smoke: helm-check ## Install the chart in a kind cluster, every topology, with both images built for the host (needs Docker)

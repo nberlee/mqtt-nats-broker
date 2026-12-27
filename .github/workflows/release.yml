@@ -199,6 +199,8 @@ jobs:
       contents: read
       packages: write
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: the tag is not released yet
@@ -209,6 +211,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: package, push and check
+        id: publish
         env:
           HELM_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           MQTTNB_HELM_EXTERNAL_IMAGES: ${{ needs.image.outputs.tags }}
@@ -217,6 +220,41 @@ jobs:
           make helm-publish TAG="$GITHUB_REF_NAME" \
             CHART_REGISTRY="oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts" \
             HELM_REGISTRY_USER="$GITHUB_ACTOR"
+          echo "digest=$(cat bin/helm-package/digest)" >> "$GITHUB_OUTPUT"
+
+  attest:
+    name: sign the build provenance
+    # The only job that can sign, so it runs nothing but GitHub's own actions. It signs the
+    # digests the publishing jobs report, and the binaries as this run stored them. When
+    # signing fails it is re-run alone, on the same digests: the chart is not
+    # byte-reproducible, so building again would publish another one.
+    needs: [version, image, image-embedded, chart, binaries]
+    permissions:
+      attestations: write
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          merge-multiple: true
+          path: dist
+      # The binaries and their checksum files: every file the release job uploads.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ needs.image-embedded.outputs.digest }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ github.repository_owner }}/charts/mqtt-nats-broker
+          subject-digest: ${{ needs.chart.outputs.digest }}
 
   release:
     name: GitHub release
@@ -225,11 +263,12 @@ jobs:
     # chart with their digests, which exist only once the tag is built and so are written
     # here and not in the changelog. A version with a pre-release part (v0.1.0-alpha.1) is
     # a GitHub pre-release, as the images leave `latest` to releases without one.
-    needs: [version, image, image-embedded, chart, binaries]
-    # packages: the chart's digest is read from the registry with this job's token.
+    # Nothing is released until the provenance of every file it uploads and every digest its
+    # notes name has been verified, with the command docs/INSTALLATION.md gives users.
+    needs: [version, image, image-embedded, chart, binaries, attest]
     permissions:
+      attestations: read
       contents: write
-      packages: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -243,20 +282,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
           EMBEDDED_DIGEST: ${{ needs.image-embedded.outputs.digest }}
+          CHART_DIGEST: ${{ needs.chart.outputs.digest }}
         run: |
           set -euo pipefail
           v=$(printf '%s\n' "$GITHUB_REF_NAME" | make -s release-version)
           python3 .github/release_notes.py CHANGELOG.md "$v" > entry.md
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           repo="${GITHUB_REPOSITORY,,}"
-          tok=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
-            "https://ghcr.io/token?scope=repository:$owner/charts/mqtt-nats-broker:pull" | jq -r .token)
-          chart=$(curl -fsSI -H "Authorization: Bearer $tok" \
-            -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
-            "https://ghcr.io/v2/$owner/charts/mqtt-nats-broker/manifests/$v" \
-            | tr -d '\r' | awk -F': ' 'tolower($1) == "docker-content-digest" { print $2 }')
-          test -n "$IMAGE_DIGEST" && test -n "$EMBEDDED_DIGEST" && test -n "$chart"
+          test -n "$IMAGE_DIGEST"
+          test -n "$EMBEDDED_DIGEST"
+          test -n "$CHART_DIGEST"
+          # Four binaries, each with the checksum file that matches it, and nothing else.
           test "$(ls dist | wc -l)" -eq 8
+          test "$(ls dist/*.sha256 | wc -l)" -eq 4
+          (cd dist && sha256sum --strict -c ./*.sha256)
+          sh .github/verify_provenance.sh dist/* \
+            "oci://ghcr.io/$repo@$IMAGE_DIGEST" \
+            "oci://ghcr.io/$repo@$EMBEDDED_DIGEST" \
+            "oci://ghcr.io/$owner/charts/mqtt-nats-broker@$CHART_DIGEST"
           {
             cat entry.md
             echo
@@ -264,8 +307,10 @@ jobs:
             echo
             echo "- Container image, broker in front of your NATS (linux/amd64, linux/arm64): \`ghcr.io/$repo:$v\` (\`$IMAGE_DIGEST\`)"
             echo "- Container image, broker with JetStream embedded (linux/amd64, linux/arm64): \`ghcr.io/$repo:$v-embedded\` (\`$EMBEDDED_DIGEST\`)"
-            echo "- Helm chart: \`oci://ghcr.io/$owner/charts/mqtt-nats-broker\`, version \`$v\` (\`$chart\`)"
+            echo "- Helm chart: \`oci://ghcr.io/$owner/charts/mqtt-nats-broker\`, version \`$v\` (\`$CHART_DIGEST\`)"
             echo '- Binaries for Linux and macOS on amd64 and arm64, with SHA-256 checksums, attached below.'
+            echo
+            echo "Each has signed build provenance: [how to verify it](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/INSTALLATION.md#verify-a-release)."
           } > notes.md
           prerelease=()
           case "$v" in *-*) prerelease=(--prerelease) ;; esac

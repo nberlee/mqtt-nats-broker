@@ -19573,24 +19573,39 @@ its artifacts: `ghcr.io/<owner>/charts/mqtt-nats-broker:<version>`, an OCI artif
   rendering with helm's homes empty, and the chart repository, resolved as `helm push`
   resolves it with `path.Join`, not an image repository), logs in with the same helm
   configuration the push reads, pushes, pulls the chart back at exactly that version and
-  checks it again. `Chart.lock` pins the dependency's
-  version, not its bytes; the Makefile's `NATS_CHART_SHA256` pins those, and every target
-  that fetches the dependency checks it. The packaged archive is not byte-reproducible (helm
-  records modification times): re-running a release replaces the tag. The chart is not signed.
+  checks it again, its digest against the one the push reported included. `Chart.lock`
+  pins the dependency's version, not its bytes; the Makefile's `NATS_CHART_SHA256` pins
+  those, and every target that fetches the dependency checks it. The packaged archive is
+  not byte-reproducible (helm records modification times): re-running its job before the
+  release exists replaces the tag.
+- **What is released is signed, and verified first.** The `attest` job signs build
+  provenance (`actions/attest`, a GitHub artifact attestation) for the binaries and their
+  checksum files, and for the digests of both images and the chart as the steps that
+  pushed them reported them. The release job verifies each of those with the command
+  `docs/INSTALLATION.md` gives users (`.github/verify_provenance.sh`), and only then
+  creates the release, uploading those files and naming those digests
+  (`release_provenance_test.go`). The signature's identity is the workflow at the tag, not
+  a job, so any job able to sign could sign anything as this workflow: one job can, and it
+  runs only GitHub's own actions. It can be re-run alone when signing fails. It signs the
+  binaries as the run's artifact storage returns them and the digests as the jobs report
+  them, so it shows nothing about a change made before that. The attestations are in
+  GitHub's API and not in the registry, and the chart has no Helm provenance file. The
+  provenance and SBOM BuildKit adds to an image are not signed themselves, but the signed
+  digest is that of the image index, which lists them by digest.
 - **Each job's token can do only what the job does.** The workflow's default is read
-  access to the repository, which is all the version check and the binaries' builds
-  have. The image and chart jobs add writing packages. The release job can write the
-  repository's contents, for the release itself, and read packages, for the chart's
-  digest; the wiki job can only write contents.
+  access to the repository, which is all the version check and the binaries' builds have.
+  The image and chart jobs add writing packages. The attest job can only request a signing
+  certificate and store attestations. The release job can write the repository's contents,
+  for the release itself, and read attestations; the wiki job can only write contents.
   `TestWorkflowJobsHoldOnlyTheirTokenPermissions` holds every workflow's jobs to their
-  exact grants. The releases up to v0.1.0-alpha.2 ran with both write grants in every
-  job.
+  exact grants. The releases up to v0.1.0-alpha.2 ran with both write grants in every job.
 
 CI's `helm-publish` job runs the same target against an authenticated `registry:2` on the
 runner, with the image tags metadata-action derives from a synthetic tag, the refusals of
 `release-version`, and a push without the login's credential refused. The GHCR push
 itself, its `GITHUB_TOKEN` login and the jobs' ordering on a real tag were first exercised
-by v0.1.0-alpha.1, which published the chart.
+by v0.1.0-alpha.1, which published the chart. No release has run with the per-job grants
+or the signing yet: the first tag after v0.1.0-alpha.2 is their first run.
 
 ## The wiki is generated from docs/
 

@@ -27,8 +27,10 @@ func TestWorkflowJobsHoldOnlyTheirTokenPermissions(t *testing.T) {
 		"release.yml image":          {"contents": "read", "packages": "write"},
 		"release.yml image-embedded": {"contents": "read", "packages": "write"},
 		"release.yml chart":          {"contents": "read", "packages": "write"},
-		// Reads the pushed chart's digest from the registry with the same token.
-		"release.yml release": {"contents": "write", "packages": "read"},
+		// The one job that can sign as this workflow.
+		"release.yml attest": {"attestations": "write", "id-token": "write"},
+		// Reads the attestations back to verify them, and creates the release.
+		"release.yml release": {"attestations": "read", "contents": "write"},
 		// The wiki is a repository, pushed to with the checkout's token.
 		"release.yml wiki": {"contents": "write"},
 	}

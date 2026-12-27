@@ -49,7 +49,8 @@ docker compose -f test/conformance/docker-compose.yml up --build
 
 ## The binary
 
-A release publishes binaries for Linux and macOS on amd64 and arm64. From source:
+A release publishes binaries for Linux and macOS on amd64 and arm64
+([verify them](#verify-a-release)). From source:
 
 ```sh
 go build ./cmd/mqtt-nats-broker
@@ -112,12 +113,12 @@ an example) ([details](ARCHITECTURE.md#embedded-nats)).
 ### Commit images
 
 Every commit on `main` whose CI passes is also published, both images, multi-arch, with
-provenance and an SBOM: `sha-<short commit>` for that commit, the embedded image suffixed
-as before (`sha-<short commit>-embedded`). `main` and `main-embedded` move to the head of
-`main` once that commit's images are published, so a head whose CI went red leaves them
-on an earlier commit. These
-are builds of an unreleased tree with no compatibility promise; a commit whose CI went red
-publishes nothing. `latest` and the version tags are only ever releases.
+unsigned provenance and an SBOM: `sha-<short commit>` for that commit, the embedded
+image suffixed as before (`sha-<short commit>-embedded`). `main` and `main-embedded`
+move to the head of `main` once that commit's images are published, so a head whose CI
+went red leaves them on an earlier commit. These are builds of an unreleased tree with
+no compatibility promise; a commit whose CI went red publishes nothing. `latest` and the
+version tags are only ever releases.
 
 A pull request's images (`pr-<number>`, `pr-<number>-<short commit>`, and their
 `-embedded` variants) are built from the pull request's head only once its CI has passed
@@ -125,6 +126,35 @@ and the repository owner has approved the build, and only while the pull request
 open at that commit. A pull request's CI runs its own workflow files and tests it merged
 with its base, so the owner's approval is the gate; the build stops if the approval
 environment is missing or does not require the owner's review.
+
+## Verify a release
+
+Every release after v0.1.0-alpha.2 has signed build provenance for its binaries and their
+checksum files, both images and the Helm chart: a GitHub artifact attestation, which the
+[GitHub CLI](https://cli.github.com/) checks once you are logged in (`gh auth login`). In
+these commands `<version>` has no leading `v`:
+
+```sh
+verify() {
+  gh attestation verify "$1" --repo nberlee/mqtt-nats-broker \
+    --signer-workflow nberlee/mqtt-nats-broker/.github/workflows/release.yml \
+    --source-ref "refs/tags/v<version>" --deny-self-hosted-runners
+}
+verify mqtt-nats-broker_v<version>_linux_amd64
+verify oci://ghcr.io/nberlee/mqtt-nats-broker:<version>
+verify oci://ghcr.io/nberlee/mqtt-nats-broker:<version>-embedded
+verify oci://ghcr.io/nberlee/charts/mqtt-nats-broker:<version>
+```
+
+A command that succeeds says that this repository's release workflow, run for that tag on
+a GitHub-hosted runner, signed exactly those bytes. It fails for a changed file, for an
+artifact of another tag or workflow, and for one that was never signed: v0.1.0-alpha.1,
+v0.1.0-alpha.2, [commit images](#commit-images) and pull-request images are not.
+
+For an image or the chart, the command checks what the tag names at that moment. To run
+what you verified, deploy it by digest: verify `oci://<repository>@sha256:<digest>` with
+the digest from the release page. That is the digest of the multi-arch image, not of one
+platform's.
 
 ## Kubernetes
 
