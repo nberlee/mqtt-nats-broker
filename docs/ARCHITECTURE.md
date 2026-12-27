@@ -19183,7 +19183,7 @@ It mounts no service-account token, since the broker never calls the Kubernetes 
 The service identity comes from the Secret `mqtt-nats-broker-nats` (`user`, `password`,
 required), and the identity for anonymous MQTT clients from the same Secret
 (`default-user`, `default-password`, optional). No credential is in the tree. The image
-tag is a labelled placeholder, because no release exists yet.
+tag names the latest release; an operator pins the tag or digest they deploy.
 
 **TLS.** The component sets `MQTTNB_PORT=8883` and the certificate and key to `tls.crt`
 and `tls.key` under `/etc/mqtt-tls`, the keys a `kubernetes.io/tls` Secret guarantees.
@@ -19381,7 +19381,7 @@ operator runs (`broker.natsURLs`) or the official NATS chart as an optional depe
 (`nats.enabled`); and **shared pod**: the external-NATS image as an extra
 container in the official NATS chart's own pods, which is not this chart but values for
 that one (`docs/deploy/nats-chart-shared-pod`). The chart is published only by a release
-tag, beside the images (see "Publication" below); no release exists yet.
+tag, beside the images (see "Publication" below).
 
 **The stream replica count is stated, never defaulted**
 ([issue #171](https://github.com/nberlee/mqtt-nats-broker/issues/171)). The embedded
