@@ -19577,6 +19577,14 @@ its artifacts: `ghcr.io/<owner>/charts/mqtt-nats-broker:<version>`, an OCI artif
   version, not its bytes; the Makefile's `NATS_CHART_SHA256` pins those, and every target
   that fetches the dependency checks it. The packaged archive is not byte-reproducible (helm
   records modification times): re-running a release replaces the tag. The chart is not signed.
+- **Each job's token can do only what the job does.** The workflow's default is read
+  access to the repository, which is all the version check and the binaries' builds
+  have. The image and chart jobs add writing packages. The release job can write the
+  repository's contents, for the release itself, and read packages, for the chart's
+  digest; the wiki job can only write contents.
+  `TestWorkflowJobsHoldOnlyTheirTokenPermissions` holds every workflow's jobs to their
+  exact grants. The releases up to v0.1.0-alpha.2 ran with both write grants in every
+  job.
 
 CI's `helm-publish` job runs the same target against an authenticated `registry:2` on the
 runner, with the image tags metadata-action derives from a synthetic tag, the refusals of
@@ -19656,8 +19664,9 @@ it is given must be absent or empty and outside the checkout, and nothing is del
 `.github/workflows/release.yml`: the tag's commit is rendered with that tag and SHA,
 then `wikigen publish` replaces the wiki repository's tree with the output (every old
 file removed first, so a page the documentation no longer has is deleted) and pushes it
-with the job's `GITHUB_TOKEN`. The wiki therefore mirrors the newest published release;
-between releases the repository's documentation moves ahead of it. The output carries
+with the job's `GITHUB_TOKEN`, which needs `contents: write`. The wiki therefore mirrors
+the newest published release; between releases the repository's documentation moves ahead
+of it. The output carries
 `.wiki-publication`, two lines naming its tag and commit, written only by a render
 given a tag, and that record is the publication's only identity: `publish` takes no tag
 of its own. The wiki's copy of the record is the guard. A candidate older by SemVer
