@@ -97,7 +97,7 @@ func testOrphanHoldPresent(t *testing.T, asm *mqttAccountSessionManager, subject
 }
 
 // TestOrphanSweepRetiresRetiredGenerationAndSparesLive is the corrected form of
-// what the roadmap originally described as a wedged packet identifier.
+// what was first reported as a wedged packet identifier.
 //
 // Since incarnation generations, a lost session record cannot wedge an identifier
 // at all: hold subjects carry the generation, and the next CONNECT mints a new one.

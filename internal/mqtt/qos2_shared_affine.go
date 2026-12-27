@@ -4027,7 +4027,7 @@ func (as *mqttAccountSessionManager) walkQ2AffClaimSegment(from, to uint64,
 			// So it is indeterminate, and indeterminate withholds. That costs availability on a
 			// sparse or empty suffix, where the same response is the honest end — the repair
 			// that tells the two apart needs positive completion evidence this walk does not
-			// have yet, and it is the integrated change's (docs/ROADMAP.md, issue #110).
+			// have yet, and it is the integrated change's (issue #110).
 			return fmt.Errorf("the assignment walk got no message at or after sequence %d of "+
 				"segment [%d, %d], which this API cannot distinguish from a failed store read, "+
 				"so the segment is not established", seq, from, to)

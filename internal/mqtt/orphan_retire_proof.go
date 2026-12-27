@@ -45,7 +45,7 @@
 //     UNGATED and out of scope: it is affine assignment mutation, and issue #40's
 //     supported-scope ruling of 2026-09-02 says a closure need not preserve the
 //     experimental session-affine shared-QoS-2 branch, with affine-only regressions
-//     accumulating under ROADMAP chapter P.
+//     accumulating under issue #300.
 //
 // A structural inventory guard over these was designed, reviewed three times and DELETED.
 // A primitive-only AST inventory cannot catch a new unsafe CALLER of an

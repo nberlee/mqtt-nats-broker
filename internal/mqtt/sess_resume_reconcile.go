@@ -422,8 +422,8 @@ func (c *client) mqttAbortAcceptedConnect() {
 // caller aborts the CONNECT, signals the client, and only then hands the session
 // to the foreign disposition. Disposing here instead would schedule
 // closeConnection on another goroutine before the caller could enqueue a
-// CONNACK, which is what kept this site silent (docs/ROADMAP.md's
-// pre-CONNACK-signal item). Everything else the verdict names — the phase's own
+// CONNACK, which is what kept this site silent before the
+// pre-CONNACK refusal signal. Everything else the verdict names — the phase's own
 // undo — has already happened on return.
 //
 // No lock held on entry.

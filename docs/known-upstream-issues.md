@@ -1,13 +1,11 @@
 # Known upstream issues
 
 Defects that live in `nats-server` (this broker's data layer), not in this
-repository. They are recorded here, left blocked, and ticked only when upstream
-ships a correction and the pin moves onto it under the ordinary reviewed-bump
-procedure.
+repository. They are recorded here and left blocked. Each closes only when upstream ships
+a correction and the pin moves onto it under the ordinary reviewed-bump procedure.
 
-Filing these upstream in prose the maintainers can act on takes real time, and
-that is deferred: it may happen after alpha. This file is the standing record in
-the meantime.
+The owner writes and files the upstream reports. This file is the standing record of each
+defect's state.
 
 ## Boundary ruling (2026-09-21)
 
@@ -22,10 +20,9 @@ bug belongs upstream": verify against the pinned version, reproduce with a
 real-server witness, file it upstream, record it, and move the pin when the
 correction lands.
 
-None of these is selected by roadmap automation (the selection rules skip
-chapters P and U by name) and none is an alpha blocker. The alpha gate owes only
-the dependency floor: when a correction ships, the pin and the documented floor
-move onto it and the item is ticked.
+On the [roadmap](https://github.com/users/nberlee/projects/1) these issues are in the area
+"Upstream", from which work is never selected. When a correction ships, the pin and the
+documented floor move onto it and the issue is closed.
 
 Pin: `nats-server v2.15.4`, moved from v2.15.2 with the floor on 2026-12-16 (v2.15.3 was
 never pinned; `docs/ARCHITECTURE.md`, "The v2.15.2 → v2.15.4 audit"). Every issue below

@@ -33,8 +33,8 @@ var mqttCustodyReobserveBudget = 8
 // ---------------------------------------------------------------------------
 
 // receiveMaxOccupancyLocked is the Receive Maximum occupancy: every custody charge the ledger
-// holds, plus every scheduling entry the ledger does NOT own (the experimental affine class,
-// chapter P's; retained until 7c; and an ordinary entry between tracking and its conversion).
+// holds, every scheduling entry it does NOT own (experimental affine, issue #300; ordinary QoS 1 on
+// the fast path; an entry not yet admitted), and every owed recovery record no entry stands for.
 //
 // An entry is the ledger's when it is marked custody, or when the ledger holds its
 // IDENTIFIER. The mark is what keeps a released charge from resurrecting through an entry that

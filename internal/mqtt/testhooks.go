@@ -469,7 +469,7 @@ var mqttTestCustodyTransferV atomic.Pointer[func()]
 var mqttTestPubRelWriteBlockV atomic.Pointer[func()]
 
 // The two MIXED output sites (issue #107 WP-F step 1): the raw writers that still carry supported QoS 0
-// and actionless acknowledgements beside chapter P's slot-only QoS 1/2, and so stay outside both
+// and actionless acknowledgements beside issue #300's slot-only QoS 1/2, and so stay outside both
 // boundaries. A call count cannot say which traffic a site carries; this hook lets a test watch the
 // frames themselves and show that no supported QoS 1/2 PUBLISH or PUBREL ever passes.
 const (

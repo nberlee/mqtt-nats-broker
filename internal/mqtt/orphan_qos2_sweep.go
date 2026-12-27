@@ -2041,7 +2041,7 @@ func (as *mqttAccountSessionManager) disposeSettledAffineRegister(name *mqttInfl
 		// A verdict that exists ONLY in a non-resident session's persisted VoidedRegs
 		// is invisible from here — this arm reads the register, not the record — so such
 		// a register is still deleted and its verdict stranded. Pre-existing (the sweep
-		// deleted unconditionally before) and filed as issue #92, docs/ROADMAP.md §P.
+		// deleted unconditionally before) and filed as issue #92.
 		//
 		// NOT "bounded stale metadata", which this comment used to claim and which is
 		// false: the residue is one nonce per occurrence and CUMULATIVE over a generation,
@@ -2074,7 +2074,7 @@ func (as *mqttAccountSessionManager) disposeSettledAffineRegister(name *mqttInfl
 		// only for a RETIRED AFFINE register, the affine pair is written only with the
 		// experimental shared-QoS-2 gate on, and the production command fixes that gate
 		// off — so a supported broker cannot create the state this arm disposes of. Its
-		// consolidation belongs to docs/ROADMAP.md section P, which owns that feature.
+		// consolidation belongs to issue #300, which owns that feature.
 		//
 		// Naming the exception does not make its release sound. It makes the
 		// supported-boundary claim auditable, which is the whole of what is claimed.

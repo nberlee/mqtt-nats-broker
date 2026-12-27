@@ -85,7 +85,7 @@ jobs:
   experimental-shared-qos2:
     name: test (experimental shared QoS 2, shard ${{ matrix.shard }} of 8; non-gating)
     # On demand only (run the workflow by hand): the parked affine shared-QoS-2 code is
-    # chapter P work, not alpha, and its known reds should not show on every push.
+    # issue #300's work, not supported, and its known reds should not show on every push.
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -104,11 +104,12 @@ jobs:
         run: make test-shard TEST_TAGS='mqtt_fulltests mqtt_experimental_shared_qos2' SHARD=${{ matrix.shard }} SHARDS=8
 
   cluster-failover:
-    name: test (cluster Will failover)
+    name: test (cluster failover)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # Gated 3-node embedded-JetStream (R3) Will-outbox failover tests
-    # (jetstream_cluster_harness_test.go). Split into its own job because it
+    timeout-minutes: 30
+    # Gated 3-node embedded-JetStream (R3) tests (jetstream_cluster_harness_test.go).
+    # The make target is the one definition of the set, so a test added there runs
+    # here as well. Split into its own job because it
     # spins up three nats-server processes per test and drives Raft leader
     # elections, so it is slower and flakier than the single-node fulltests job.
     # The tests self-skip unless MQTTNB_CLUSTER_FAILOVER_TESTS=1, so the normal
@@ -123,13 +124,7 @@ jobs:
           go-version: '1.27'
           cache: true
       - name: test
-        env:
-          MQTTNB_CLUSTER_FAILOVER_TESTS: '1'
-        run: go test -tags mqtt_fulltests -race -run '^(TestMQTTWillOutboxReplicated|TestMQTTAckReplyLayoutV2Replicated|TestNetworkRestoreOfAReplicatedBundle|TestColdStoreCopyOfAReplicatedBundle)' ./internal/mqtt/
-      - name: test (embedded-NATS cluster)
-        env:
-          MQTTNB_CLUSTER_FAILOVER_TESTS: '1'
-        run: go test -race -run '^(TestEmbeddedClusterFormsAfterFirstProbeFails|TestEmbeddedServerHealthAnswersTheMetaReplica|TestReadinessFollowsTheMetaLeaderWhileServing)$' ./cmd/mqtt-nats-broker/
+        run: make cluster-failover-tests
 
   depproof:
     name: dependency canary (JetStream terminal-write routes)

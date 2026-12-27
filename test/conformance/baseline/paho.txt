@@ -2,7 +2,7 @@
 # One test method name per line. CI (test/conformance/run.sh) fails on NEW
 # failures; this list may only shrink. Each entry below is a deliberate,
 # documented divergence -- a spec-permitted choice, a suite timing assumption,
-# or an out-of-scope feature -- or a known defect tracked by a roadmap item,
+# or an out-of-scope feature -- or a known defect tracked by an issue,
 # which names it. See docs/CONFORMANCE.md.
 
 # Spec-permitted delivery choice. The suite requires a message matching several

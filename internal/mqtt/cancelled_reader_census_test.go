@@ -28,7 +28,7 @@ import (
 // marker-only, WP3 edit 1): a reader may treat it as a shape constraint, a provenance check, a
 // trigger for a MARKER probe, the recogniser of a refuted (marker-absent) clearance, its own
 // write's idempotence, the tombstone of an exchange a withdrawal positively ENDED, a conservative
-// exclusion that destroys nothing, or chapter P's experimental affine class — and never as a
+// exclusion that destroys nothing, or issue #300's experimental affine class — and never as a
 // licence to destroy or free an ordinary register on the bit alone. A new reader fails this census
 // until it is classified here. Writers are T32's (TestCancellationRegisterProducersAreFrozen).
 
@@ -56,7 +56,7 @@ const (
 	// Conservative: the bit EXCLUDES the record from a claim, contest or admission, or retains
 	// it; nothing is destroyed or freed on it.
 	cancelledConservative cancelledDisposition = "conservative"
-	// Chapter P's EXPERIMENTAL AFFINE claim pass: a matching-nonce slot-only tombstone is that
+	// Issue #300's EXPERIMENTAL AFFINE claim pass: a matching-nonce slot-only tombstone is that
 	// class's close decision and its exact generation is DELETED on the bit. Outside the ordinary
 	// contract (P-f); recorded here so the uniform rule (Q3) can see it, not classified as evidence-safe.
 	cancelledAffineClaimClose cancelledDisposition = "affine-claim-close"
@@ -120,7 +120,7 @@ var frozenCancelledReaders = map[string]struct {
 		"after a LANDED withdrawal, only OUR tombstone (by identity) may be deleted"},
 	"retainedPairVerdict": {1, cancelledEndedWithdrawal, "a tombstone over an ENDED retained exchange"},
 	"claimRecoveredInflight": {2, cancelledAffineClaimClose,
-		"chapter P's slot-only claim pass: a cancelled record is never a transferable claim (conservative), but a " +
+		"issue #300's slot-only claim pass: a cancelled record is never a transferable claim (conservative), but a " +
 			"matching-nonce affine tombstone is that class's close decision and is DELETED on the bit (open Q3 question)"},
 	"disposeSettledAffineRegister": {1, cancelledConservative, "a cancelled register is RETAINED by the orphan sweep"},
 	"pubRelAdmissionContext":       {1, cancelledConservative, "a cancelled slot contradicts a stored PUBREL: admission refused"},

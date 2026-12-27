@@ -56,7 +56,7 @@ const (
 	// settlement — is closed to it by kind rather than by a guard at each site. Before admission
 	// a retained allocation is a Hold (mqttNewRetainedAllocation).
 	mqttPendingRetained
-	// mqttPendingAffine is a slot-only-class exchange (chapter P). Classified here so its
+	// mqttPendingAffine is a slot-only-class exchange (issue #300). Classified here so its
 	// entries are not mistaken for either of the others; its behaviour is unchanged.
 	mqttPendingAffine
 	// mqttPendingFast is an ordinary source-backed QoS 1 delivery on the fast path (qos1_fast.go): no

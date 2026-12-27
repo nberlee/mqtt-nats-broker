@@ -504,7 +504,7 @@ type mqttSendAction struct {
 	// connection it was acquired for. outAction is the exact action record an ORDINARY acquisition
 	// landed through the authority, published under sess.mu in the section that moves the holder
 	// tentative -> acquired, and never on an adoption. Nil for a slot-only holder, which has no
-	// authority record (the experimental affine class, chapter P).
+	// authority record (the experimental affine class, issue #300).
 	exec      *mqttExecCell
 	lin       string
 	outAction *mqttOutboundAction

@@ -8,10 +8,10 @@ files under `internal/mqtt/` (`qos2_move.go`, `qos2_shared_affine.go`,
 
 ## The docs are load-bearing
 
-- `docs/ROADMAP.md` is the authoritative, ordered todo. Each entry names its
-  GitHub issue when it has one, and the issue carries the finding and its
-  analysis: evidence, rejected approaches, rounds and dispositions. Read the
-  entry and its issue together. Section 0 is release blockers.
+- The [roadmap](https://github.com/users/nberlee/projects/1) is a GitHub Project:
+  the authoritative todo, first item first. Every item is an issue, and the issue
+  carries the finding and its analysis: evidence, rejected approaches, rounds and
+  dispositions. See "The roadmap" below.
 - `docs/ARCHITECTURE.md` documents the mechanism. "JetStream behaviors this
   design depends on" is the section to read before anything touching streams
   or consumers.
@@ -38,7 +38,8 @@ files under `internal/mqtt/` (`qos2_move.go`, `qos2_shared_affine.go`,
   is no mixed fleet: a broker refuses a store of another version, so reasoning
   about one costs review rounds for a population that cannot run. The contracts
   themselves (format and protocol versions, the NATS floor, configuration,
-  permissions, operational interface) are in place: `docs/ROADMAP.md` §1.
+  permissions, operational interface) are in place, each with its rules in
+  `docs/ARCHITECTURE.md`.
 
 Any change to a mechanism updates `docs/ARCHITECTURE.md`; any behavior gap it
 leaves updates `docs/CONFORMANCE.md`. Both in the same change, not later.
@@ -51,23 +52,59 @@ leaves updates `docs/CONFORMANCE.md`. Both in the same change, not later.
   has one: `docs/ARCHITECTURE.md` the mechanism and its rules,
   `docs/CONFORMANCE.md` a current gap stated as behavior (a residual is a
   current behavior statement, not a finding record),
-  `docs/known-upstream-issues.md` the current upstream exposure, and
-  `docs/ROADMAP.md` one ordered entry per open item naming its issue. A
-  checked roadmap item is one line: what was done, its date and its issue.
+  and `docs/known-upstream-issues.md` the current upstream exposure. Open work is
+  never listed in the docs: it is an issue on the roadmap.
 - **Which findings become issues.** A finding against the change under review
   is fixed or refuted in that change and is not filed. A finding about
   something outside the change, or a part of an item deliberately deferred,
-  gets an issue: a new one, or a comment on the existing issue it extends.
+  gets an issue: a new one, or a comment on the existing issue it extends. A gap
+  accepted as a residual with nothing owed is the exception ("The roadmap").
   Filing never replaces fixing or refuting a finding against the change.
 - **Posting is the owner's call.** An issue or comment in this repository is
-  drafted, and posted only after the owner approves its exact text. A report to
+  drafted, and posted only after the owner approves its exact text; `roadmap-next` has
+  the standing exception stated under "The roadmap". A report to
   an upstream project is written by the owner; a run prepares the evidence.
 - **Memory keeps working lessons**, with links. It is not where a finding is
   recorded.
 
+### The roadmap
+
+- **Selection.** The next item is the first one in Project order that is open, is not
+  blocked by an open issue, has no open sub-issues, and is not in the area Upstream or
+  Later. An item is never skipped because it looks hard.
+- **Order.** Release blockers first, then correctness, data loss and security, then the
+  rest. A new finding is placed by that rule.
+- **A pre-existing finding met during other work** normally does not interrupt that work.
+  Work still owed becomes an issue on the roadmap. A gap that is accepted, with nothing
+  owed, is a stated residual in `docs/CONFORMANCE.md` and needs no issue. Loss of a Will
+  or a message on a common path, data corruption and security are the exception: such a
+  finding goes to the front of the roadmap. "Pre-existing" says where a finding came
+  from, not that it is safe: while a dangerous mechanism is not excluded, it stays an
+  open investigation and is neither accepted as a residual nor deferred to Later.
+  Accepting a residual never licenses changing a test assertion.
+- **A pull request closes its item**: it carries one `Closes #N` for each issue it
+  completes, and the merge closes them.
+- **What `roadmap-next` may do without asking**: commit, push and open a pull request on a
+  branch it created, amend and force-push that branch with `--force-with-lease` while its
+  pull request is open, and create, order and close roadmap issues. It never merges, tags,
+  pushes to `main`, posts to an upstream project, or publishes anything about an
+  exploitable security defect: that is reported to the owner in the session only. The text
+  of any other comment stays the owner's call.
+- The history up to v0.1.0-alpha.2 is the former
+  [`docs/ROADMAP.md`](https://github.com/nberlee/mqtt-nats-broker/blob/v0.1.0-alpha.2/docs/ROADMAP.md).
+
+### Experimental shared QoS 2
+
+The supported boundary and the reset rule are in `docs/ARCHITECTURE.md` and
+`docs/CONFORMANCE.md`. The experimental affine code is not a regression gate: a sound
+supported-path fix is never rejected or enlarged because an affine test fails. An
+affine-only regression is recorded on
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) with the change and
+the failing test, not repaired in passing.
+
 ## An upstream bug belongs upstream
 
-Several §0 findings are defects in `nats-server`, not in this broker. **An
+Several findings are defects in `nats-server`, not in this broker. **An
 upstream bug is an issue upstream, not an item we carry.** JetStream is the
 data layer: a store that misreports its own contents — a corrupt record
 silently skipped, a failed read answered as "no message" — is never this
@@ -95,7 +132,7 @@ workaround:
    reports; a run never posts one. Prefer a comment on an existing upstream
    issue over a duplicate.
 4. **Link the upstream issue from this repository's issue** for the finding,
-   name that issue in the roadmap entry, and leave the item blocked on the
+   set the item's area on the roadmap to Upstream, and leave it blocked on the
    correction.
 
 **Never fork, never `replace`, and never patch around it.** The module pin is
@@ -247,7 +284,7 @@ of the incremental cadence that keeps finding one seam per round.
 
 Assemble the whole change first, documentation included. The doc updates above
 are part of the change, so they belong in the tree before the review, not after
-it — a review that never saw the `docs/ARCHITECTURE.md` section or the roadmap
+it — a review that never saw the `docs/ARCHITECTURE.md` section or the residual
 bullet cannot catch one that claims more than the code delivers.
 
 **Any working-tree edit after the review invalidates it**, including a doc
@@ -282,6 +319,9 @@ refuted with the code, the spec, or `docs/ARCHITECTURE.md` behind the
 refutation. Nothing is dropped silently.
 
 ## Commits
+
+`roadmap-next` commits and pushes on its own branch under the exception stated in "The
+roadmap"; its pull request is the owner's review. In all other work:
 
 Ask for approval before every commit, every time — including when the work is
 finished, the suite is green and every review round is clean. Approval for one

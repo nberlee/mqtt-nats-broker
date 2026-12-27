@@ -33,7 +33,8 @@ conformance claim. Every affine residual and deviation below is retained as an e
 implementation record, not as an alpha release gate, unless the same section separately
 demonstrates a non-affine route.
 Other finding implementations may break an affine-only route without taking that repair
-into scope; ROADMAP chapter P gathers the fallout for a future investment decision.
+into scope; [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) gathers
+the fallout for a future investment decision.
 
 Experimental persisted state has no compatibility promise. Disabling the gate, moving it
 across an upgrade or rollback, or restoring it into another build is unsupported. Detection,
@@ -235,7 +236,7 @@ hash (`getHash`) — sessions and the QoS2 dedup subject
 
 ## Known deviations
 
-All are tracked in `docs/ROADMAP.md`.
+A deviation that has a GitHub issue names it.
 
 ### Enumeration completeness (issue #110) — UPSTREAM DEFECT, filed as nats-server#8632
 
@@ -281,8 +282,9 @@ approved primitive.
 
 **[issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)** covers
 the same root cause for per-subject point reads, and
-**[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109)** (chapter P,
-affine-only) the separate admission-closure premise. Neither absorbs this one.
+**[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109)**
+([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300), affine-only) the
+separate admission-closure premise. Neither absorbs this one.
 
 ### Per-subject absence (#111) — NOT A BROKER DEFECT, tracked in `docs/known-upstream-issues.md`
 
@@ -327,8 +329,8 @@ and a teardown are each one atomic batch ("Lifecycles and generations"). Ordinar
 and shared-group QoS 1 (7a) deliveries admit through the authority (since format 3 an
 ordinary QoS 1 delivery takes the fast path and has no register); the
 experimental affine route alone still uses the
-pre-[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) writer (chapter
-P).
+pre-[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) writer
+([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
 
 An obligation admitted in a live generation keeps its durable representation and
 completion route across a teardown: every teardown route either cleans up under a licence
@@ -455,10 +457,11 @@ evidence stands. Limits:
   the client may hold the first. **R-B stays a narrow residual:** a crash between
   receiving an acknowledgement and its durable advance leaves no evidence to complete
   from; recovery treats the exchange as possibly attempted and infers no completion.
-- **Experimental session-affine deliveries are still counted from the maps** (chapter P);
-  their metadata removals still release their charge. Shared-group QoS 1 (7a) and retained
-  QoS 1/2 (7c) deliveries are charged by the ledger like ordinary ones. An affine delivery
-  whose cancellation meets an absent unsent marker is kept reserved but gets no AckRoute
+- **Experimental session-affine deliveries are still counted from the maps**
+  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)); their metadata
+  removals still release their charge. Shared-group QoS 1 (7a) and retained QoS 1/2 (7c)
+  deliveries are charged by the ledger like ordinary ones. An affine delivery whose
+  cancellation meets an absent unsent marker is kept reserved but gets no AckRoute
   binding: its late acknowledgement is served only where the affine route's own path
   reaches it, otherwise the reservation is held until the generation is discarded.
 - **A PUBACK frees the slot one authority round-trip later than before**: after the
@@ -509,8 +512,8 @@ evidence stands. Limits:
     by a downgrade or refused drain
     ([issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108)'s accepted
     cost), and a completed QoS 1 obligation whose deleted register a store recovery
-    REVIVED (upstream MAXMSGSPER-REVIVAL, chapter U; the floor carries its position, and
-    the broker does not compensate). They stay until the generation is
+    REVIVED (MAXMSGSPER-REVIVAL in `docs/known-upstream-issues.md`; the floor carries its
+    position, and the broker does not compensate). They stay until the generation is
     discarded, bounded by the identifier space; each floor pass rewrites them above it, at
     most half as many writes as positions reclaimed (a horizon runs only once it reclaims
     at least `max(32, 2 x relocations)`).
@@ -572,7 +575,7 @@ evidence stands. Limits:
   - **The reclamation proof reads absences as facts** (the register no longer names the
     lineage; no duty inside the floor names an absent exchange). A failed read answered
     as "no message" (upstream
-    [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111), chapter U) is
+    [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111), upstream) is
     believed here too; the broker does not compensate.
 - **The custody dispatcher reconciles without traffic, within stated limits
   ([issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)).** It runs
@@ -603,7 +606,7 @@ evidence stands. Limits:
   withheld (never delivered twice) while the record retries at its backoff, until a
   resume restores this allocation's own entry or the generation is dropped (discard or
   clean start). Only ordinary and shared admissions install one; retained and affine do
-  not (chapter P).
+  not ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
 - **A restored delivery denied on resume is abandoned, not retransmitted, and its
   identifier remains held until valid protocol completion and cleanup or generation
   discard.** Abandoning the retransmission §4.4 would require is a deviation; the
@@ -666,9 +669,10 @@ without inventing abandonment or requiring source redelivery.
 **What the output boundary does not cover.**
 
 - **Experimental affine QoS 2 output** (PUBLISH and PUBREL) is still acquired by the slot
-  machine's standalone register CAS, writes no action record and is written raw (chapter
-  P). This is a chapter P boundary, not an alpha residual: neither repaired nor accepted
-  for supported traffic.
+  machine's standalone register CAS, writes no action record and is written raw
+  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). This is a
+  boundary of the experiment, not an alpha residual: neither repaired nor accepted for
+  supported traffic.
 - **Abandonment evidence is process-local (accepted residual).** An ordinary acquisition
   given up before it wrote is recorded ABANDONED only on its connection; it neither ends
   the durable token nor is cross-process evidence. A persisted certificate
@@ -735,10 +739,11 @@ walk's completeness proof assumes the closed generation admits no fresh undiscar
 and `beginQ2AffOp` can still install one after the final verification read. It is NOT
 admissible as a residual: neither harmlessness nor a redistribution witness has been
 established. It is open work,
-[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) **in chapter P**,
-which makes the recovery pass a NON-SHIPPING CHECKPOINT whose readiness claim is
-conditional on that fence. Independently the walk has no authoritative completeness
-evidence ([issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110), upstream
+[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) under
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300), which makes the
+recovery pass a NON-SHIPPING CHECKPOINT whose readiness claim is conditional on that
+fence. Independently the walk has no authoritative completeness evidence
+([issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110), upstream
 nats-server#8632, `docs/known-upstream-issues.md`), and withholds on a "no message"
 response rather than reading it as an end. That defect is not a residual or blocker this
 repository carries and not an alpha prerequisite, but it is NOT confined to this affine
@@ -776,7 +781,8 @@ two conditions block only the EXPERIMENTAL claim (session-affine shared QoS 2 is
 alpha feature;
 [issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) and
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s affine completion
-work are in chapter P). Full P3 stays unproved, and relocation completes nothing.
+work are in [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). Full P3
+stays unproved, and relocation completes nothing.
 
 #### Three populations this change left unresolved (one since closed), none client-visible
 
@@ -930,13 +936,13 @@ SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported p
 group records by subject, defers the pass on an incomplete listing, and point-reads each,
 so a failed read skips that group until the next pass.
 
-The affine walks (`qos2_shared_affine.go`, `sess_teardown.go`) are chapter P's. The duty
-traversal (`traverseGenerationInventory`) reads named ordinals at exact addresses, so its
-exposure is [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)'s. The
-stream-info subject listings (`streamSubjectsComplete`, `enumerateInflightSubjects`) are a
-different API: whether
-[issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)'s false exhaustion
-reaches them is not established, and they are not claimed covered by this list.
+The affine walks (`qos2_shared_affine.go`, `sess_teardown.go`) are
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s. The duty traversal
+(`traverseGenerationInventory`) reads named ordinals at exact addresses, so its exposure
+is [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)'s. The stream-info
+subject listings (`streamSubjectsComplete`, `enumerateInflightSubjects`) are a different
+API: whether [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)'s false
+exhaustion reaches them is not established, and they are not claimed covered by this list.
 
 **[issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)** (false
 point-read absence). The CONNECT ownership reads: the authority read
@@ -1785,7 +1791,7 @@ re-attempts the same exact delete.
   [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)'s classification
   keeps the delivery and nothing is stranded. The source's state is as the witness
   observed it, never inferred from the recovered register carrying no `jsAckSubject`.
-  Tracked in `docs/ROADMAP.md` §0.3; its fix needs an ordering design.
+  Its fix needs an ordering design.
   **Accepted as a residual on 2026-10-12:** no
   owed delivery is lost (the message never left, and withdrawing a never-started delivery
   after UNSUBSCRIBE is permitted, MQTT 5 §3.10.4). The cost is one identifier and one
@@ -1872,13 +1878,14 @@ re-attempts the same exact delete.
   (`docs/ARCHITECTURE.md`, "The verdict is keyed by nonce"). A session with some
   register standing at every resume therefore keeps such verdicts until its generation
   ends, and their number is not bounded. So does a session whose connections enable
-  experimental shared QoS 2 (chapter P). Each costs one nonce on the session record, no
-  identifier and no Receive Maximum slot ([issue
+  experimental shared QoS 2
+  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). Each costs one
+  nonce on the session record, no identifier and no Receive Maximum slot ([issue
   #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)).
 
   **A cancelled experimental affine delivery can still be served after its pending fence
-  is disposed of (chapter P).** For the supported classes (ordinary, supported shared,
-  retained, and the recovery paths)
+  is disposed of ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).**
+  For the supported classes (ordinary, supported shared, retained, and the recovery paths)
   [issue #121](https://github.com/nberlee/mqtt-nats-broker/issues/121) closed this: a
   serving generation's pending fence is deleted only behind a confirmed,
   entitlement-fenced authority advance and once no admission ladder of its nonce is
@@ -1889,7 +1896,8 @@ re-attempts the same exact delete.
   class keeps the plain disposal: an affine admission paused past its ownership check, or
   an ambiguous affine pair committing after its placeholder was abandoned, can still land
   after its fence was disposed of, and with no surviving verdict a resume may restore it
-  acting. That remainder is tracked in chapter P of `docs/ROADMAP.md`.
+  acting. That remainder is tracked in
+  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300).
 
   **A foreign successor keeps the identifier excluded.** When an acknowledgement's cleanup
   finds a successor at a higher acquisition counter, the successor is preserved and this
@@ -1976,13 +1984,14 @@ depends on how far the gated door got:
   dispatcher retries the withdrawal while the session is connected.
 - **A pending fence.** Its delete is always confirmed, and a surviving fence is retried by
   the reclamation pass's fence step while the session is connected.
-- **Experimental affine (slot-only, chapter P).** There is no exchange to withdraw, so a
-  lost delete leaves the pair. The next resume checks the affine copy against its source:
-  a complete source keeps a marker-proven drop; a live source proving the exact copy goes
-  on to the ordinary classification, so a genuine cancellation is dropped again; a lost or
-  unreadable source, or a live one naming another copy, makes the source's group unowned,
-  a recovery-opaque reservation that removes its source mapping and withholds new outbound
-  QoS 1/2 allocation for the session.
+- **Experimental affine (slot-only,
+  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).** There is no
+  exchange to withdraw, so a lost delete leaves the pair. The next resume checks the
+  affine copy against its source: a complete source keeps a marker-proven drop; a live
+  source proving the exact copy goes on to the ordinary classification, so a genuine
+  cancellation is dropped again; a lost or unreadable source, or a live one naming another
+  copy, makes the source's group unowned, a recovery-opaque reservation that removes its
+  source mapping and withholds new outbound QoS 1/2 allocation for the session.
 
 A marker-proven drop's delete is also declined on a same-exchange rewrite, leaving the
 marker, so the next resume reclassifies the rewritten record. The orphan-marker sweep is
@@ -2134,8 +2143,8 @@ alias. The affine shared-subscription QoS 2 path violates it (next section).
 **A demonstrated defect, not a residual or a fixed item**
 ([issue #75](https://github.com/nberlee/mqtt-nats-broker/issues/75)). The 2026-09-02 scope
 decision removed the affine path from the supported alpha, so it is not an alpha blocker;
-it is gathered under ROADMAP chapter P and becomes actionable only after a decision to
-invest in shared QoS 2.
+it is gathered under [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)
+and becomes actionable only after a decision to invest in shared QoS 2.
 
 Same-topic QoS 2 messages delivered to a Shared Subscription member through the affine
 path can reach the client **out of publication order**, reproduced from a single
@@ -2156,8 +2165,9 @@ mechanism, and no other claim is made about them.
 proposing a fourth, and do not weaken the ordering assertion that caught it. **A passing
 experimental suite means
 [issue #75](https://github.com/nberlee/mqtt-nats-broker/issues/75) did not trigger in
-that run**, not that the defect is closed; a failure is accumulated under ROADMAP chapter
-P and does not invalidate the supported-alpha conformance result.
+that run**, not that the defect is closed; a failure is accumulated under
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) and does not
+invalidate the supported-alpha conformance result.
 
 ### Orphan reconciliation retains session-generation state without retirement proof
 
@@ -2189,7 +2199,8 @@ eliminates the post-proof paused-releaser residual recorded elsewhere in this do
 
 **One arm is deliberately UNGATED and out of scope**: `discardAbsentWinnerClaim`, which
 commits `Discarded` for an affine winner whose record is absent; it is affine assignment
-mutation, accumulated under ROADMAP chapter P by
+mutation, accumulated under
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) by
 [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s 2026-09-02
 supported-scope ruling. The census of gated arms is today's enumeration and is **not**
 claimed to stay complete: no structural inventory guard enforces it.
@@ -3019,8 +3030,9 @@ Residuals:
   confirmed holder drain and no USABLE matching certificate (a crash before it was
   persisted, a failed or lost write, a certificate unreadable or naming another
   connection, a clearance write the store cannot take); a slot-only (experimental affine)
-  acquisition writes no action record, so no certificate ends it (chapter P). For a
-  PUBLISH action it is narrowed again, to:
+  acquisition writes no action record, so no certificate ends it
+  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). For a PUBLISH
+  action it is narrowed again, to:
 
   - **a holder that recorded intent first**: the marker is gone by its own consumption, it
     may have written, and its token stands;
@@ -3206,10 +3218,12 @@ Residuals:
   the enqueue is suppressed (a packet over the client's MQTT 5.0 Maximum Packet Size,
   unreachable in practice) the debt is never answered: one identifier and one Receive
   Maximum slot until that connection ends, never into the next one.
-- **Shared-register takeover arbitration excludes unreadable records.** A resume
-  CAS-claims every readable shared register; an unreadable one stays unarbitrated and a
-  stale writer can still know its sequence. Bounded to the corrupt-record state: recovery
-  reserves the identifier, withholds new allocation and reports it loudly.
+- **Takeover arbitration of experimental affine registers excludes unreadable records.** A
+  resume CAS-claims every readable register of that class
+  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)); an unreadable
+  one stays unarbitrated and a stale writer can still know its sequence. Bounded to the
+  corrupt-record state: recovery reserves the identifier, withholds new allocation and
+  reports it loudly.
 - **A crash can lose one surviving disconnect's shared purge.** The in-memory purge and
   the register removal are not atomic: a crash in between lets the next resume restore
   those pending entries where their sources are live or unprovable, returning the
@@ -3633,7 +3647,8 @@ promise:
   PRESERVED the generation discards that winner's started QoS 2 delivery ([MQTT-4.8.2-5]
   applied to the wrong owner), monotonically. The settlement reclaim does not have this
   exposure; the class remains in `rollbackSubscribePacket` and the unused-path unwind,
-  both filed in `docs/ROADMAP.md`. Session teardown never had it (`claimTeardown`).
+  both tracked in [issue #52](https://github.com/nberlee/mqtt-nats-broker/issues/52).
+  Session teardown never had it (`claimTeardown`).
 - **SEPARATELY, the v5 UNSUBSCRIBE is acknowledged**, its UNSUBACK carrying the true
   per-filter reasons whenever the attempt's landed continuation has fired by the packet
   tail's flag load. Whenever PROOF is unavailable there (a deferred resolution, an
@@ -5374,7 +5389,7 @@ reload".
 - An established connection keeps the material it was admitted under. A client admitted
   under a client CA that a reload removes stays connected until it disconnects, and a
   server certificate replaced by a reload stays in use on the connections that negotiated
-  it. That is what the roadmap required (no client is dropped by a rollover). An operator
+  it. This is intended: a rollover drops no client. An operator
   who must evict clients of a revoked CA has to restart the broker or disconnect them.
 - A resumed TLS session presents no certificate, so a client resuming a session created
   before a reload does not see the replacement server certificate. A resumed mTLS session

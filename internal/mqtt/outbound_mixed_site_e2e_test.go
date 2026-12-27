@@ -27,7 +27,7 @@ import (
 // The runtime half of the restated output boundary (issue #107 WP-F step 1).
 //
 // Two raw writers stay outside both boundaries because they are MIXED: they carry supported QoS 0
-// and actionless acknowledgements beside chapter P's slot-only QoS 1/2. The structural check can
+// and actionless acknowledgements beside issue #300's slot-only QoS 1/2. The structural check can
 // pin how many raw writes each site makes; it cannot say which traffic passes through them. This
 // test watches the frames themselves, on real clients, across every supported route a QoS 1/2
 // PUBLISH or a PUBREL takes - live delivery, retransmission, retained replay, shared delivery, and

@@ -536,7 +536,7 @@ func (sess *mqttSession) withdrawIfEvidenced(gen, subject string, cur *mqttInfli
 // that connection's entitlement: a connection a successor has displaced cannot tombstone a
 // register the successor serves, and loses nothing by trying, because the refusal is terminal and
 // never falls back to a plain write. The experimental slot-only class keeps its own plain CAS:
-// its ownership is its claim's, which chapter P owns.
+// its ownership is its claim's, which issue #300 owns.
 
 // mqttTombstoneRegisterRequest names the register to tombstone and the licence the decision
 // carries. Expect is the occupant's exact sequence, or 0 for the pending form: the allocation's own

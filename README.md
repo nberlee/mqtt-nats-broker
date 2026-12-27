@@ -12,7 +12,7 @@ in-flight QoS 1/2 exchanges.
 > [v0.1.0-alpha.1](https://github.com/nberlee/mqtt-nats-broker/releases/tag/v0.1.0-alpha.1),
 > shipped on 2026-11-22. Alpha promises no compatibility between versions; each break
 > is decided case by case and named in [CHANGELOG.md](CHANGELOG.md). The roadmap is
-> [docs/ROADMAP.md](docs/ROADMAP.md).
+> [a GitHub Project](https://github.com/users/nberlee/projects/1).
 
 ## Why this broker
 
@@ -198,7 +198,7 @@ behavior, are in [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 MQTT 5 is always enabled. A shared subscription requesting QoS 2 is granted QoS 1 for
 the alpha, while non-shared QoS 2 is unchanged; the experimental shared QoS 2 code is
 kept behind a test-only option
-([roadmap chapter](docs/ROADMAP.md#p-shared-subscription-qos-2-post-alpha--maybe-someday)).
+([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
 
 ## Security in one minute
 
