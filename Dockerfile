@@ -2,7 +2,8 @@
 
 # ---- build stage ----
 # Cross-compiles for the target platform selected by buildx (linux/amd64, linux/arm64).
-FROM --platform=$BUILDPLATFORM golang:1.27 AS build
+# The exact version of go.mod's go line, which `make vulncheck` scans with.
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
