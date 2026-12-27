@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 IMAGE   ?= ghcr.io/nberlee/mqtt-nats-broker
 
-.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard experimental-shared-qos2-tests cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke bench-inbound bench-jspaths bench-outbound depproof config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
+.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard experimental-shared-qos2-tests cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke bench-inbound bench-jspaths bench-outbound depproof vulncheck config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
 
 # Paired soak knobs (see the `soak` target).
 SOAK_RUNS ?= 20
@@ -39,6 +39,14 @@ HELM_CHART := charts/mqtt-nats-broker
 # verification is unchanged and a persistent failure still fails the target.
 GO_INSTALL_TOOL = for i in 1 2 3 4; do GOBIN=$(CURDIR)/bin go install $(1) && break; \
 	[ $$i -lt 4 ] || exit 1; echo "go install $(1) failed, retrying in 20 s" >&2; sleep 20; done
+
+# The vulnerability scan (see `vulncheck`): its pinned scanner, the platforms release.yml
+# builds, and the Go of go.mod's go line. That line is the oldest Go that can build this
+# commit and the exact one CI, the release and the images build with, so raising it is what
+# moves all of them, and every source build, off a vulnerable standard library.
+GOVULNCHECK_VERSION := v1.11.0
+RELEASE_PLATFORMS   := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
+GO_LINE             := $(shell awk '$$1 == "go" { print $$2 }' go.mod)
 
 build: ## Build the binary for the host platform
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o mqtt-nats-broker ./cmd/mqtt-nats-broker
@@ -101,6 +109,15 @@ backup-cli-test: ## Run the documented backup and restore commands with the pinn
 
 depproof: ## Dependency canary: JetStream write-contract regressions plus every mutation
 	./test/depproof/run.sh --matrix
+
+# The text format is required: the others exit 0 whatever they find. Every platform is
+# scanned even after one fails.
+vulncheck: export GOTOOLCHAIN := go$(GO_LINE)
+vulncheck: ## Fail on a known vulnerability the broker's code can reach, on every released platform
+	$(call GO_INSTALL_TOOL,golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION))
+	@rc=0; for p in $(RELEASE_PLATFORMS); do echo "== $$p"; \
+		CGO_ENABLED=0 GOOS=$${p%/*} GOARCH=$${p#*/} bin/govulncheck -show version ./... || rc=1; \
+	done; exit $$rc
 
 config-surface-fixture: ## Regenerate internal/config/testdata/surface.txt, the pinned configuration surface, with a change to it (docs/ARCHITECTURE.md "The configuration surface")
 	MQTTNB_WRITE_CONFIG_SURFACE_FIXTURE=1 go test -count 1 -run '^TestWriteConfigurationSurfaceFixture$$' ./internal/config/

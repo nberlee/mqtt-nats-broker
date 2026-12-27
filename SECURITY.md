@@ -17,6 +17,19 @@ timeline with you.
 
 NATS cluster hardening itself is out of scope — see the NATS security docs.
 
+## Known vulnerabilities in dependencies
+
+CI scans the broker's Go code, its dependencies and the Go standard library with
+`govulncheck` on every change and weekly on `main` (`CONTRIBUTING.md`, "Known
+vulnerabilities"). The scan does not cover:
+
+- an already published release: compare it with `main` when an advisory appears;
+- the MQTT core in `internal/mqtt`, which derives from nats-server's
+  (`docs/PROVENANCE.md`). An advisory against nats-server names nats-server's module, so
+  the scan cannot see that the same code is here. Each nats-server advisory has to be
+  checked against `internal/mqtt` by hand;
+- the container base images and the tools CI installs.
+
 ## Supported versions
 
 Until a `1.0` release, only the latest tagged release receives security fixes.

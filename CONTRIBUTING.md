@@ -4,7 +4,7 @@ Thanks for helping build `mqtt-nats-broker`.
 
 ## Dev setup
 
-- Go **1.26+**.
+- Go, at least the version of the `go` line in `go.mod`.
 - A local NATS with JetStream for integration work:
 
   ```sh
@@ -30,10 +30,32 @@ with `mqtt_experimental_shared_qos2`); each must be clean. Markdown rules live i
 `.markdownlint.jsonc`; vendored third-party docs are excluded via `.markdownlintignore`,
 since their style is upstream's decision. CI runs the same linter and configuration: it
 builds the pinned golangci-lint with the module's Go and runs `make lint-go`. Build it the
-same way locally (`GOTOOLCHAIN=go1.27.4 go install
+same way locally (`GOTOOLCHAIN=go1.27.5 go install
 github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`): the release binaries are
 built with Go 1.27.0 and cannot read the export data Go 1.27.3 and later write, so they report
 every import as a typecheck error.
+
+### Known vulnerabilities
+
+`make vulncheck` runs the pinned `govulncheck` over the four platforms a release is built
+for, and fails when the broker's code can reach a published vulnerability in a dependency
+or in the standard library. CI runs it on every pull request, on `main`, and weekly on
+`main`, because a vulnerability can be published without a change here: a pull request can
+turn red for a reason it did not cause.
+
+It scans with exactly the Go of `go.mod`'s `go` line. CI, the release and the images build
+with that same version, and `TestEveryBuildUsesTheGoModToolchain` keeps them there. When it
+is red:
+
+- **The standard library:** raise the `go` line and the `golang` tag in the `Dockerfile`
+  together. Dependabot proposes only the `Dockerfile` half, which that test refuses alone.
+- **A dependency:** move it to the fixed version. For nats-server that also moves the
+  deployment floor.
+- **No fixed version exists:** the job stays red. Remove the call path or the dependency.
+  There is no ignore list; an exception is a reviewed change of its own, with its issue.
+
+If the newest release has the vulnerability too, it needs a new release: the weekly scan
+covers `main`, not what is already published.
 
 The documents `docs/WIKI.md` lists are also published as the GitHub Wiki, and
 `make test` renders them: a broken link or anchor fails it, and so does Markdown outside

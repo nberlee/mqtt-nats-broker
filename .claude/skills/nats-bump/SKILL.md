@@ -57,7 +57,7 @@ Unrelated dependency refreshes are a separate change unless the user asks.
 - `go get github.com/nats-io/nats-server/v2@v<NEW> github.com/nats-io/nats.go@<latest>`,
   then `go mod tidy` and `go mod verify`. Re-read `go.mod`.
 - If `NEW` requires a newer Go than `go.mod`'s `go` line, move `go.mod`, the `Dockerfile`
-  builder, `ci.yml`, `release.yml` and `CONTRIBUTING.md` together. CI builds golangci-lint
+  builder and `CONTRIBUTING.md` together; the workflows read `go.mod`. CI builds golangci-lint
   with the job's Go (`install-mode: goinstall`, `ci.yml` comment near the lint job) because
   release binaries can lag the toolchain; keep that.
 - Assert the selected versions equal the inventory targets.
