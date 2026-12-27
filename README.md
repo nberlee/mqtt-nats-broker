@@ -138,7 +138,7 @@ docker run --rm --read-only --cap-drop ALL -p 1883:1883 -p 8080:8080 \
   -v mqtt-data:/data -e MQTTNB_STREAM_REPLICAS=1 \
   -e MQTTNB_NATS_USER=service -e MQTTNB_NATS_PASS=change-me \
   -e MQTTNB_DEFAULT_USER=mqtt -e MQTTNB_DEFAULT_PASS=change-me-too \
-  ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.1-embedded
+  ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.2-embedded
 ```
 
 Choose credentials nats-server reads as strings
@@ -161,7 +161,7 @@ kubectl create secret generic mqtt-nats-broker-nats \
   --from-literal=user=<service user> --from-literal=password=<service password> \
   --from-literal=default-user=<anonymous user> --from-literal=default-password=<anonymous password>
 helm install broker oci://ghcr.io/nberlee/charts/mqtt-nats-broker \
-  --version 0.1.0-alpha.1   # one embedded broker with its own JetStream
+  --version 0.1.0-alpha.2   # one embedded broker with its own JetStream
 ```
 
 The broker needs nats-server 2.15.4 or newer with one server option set; the

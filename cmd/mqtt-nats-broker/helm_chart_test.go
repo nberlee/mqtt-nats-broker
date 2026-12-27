@@ -393,7 +393,7 @@ func checkChartRender(t *testing.T, v chartVariant, objs []map[string]any) {
 	}
 
 	image := str(c["image"])
-	wantImage := "ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.1"
+	wantImage := "ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.2"
 	if v.embedded {
 		wantImage += "-embedded"
 	}

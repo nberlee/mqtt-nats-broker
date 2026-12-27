@@ -38,9 +38,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: broker
-          # Illustrative and unpublished: no release exists yet. Replace it with a
-          # published release tag or digest.
-          image: ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.1
+          # The latest release's external-NATS image. Pin the release tag or digest you
+          # deploy.
+          image: ghcr.io/nberlee/mqtt-nats-broker:0.1.0-alpha.2
           env:
             - name: MQTTNB_NATS_URLS
               value: nats://nats:4222

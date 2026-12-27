@@ -54,8 +54,8 @@ kubectl create secret generic mqtt-nats-broker-nats \
   overlay is applied. The broker re-reads it every `MQTTNB_TLS_RELOAD_INTERVAL` (10 s),
   so a renewal reaches new handshakes without a restart. To verify client certificates,
   add a CA file to the mount and set `MQTTNB_TLS_CA` to its path.
-- **The image tag** in `base/deployment.yaml` is a placeholder. Replace it with a
-  published release tag or digest.
+- **The image tag** in `base/deployment.yaml` names the latest release. Pin the release
+  tag or digest you deploy.
 
 ## What it sets
 

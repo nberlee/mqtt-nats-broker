@@ -26,8 +26,8 @@ helm install nats nats/nats --version 2.15.1 -f values.yaml -f values-cluster.ya
   the route credentials (URL-safe: letters, digits, `-`, `.`, `_`, `~`). The routes are
   authenticated, so reaching port 6222 is not joining the cluster; the credentials reach
   the server as environment variables and never appear in its rendered configuration.
-- **The image tag** in `podTemplate.patch` is a placeholder. Replace it with a published
-  release tag or digest of the external-NATS image.
+- **The image tag** in `podTemplate.patch` names the latest release's external-NATS
+  image. Pin the release tag or digest you deploy.
 
 ## What it sets
 
