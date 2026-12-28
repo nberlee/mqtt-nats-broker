@@ -21,6 +21,9 @@ func TestWorkflowJobsHoldOnlyTheirTokenPermissions(t *testing.T) {
 		"ci.yml commit-images":      {"contents": "read", "packages": "write"},
 		"ci.yml commit-images-main": {"actions": "read", "contents": "read", "packages": "write"},
 
+		// Uploads the scan's results.
+		"codeql.yml codeql": {"contents": "read", "security-events": "write"},
+
 		"pr-images.yml approval-gate": {"actions": "read", "pull-requests": "read"},
 		"pr-images.yml images":        {"contents": "read", "packages": "write", "pull-requests": "read"},
 

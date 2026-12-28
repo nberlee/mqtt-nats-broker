@@ -60,6 +60,32 @@ is red:
 If the newest release has the vulnerability too, it needs a new release: the weekly scan
 covers `main`, not what is already published.
 
+A pull request also gets a dependency review: it fails when the pull request adds a
+version of a Go module or npm package with a published vulnerability, of any severity and
+whether or not the broker's code reaches it. It compares what the pull request changes, so
+an advisory against a dependency that is already here does not turn it red. Two limits:
+
+- It needs the repository's dependency graph switched on, and fails without it.
+- It reads an action's version from a tag, and the actions here are pinned to commits, so
+  it does not report a vulnerable action.
+
+It has no ignore list either. Take a version without the vulnerability, with an `overrides`
+entry in `package.json` when only an npm package in between holds it back.
+
+### Code scanning
+
+CodeQL scans the workflow files and the Go code on every pull request, on `main` and
+weekly, with its `security-extended` queries. It reads the Go files that `go build ./...`
+compiles, which is every one in the repository except the tests; shell scripts, Python and
+the `Makefile` are not scanned.
+
+The scan's own jobs fail only when the scan cannot run. What it finds is in a separate
+check, `CodeQL`, which reports the alerts on lines the pull request changes and fails for
+one of severity error, high or critical. The alerts of `main` are in the repository's
+Security tab. Fix a finding. If it is not a defect, dismiss that alert with the reason and
+the test that shows it; do not exclude the query, which would hide the next one, and do
+not reshape code to get past a query.
+
 ### Workflow permissions
 
 A workflow's `permissions` give its jobs `contents: read` and nothing else. A job that
@@ -84,7 +110,9 @@ read the scripts and Go tests the targets run either. Both are for the review to
 |---|---|---|
 | Actions: commit, version in the comment | `.github/workflows/` | Dependabot |
 | Go builder image: tag and digest | `Dockerfile` | Dependabot, with `go.mod` by hand (above) |
+| CodeQL's tools | the commit of `github/codeql-action`, with `tools: linked` | Dependabot, with the action |
 | markdownlint-cli and its packages | `.github/markdownlint/` | Dependabot |
+| KaTeX, which markdownlint-cli brings in | `overrides` in `.github/markdownlint/package.json` | by hand; remove it when `micromark-extension-math` accepts 0.18.2 or later |
 | BuildKit and the SBOM scanner: tag and digest | `env` of `ci.yml`, `release.yml`, `pr-images.yml` | by hand, the same in all three |
 | The test registry and `htpasswd` images | `ci.yml`, job `helm-publish` | by hand |
 | The NATS images the tests run | `ci.yml`, `test/conformance`, `test/imagesmoke`, `test/helmsmoke` | by hand, with the NATS floor |
