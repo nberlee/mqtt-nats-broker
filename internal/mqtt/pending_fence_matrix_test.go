@@ -46,10 +46,16 @@ func t36LifecycleRows() []t36Row {
 		{"11-cold-takeover", t36Row11ColdTakeover},
 		{"12-generation-change", t36Row12GenerationChange},
 		{"13-successor-preservation", t36Row13SuccessorPreservation},
-		{"14-uncovered-verdict-does-not-block-disposal", t36Row14UncoveredVerdict},
-		{"15-recovery-disposes-without-coverage-obligation", t36Row15RecoveryWithoutCoverage},
 		{"16-uncancelled-admission", t36Row16UncancelledAdmission},
 		{"17-crash-after-disposal-no-verdict", t36Row17CrashAfterDisposalNoVerdict},
+	}
+}
+
+// t36FailedSaveRows are the lifecycle rows that fail a session-record save.
+func t36FailedSaveRows() []t36Row {
+	return []t36Row{
+		{"14-uncovered-verdict-does-not-block-disposal", t36Row14UncoveredVerdict},
+		{"15-recovery-disposes-without-coverage-obligation", t36Row15RecoveryWithoutCoverage},
 	}
 }
 

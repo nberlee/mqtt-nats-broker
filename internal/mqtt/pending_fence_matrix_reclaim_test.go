@@ -50,6 +50,15 @@ func TestPendingFenceDisposalPreservationMatrix(t *testing.T) {
 	}
 }
 
+// TestPendingFenceDisposalUnderAFailedSave runs the matrix rows that fail a save.
+func TestPendingFenceDisposalUnderAFailedSave(t *testing.T) {
+	// NOT t.Parallel(), nor its rows: mqttTestSessSaveHookV is process-global, so a parallel
+	// row overwrites or clears another's hook and the save it has to fail lands.
+	for _, row := range t36FailedSaveRows() {
+		t.Run(row.name, row.fn)
+	}
+}
+
 type t36Row struct {
 	name string
 	fn   func(t *testing.T)
@@ -65,7 +74,7 @@ func t36ReclaimRows() []t36Row {
 	}
 }
 
-// t36Rows is the whole matrix; the lifecycle rows are appended as they land.
+// t36Rows is the matrix without the rows that fail a save (t36FailedSaveRows).
 func t36Rows() []t36Row {
 	return append(t36LifecycleRows(), t36ReclaimRows()...)
 }
