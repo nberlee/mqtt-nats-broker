@@ -62,7 +62,7 @@ func testWithdrawAdmitMore(t *testing.T, e *testInflightEnv, sseq uint64, qos by
 	gen := e.sess.gen
 	e.sess.mu.Unlock()
 	cur, _, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) {
+	if err != nil || cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ {
 		t.Fatalf("the fixture must be an ordinary admitted publish register: %+v (%v)", cur, err)
 	}
 	f := &testWithdrawFix{e: e, pi: pi, subject: subject, gen: gen, lin: cur.Lin, nonce: cur.Nonce, sseq: sseq}
@@ -173,7 +173,7 @@ func TestWithdrawProvenUnsentDisposalEndsTheObligation(t *testing.T) {
 	t.Parallel()
 	// An ordinary obligation is QoS 2 (an ordinary QoS 1 delivery takes no register).
 	f := testWithdrawAdmitted(t, "withdraw-drop-q2", 2)
-	if removed, _ := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
+	if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil).removed == nil {
 		t.Fatal("the disposal found no entry to remove")
 	}
 	f.requireWithdrawnAndGone(t)
@@ -193,7 +193,7 @@ func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 	}
 	s.e.sess.drainPublishAction(s.e.c, s.tok)
 	s.tok.actionHeld = false
-	if removed, _ := s.e.sess.dropProvenUnsentPublishEntry(s.pi, mqttTestLicence(s.e.sess, nil)); removed == nil {
+	if s.e.sess.dropProvenUnsentEntryFor(s.pi, nil, mqttTestLicence(s.e.sess, nil), false, nil).removed == nil {
 		t.Fatal("the oversize disposal found no entry")
 	}
 	f.requireWithdrawnAndGone(t)
@@ -386,10 +386,9 @@ func TestWithdrawDestructionHasOneDoor(t *testing.T) {
 	want := map[string][]string{
 		// The door: both entrances, after endUnsentBeforeDestroy.
 		"reapRegisterWithVerdict": {"reapLoadedRegister", "reapRegisterGatedOutcome"},
-		// The door's own delete, and two generation-level deletes: the orphan sweep reconciles
-		// registers of generations no session references, and the settled affine register is
-		// slot-only (7a).
-		"deleteInflightRegister": {"disposeSettledAffineRegister", "reapRegisterWithVerdict", "reconcileOrphanInflight"},
+		// The door's own delete, and a generation-level one: the orphan sweep reconciles
+		// registers of generations no session references.
+		"deleteInflightRegister": {"reapRegisterWithVerdict", "reconcileOrphanInflight"},
 		// The door's confirmed delete (gated or not: issue #90 WP3 rule 6 (c) threads the
 		// exclusion-reclaim continuation's dispatch gate THROUGH the door, never beside it), and the
 		// incarnation reap's pipelined delete of a discarded generation.
@@ -704,7 +703,7 @@ func TestAdmissionIsPinnedToTheConnectionsEntitlement(t *testing.T) {
 		e.asm.testAdmitWrite = nil
 		e.asm.mu.Unlock()
 	})
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, f.sseq+11, e.nonceOf(pi), _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, f.sseq+11, e.nonceOf(pi), nil) {
 		t.Fatal("the displaced connection admitted a delivery under its successor's tenure")
 	}
 	mu.Lock()
@@ -835,7 +834,7 @@ func testOwnWriteEnded(t *testing.T, clientID string, lost bool) {
 	}
 	e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, admNonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, admNonce, nil) {
 		t.Fatal("the ladder adopted a landed write whose obligation had since been ended")
 	}
 	if !withdrew.Load() {

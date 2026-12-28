@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -688,21 +687,19 @@ func TestSharedSubRollbackClassifiesItsOwnSave(t *testing.T) {
 	})
 
 	t.Run("re-SUBSCRIBE, definite failure keeps the attempted QoS", func(t *testing.T) {
-		testRequireExperimentalSharedQoS2(t)
-
 		_, c, sess, _ := drainTestSession(t, "rbshared-resub-def")
-		f := &mqttFilter{shared: true, group: "g1", filter: "rb/topic", qos: 2}
+		f := &mqttFilter{shared: true, group: "g1", filter: "rb/topic", qos: 1}
 		sid := f.sessionKey()
 
 		// The attempted (upgraded) QoS is what the early persist stored.
 		sess.mu.Lock()
-		sess.sharedSubs = map[string]mqttSharedMembership{sid: testSharedMembership(sid, 2)}
+		sess.sharedSubs = map[string]mqttSharedMembership{sid: testSharedMembership(sid, 1)}
 		sess.mu.Unlock()
 
 		restore := definiteFail()
 		tok := sess.beginRecordTx()
-		// priorExisted: the filter was subscribed at QoS 1 before this packet.
-		_, _, err := sess.rollbackSharedSub(c, tok, f, true, true, testSharedMembership(sid, 1), false, 0)
+		// priorExisted: the filter was subscribed at QoS 0 before this packet.
+		_, _, err := sess.rollbackSharedSub(c, tok, f, true, true, testSharedMembership(sid, 0), false, 0)
 		if terr := sess.endRecordTx(tok); terr != nil {
 			t.Fatalf("endRecordTx: %v", terr)
 		}
@@ -714,8 +711,8 @@ func TestSharedSubRollbackClassifiesItsOwnSave(t *testing.T) {
 		sess.mu.Lock()
 		got := sess.sharedSubs[sid].QoS
 		sess.mu.Unlock()
-		if got != 2 {
-			t.Fatalf("shared QoS = %v, want the attempted 2: the restore to the prior QoS was left applied "+
+		if got != 1 {
+			t.Fatalf("shared QoS = %v, want the attempted 1: the restore to the prior QoS was left applied "+
 				"although its save definitely failed, so memory disagrees with the record", got)
 		}
 	})
@@ -1934,11 +1931,11 @@ func TestDrainRecoveryRefusesAPubRelForAnotherIdentifier(t *testing.T) {
 			// intent's own — but under a different identifier. Every other precondition
 			// recovery checks is satisfied, so only the identifier can refuse it.
 			msgId := mqttPubRelMsgId(sess.idHash, dur, sseq, 0)
-			msg, hdrLen := mqttNewCorrelatedPubRel(tc.recordPI, ownerNonce, dur, sseq, msgId, _EMPTY_, _EMPTY_)
+			msg, hdrLen := mqttNewCorrelatedPubRel(tc.recordPI, ownerNonce, dur, sseq, msgId)
 			if tc.recordPI == 0 {
 				// The builder refuses a zero identifier, which is itself the right
 				// behaviour; the record has to be planted to test the READER.
-				msg, hdrLen = mqttNewCorrelatedPubRel(1, ownerNonce, dur, sseq, msgId, _EMPTY_, _EMPTY_)
+				msg, hdrLen = mqttNewCorrelatedPubRel(1, ownerNonce, dur, sseq, msgId)
 				msg = bytes.Replace(msg, []byte(mqttNatsPubRelHeader+":1\r\n"),
 					[]byte(mqttNatsPubRelHeader+":0\r\n"), 1)
 			}
@@ -2014,67 +2011,55 @@ func TestDrainRecoveryRefusesAPubRelForAnotherIdentifier(t *testing.T) {
 	}
 }
 
-// TestPubRelScanReturnsAnUnsupportedRecordForTheWalksThatMustSeeIt pins the disposition
-// split, which a first version of the one-decoder change got wrong.
-//
-// Dropping unsupported records inside the scan looked like the tidy answer: every reader
-// that would ACT on one has to skip it anyway. It is wrong, and the caller it breaks is a
-// destructive one. secureQ2AffPubRelProofs walks the stored PUBRELs of a generation about
-// to be torn down, precisely to notice affine PUBREC proofs that are about to be destroyed
-// with the consumer that retains them; reconcileQ2AffPubRelProofs asks the same question
-// for a loss report. A record the decoder refuses can still carry a perfectly good affine
-// reference, and dropping it would have made the teardown destroy that proof unread while
-// reporting nothing.
-//
-// So the scan returns EVERY record with its verdict attached, and each caller applies its
-// own disposition. This asserts the half that no acting caller would notice.
-func TestPubRelScanReturnsAnUnsupportedRecordForTheWalksThatMustSeeIt(t *testing.T) {
+// TestPubRelScanReturnsEveryRecordWithItsVerdict pins the disposition split: the scan returns
+// EVERY stored record with the decoder's verdict attached, and each caller applies its own
+// disposition. Dropping an unsupported record inside the scan would leave a caller that must
+// account for the whole subject reading it as empty. The records are ones the builder refuses to
+// write: no exchange owner, and a reference of the retired shared QoS 2 implementation.
+func TestPubRelScanReturnsEveryRecordWithItsVerdict(t *testing.T) {
 	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-scan-all")
-	if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-		t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
-	}
-
-	// An unsupported shape — no exchange owner — that nonetheless carries a VALID affine
-	// reference. The builder refuses to write one, which is the point: this is a record
-	// from elsewhere, and the walks still have to account for it.
-	claim := mqttQ2AffClaimSubject(mqttSharedConsumerDurablePrefix+"0123456789abcdef_1", 42)
-	copySubject := mqttQ2AffCopySubject("abcd1234", testQ2AffFixtureNonce,
-		strings.Repeat("a", mqttQ2AffClaimHashLen), testQ2AffFixtureNonce)
-	if !mqttValidQ2AffClaimSubject(claim) || !mqttValidQ2AffCopySubject(copySubject) {
-		t.Fatalf("the fixture's own subjects are not valid: %q %q", claim, copySubject)
-	}
 	const owner = "xxxxxxxxxxxxxxxxxxxxxx"
-	msg, hdrLen := mqttNewCorrelatedPubRel(4, owner, "dur-scan", 7, _EMPTY_, claim, copySubject)
-	if msg == nil {
-		t.Fatal("the builder refused a record this test needs")
-	}
-	// The owner header is REMOVED after the build, because the builder will not write a
-	// record without one — which is the property that makes this a record from elsewhere.
-	ownerHdr := []byte(mqttPubRelOwnerHeader + ":" + owner + _CRLF_)
-	if !bytes.Contains(msg, ownerHdr) {
-		t.Fatalf("the built record does not carry the owner header this test removes")
-	}
-	msg = bytes.Replace(msg, ownerHdr, nil, 1)
-	if _, err := sess.jsa.storeMsg(sess.pubRelSubject, hdrLen-len(ownerHdr), msg); err != nil {
-		t.Fatalf("plant the owner-less PUBREL: %v", err)
-	}
-
-	records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject)
-	if !ok {
-		t.Fatal("the scan must succeed")
-	}
-	if len(records) != 1 {
-		t.Fatalf("the scan must RETURN the record: the teardown walk decides its fate, not the "+
-			"decoder, got %+v", records)
-	}
-	if refused != 1 || records[0].shapeErr == nil {
-		t.Fatalf("the record must carry its refusal so an ACTING caller skips it, refused=%d rec=%+v",
-			refused, records[0])
-	}
-	if records[0].affRef.State != mqttPubRelAffineRefValid {
-		t.Fatalf("the affine reference the teardown walk exists to notice must be readable on the "+
-			"returned record, got %+v", records[0].affRef)
+	for _, tc := range []struct {
+		name  string
+		alter func(t *testing.T, msg []byte, hdrLen int) ([]byte, int)
+	}{
+		{"no exchange owner", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
+			ownerHdr := []byte(mqttPubRelOwnerHeader + ":" + owner + _CRLF_)
+			if !bytes.Contains(msg, ownerHdr) {
+				t.Fatal("the built record does not carry the owner header this test removes")
+			}
+			return bytes.Replace(msg, ownerHdr, nil, 1), hdrLen - len(ownerHdr)
+		}},
+		{"a retired shared QoS 2 reference", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
+			return testAddRecordHeader(t, msg, hdrLen, mqttPubRelRetiredAffCopyHeader, "$MQTT.out.q2.x")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, c, sess, _ := drainTestSession(t, "drain-scan-all-"+nuid.Next())
+			if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
+				t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
+			}
+			msg, hdrLen := mqttNewCorrelatedPubRel(4, owner, "dur-scan", 7, _EMPTY_)
+			if msg == nil {
+				t.Fatal("the builder refused a record this test needs")
+			}
+			msg, hdrLen = tc.alter(t, msg, hdrLen)
+			if _, err := sess.jsa.storeMsg(sess.pubRelSubject, hdrLen, msg); err != nil {
+				t.Fatalf("plant the PUBREL: %v", err)
+			}
+			records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject)
+			if !ok {
+				t.Fatal("the scan must succeed")
+			}
+			if len(records) != 1 {
+				t.Fatalf("the scan must RETURN the record: its caller decides its fate, not the decoder, got %+v", records)
+			}
+			if refused != 1 || records[0].shapeErr == nil {
+				t.Fatalf("the record must carry its refusal so an ACTING caller skips it, refused=%d rec=%+v",
+					refused, records[0])
+			}
+		})
 	}
 }
 
@@ -2261,70 +2246,5 @@ func TestUnattributableDrainIntentSkipsSourceInterest(t *testing.T) {
 	st := drainSeqState(sess, d, 41)
 	if !st.claimed || !st.intent || !st.ownerUnusable {
 		t.Fatalf("the quarantined intent must be left exactly as it was, got %+v", st)
-	}
-}
-
-// TestAffineProofWalkRefusesAnUnreadableRecord is round 21's finding at the route level.
-//
-// The record is the one the disposition split exists for: an OWNERLESS PUBREL — a shape
-// this broker refuses to write — carrying a perfectly well-formed affine reference. The
-// scan RETURNS it, deliberately, so this walk and the teardown can account for what is
-// about to be destroyed. Accounting for it is not the same as acting on it, and the walk
-// used to read its reference: an unattributable record could resolve an assignment, record
-// PubRecProven and AffineDone, and reap the claim — suppressing or retracting a real loss.
-//
-// INCOMPLETE rather than ignored is the assertion. The record may be the very proof the
-// walk was looking for, so its unreadability is exactly the state in which no loss may be
-// inferred either way.
-func TestAffineProofWalkRefusesAnUnreadableRecord(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "aff-proof-unreadable")
-	if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-		t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
-	}
-
-	claim := mqttQ2AffClaimSubject(mqttSharedConsumerDurablePrefix+"0123456789abcdef_1", 42)
-	copySubject := mqttQ2AffCopySubject("abcd1234", testQ2AffFixtureNonce,
-		strings.Repeat("a", mqttQ2AffClaimHashLen), testQ2AffFixtureNonce)
-	if !mqttValidQ2AffClaimSubject(claim) || !mqttValidQ2AffCopySubject(copySubject) {
-		t.Fatalf("the fixture's own subjects are not valid: %q %q", claim, copySubject)
-	}
-	const owner = "xxxxxxxxxxxxxxxxxxxxxx"
-	msg, hdrLen := mqttNewCorrelatedPubRel(4, owner, "dur-aff", 7, _EMPTY_, claim, copySubject)
-	if msg == nil {
-		t.Fatal("the builder refused a record this test needs")
-	}
-	// The owner header is REMOVED after the build, because the builder will not write a
-	// record without one — which is what makes this a record from elsewhere.
-	ownerHdr := []byte(mqttPubRelOwnerHeader + ":" + owner + _CRLF_)
-	if !bytes.Contains(msg, ownerHdr) {
-		t.Fatal("the built record does not carry the owner header this test removes")
-	}
-	msg = bytes.Replace(msg, ownerHdr, nil, 1)
-	if _, err := sess.jsa.storeMsg(sess.pubRelSubject, hdrLen-len(ownerHdr), msg); err != nil {
-		t.Fatalf("plant the owner-less PUBREL: %v", err)
-	}
-
-	// The premise: the scan RETURNS it, refused, with its affine reference READABLE. If it
-	// were dropped or its reference unparsed, the walk could not act on it either way and
-	// this test would prove nothing.
-	records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject)
-	if !ok || len(records) != 1 || refused != 1 {
-		t.Fatalf("the scan must return exactly one refused record, got ok=%v n=%d refused=%d",
-			ok, len(records), refused)
-	}
-	if records[0].shapeErr == nil {
-		t.Fatal("the record must carry a decode refusal")
-	}
-	if !records[0].affRef.valid() {
-		t.Fatalf("the affine reference must be READABLE on the refused record, or the walk has "+
-			"nothing to be tempted by: %+v", records[0].affRef)
-	}
-
-	// THE assertion: incomplete, not complete.
-	if got := sess.reconcileQ2AffPubRelProofs(c); got != mqttQ2AffProofIncomplete {
-		t.Fatalf("an unreadable record must leave the affine evidence INCOMPLETE, got %v: reading "+
-			"its reference lets an unattributable record prove a delivery and reap the assignment "+
-			"claim", got)
 	}
 }

@@ -87,7 +87,7 @@ const (
 // installAckRouteForRemovalLocked installs the AckRoute an UNANSWERED removal of a transmitted
 // entry owes, before the entry goes. It reports whether one was installed. Refused — silently, as
 // nothing is lost against HEAD — for an ended lineage (the veto), an identifier another
-// allocation's binding holds, a retained or slot-only entry, or an entry that is not provably
+// allocation's binding holds, a retained entry, or an entry that is not provably
 // attempted.
 //
 // Session lock held on entry.

@@ -2,7 +2,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 IMAGE   ?= ghcr.io/nberlee/mqtt-nats-broker
 
-.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard experimental-shared-qos2-tests cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke mqtt-conformance bench-inbound bench-jspaths bench-outbound depproof vulncheck config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
+.PHONY: build test vet lint lint-go lint-md core-build core-test full-suite test-shard cluster-failover-tests backup-cli-test image-smoke-external image-smoke-embedded kubernetes-render helm-check release-version helm-package chart-registry-check helm-publish helm-smoke mqtt-conformance bench-inbound bench-jspaths bench-outbound depproof vulncheck config-surface-fixture operational-interface-fixture store-format-fixture soak resource-soak run docker docker-multiarch conformance wiki tidy clean
 
 # Paired soak knobs (see the `soak` target).
 SOAK_RUNS ?= 20
@@ -63,18 +63,15 @@ vet: ## go vet the default tree
 
 lint: lint-go lint-md ## Run all linters (Go and Markdown)
 
-# Four passes, one configuration, each must be clean (issue #59):
+# Three passes, one configuration, each must be clean (issue #59):
 #   1. production only: the one pass that sees a declaration only tests still reach. Every
 #      pass that compiles tests counts a test caller as a use.
 #   2. the default build with its tests.
 #   3. the mqtt_fulltests build, where most of the package's tests live.
-#   4. the experimental shared-QoS 2 build, which selects different files than pass 3 (the
-#      experimental suite and the disabled twin it replaces).
-lint-go: ## Run golangci-lint over production, the default tests and both tagged builds
+lint-go: ## Run golangci-lint over production, the default tests and the tagged build
 	golangci-lint run --tests=false ./...
 	golangci-lint run ./...
 	golangci-lint run --build-tags=mqtt_fulltests ./...
-	golangci-lint run --build-tags=mqtt_fulltests,mqtt_experimental_shared_qos2 ./...
 
 # markdownlint-cli and every package under it come from the committed lock file, which holds
 # their hashes; the install repeats only when that file changes.
@@ -104,9 +101,6 @@ test-shard: ## Run shard SHARD of SHARDS of the tagged suite (TEST_TAGS) under -
 	test -n "$$tests" || { echo "shard $(SHARD) of $(SHARDS) holds no test"; exit 1; }; \
 	echo "shard $(SHARD) of $(SHARDS): $$(echo "$$tests" | tr '|' '\n' | wc -l) tests"; \
 	go test -tags '$(TEST_TAGS)' -race -count=1 -timeout $(SHARD_TIMEOUT) -run "^($$tests)\$$" ./internal/mqtt/
-
-experimental-shared-qos2-tests: ## Run the parked, non-gating shared-QoS2 suite.
-	go test -tags 'mqtt_fulltests mqtt_experimental_shared_qos2' ./internal/mqtt/
 
 cluster-failover-tests: ## Run the 3-node JetStream tests (nodes run js_ack_fc_v2): Will-outbox failover, takeover arbitration, shared group ownership, the cross-broker orphan sweep, the v2 acknowledgement-layout witness, the replicated bundle's network restore and cold copy, the QoS 1 fast path's two-broker Receive Maximum 1 restore and its restored-delivery NAK hints, the unsent marker's one-winner consumption and a stopped broker's stranded batch delivered by its successor, an embedded-NATS cluster forming from a staggered start, and readiness following a lost and regained meta quorum.
 	MQTTNB_CLUSTER_FAILOVER_TESTS=1 go test -tags mqtt_fulltests -race -run '^(TestMQTTWillOutboxReplicated|TestMQTTTakeover.*Replicated|TestMQTTSharedGroup.*Replicated|TestMQTTQoS0Downgrade.*Replicated|TestMQTTAckReplyLayoutV2Replicated|TestNetworkRestoreOfAReplicatedBundle|TestColdStoreCopyOfAReplicatedBundle|TestQoS1Fast.*Replicated|TestRestoredDeliveryIsRedeliveredAtOnceOnATakeover|TestRestoredHintsReplayWithinTheReceiveMaximum|TestARefusedRestoredDeliveryKeepsItsHintForTheNextResume|TestAStaleDeliverySequencesNakRedeliversItsSource|TestMarkerConsumption.*Replicated|TestStrandedBatch.*Replicated|TestARestoredQoS2DeliveryIsRedeliveredAtOnceOnATakeover|TestRestoredQoS2Deliveries.*|TestAnUnclaimedRestoredDeliveryIsHintedByTheNextBinding|TestTheInitialReplayBudgetsRegisterHintsWithItsOwnReplays|TestARestoredSharedQoS1Delivery.*|TestOnlyAnInstalledActingRegisterEntryIsEligibleForAHint|TestAReplayTheAllowanceCutsGoesWhenCapacityReturns|TestAnOfferTheDisplacedBrokerDecidesLateReachesTheSuccessorAtOnce|TestOffersWithheldOnTheDisplacedBrokerReachTheSuccessorAtOnce|TestAnAbandonedObjectNAKsASourceOnce|TestAnOrdinaryDisconnectIsNotAbandonment)' ./internal/mqtt/

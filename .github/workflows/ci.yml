@@ -88,27 +88,6 @@ jobs:
       - name: test
         run: make test-shard TEST_TAGS=mqtt_fulltests SHARD=${{ matrix.shard }} SHARDS=8
 
-  experimental-shared-qos2:
-    name: test (experimental shared QoS 2, shard ${{ matrix.shard }} of 8; non-gating)
-    # On demand only (run the workflow by hand): the parked affine shared-QoS-2 code is
-    # issue #300's work, not supported, and its known reds should not show on every push.
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: test
-        run: make test-shard TEST_TAGS='mqtt_fulltests mqtt_experimental_shared_qos2' SHARD=${{ matrix.shard }} SHARDS=8
-
   cluster-failover:
     name: test (cluster failover)
     runs-on: ubuntu-latest
@@ -204,7 +183,7 @@ jobs:
       # Bump the action major and this version together.
       #
       # The action only INSTALLS the binary; the passes are `make lint-go`'s, so CI runs exactly
-      # the four passes a developer runs (production only, default tests, and both tagged builds).
+      # the three passes a developer runs (production only, default tests, and the tagged build).
       #
       # BUILT WITH THIS JOB'S GO (`goinstall`), not the release binary: golangci-lint's releases
       # (v2.14.0 and v2.15.0 alike) are built with Go 1.27.0, whose importer cannot read the
@@ -215,7 +194,7 @@ jobs:
           version: v2.15.0
           install-mode: goinstall
           install-only: true
-      - name: golangci-lint (four passes)
+      - name: golangci-lint (three passes)
         run: make lint-go
       - name: markdownlint
         run: make lint-md

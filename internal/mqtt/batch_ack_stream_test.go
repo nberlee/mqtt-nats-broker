@@ -55,17 +55,4 @@ func TestBatchAcksMustNameTheSessionStream(t *testing.T) {
 			t.Fatalf("an acknowledgement naming this batch on %s was refused: %v", mqttSessStreamName, err)
 		}
 	})
-
-	t.Run("an in-flight pair", func(t *testing.T) {
-		t.Parallel()
-		for _, stream := range []string{"OTHER", mqttRetiredInflightStreamName} {
-			err := mqttCheckInflightPairBatchAck(ack(t, on(stream, mqttInflightPairBatchSize)), sent, "subj")
-			if err == nil || !strings.Contains(err.Error(), "acknowledged on stream") {
-				t.Fatalf("an acknowledgement on %s was not refused for its stream: %v", stream, err)
-			}
-		}
-		if err := mqttCheckInflightPairBatchAck(ack(t, on(mqttSessStreamName, mqttInflightPairBatchSize)), sent, "subj"); err != nil {
-			t.Fatalf("an acknowledgement naming this batch on %s was refused: %v", mqttSessStreamName, err)
-		}
-	})
 }

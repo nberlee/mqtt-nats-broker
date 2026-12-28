@@ -179,9 +179,8 @@ func TestCleanStartHandoffAbortBeforeCommitPreservesThePredecessor(t *testing.T)
 }
 
 // TestCleanStartHandoffCleansUpThePredecessorConsumer asserts the cleanup half: the plain
-// QoS 1 consumer the predecessor held is removed once the successor is serving. The affine
-// consumer, when present, is deferred to recovery; a plain source/group consumer is this
-// broker's to delete directly.
+// QoS 1 consumer the predecessor held is removed once the successor is serving: a plain
+// source/group consumer is this broker's to delete directly.
 func TestCleanStartHandoffCleansUpThePredecessorConsumer(t *testing.T) {
 	const clientID = "f105-cs-handoff-cleanup"
 	o := testMQTTDefaultOptionsV5()

@@ -3,14 +3,13 @@
 package mqtt
 
 import (
+	"fmt"
 	"net"
 	"testing"
 	"time"
 )
 
-// testSharedBroker is the supported QoS 1 shared-subscription fixture. It is
-// deliberately independent of the parked affine fixture so shared group
-// ownership and durable verification remain required alpha coverage.
+// testSharedBroker is the shared-subscription fixture: one broker, one topic, one group.
 type testSharedBroker struct {
 	s     *Server
 	o     *Options
@@ -23,7 +22,6 @@ type testSharedBroker struct {
 func testSharedSetup(t *testing.T, name string) *testSharedBroker {
 	t.Helper()
 	o := testMQTTDefaultOptionsV5()
-	o.MQTT.ExperimentalSharedQoS2 = false
 	o.MQTT.AckWait = 400 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
@@ -99,4 +97,68 @@ func (b *testSharedBroker) bind(t *testing.T, clientID string) {
 	t.Helper()
 	cl := testMQTTGetClient(t, b.s, clientID)
 	b.asm, b.jsa = cl.mqtt.asm, cl.mqtt.sess.jsa
+}
+
+// reconnect resumes a session.
+func (b *testSharedBroker) reconnect(t *testing.T, id string, expiry uint32) (net.Conn, *mqttReader) {
+	t.Helper()
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
+		clientID:   id,
+		cleanStart: false,
+		props:      mqttV5ConnPropsSessionExpiry(expiry),
+	}, b.o.MQTT.Host, b.o.MQTT.Port)
+	testMQTTReadConnAckV5(t, r)
+	return c, r
+}
+
+// publish sends one inbound QoS 2 message on the fixture's topic and completes its exchange, so
+// it has been released to the subscribers when this returns.
+func (b *testSharedBroker) publish(t *testing.T, pi uint16, payload string) {
+	t.Helper()
+	cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{
+		clientID:   fmt.Sprintf("%s-pub-%d", b.group, pi),
+		cleanStart: true,
+	}, b.o.MQTT.Host, b.o.MQTT.Port)
+	defer cp.Close()
+	testMQTTReadConnAckV5(t, rp)
+	testMQTTPublishV5(t, cp, 2, pi, b.topic, []byte(payload))
+	if reason, _ := testMQTTReadPubRecV5(t, rp, pi); reason != mqttReasonSuccess {
+		t.Fatalf("PUBREC reason 0x%x for %q", reason, payload)
+	}
+	testQoS2SendPubRel(t, cp, pi)
+	if reason, _ := testMQTTReadPubCompV5(t, rp, pi); reason != mqttReasonSuccess {
+		t.Fatalf("PUBCOMP reason 0x%x for %q", reason, payload)
+	}
+}
+
+// completeExchange answers an outbound QoS 2 delivery to its end.
+func (b *testSharedBroker) completeExchange(t *testing.T, c net.Conn, r *mqttReader, pi uint16) {
+	t.Helper()
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		pb, pl, ready := testMQTTReadPacketReady(r, time.Second)
+		if !ready {
+			continue
+		}
+		start := r.pos
+		switch pb & mqttPacketMask {
+		case mqttPacketPubRel:
+			got, err := r.readUint16("pi")
+			if err != nil {
+				t.Fatalf("reading the PUBREL packet identifier: %v", err)
+			}
+			r.pos = start + pl
+			if got != pi {
+				t.Fatalf("PUBREL for packet identifier %d, want %d", got, pi)
+			}
+			testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
+			return
+		case mqttPacketPub:
+			r.pos = start + pl
+		default:
+			t.Fatalf("unexpected packet 0x%x while awaiting PUBREL", pb&mqttPacketMask)
+		}
+	}
+	t.Fatal("no PUBREL arrived for a PUBREC'd QoS 2 delivery")
 }

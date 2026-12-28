@@ -187,7 +187,7 @@ const (
 	// deadline past which JetStream re-pushes the message anyway" holds only while
 	// AckWait is inside the cap. With a configured AckWait ABOVE it, the wait ends
 	// long before any redelivery — so a class that carries no withheld bookkeeping
-	// must NAK, or an owed PUBREL or affine copy sits unsent for the rest of that
+	// must NAK, or an owed PUBREL sits unsent for the rest of that
 	// AckWait even though the resume went on to SUCCEED. Found by holistic round 6.
 	mqttTransmissionTimedOut
 )

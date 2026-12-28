@@ -383,14 +383,17 @@ func TestPendingClosureTerminalConversions(t *testing.T) {
 		}
 		return got
 	}
-	t.Run("reconcile over an undelivered successor", func(t *testing.T) {
+	t.Run("recovery installer over a same-nonce resident", func(t *testing.T) {
 		t.Parallel()
 		e, pi, ref, rel, lin := setup(t)
-		e.sess.retainAndReconcileTerminal(e.c, ref)
-		got := carried(t, e, pi, rel)
-		if !got.terminalReconcile {
-			t.Fatal("the reconcile must be marked on the reservation")
+		ref.state = mqttInflightPubRelTerminal // recovery hands over a slot whose completion is recorded
+		e.sess.mu.Lock()
+		ok := e.sess.installTerminalReservationLocked(ref)
+		e.sess.mu.Unlock()
+		if !ok {
+			t.Fatal("the installer must replace this exchange's undelivered resident")
 		}
+		got := carried(t, e, pi, rel)
 		// A terminal reservation holds its identifier through the slot's cleanup, which the
 		// exchange's ending PRECEDES: the lineage's release leaves it (consult 97).
 		e.sess.mu.Lock()
@@ -399,17 +402,6 @@ func TestPendingClosureTerminalConversions(t *testing.T) {
 		if testPendingPubRel(e, pi) != got {
 			t.Fatal("a terminal reservation must survive its lineage's release")
 		}
-	})
-	t.Run("recovery installer over a same-nonce resident", func(t *testing.T) {
-		t.Parallel()
-		e, pi, ref, rel, _ := setup(t)
-		e.sess.mu.Lock()
-		ok := e.sess.installTerminalReservationLocked(ref)
-		e.sess.mu.Unlock()
-		if !ok {
-			t.Fatal("the installer must replace this exchange's undelivered resident")
-		}
-		carried(t, e, pi, rel)
 	})
 	t.Run("recovery installer refuses a delivered resident", func(t *testing.T) {
 		t.Parallel()
@@ -468,31 +460,6 @@ func TestPendingClosureTerminalConversions(t *testing.T) {
 			t.Fatal("the nonce-keyed release removes it")
 		}
 	})
-}
-
-// T15 — an affine PUBREL action has no exchange and no custody: it becomes an Affine entry, and a
-// demoted slot-only entry reactivates as Affine, with no custody gate.
-//
-// Mutation M12.
-func TestPendingClosureAffineActionNeedsNoCustody(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "pending-t15")
-	testReadyForRealPubRelDelivery(t, e)
-	const pi = uint16(15)
-	dur := mqttQ2AffineConsumerDurablePrefix + "test"
-	e.sess.mu.Lock()
-	act := &mqttSendAction{slot: mqttInflightSlotRef{name: mqttInflightName{gen: e.sess.gen, pi: pi}, nonce: "an", dur: dur, sseq: 3, seq: 4}}
-	ok := e.sess.bindActionToPubRelLocked(pi, act, testInflightAckSubject(e.sess.pubRelDurable(), 8, 1), mqttPubRelAffineRef{})
-	got := e.sess.pendingPubRel[pi]
-	e.sess.mu.Unlock()
-	if !ok || got == nil || got.kind != mqttPendingAffine {
-		t.Fatalf("an affine action must bind without custody: ok %v %+v", ok, got)
-	}
-	demoted := mqttNewDemoted(got)
-	back := mqttReactivate(demoted, e.sess.gen, &mqttInflightRecord{Dur: dur, Nonce: "an"})
-	if back == nil || back.kind != mqttPendingAffine {
-		t.Fatalf("a demoted slot-only entry reactivates as Affine: %+v", back)
-	}
 }
 
 // T17 — the occupant-route marker-opaque conversion is fenced on custody's holder history since the
@@ -617,39 +584,6 @@ func TestPendingClosureLandedReservationNeedsCustody(t *testing.T) {
 			}
 			if installed || !refused || p != nil || incomplete || testMappedTo(e, pi) {
 				t.Fatalf("a released lineage reserves nothing: installed %v refused %v %+v incomplete %v", installed, refused, p, incomplete)
-			}
-		})
-	}
-}
-
-// T20 — an affine allocation takes HEAD's marker-opaque reservation on either route with no
-// exchange custody anywhere.
-//
-// Mutation M20.
-func TestPendingClosureAffineReservationNeedsNoCustody(t *testing.T) {
-	t.Parallel()
-	for _, occupant := range []bool{false, true} {
-		occupant := occupant
-		t.Run(map[bool]string{false: "landed", true: "occupant"}[occupant], func(t *testing.T) {
-			t.Parallel()
-			e := testNewInflightEnv(t, "pending-t20")
-			testReadyForRealPubRelDelivery(t, e)
-			dur := mqttQ2AffineConsumerDurablePrefix + "test"
-			e.sess.mu.Lock()
-			pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, 78, 1), mqttOfferOrigin{})
-			gen := e.sess.gen
-			subject := mqttInflightSubject(e.sess.idHash, gen, pi)
-			e.sess.mu.Unlock()
-			if pi == 0 || !isNew {
-				t.Fatal("fixture: no affine allocation")
-			}
-			installed, _ := e.sess.installMarkerOpaqueReservation(e.c, pi, dur, 78, e.nonceOf(pi),
-				mqttPendingEvidence{gen: gen, lin: mqttNewInflightNonce(), nonce: e.nonceOf(pi)}, 2, 5, subject, "test", occupant)
-			e.sess.mu.Lock()
-			p, incomplete := e.sess.pendingPublish[pi], e.sess.piSpaceIncomplete
-			e.sess.mu.Unlock()
-			if !installed || p == nil || !p.markerOpaque || !incomplete {
-				t.Fatalf("the affine reservation stands without custody: installed %v %+v incomplete %v", installed, p, incomplete)
 			}
 		})
 	}

@@ -415,7 +415,7 @@ func TestMQTTPubRelRedriveWakesEveryStoredRecord(t *testing.T) {
 	idHash, gen := sess.idHash, sess.gen
 	sess.mu.Unlock()
 	pubRelSubject, _, _ := mqttPubRelNames(idHash, gen)
-	dupMsg, dupHdr := mqttNewCorrelatedPubRel(pi, cur.Nonce, cur.Dur, cur.Seq, _EMPTY_, _EMPTY_, _EMPTY_)
+	dupMsg, dupHdr := mqttNewCorrelatedPubRel(pi, cur.Nonce, cur.Dur, cur.Seq, _EMPTY_)
 	if _, err := sess.jsa.storeMsg(pubRelSubject, dupHdr, dupMsg); err != nil {
 		t.Fatalf("storing the duplicate PUBREL record: %v", err)
 	}

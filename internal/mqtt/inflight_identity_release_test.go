@@ -1332,7 +1332,7 @@ func TestStoreInflightRegisterRefusesAMismatchedOccupant(t *testing.T) {
 		t.Fatalf("expected the allocation to land on 42, got pi=%d isNew=%v", pi, isNew)
 	}
 
-	if e.sess.storeInflightRegister(e.c, pi, 2, dur, 500, e.nonceOf(pi), _EMPTY_, _EMPTY_) {
+	if e.sess.testStoreRegister(e.c, pi, 2, dur, 500, e.nonceOf(pi)) {
 		t.Fatal("an identifier occupied by a record whose body names a DIFFERENT identifier " +
 			"must be refused: the record is unreadable by recovery's own rule, and reaping it " +
 			"here would free this identifier on evidence about another one")
@@ -1400,7 +1400,7 @@ func TestInflightLiveOwnerContentionNeedsAnOwnershipPredicate(t *testing.T) {
 		t.Fatalf("the allocation must be new and carry a nonce: pi=%d isNew=%v nonce=%q", pi, isNew, nonce)
 	}
 	testOpenStoreCustody(t, sessA, pi)
-	if !sessA.storeInflightRegister(a.asm.jsa.c, pi, 2, dur, 500, nonce, _EMPTY_, _EMPTY_) {
+	if !sessA.testStoreRegister(a.asm.jsa.c, pi, 2, dur, 500, nonce) {
 		t.Fatal("A's register must persist: without it there is no contended object")
 	}
 	subject := mqttInflightSubject(sessA.idHash, sessA.gen, pi)
@@ -1661,7 +1661,7 @@ func TestMarkInflightRegisterRetiredRefusesAMismatchedOccupant(t *testing.T) {
 			// A STALE expected sequence, so the first CAS is rejected and the
 			// reconciliation read runs. This is the real shape: regSeq is the sequence
 			// the register was stored at, and a peer's rewrite moves it.
-			got, ok := e.sess.markInflightRegisterRetired(e.c, 42, dur, 500, seq+7, nonce, _EMPTY_, _EMPTY_)
+			got, ok := e.sess.markInflightRegisterRetired(e.c, 42, dur, 500, seq+7, nonce)
 			if ok {
 				t.Errorf("the retirement was reported durable at %d against a record naming a "+
 					"different identifier: the caller will now acknowledge its PUBREL away", got)

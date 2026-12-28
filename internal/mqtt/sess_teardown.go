@@ -51,7 +51,6 @@ package mqtt
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -99,18 +98,6 @@ type mqttTeardownTarget struct {
 	holdWalkWidth int
 	durs          []string // plain (and drain) durables on $MQTT_msgs
 	pubRelDur     string
-	q2AffGen      string
-	q2AffDur      string
-	// deferAffineDelete transfers this generation's affine consumer to the recovery pass
-	// (issue #107, row 8). Set ONLY by the teardown's own classification, and only where that
-	// generation's closure DISCARDS and its affine target is enrolled with both a resource
-	// record and a cleanup duty — the durable facts that say the duty exists and someone will
-	// come back for it.
-	//
-	// Everything else this target names is deleted as it always was: the shared group durables
-	// stay with the synchronous helper for every population, and a generation whose closure does
-	// not discard enrols no affine target, so its consumer stays this teardown's to remove.
-	deferAffineDelete bool
 	// transferLogical transfers this generation's SOURCE, drain and PUBREL consumers, and its
 	// retained registers, to the recovery executor (issue #107 7d). Set ONLY by the teardown's own
 	// classification, and only where that generation's committed closure DISCARDS: from then the
@@ -405,125 +392,6 @@ func (sess *mqttSession) claimTeardown(tok recordTx, ps *mqttPersistedSession, s
 			ps.ID, seq, fg.budget(mqttForegroundAcquireAttempts), lastErr)
 }
 
-// secureQ2AffPubRelProofs records the PUBREC proof carried by every stored PUBREL of the
-// retiring incarnation onto the assignment it names, before the PUBREL consumer that
-// retains those records is deleted.
-//
-// It runs for an ADOPTED teardown too, and it has to: the adopting broker is the one that
-// will delete the consumer, so it is the one that owes the reconciliation. Everything it
-// does is idempotent — the proof is a monotone fact recorded through the ordinary fenced
-// transition — so a repeated run is a no-op rather than a second effect.
-//
-// FAIL CLOSED on anything it could not establish, with one deliberate exception:
-//
-//   - The walk could not be completed, or a reference named a claim this broker could not
-//     READ: abort the teardown. The condition is transient and the teardown is re-driven,
-//     so the cost is a retry, and proceeding would destroy evidence it could not read.
-//   - A MALFORMED reference proceeds, with a diagnostic. It names no assignment this
-//     broker can identify, so there is nothing to record and no retry that could ever
-//     succeed; failing closed on it would wedge this session's teardown forever, trading
-//     an unbounded liveness loss for a bounded diagnostic one. The claim it cannot name is
-//     still `Discarded` by the walk below, which is what [MQTT-4.8.2-5] permits.
-//
-// No lock held on entry.
-func (sess *mqttSession) secureQ2AffPubRelProofs(t *mqttTeardownTarget) error {
-	return sess.secureQ2AffPubRelProofsCharged(t, nil)
-}
-
-// secureQ2AffPubRelProofsCharged is secureQ2AffPubRelProofs under a per-record CHARGE, for the
-// recovery pass. The charge here is a CANCELLATION check between record units rather than an
-// operation budget: this walk is account-wide and charging it per record would starve it.
-//
-// Exhausting the charge fails the whole act, and that is deliberate: partial work must never
-// license the readiness assertion, because readiness is what permits the seal, and the seal is
-// what permits deleting the consumer these records live in. What a partial run already committed
-// — a proof written into an assignment — STANDS: those are durable, repeatable facts, and a later
-// pass re-walks from the start and completes them.
-func (sess *mqttSession) secureQ2AffPubRelProofsCharged(t *mqttTeardownTarget, charge func() bool) error {
-	as := sess.asm
-	if as == nil || t.idHash == _EMPTY_ || t.gen == _EMPTY_ {
-		return nil
-	}
-	pubRelSubject, _, _ := mqttPubRelNames(t.idHash, t.gen)
-	records, _, ok := sess.scanPubRelRecordsCharged(pubRelSubject, charge)
-	if !ok {
-		return fmt.Errorf("unable to read the stored PUBRELs of session %q before deleting the "+
-			"consumer that retains them: their PUBREC proofs would be destroyed unread", t.id)
-	}
-	s := as.server()
-	for _, r := range records {
-		// CANCELLABLE BETWEEN RECORD UNITS, not only inside the enumeration. The calls below
-		// read claims and write proofs, each a round trip of its own, so a check that covered
-		// only the walk would let a shutdown wait for the whole record set to be processed. Once
-		// past this check the unit runs to its end, nested retries included; the guarantee is a
-		// bounded wait, not a write barrier.
-		if charge != nil && !charge() {
-			return fmt.Errorf("securing the PUBREC proofs of session %q was interrupted before "+
-				"every stored PUBREL had been processed, so nothing may be concluded about the "+
-				"ones it did not reach", t.id)
-		}
-		if r.shapeErr != nil {
-			// UNREADABLE, so no field of it authorizes anything — including a well-formed
-			// affine reference on a record whose identifier, owner or source correlation is
-			// not. Acting on it here would record PubRecProven for an assignment on the
-			// strength of a record nothing can attribute, and this path MUTATES a claim.
-			//
-			// Reported and destroyed with its consumer, which is the same disposition the
-			// refused-reference arm below takes and for the same reason: there is no
-			// assignment this record can be used to correct, and the teardown's obligation
-			// is to say what it is destroying rather than to interpret it.
-			if s != nil {
-				s.Warnf("MQTT: tearing down session %q with a stored PUBREL at sequence %v whose "+
-					"shape this broker does not write (%v): nothing may be proven from it, so it "+
-					"is destroyed with its consumer", t.id, r.seq, r.shapeErr)
-			}
-			continue
-		}
-		if r.affRef.refused() {
-			if s != nil {
-				s.Warnf("MQTT: tearing down session %q with a stored PUBREL whose affine QoS 2 "+
-					"reference (claim %q copy %q) is not a shape this broker writes: it names no "+
-					"assignment that can be corrected, so the record is destroyed with its consumer",
-					t.id, r.affRef.Claim, r.affRef.Copy)
-			}
-			continue
-		}
-		if !r.affRef.valid() {
-			continue
-		}
-		claim, cerr := as.q2AffClaimForCarriedCopy(r.affRef.Claim, r.affRef.Copy)
-		if cerr != nil {
-			if errors.Is(cerr, errQ2AffCarriedCopySuperseded) {
-				continue // positively a superseded incarnation; nothing to record
-			}
-			return fmt.Errorf("unable to resolve the affine QoS 2 assignment %q named by a stored "+
-				"PUBREL of session %q before deleting the consumer that retains it: %w",
-				r.affRef.Claim, t.id, cerr)
-		}
-		if claim == nil || claim.PubRecProven {
-			continue // gone, or already durable
-		}
-		if verr := q2AffShapePrecheck(r.affRef.Claim)(claim); verr != nil {
-			if s != nil {
-				s.Warnf("MQTT: tearing down session %q without correcting affine QoS 2 assignment %q: "+
-					"its record is not a shape this broker writes (%v)", t.id, r.affRef.Claim, verr)
-			}
-			continue
-		}
-		if as.proveQ2AffCopyDelivered(r.affRef.Claim, r.affRef.Copy,
-			q2AffShapePrecheck(r.affRef.Claim), func(format string, v ...any) {
-				if s != nil {
-					s.Warnf(format, v...)
-				}
-			}, true) == nil {
-			return fmt.Errorf("unable to record the PUBREC proof of affine QoS 2 assignment %q before "+
-				"deleting the PUBREL consumer of session %q that retains its only evidence",
-				r.affRef.Claim, t.id)
-		}
-	}
-	return nil
-}
-
 // deleteTeardownTargets performs the destructive half of a teardown: everything the
 // retiring incarnation owns alone. Safe to issue late (every name is generation-scoped
 // or per-incarnation unique, so none reaches a fresh incarnation), which is what lets an
@@ -552,21 +420,8 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 		}
 	}
 	if t.pubRelDur != _EMPTY_ {
-		// BEFORE the consumer goes, the PUBREC proofs its records carry are reconciled
-		// into their assignments. Deleting the consumer drops those records with it —
-		// $MQTT_out is interest-retained — and they are the only evidence that the
-		// client answered PUBREC for an assignment recovery may have already marked
-		// Lost. Without this the discard below preserves that Lost, and reapable
-		// refuses the resulting `Lost ∧ Discarded` claim forever: an authoritative
-		// record calling a delivered message lost, permanently.
-		//
-		// This is the same ordering rule as everywhere else in this protocol —
-		// persist the proof before destroying the thing that proves it.
-		if err := sess.secureQ2AffPubRelProofs(t); err != nil {
-			return err
-		}
-		// TRANSFERRED in a discarding generation (issue #107 7d): the executor disposes of it only once
-		// the affine readiness — the assertion these proofs are secured — stands.
+		// TRANSFERRED in a discarding generation (issue #107 7d): the recovery executor retires it
+		// through its resource.
 		if !t.transferLogical {
 			_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.pubRelDur, noWait, mqttDeleteForeground)
 			if isErrorOtherThan(err, JSConsumerNotFoundErr) {
@@ -574,29 +429,6 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 			}
 		}
 	}
-
-	// Terminate this session's shared QoS 2 assignments BEFORE its record is
-	// deleted (terminal cleanup precedes completion): a discarded claim is what
-	// tells a contender the delivery died with its session rather than being
-	// available to redistribute. The claims are marked, never released, and the
-	// undelivered copies are dropped by $MQTT_out's interest retention when the
-	// affine durable goes. Spec5 [MQTT-4.8.2-5].
-	if t.q2AffGen != _EMPTY_ && sess.asm != nil {
-		if err := sess.asm.discardQ2AffClaimsFor(t.idHash, t.q2AffGen); err != nil {
-			return fmt.Errorf("unable to terminate the shared QoS 2 assignments of session %q: %w", t.id, err)
-		}
-	}
-	if t.q2AffDur != _EMPTY_ && !t.deferAffineDelete {
-		_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.q2AffDur, noWait, mqttDeleteForeground)
-		if isErrorOtherThan(err, JSConsumerNotFoundErr) {
-			return fmt.Errorf("unable to delete affine QoS 2 consumer %q for session %q: %v", t.q2AffDur, t.id, err)
-		}
-	}
-	// DEFERRED, NOT SKIPPED. The proofs above were still secured and the assignments still
-	// discarded — deferring the CONSUMER.DELETE waives neither, and the ordering that puts them
-	// first is preserved for both classifications. What changes is who issues the delete: the
-	// enrolled cleanup duty, whose executor authorizes it against the resource record and records
-	// a classified outcome, rather than this call, which reports only an error.
 
 	// Destroy this incarnation's inbound QoS2 records ($MQTT_qos2in, subject
 	// "$MQTT.qos2.in.<idHash>.<gen>.<PI>"; see mqttQoS2HoldSubject). Both record
@@ -648,8 +480,7 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 	// is deliberate: on THIS broker nothing else is competing for a register — no claim
 	// record, no marker — whereas a hold record is a payload another broker's releaser may
 	// still be committed to delivering. (A register is not inert even so: a resuming
-	// session reads one as durable authority, and the slot-only custody contest rewrites it
-	// to take ownership, see claimRecoveredInflight.) Until issue #38 this was a blind FILTER PURGE; it is now
+	// session reads one as durable authority.) Until issue #38 this was a blind FILTER PURGE; it is now
 	// reapIncarnationRegisters, which enumerates, loads, checks each occupant's identity
 	// and deletes at exact sequences at or below its own enumeration watermark. The
 	// enumeration filter names the RETIRING generation, which clear() re-mints before this
@@ -821,7 +652,7 @@ func (sess *mqttSession) releaseTeardown(tok recordTx, t *mqttTeardownTarget, no
 // No lock held on entry; the client ID is in sessLocked.
 func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSession, idHash string, seq uint64, opts *Options) error {
 	target := mqttTeardownTargetFromRecord(ps, idHash)
-	// A transient session, just enough to reach the JSA and the affine claim scan.
+	// A transient session, just enough to reach the JSA.
 	// Created on the RETIRING generation so every name it deletes is that
 	// incarnation's; nothing here provisions, so no re-mint is wanted.
 	sess := mqttSessionCreate(&as.jsa, ps.ID, idHash, ps.Gen, seq, ps.WID, ps.PWID, opts)
@@ -888,7 +719,7 @@ func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSess
 	// WHO OWNS THIS GENERATION'S CLEANUP, decided BEFORE the first deletion (issue #107, row 8).
 	//
 	// The release gate below asks its own question after the deletions have run, which is right
-	// for a RELEASE decision and useless for a DELETION one: by then the affine consumer would be
+	// for a RELEASE decision and useless for a DELETION one: by then the consumers would be
 	// gone whatever the answer. An INDETERMINATE reading refuses the adoption with nothing
 	// deleted — fail-closed, and never the vacuous path, which is the one that licenses deleting
 	// everything.
@@ -901,11 +732,6 @@ func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSess
 	if err := sess.deleteTeardownTargets(target, false); err != nil {
 		return err
 	}
-	// The proofs are secured and the assignments discarded by the call above; this asserts that
-	// and seals, so the transferred cleanup becomes actionable. A failure is not fatal — the
-	// recovery pass finishes both from the same durable evidence — and what matters is that the
-	// consumer was NOT deleted, which is already true.
-	as.finishAffinePrerequisites(as.server(), ps.ID, as.sessStreamEpoch, ps.Gen, own, target)
 	// The window between an adoption's deletions and its release, in which a peer's
 	// record is still invisible to every check that ran before it. Both callers'
 	// superseded dispositions are reached through here, so a test arms one broker in
@@ -931,7 +757,7 @@ func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSess
 	// longer has it in front of it.
 	//
 	// WHAT THIS TEARDOWN NO LONGER WAITS FOR is the physical cleanup (issue #107 7d). In a discarding
-	// generation the source, drain, PUBREL and affine consumers were TRANSFERRED to the recovery
+	// generation the source, drain and PUBREL consumers were TRANSFERRED to the recovery
 	// executor above, so the gate asks only whether that owner is durable — a reachable root
 	// under the discarding closure, or a certificate — never whether the deletes happened. The
 	// shared group durables were released by the shared closing above, which is its own gate.
@@ -972,7 +798,7 @@ func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSess
 // persisted record describes. Used by the paths that adopt somebody else's marked
 // record, which have no in-memory session state to read.
 func mqttTeardownTargetFromRecord(ps *mqttPersistedSession, idHash string) *mqttTeardownTarget {
-	t := &mqttTeardownTarget{id: ps.ID, idHash: idHash, gen: ps.Gen, q2AffGen: ps.Q2AffGen}
+	t := &mqttTeardownTarget{id: ps.ID, idHash: idHash, gen: ps.Gen}
 	for _, cc := range ps.Cons {
 		// Cons never holds group consumers (buildPersistedSessionLocked excludes
 		// them), but guard anyway: deleting one outright would break other members.
@@ -992,9 +818,6 @@ func mqttTeardownTargetFromRecord(ps *mqttPersistedSession, idHash string) *mqtt
 	}
 	if ps.PubRel != nil {
 		t.pubRelDur = ps.PubRel.Durable
-	}
-	if ps.Q2Aff != nil {
-		t.q2AffDur = ps.Q2Aff.Durable
 	}
 	return t
 }

@@ -73,7 +73,7 @@ func testContinuityOffer(t *testing.T, e *testInflightEnv, deliveries int) (uint
 	if pi == 0 || !isNew {
 		return 0, _EMPTY_, false
 	}
-	return pi, nonce, e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
+	return pi, nonce, e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil)
 }
 
 // W5a. A DEFINITE admission failure (the batch never leaves; resolution proves it never landed):
@@ -181,7 +181,7 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 	w.firstSubject = mqttInflightSubject(e.sess.idHash, e.sess.gen, w.pi1)
 	firstSubject.Store(w.firstSubject)
 	e.sess.mu.Unlock()
-	admitted1 := e.sess.admitInflightPublish(e.c, w.pi1, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, w.nonce1, _EMPTY_, _EMPTY_, nil)
+	admitted1 := e.sess.admitInflightPublish(e.c, w.pi1, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, w.nonce1, nil)
 	e.sess.mu.Lock()
 	_, entry1 := e.sess.pendingPublish[w.pi1]
 	e.sess.mu.Unlock()

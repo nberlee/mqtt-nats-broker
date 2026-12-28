@@ -52,18 +52,6 @@ func TestCanonicalPubRelProofMatchesTheWholeExchange(t *testing.T) {
 			s.srcDur, s.srcSeq = _EMPTY_, 0
 			return s
 		}()},
-		{name: "matching affine reference", shape: func() mqttStoredPubRelShape {
-			s := exact
-			s.affRef = mqttPubRelAffineRef{State: mqttPubRelAffineRefValid, Claim: "A", Copy: "B"}
-			return s
-		}(), alter: func(r *mqttInflightRecord) { r.Q2AffClaim, r.Q2AffCopy = "A", "B" }, want: true},
-		{name: "absent affine proof cannot back affine slot", shape: exact,
-			alter: func(r *mqttInflightRecord) { r.Q2AffClaim, r.Q2AffCopy = "A", "B" }},
-		{name: "malformed affine proof remains sendable but unacknowledgeable", shape: func() mqttStoredPubRelShape {
-			s := exact
-			s.affRef = mqttPubRelAffineRef{State: mqttPubRelAffineRefMalformed, Claim: "A"}
-			return s
-		}(), alter: func(r *mqttInflightRecord) { r.Q2AffClaim, r.Q2AffCopy = "A", "B" }, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -146,7 +134,7 @@ func TestPubCompDoesNotTreatUnreadableSlotAsAbsent(t *testing.T) {
 		name: *name, seq: 71, nonce: mqttNewInflightNonce(),
 		state: mqttInflightPubRelReady, dur: "SRC", sseq: 41,
 	}
-	if sess.mqttTerminalizeOnPubComp(nil, ref).outcome.completed() {
+	if sess.mqttTerminalizeOnPubComp(ref).outcome.completed() {
 		t.Fatal("PUBCOMP reported an unreadable durable slot absent and releasable")
 	}
 }
@@ -183,173 +171,12 @@ func TestDuplicateDisposalRequiresTheDeliveredRecordsWholeExchange(t *testing.T)
 	// branch panics rather than papering over the route with a no-op assertion.
 	act, admitted := sess.admitStoredPubRel(&client{}, cur.PI, owner,
 		testInflightAckSubject(pubRelDurable, 8, 1),
-		mqttPubRelCorrelation{SrcDur: "OTHER", SrcSeq: cur.Seq, Ok: true},
-		mqttPubRelAffineRef{})
+		mqttPubRelCorrelation{SrcDur: "OTHER", SrcSeq: cur.Seq, Ok: true})
 	if act != nil || admitted {
 		t.Fatalf("mismatched duplicate admission = (%+v, %v), want refusal", act, admitted)
 	}
 	if loads != 1 {
 		t.Fatalf("slot loads = %d, want only the admission load", loads)
-	}
-}
-
-func TestRecoveryRouteBUsesThePresentExactPubRel(t *testing.T) {
-	// A SLOT-ONLY (experimental affine; shared until 7a) source, deliberately: this fake store has no JetStream behind it, and
-	// the recovery mechanics asserted here are shared by both classes up to the class split. An
-	// ORDINARY slot's recovery also reads (and on route B writes) its exchange, which only a real
-	// store can host; that class is covered on the real store by TestRouteBRecordsTheRecoveredPubRec,
-	// TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange and
-	// TestRecoveryFinishesARevivedSlotBesideATerminalExchange (consult 26).
-	t.Parallel()
-	idHash, gen := getHash("route-b-unit"), mqttNewSessGen()
-	rec := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 17, Dur: mqttQ2AffineConsumerDurablePrefix + "SRC", Seq: 41, QoS: 2,
-		Nonce: mqttNewInflightNonce(), Claim: "predecessor", ClaimSeq: 2,
-	})
-	subject := mqttInflightSubject(idHash, gen, rec.PI)
-	current, currentSeq := *rec, uint64(71)
-	as := &mqttAccountSessionManager{}
-	as.testInflightLoad = func(got string) (*mqttInflightRecord, *StoredMsg, error) {
-		if got != subject {
-			t.Fatalf("load subject = %q, want %q", got, subject)
-		}
-		copy := current
-		return &copy, &StoredMsg{Subject: subject, Sequence: currentSeq}, nil
-	}
-	as.testInflightStore = func(got string, expect uint64, next *mqttInflightRecord) (uint64, error) {
-		if got != subject || expect != currentSeq {
-			t.Fatalf("CAS target = %q/%d, want %q/%d", got, expect, subject, currentSeq)
-		}
-		current = *next
-		currentSeq++
-		return currentSeq, nil
-	}
-	_, _, pubRelDurable := mqttPubRelNames(idHash, gen)
-	sess := &mqttSession{
-		asm: as, idHash: idHash, gen: gen,
-		pubRelConsumer: &ConsumerConfig{Durable: pubRelDurable},
-	}
-	rel := mqttStoredPubRel{
-		seq: 113, pi: rec.PI, srcDur: rec.Dur, srcSeq: rec.Seq,
-		owner: mqttPubRelOwner{State: mqttPubRelOwnerValid, Nonce: rec.Nonce},
-	}
-	got, ok := sess.phaseRecoveredPublishSlotToReady(&client{},
-		mqttRecoveredInflightReg{rec: rec, seq: 71}, rel)
-	if !ok {
-		t.Fatal("an exact present PUBREL did not complete the recovery handoff")
-	}
-	if got.rec == nil || got.rec.State != mqttInflightPubRelReady ||
-		got.rec.PubRelDurable != pubRelDurable || got.rec.PubRelStreamSeq != rel.seq {
-		t.Fatalf("recovered slot = %+v, want ready canonical %s/%d", got.rec, pubRelDurable, rel.seq)
-	}
-	if got.rec.Claim != rec.Claim || got.rec.ClaimSeq != rec.ClaimSeq {
-		t.Fatalf("route B rebuilt custody: got %q/%d, want %q/%d",
-			got.rec.Claim, got.rec.ClaimSeq, rec.Claim, rec.ClaimSeq)
-	}
-	if current.State != mqttInflightPubRelReady || current.PubRelStreamSeq != rel.seq {
-		t.Fatalf("stored route-B slot = %+v", current)
-	}
-
-	wrong := rel
-	wrong.owner.Nonce = mqttNewInflightNonce()
-	if _, ok := sess.phaseRecoveredPublishSlotToReady(&client{}, got, wrong); ok {
-		t.Fatal("a non-matching PUBREL was accepted as route-B evidence")
-	}
-}
-
-func TestRecoveryRoutesPublishPlusExactPubRelBeforeSourceCompletion(t *testing.T) {
-	// A SLOT-ONLY (experimental affine; shared until 7a) source, deliberately: this fake store has no JetStream behind it, and
-	// the recovery mechanics asserted here are shared by both classes up to the class split. An
-	// ORDINARY slot's recovery also reads (and on route B writes) its exchange, which only a real
-	// store can host; that class is covered on the real store by TestRouteBRecordsTheRecoveredPubRec,
-	// TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange and
-	// TestRecoveryFinishesARevivedSlotBesideATerminalExchange (consult 26).
-	t.Parallel()
-	idHash, gen := getHash("route-b-recovery"), mqttNewSessGen()
-	_, pubRelSubject, pubRelDurable := mqttPubRelNames(idHash, gen)
-	rec := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 18, Dur: mqttQ2AffineConsumerDurablePrefix + "SRC", Seq: 42, QoS: 2,
-		Nonce: mqttNewInflightNonce(), Claim: "predecessor", ClaimSeq: 1,
-	})
-	subject := mqttInflightSubject(idHash, gen, rec.PI)
-	current, currentSeq := *rec, uint64(81)
-	rel := mqttStoredPubRel{
-		seq: 121, pi: rec.PI, srcDur: rec.Dur, srcSeq: rec.Seq,
-		owner: mqttPubRelOwner{State: mqttPubRelOwnerValid, Nonce: rec.Nonce},
-	}
-	as := &mqttAccountSessionManager{}
-	as.testInflightPubRelScan = func(got string) ([]mqttStoredPubRel, int, bool) {
-		if got != pubRelSubject {
-			t.Fatalf("PUBREL scan subject = %q, want %q", got, pubRelSubject)
-		}
-		return []mqttStoredPubRel{rel}, 0, true
-	}
-	as.testInflightEnumerate = func(string) (map[string]uint64, error) {
-		return map[string]uint64{subject: 1}, nil
-	}
-	as.testInflightLoadMulti = func(subjects []string) ([]*JSApiMsgGetResponse, error) {
-		if len(subjects) != 1 || subjects[0] != subject {
-			t.Fatalf("register load set = %v, want {%q}", subjects, subject)
-		}
-		data, err := json.Marshal(&current)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return []*JSApiMsgGetResponse{{Message: &StoredMsg{
-			Subject: subject, Sequence: currentSeq, Data: data,
-		}}}, nil
-	}
-	as.testInflightLoad = func(got string) (*mqttInflightRecord, *StoredMsg, error) {
-		if got != subject {
-			t.Fatalf("load subject = %q, want %q", got, subject)
-		}
-		copy := current
-		return &copy, &StoredMsg{Subject: subject, Sequence: currentSeq}, nil
-	}
-	as.testInflightStore = func(got string, expect uint64, next *mqttInflightRecord) (uint64, error) {
-		if got != subject || expect != currentSeq {
-			t.Fatalf("CAS target = %q/%d, want %q/%d", got, expect, subject, currentSeq)
-		}
-		current = *next
-		currentSeq++
-		return currentSeq, nil
-	}
-	as.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
-		return mqttInflightSourceComplete
-	}
-	sess := &mqttSession{
-		asm: as, id: "route-b-recovery", idHash: idHash, gen: gen,
-		regClaim: mqttNewInflightNonce(), seq: 9,
-		pubRelSubject: pubRelSubject, pubRelConsumer: &ConsumerConfig{Durable: pubRelDurable},
-		voidedRegNonces: make(map[string]uint64),
-		pendingPublish: map[uint16]*mqttPending{
-			rec.PI: {
-				jsDur: rec.Dur, sseq: rec.Seq, regSeq: currentSeq, regNonce: rec.Nonce,
-			},
-		},
-		cpending: map[string]map[uint64]uint16{rec.Dur: {rec.Seq: rec.PI}},
-	}
-	if _, err := sess.recoverInflightRegisters(testHookAcceptedClient(sess.asm, sess)); err != nil {
-		t.Fatalf("recoverInflightRegisters: %v", err)
-	}
-	if current.State != mqttInflightPubRelReady || current.PubRelDurable != pubRelDurable ||
-		current.PubRelStreamSeq != rel.seq {
-		t.Fatalf("durable route-B result = %+v", current)
-	}
-	if current.Claim != sess.regClaim || current.ClaimSeq != sess.seq {
-		t.Fatalf("route-B custody = %q/%d, want %q/%d",
-			current.Claim, current.ClaimSeq, sess.regClaim, sess.seq)
-	}
-	sess.mu.Lock()
-	_, asPublish := sess.pendingPublish[rec.PI]
-	pending := sess.pendingPubRel[rec.PI]
-	incomplete := sess.piSpaceIncomplete
-	sess.mu.Unlock()
-	if asPublish || pending == nil {
-		t.Fatalf("recovered maps: asPublish=%v pendingPubRel=%+v", asPublish, pending)
-	}
-	if incomplete {
-		t.Fatal("an exact route-B handoff made the identifier space incomplete")
 	}
 }
 
@@ -422,75 +249,6 @@ func TestRecoveryDoesNotInferRouteBFromSourceOnly(t *testing.T) {
 	if pending == nil || pending.jsDur != _EMPTY_ || pending.sseq != 0 || mapped {
 		t.Fatalf("source-only conflict left a resident PUBLISH entry sendable: pending=%+v mapped=%v",
 			pending, mapped)
-	}
-}
-
-func TestFailedRouteBHandoffDemotesResidentPublishEntry(t *testing.T) {
-	// A SLOT-ONLY (experimental affine; shared until 7a) source, deliberately: this fake store has no JetStream behind it, and
-	// the recovery mechanics asserted here are shared by both classes up to the class split. An
-	// ORDINARY slot's recovery also reads (and on route B writes) its exchange, which only a real
-	// store can host; that class is covered on the real store by TestRouteBRecordsTheRecoveredPubRec,
-	// TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange and
-	// TestRecoveryFinishesARevivedSlotBesideATerminalExchange (consult 26).
-	t.Parallel()
-	idHash, gen := getHash("route-b-failed-cas"), mqttNewSessGen()
-	_, pubRelSubject, pubRelDurable := mqttPubRelNames(idHash, gen)
-	rec := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 21, Dur: mqttQ2AffineConsumerDurablePrefix + "SRC", Seq: 45, QoS: 2,
-		Nonce: mqttNewInflightNonce(), Claim: "predecessor", ClaimSeq: 1,
-	})
-	subject := mqttInflightSubject(idHash, gen, rec.PI)
-	currentSeq := uint64(111)
-	rel := mqttStoredPubRel{
-		seq: 141, pi: rec.PI, srcDur: rec.Dur, srcSeq: rec.Seq,
-		owner: mqttPubRelOwner{State: mqttPubRelOwnerValid, Nonce: rec.Nonce},
-	}
-	as := &mqttAccountSessionManager{}
-	as.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) {
-		return []mqttStoredPubRel{rel}, 0, true
-	}
-	as.testInflightEnumerate = func(string) (map[string]uint64, error) {
-		return map[string]uint64{subject: 1}, nil
-	}
-	as.testInflightLoadMulti = func([]string) ([]*JSApiMsgGetResponse, error) {
-		data, err := json.Marshal(rec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return []*JSApiMsgGetResponse{{Message: &StoredMsg{
-			Subject: subject, Sequence: currentSeq, Data: data,
-		}}}, nil
-	}
-	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		copy := *rec
-		return &copy, &StoredMsg{Subject: subject, Sequence: currentSeq}, nil
-	}
-	as.testInflightStore = func(string, uint64, *mqttInflightRecord) (uint64, error) {
-		return 0, fmt.Errorf("injected route-B CAS failure")
-	}
-	sess := &mqttSession{
-		asm: as, id: "route-b-failed-cas", idHash: idHash, gen: gen,
-		regClaim: mqttNewInflightNonce(), seq: 9,
-		pubRelSubject: pubRelSubject, pubRelConsumer: &ConsumerConfig{Durable: pubRelDurable},
-		voidedRegNonces: make(map[string]uint64),
-		pendingPublish: map[uint16]*mqttPending{
-			rec.PI: {
-				jsDur: rec.Dur, sseq: rec.Seq, regSeq: currentSeq, regNonce: rec.Nonce,
-			},
-		},
-		cpending: map[string]map[uint64]uint16{rec.Dur: {rec.Seq: rec.PI}},
-	}
-	if _, err := sess.recoverInflightRegisters(testHookAcceptedClient(sess.asm, sess)); err != nil {
-		t.Fatalf("recoverInflightRegisters: %v", err)
-	}
-	sess.mu.Lock()
-	pending := sess.pendingPublish[rec.PI]
-	_, mapped := sess.cpending[rec.Dur][rec.Seq]
-	incomplete := sess.piSpaceIncomplete
-	sess.mu.Unlock()
-	if pending == nil || pending.jsDur != _EMPTY_ || pending.sseq != 0 || mapped || !incomplete {
-		t.Fatalf("failed route B left a resident PUBLISH entry sendable: pending=%+v mapped=%v incomplete=%v",
-			pending, mapped, incomplete)
 	}
 }
 
@@ -713,7 +471,7 @@ func TestAdmissionRequiresAnAtomicallyAcquiredAction(t *testing.T) {
 	if cur, _, _ := e.asm.loadInflightRecord(subject); cur == nil || cur.State != mqttInflightPublish {
 		t.Fatalf("the fixture must start from a `publish` slot, got %+v", cur)
 	}
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_, _EMPTY_, _EMPTY_)
+	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_)
 	stored, serr := e.asm.jsa.storeMsg(e.sess.pubRelSubject, hdrLen, msg)
 	if serr != nil || stored == nil || stored.Sequence == 0 {
 		t.Fatalf("storing the canonical PUBREL: %+v (%v)", stored, serr)
@@ -769,11 +527,10 @@ func TestActionAcquisitionDoesNotFollowACustodyRewrite(t *testing.T) {
 		t.Fatal("the ready slot must yield a reference")
 	}
 	const successorClaim = "successor-custody"
-	if _, ok := e.sess.casInflightSlot(e.c, *stale, mqttInflightPubRelReady,
-		mqttSlotTransferCustody, func(next *mqttInflightRecord) {
-			next.Claim, next.ClaimSeq = successorClaim, 99
-		}); !ok {
-		t.Fatal("transferring the fixture to successor custody")
+	successor := *rec
+	successor.Claim, successor.ClaimSeq = successorClaim, 99
+	if _, err := e.asm.testInflightStore(subject, smsg.Sequence, &successor); err != nil {
+		t.Fatalf("installing the successor's custody: %v", err)
 	}
 
 	if act := e.sess.testAcquirePubRel(e.c, *stale); act != nil {
@@ -958,7 +715,7 @@ func TestTerminalFinalizerUsesInstalledConsumerDurable(t *testing.T) {
 		voidedRegNonces: make(map[string]uint64),
 	}
 	ref := mqttSlotRefFromRecord(subject, 91, rec)
-	if ref == nil || !sess.finalizeTerminalSlot(nil, *ref).completed() {
+	if ref == nil || !sess.finalizeTerminalSlot(*ref).completed() {
 		t.Fatal("terminal cleanup refused the installed PUBREL consumer durable")
 	}
 	if len(*deleted) != 1 || (*deleted)[0] != 91 {
@@ -998,7 +755,7 @@ func TestTerminalRecoveryDoesNotRequireTheConsumerConfig(t *testing.T) {
 	if ref == nil {
 		t.Fatal("the ready slot must yield a reference")
 	}
-	e.sess.mqttTerminalizeOnPubComp(e.c, *ref)
+	e.sess.mqttTerminalizeOnPubComp(*ref)
 	if slot := testRealSlot(t, e, seed); slot != nil {
 		t.Fatalf("terminal recovery retained the slot until consumer restore: %+v", slot)
 	}
@@ -1043,7 +800,7 @@ func TestTerminalSlotRetainsAnUnfinishedSourceWithoutRetiredBit(t *testing.T) {
 	if ref == nil {
 		t.Fatal("the ready slot must yield a reference")
 	}
-	if e.sess.mqttTerminalizeOnPubComp(e.c, *ref).outcome.completed() {
+	if e.sess.mqttTerminalizeOnPubComp(*ref).outcome.completed() {
 		t.Fatal("terminal cleanup reported success while the source was still live")
 	}
 	if slot := testRealSlot(t, e, seed); slot == nil ||
@@ -1077,7 +834,7 @@ func TestIncompleteTerminalDuplicateScanRetainsTheSlot(t *testing.T) {
 	})
 	defer restore()
 
-	if e.sess.mqttTerminalizeOnPubComp(e.c, *ref).outcome.completed() {
+	if e.sess.mqttTerminalizeOnPubComp(*ref).outcome.completed() {
 		t.Fatal("an incomplete terminal scan reported cleanup complete")
 	}
 	if slot := testRealSlot(t, e, seed); slot == nil || slot.State != mqttInflightPubRelTerminal {
@@ -1088,7 +845,7 @@ func TestIncompleteTerminalDuplicateScanRetainsTheSlot(t *testing.T) {
 	// slot alone does not participate in bumpPI, so the failed cleanup must install a
 	// local shadow reservation until a later retry proves the slot gone. For an ORDINARY
 	// exchange that owner is the completion worker (ownTerminalCleanup), which reserves exactly
-	// as retainAndReconcileTerminal does. Pass no client here to exercise the reservation
+	// as the completion enrolment does. Pass no client here to exercise the reservation
 	// without arming a background retry in the fixture.
 	e.sess.ownTerminalCleanup(nil, *ref)
 	e.sess.mu.Lock()
@@ -1154,7 +911,7 @@ func TestTerminalFinalizationRereadsTheFreshnessFence(t *testing.T) {
 	}
 	defer func() { e.asm.testInflightLoad = originalLoad }()
 
-	e.sess.finalizeTerminalSlot(e.c, *ref)
+	e.sess.finalizeTerminalSlot(*ref)
 	after, afterMsg, err := e.asm.loadInflightRecord(subject)
 	if err != nil || after == nil || afterMsg == nil {
 		t.Fatalf("the rewritten terminal slot must survive: rec=%+v msg=%+v err=%v", after, afterMsg, err)
@@ -1175,8 +932,7 @@ func TestTerminalDuplicateDisposalPrecedesSlotDeletion(t *testing.T) {
 	pi := seed.pi
 	slot := testRealSlot(t, e, seed)
 	for i := 0; i < 2; i++ {
-		msg, hdrLen := mqttNewCorrelatedPubRel(pi, slot.Nonce, slot.Dur, slot.Seq,
-			_EMPTY_, _EMPTY_, _EMPTY_)
+		msg, hdrLen := mqttNewCorrelatedPubRel(pi, slot.Nonce, slot.Dur, slot.Seq, _EMPTY_)
 		if _, err := e.sess.jsa.storeMsg(e.sess.pubRelSubject, hdrLen, msg); err != nil {
 			t.Fatalf("storing PUBREL record %d: %v", i+1, err)
 		}
@@ -1196,7 +952,7 @@ func TestTerminalDuplicateDisposalPrecedesSlotDeletion(t *testing.T) {
 		t.Fatalf("loading seeded slot: rec=%+v msg=%+v err=%v", rec, smsg, err)
 	}
 	ref := mqttSlotRefFromRecord(subject, smsg.Sequence, rec)
-	e.sess.mqttTerminalizeOnPubComp(e.c, *ref)
+	e.sess.mqttTerminalizeOnPubComp(*ref)
 
 	if slot := testRealSlot(t, e, seed); slot != nil {
 		t.Fatalf("terminal cleanup retained the slot after complete duplicate disposal: %+v", slot)
@@ -1515,197 +1271,6 @@ func TestAdmissionRefusesTransferWithoutCurrentAcceptance(t *testing.T) {
 	}
 }
 
-// TestUnresolvedTerminalAdvanceRefusesTheResume covers the difference between "not mine
-// to finish" and "I could not find out", which one boolean used to hide.
-//
-// Recovery proves a past-PUBREC slot finished, installs a terminal reservation for its
-// identifier, and then advances it so the delete becomes legal. If that advance fails
-// finitely and recovery simply continues, the CONNECT is ACCEPTED with the reservation
-// standing and nothing left to retry: the source is already settled so nothing re-offers
-// it, and no delivery addresses the slot. One transient store failure permanently consumes
-// a Receive Maximum slot on a session that looks healthy.
-//
-// So an unresolved advance refuses the resume instead — visible, and retried by the next
-// CONNECT against a working store. A live action is a different observation entirely and
-// must NOT refuse anything, which the second arm holds the first honest about.
-func TestUnresolvedTerminalAdvanceRefusesTheResume(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		readback mqttInflightState
-		// readbackAction stages a LIVE TOKEN on the readback. It is separate from the
-		// phase because a token is legal in every phase.
-		readbackAction bool
-		wantRefuse     bool
-	}{
-		{
-			// The write never landed and the slot is still ours, still ready.
-			name: "unresolved advance refuses", readback: mqttInflightPubRelReady, wantRefuse: true,
-		},
-		{
-			// An action arrived while the advance was in flight: somebody else owns the
-			// exchange now and converges it themselves.
-			name: "a live action is not ours to finish", readback: mqttInflightPubRelReady,
-			readbackAction: true, wantRefuse: false,
-		},
-		{
-			// Our own advance landed and only its response was lost. Refusing here would
-			// reject a resume that has nothing left to do.
-			name: "an ambiguously landed advance proceeds", readback: mqttInflightPubRelTerminal, wantRefuse: false,
-		},
-		{
-			// A body that does not correspond to the subject it was loaded from is
-			// unattributable, and an unattributable observation resolves nothing.
-			name: "an unattributable readback refuses", readback: mqttInflightPubRelReady,
-			wantRefuse: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			idHash, gen := getHash("f092-advance-"+nuid.Next()), mqttNewSessGen()
-			pubRelSubject, _, _ := mqttPubRelNames(idHash, gen)
-			claim := mqttNewInflightNonce()
-			// PAST PUBREC, custody ours, canonical named, and NO PUBREL record naming it —
-			// with a complete source that is recovery's own definition of FINISHED, which
-			// is what puts the slot on the required-advance path rather than into an
-			// ordinary reservation.
-			// The canonical durable is the GENERATION's own, not a literal: terminal
-			// disposal compares it against this incarnation's PUBREL consumer, so a
-			// fixture naming another one is refused and the deletion never runs.
-			//
-			// A SLOT-ONLY (experimental affine; shared until 7a) source, deliberately. For an ORDINARY slot "no record and a
-			// complete source" is no proof of a PUBCOMP — its completion is recorded with its
-			// exchange, and the canonical record's ack is withheld until it is — so recovery no
-			// longer feeds an ordinary slot to this advance (TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange).
-			// The advance and all four of its dispositions still exist for the slot-only class,
-			// and that is what this test pins.
-			_, _, genDur := mqttPubRelNames(idHash, gen)
-			rec := freshRegisterLineage(&mqttInflightRecord{
-				PI: 33, Dur: mqttQ2AffineConsumerDurablePrefix + "SRC", Seq: 41, QoS: 2,
-				Nonce: mqttNewInflightNonce(), Claim: claim, ClaimSeq: 1,
-				State:         mqttInflightPubRelReady,
-				PubRelDurable: genDur, PubRelStreamSeq: testCanonicalPubRelSeq,
-			})
-			subject := mqttInflightSubject(idHash, gen, rec.PI)
-			const currentSeq = uint64(81)
-			liveSeq := currentSeq
-			gone := false
-			unattributable := tc.name == "an unattributable readback refuses"
-
-			advanceAttempts := 0
-			as := &mqttAccountSessionManager{}
-			as.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) {
-				return nil, 0, true // no record names the slot: with a complete source it is finished
-			}
-			as.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
-				return mqttInflightSourceComplete
-			}
-			as.testInflightEnumerate = func(string) (map[string]uint64, error) {
-				return map[string]uint64{subject: currentSeq}, nil
-			}
-			as.testInflightLoadMulti = func(subjects []string) ([]*JSApiMsgGetResponse, error) {
-				data, err := json.Marshal(rec)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return []*JSApiMsgGetResponse{{Message: &StoredMsg{
-					Subject: subject, Sequence: currentSeq, Data: data,
-				}}}, nil
-			}
-			retrying := false
-			as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-				cp := *rec
-				if advanceAttempts > 0 && !retrying {
-					// THE READBACK is what classifies an unsuccessful advance.
-					cp.State = tc.readback
-					if tc.readbackAction {
-						// A token is legal in every phase now, so "a live action" is a
-						// property of the TOKEN and has to be staged as one. Deriving it
-						// from the phase, as this fixture used to, would stage nothing.
-						cp.ActionToken = mqttNewInflightNonce()
-						cp.ActionClaim, cp.ActionClaimSeq = cp.Claim, cp.ClaimSeq
-					}
-					if unattributable {
-						cp.PI = rec.PI + 1 // a body naming another identifier
-					}
-				}
-				if gone {
-					return nil, nil, nil
-				}
-				return &cp, &StoredMsg{Subject: subject, Sequence: liveSeq}, nil
-			}
-			// THE MARKER BACKEND, which C-IV's evidence loader probes before it will grant
-			// any authority — including the TERMINAL authority this terminal delete needs.
-			// An unresolvable marker is indeterminate and withholds, deliberately, so a
-			// fixture that models no marker at all cannot reach its own delete. A terminal
-			// PUBLISH holds none (its intent delete lands before the write), so absent is
-			// this slot's true state rather than a convenience.
-			as.testInflightMarkerLoad = func(string) (*StoredMsg, error) { return nil, nil }
-			as.testInflightStore = func(_ string, _ uint64, next *mqttInflightRecord) (uint64, error) {
-				if next != nil && next.State == mqttInflightPubRelTerminal && !retrying {
-					advanceAttempts++
-					return 0, errors.New("injected advance failure")
-				}
-				if next != nil {
-					cp := *next
-					rec = &cp
-				}
-				// The sequence the LOAD reports moves with the write, exactly as the stream
-				// does. A fixture whose load kept returning the old sequence would fail
-				// every freshness fence downstream, and the test would then "pass" with the
-				// slot and its reservation both still standing.
-				liveSeq++
-				return liveSeq, nil
-			}
-			as.testInflightDelete = func(uint64) error { gone = true; return nil }
-			sess := &mqttSession{
-				asm: as, id: "f092-advance", idHash: idHash, gen: gen,
-				pubRelSubject: pubRelSubject, regClaim: claim,
-			}
-			_, rerr := sess.recoverInflightRegisters(testHookAcceptedClient(sess.asm, sess))
-
-			if advanceAttempts == 0 {
-				t.Fatal("recovery never attempted the terminal advance, so this test says " +
-					"nothing about how an unresolved one is dispositioned")
-			}
-			switch {
-			case tc.wantRefuse && rerr == nil:
-				t.Fatal("recovery accepted a resume whose required terminal advance never " +
-					"resolved: the identifier stays reserved with nothing left to retry it")
-			case !tc.wantRefuse && rerr != nil:
-				t.Fatalf("recovery refused a resume it had no unresolved work in: %v", rerr)
-			}
-			if !tc.wantRefuse {
-				return
-			}
-			// THE REFUSAL IS ONLY HALF THE GUARANTEE. It is worth having because the next
-			// resume completes the work against a store that recovers — so the durable
-			// evidence must still be there, and the retry must actually finish.
-			if rec.State != mqttInflightPubRelReady {
-				t.Fatalf("the refusal rewrote the slot to %q: the evidence the retry needs "+
-					"must be preserved untouched", rec.State)
-			}
-			// THE REFUSAL IS ONLY HALF THE GUARANTEE. It is worth having because the next
-			// resume finishes the work against a store that recovers, so that retry has to
-			// actually complete: advance, delete, and release the identifier.
-			retrying = true
-			if _, rerr2 := sess.recoverInflightRegisters(testHookAcceptedClient(sess.asm, sess)); rerr2 != nil {
-				t.Fatalf("the retry against a working store still refused the resume: %v", rerr2)
-			}
-			if !gone {
-				t.Fatalf("the retry left the slot in place (state %q): a terminal advance that "+
-					"never reaches its delete leaves the identifier charged for the life of "+
-					"the session", rec.State)
-			}
-			sess.mu.Lock()
-			held := sess.pendingPubRel[rec.PI]
-			sess.mu.Unlock()
-			if held != nil && held.jsAckSubject == _EMPTY_ {
-				t.Fatal("the terminal reservation survived its slot's deletion: the identifier " +
-					"and its Receive Maximum charge are never released")
-			}
-		})
-	}
-}
-
 // TestPubRelFenceRefusesStaleAcceptance covers the window the action CAS cannot close.
 //
 // Acquiring an action proves no other holder may act on the exchange. It does not prove
@@ -1784,9 +1349,8 @@ func TestPubRelFenceRefusesStaleAcceptance(t *testing.T) {
 //
 // The three outcomes are not interchangeable. Displacement is durable evidence that this
 // object is no longer the current accepted incarnation, or no longer bound to the
-// connection asking; indeterminate means the question could not be answered,
-// and the two callers act on them differently: the transmission fence refuses on both,
-// while the custody repair must not treat one unreadable moment as a takeover.
+// connection asking; indeterminate means the question could not be answered. The
+// transmission fence refuses on both, and an unreadable moment is still no takeover.
 func TestProveAcceptedIncarnationConjuncts(t *testing.T) {
 	e := testNewInflightEnv(t, "f092-proof-conjuncts")
 	testReadyForPubRelDelivery(t, e)
@@ -1851,7 +1415,7 @@ func TestProveAcceptedIncarnationConjuncts(t *testing.T) {
 			}
 			if got == mqttAcceptanceCurrent && proof.seq != ourSeq {
 				t.Fatalf("a current proof reported sequence %d, not the acknowledged %d: the "+
-					"custody transfer orders claims against this value", proof.seq, ourSeq)
+					"proof names a record it did not read", proof.seq, ourSeq)
 			}
 		})
 	}
@@ -1959,58 +1523,6 @@ func TestFenceFollowsTheActionCAS(t *testing.T) {
 		t.Fatalf("the acceptance proof never ran after the action CAS (sequence %v): a proof "+
 			"taken before the claim reports what was true before this broker owned the "+
 			"exchange, which is the race the durable action exists to escape", order)
-	}
-}
-
-// TestCompetingCustodyTransfersLandOnce covers two writers reaching the repair from the
-// SAME observed custody tuple — the shape two overlapping deliveries of one record produce.
-//
-// Both are entitled to transfer by every check they can make locally, so what has to
-// arbitrate is the durable write itself: the CAS carries the exact tuple each observed, and
-// the first to land moves it, so the second's predicate no longer matches. Without that,
-// two brokers each believe they hold custody of one exchange, which is the ambiguity the
-// owner slot exists to remove.
-func TestCompetingCustodyTransfersLandOnce(t *testing.T) {
-	e := testNewInflightEnv(t, "f092-competing-transfers")
-	testReadyForPubRelDelivery(t, e)
-	const pi = uint16(40)
-	testSeedPubRelReadySlot(t, e, pi)
-
-	e.sess.mu.Lock()
-	idHash, gen, ourSeq := e.sess.idHash, e.sess.gen, e.sess.seq
-	e.sess.mu.Unlock()
-	subject := mqttInflightSubject(idHash, gen, pi)
-
-	cur, smsg, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil {
-		t.Fatalf("loading the seeded slot: %v", err)
-	}
-	stalled := *cur
-	stalled.Claim, stalled.ClaimSeq = mqttNewInflightNonce(), ourSeq-1
-	if _, err := e.asm.testInflightStore(subject, smsg.Sequence, &stalled); err != nil {
-		t.Fatalf("installing the stalled slot: %v", err)
-	}
-	observed, _, err := e.asm.loadInflightRecord(subject)
-	if err != nil || observed == nil {
-		t.Fatalf("reloading the stalled slot: %v", err)
-	}
-	base, _, err := e.asm.loadInflightRecord(subject)
-	if err != nil || base == nil {
-		t.Fatalf("reloading the stalled slot: %v", err)
-	}
-	_, bmsg, _ := e.asm.loadInflightRecord(subject)
-
-	// Both writers decided from the SAME tuple, which is what makes this a contest rather
-	// than a sequence.
-	firstOK := e.sess.transferCustodyForAdmission(e.c, subject, bmsg.Sequence, observed)
-	secondOK := e.sess.transferCustodyForAdmission(e.c, subject, bmsg.Sequence, base)
-	if !firstOK {
-		t.Fatal("the first transfer from a valid observation was refused")
-	}
-	if secondOK {
-		t.Fatal("a second transfer decided from the SAME pre-transfer tuple also landed: the " +
-			"exact-custody predicate is what stops two writers both believing they own the " +
-			"exchange, and it did not")
 	}
 }
 

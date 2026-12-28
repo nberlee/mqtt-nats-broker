@@ -45,7 +45,7 @@ type mqttPendingKind uint8
 const (
 	// mqttPendingHold occupies an identifier and authorizes no action. Its sub-state is the
 	// reservation flags (regPending, regCancelled, regForeign, markerOpaque, the recovery
-	// provenance flags, terminalReconcile), which no acting kind carries.
+	// provenance flags), which no acting kind carries.
 	mqttPendingHold mqttPendingKind = iota
 	// mqttPendingOrdinary is an ordinary exchange's projection. It exists only while the
 	// custody ledger holds its lineage (ev.lin) in this generation.
@@ -56,9 +56,6 @@ const (
 	// settlement — is closed to it by kind rather than by a guard at each site. Before admission
 	// a retained allocation is a Hold (mqttNewRetainedAllocation).
 	mqttPendingRetained
-	// mqttPendingAffine is a slot-only-class exchange (issue #300). Classified here so its
-	// entries are not mistaken for either of the others; its behaviour is unchanged.
-	mqttPendingAffine
 	// mqttPendingFast is an ordinary source-backed QoS 1 delivery on the fast path (qos1_fast.go): no
 	// register, exchange or action; its identifier is held by this entry alone, and a frame goes
 	// out only under a fast licence. Never custody-gated: no lineage, so no ledger names it.
@@ -214,7 +211,7 @@ func (sess *mqttSession) setPendingLocked(which mqttPendingMapID, pi uint16, exp
 	// A FAST ENTRY IS STRUCTURALLY A FAST ENTRY: QoS 1, a source durable that is not a group's, no
 	// lineage, its attempt state present. Anything else under the kind is refused.
 	if next.kind == mqttPendingFast && (which != mqttPendingPublishMap || next.qos != 1 || next.fast == nil ||
-		next.ev.lin != _EMPTY_ || next.jsDur == _EMPTY_ || next.sseq == 0 || mqttDurIsSlotOnlyClass(next.jsDur)) {
+		next.ev.lin != _EMPTY_ || next.jsDur == _EMPTY_ || next.sseq == 0) {
 		return false
 	}
 	m[pi] = next
@@ -349,12 +346,10 @@ func mqttPendingExchangeSource(ack *mqttPending) (dur string, sseq uint64, ok bo
 //
 // The answer lasts exactly as long as the entry: PUBCOMP's terminal reservation carries it until
 // that reservation is released, and nothing past the release is claimed (docs/CONFORMANCE.md).
-// The slot-only (experimental affine) class is excluded by the SOURCE's durable, never by the
-// PUBREL consumer durable a promoted entry delivers on.
 //
 // Session lock held on entry.
 func (sess *mqttSession) sourcePendingPubRelLocked(jsDur string, sseq uint64) bool {
-	if jsDur == _EMPTY_ || sseq == 0 || mqttDurIsSlotOnlyClass(jsDur) {
+	if jsDur == _EMPTY_ || sseq == 0 {
 		return false
 	}
 	for _, ack := range sess.pendingPubRel {
@@ -374,8 +369,6 @@ func mqttNewTerminalReservation(ref mqttInflightSlotRef, prev *mqttPending) *mqt
 		// The obligation's evidence and ledger charge, and nothing of the delivery: a terminal
 		// reservation names its slot, not a source (the cleanup owners key on that shape).
 		next.ev, next.custody = prev.ev, prev.custody
-		// A reconcile worker already running for this reservation stays the only one.
-		next.terminalReconcile = prev.terminalReconcile
 	}
 	return next
 }
@@ -402,14 +395,11 @@ func mqttNewMarkerOpaque(prev *mqttPending, ev mqttPendingEvidence, regSeq uint6
 	return &next
 }
 
-// mqttPromoteLanded promotes an allocation whose register landed: Ordinary, or Affine for the
-// slot-only class, with the landed identity and the send state the pair licenses.
+// mqttPromoteLanded promotes an allocation whose register landed: Ordinary, with the landed
+// identity and the send state the pair licenses.
 func mqttPromoteLanded(prev *mqttPending, l mqttLandedRegister, markerSeq uint64, transmitted bool, slot mqttInflightSlotRef, hasSlot bool) *mqttPending {
 	next := *prev
 	next.kind, next.ev = mqttPendingOrdinary, mqttEvidenceFromLanding(l)
-	if mqttDurIsSlotOnlyClass(prev.jsDur) {
-		next.kind = mqttPendingAffine
-	}
 	next.qos = l.qos
 	next.regSeq, next.regNonce, next.regPending = l.regSeq, l.nonce, false
 	next.markerSeq, next.transmitted = markerSeq, transmitted
@@ -422,7 +412,7 @@ func mqttPromoteLanded(prev *mqttPending, l mqttLandedRegister, markerSeq uint64
 // mqttReactivate returns a demoted entry to the kind it had before the demotion, and no more:
 // a demoted reservation comes back a reservation. An Ordinary reactivation additionally requires
 // the validated record's evidence to be the evidence the demoted entry carries (setPendingLocked
-// then requires custody to hold it); an Affine one requires the record to be slot-only.
+// then requires custody to hold it).
 func mqttReactivate(prev *mqttPending, gen string, rec *mqttInflightRecord) *mqttPending {
 	if prev == nil || !prev.regRecoveryDemoted || rec == nil {
 		return nil
@@ -430,12 +420,7 @@ func mqttReactivate(prev *mqttPending, gen string, rec *mqttInflightRecord) *mqt
 	next := *prev
 	next.regForeign, next.regRecoveryDemoted = false, false
 	next.kind, next.demotedKind = prev.demotedKind, mqttPendingHold
-	switch next.kind {
-	case mqttPendingAffine:
-		if !mqttDurIsSlotOnlyClass(rec.Dur) {
-			return nil
-		}
-	case mqttPendingOrdinary:
+	if next.kind == mqttPendingOrdinary {
 		if ev := mqttEvidenceFromRecord(gen, rec); ev.lin == _EMPTY_ || ev != prev.ev {
 			return nil
 		}
@@ -483,23 +468,13 @@ func mqttNewPubRelSuccessor(rel, pub *mqttPending, jsDur string, sseq uint64, re
 	return next
 }
 
-// mqttPromotePubRelAction is the entry an acquired PUBREL action delivers through: Ordinary (or
-// Affine for the slot-only class), with the action's evidence and slot, the delivery's ACK
-// subject, and the ledger charge and record facts of a compatible predecessor.
-func mqttPromotePubRelAction(prev *mqttPending, act *mqttSendAction, jsDur string, sseq uint64, reply string) *mqttPending {
-	next := &mqttPending{jsDur: jsDur, sseq: sseq, jsAckSubject: reply,
+// mqttPromotePubRelAction is the entry an acquired PUBREL action delivers through: Ordinary, with
+// the action's evidence and slot and the delivery's ACK subject. It exists only while the ledger
+// holds its lineage, so the ledger owns its Receive Maximum charge.
+func mqttPromotePubRelAction(act *mqttSendAction, jsDur string, sseq uint64, reply string) *mqttPending {
+	return &mqttPending{kind: mqttPendingOrdinary, ev: mqttEvidenceFromAction(act), custody: true,
+		jsDur: jsDur, sseq: sseq, jsAckSubject: reply,
 		slot: act.slot, regSeq: act.slot.seq, regNonce: act.slot.nonce}
-	if prev != nil {
-		next.custody, next.pubRelAffRef = prev.custody, prev.pubRelAffRef
-	}
-	if mqttDurIsSlotOnlyClass(act.slot.dur) {
-		next.kind = mqttPendingAffine
-	} else {
-		// An Ordinary entry exists only while the ledger holds its lineage, so the ledger owns
-		// its Receive Maximum charge whatever the predecessor recorded.
-		next.kind, next.ev, next.custody = mqttPendingOrdinary, mqttEvidenceFromAction(act), true
-	}
-	return next
 }
 
 // mqttRecoveredRetainedPending is a retained exchange restored by the resume (issue #107 7c): kind
@@ -583,9 +558,8 @@ func mqttAckSnapshot(b *mqttAllocationAckBinding) *mqttPending {
 // and it VALIDATES EVERYTHING BEFORE IT MUTATES ANYTHING: the resident PUBREL entry must be this
 // exchange's (absent, or carrying the action's nonce — the scan's placeholder, the PUBREC
 // successor, an earlier delivery), the resident PUBLISH entry must pass the issue #95 handoff's own
-// ownership test, and the action must be one the session may act on — an ORDINARY action while
-// custody holds its lineage, an AFFINE one (no exchange, no custody) in this generation, its
-// authority being the slot CAS it already won. Only then is the entry built, from the action's
+// ownership test, and the action must be one the session may act on — one whose lineage
+// custody holds. Only then is the entry built, from the action's
 // evidence and slot, and committed with its mapping and the handoff under the same lock.
 //
 // A refusal changes nothing: the resident entries, their mappings and the PUBLISH entry stay as
@@ -594,7 +568,7 @@ func mqttAckSnapshot(b *mqttAllocationAckBinding) *mqttPending {
 // drain it armed gives the durable action back and AckWait re-offers the record.
 //
 // Lock held on entry.
-func (sess *mqttSession) bindActionToPubRelLocked(pi uint16, act *mqttSendAction, reply string, affRef mqttPubRelAffineRef) bool {
+func (sess *mqttSession) bindActionToPubRelLocked(pi uint16, act *mqttSendAction, reply string) bool {
 	if act == nil || sess.pubRelConsumer == nil || sess.recoveryPIHeldLocked(pi) {
 		return false
 	}
@@ -610,17 +584,12 @@ func (sess *mqttSession) bindActionToPubRelLocked(pi uint16, act *mqttSendAction
 	if !sess.publishHandoffCompatibleLocked(pi, act) {
 		return false
 	}
-	if mqttDurIsSlotOnlyClass(act.slot.dur) {
-		if act.slot.name.gen != sess.gen {
-			return false
-		}
-	} else if !sess.ordinaryHeldLocked(mqttEvidenceFromAction(act)) {
+	if !sess.ordinaryHeldLocked(mqttEvidenceFromAction(act)) {
 		return false
 	}
 	jsDur := sess.pubRelConsumer.Durable
 	sseq, _, _, _, _ := ackReplyInfo(reply)
-	next := mqttPromotePubRelAction(prev, act, jsDur, sseq, reply)
-	next.pubRelAffRef = affRef
+	next := mqttPromotePubRelAction(act, jsDur, sseq, reply)
 	// ANY: the resident was validated above under this same lock.
 	if !sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectAny(), next) {
 		return false
@@ -645,7 +614,7 @@ func (sess *mqttSession) publishHandoffCompatibleLocked(pi uint16, act *mqttSend
 }
 
 // pubRelWriteKindLocked is the exact kind a PUBREL transmission requires of the entry at the
-// moment of write entry: an acquired action writes through an Ordinary, Affine or Retained
+// moment of write entry: an acquired action writes through an Ordinary or Retained
 // entry of its own exchange.
 //
 // Lock held on entry.
@@ -659,7 +628,7 @@ func (sess *mqttSession) pubRelWriteKindLocked(pi uint16, act *mqttSendAction) b
 	}
 	// An action the client's PUBCOMP answered while it was live writes nothing more: its exchange
 	// is complete, and only its drain is left (answerLocalActionLocked).
-	return (rel.kind == mqttPendingOrdinary || rel.kind == mqttPendingAffine || rel.kind == mqttPendingRetained) &&
+	return (rel.kind == mqttPendingOrdinary || rel.kind == mqttPendingRetained) &&
 		rel.regNonce == act.slot.nonce && !act.pubCompAnswered
 }
 

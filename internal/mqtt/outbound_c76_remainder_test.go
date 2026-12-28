@@ -48,7 +48,7 @@ func testC76History(t *testing.T, cut string) (*testAbandonFix, *mqttSendAction)
 		t.Fatal("real PUBREL acquisition failed")
 	}
 	r, seq = f.register(t)
-	res := e.sess.mqttTerminalizeOnPubComp(e.c, *mqttSlotRefFromRecord(f.subject, seq, r))
+	res := e.sess.mqttTerminalizeOnPubComp(*mqttSlotRefFromRecord(f.subject, seq, r))
 	cur, _ := f.register(t)
 	if !res.recorded || cur == nil || cur.ActionToken != act.token ||
 		f.exchange(t).Phase != mqttExchangeTerminalPendingDrain {
@@ -105,8 +105,7 @@ func TestConsult76RecoveryHistories(t *testing.T) {
 						f.exchange(t).Phase != mqttExchangeTerminalPendingDrain {
 						t.Fatal("recovery completed a live output token")
 					}
-					out, token := e.sess.finalizeTerminalSlotObserved(e.c,
-						*mqttSlotRefFromRecord(f.subject, seq, cur))
+					out, token := e.sess.finalizeTerminalSlotObserved(*mqttSlotRefFromRecord(f.subject, seq, cur))
 					if out != mqttTerminalHeldByAction || token != act.token {
 						t.Fatal("recovered cleanup bypassed the exact holder")
 					}
@@ -191,7 +190,7 @@ func TestConsult76TerminalGuards(t *testing.T) {
 			r, seq := f.register(t)
 			storeRecord := func(nonce string) uint64 {
 				t.Helper()
-				body, hdr := mqttNewCorrelatedPubRel(f.pi, nonce, r.Dur, r.Seq, "", "", "")
+				body, hdr := mqttNewCorrelatedPubRel(f.pi, nonce, r.Dur, r.Seq, "")
 				msg, err := e.asm.jsa.storeMsg(e.sess.pubRelSubject, hdr, body)
 				if err != nil || msg == nil {
 					t.Fatalf("store correlated record: %v", err)
@@ -202,15 +201,14 @@ func TestConsult76TerminalGuards(t *testing.T) {
 			foreign := storeRecord(mqttNewInflightNonce())
 			canonical := r.PubRelStreamSeq
 			if act == nil {
-				res := e.sess.mqttTerminalizeOnPubComp(e.c,
-					*mqttSlotRefFromRecord(f.subject, seq, r))
+				res := e.sess.mqttTerminalizeOnPubComp(*mqttSlotRefFromRecord(f.subject, seq, r))
 				if !res.recorded || res.outcome != mqttTerminalRetainedReoffer {
 					t.Fatal("source guard failed at PUBCOMP")
 				}
 			}
 			r, seq = f.register(t)
 			ref := *mqttSlotRefFromRecord(f.subject, seq, r)
-			out, token := e.sess.finalizeTerminalSlotObserved(e.c, ref)
+			out, token := e.sess.finalizeTerminalSlotObserved(ref)
 			if act == nil {
 				if r.ActionToken != "" || out != mqttTerminalRetainedReoffer || token != "" {
 					t.Fatal("source-only guard bypassed")
@@ -232,8 +230,7 @@ func TestConsult76TerminalGuards(t *testing.T) {
 				if mode == "both" {
 					r, seq = f.register(t)
 					if r == nil || r.ActionToken != "" ||
-						e.sess.finalizeTerminalSlot(e.c,
-							*mqttSlotRefFromRecord(f.subject, seq, r)) != mqttTerminalRetainedReoffer {
+						e.sess.finalizeTerminalSlot(*mqttSlotRefFromRecord(f.subject, seq, r)) != mqttTerminalRetainedReoffer {
 						t.Fatal("token drain bypassed the independent source hold")
 					}
 				}
@@ -245,8 +242,7 @@ func TestConsult76TerminalGuards(t *testing.T) {
 			e.asm.mu.Unlock()
 			e.s.finishOwedDisposals()
 			r, seq = f.register(t)
-			if r != nil && e.sess.finalizeTerminalSlot(e.c,
-				*mqttSlotRefFromRecord(f.subject, seq, r)) != mqttTerminalDone {
+			if r != nil && e.sess.finalizeTerminalSlot(*mqttSlotRefFromRecord(f.subject, seq, r)) != mqttTerminalDone {
 				t.Fatal("healthy source/token cleanup did not finish")
 			}
 			if r, _ := f.register(t); r != nil {

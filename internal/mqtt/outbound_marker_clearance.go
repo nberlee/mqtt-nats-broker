@@ -81,8 +81,7 @@ func (sess *mqttSession) clearMarkerProvenActionToken(c *client, subject string)
 	}
 	cur, smsg, lerr := as.loadInflightRecord(subject)
 	if lerr != nil || smsg == nil || cur == nil || !mqttInflightRecordMatchesSubject(cur, subject) ||
-		mqttValidateInflightShape(cur) != nil || cur.ActionToken == _EMPTY_ || cur.State != mqttInflightPublish ||
-		mqttDurIsSlotOnlyClass(cur.Dur) || cur.CancelOrigin == mqttCancelOriginPendingCreate || !mqttOutboundIdentTk(cur.Lin) {
+		mqttValidateInflightShape(cur) != nil || cur.ActionToken == _EMPTY_ || cur.State != mqttInflightPublish || cur.CancelOrigin == mqttCancelOriginPendingCreate || !mqttOutboundIdentTk(cur.Lin) {
 		return none
 	}
 	epoch := as.sessStreamEpoch

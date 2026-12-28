@@ -210,7 +210,7 @@ func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 
 // storeFormatScenarioStreams are the streams the scenario must leave non-empty, with
 // the minimum record count each. $MQTT_willq and $MQTT_qos2assign stay empty: a
-// delayed Will needs a session-expiry clock, and the assignment stream is affine-only.
+// delayed Will needs a session-expiry clock, and nothing writes the assignment stream.
 // $MQTT_sess carries three record families, so its count alone would not show each
 // was exercised; storeFormatScenarioSubjects pins them one by one.
 var storeFormatScenarioStreams = map[string]uint64{

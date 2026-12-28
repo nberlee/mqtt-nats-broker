@@ -22,6 +22,19 @@ removed or given a new default, its replacement if any, and what an operator mus
   power loss normally costs the last second or so of acknowledged state. Nothing to do on
   an upgrade; a mounted configuration of your own keeps what it sets
   ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
+- The largest QoS 2 PUBLISH the broker accepts grows by about 270 to 330 bytes, because it
+  no longer reserves room for the removed shared QoS 2 forms
+  ([#312](https://github.com/nberlee/mqtt-nats-broker/issues/312)).
+
+### Removed
+
+- The unfinished implementation of QoS 2 for shared subscriptions, which only a test build
+  could switch on. Nothing changes for a release: a shared subscription that asks for QoS
+  2 is still granted QoS 1. A store such a test build wrote to is refused: the broker does
+  not start while `$MQTT_qos2assign` holds a record, and a client whose session carries
+  that state cannot connect. Stop the account's brokers and recreate the broker's streams
+  (`docs/ARCHITECTURE.md`, "Shared-subscription QoS boundary";
+  [#312](https://github.com/nberlee/mqtt-nats-broker/issues/312)).
 
 ### Fixed
 

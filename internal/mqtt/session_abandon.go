@@ -42,11 +42,11 @@ import (
 )
 
 // abandonReleasableLocked reports whether a marker of durable is the abandonment's to release: an
-// ordinary non-shared source consumer, not a shared group's, not the affine one, not the PUBREL one.
+// ordinary non-shared source consumer, not a shared group's, not the PUBREL one.
 //
 // Session lock held on entry.
 func (sess *mqttSession) abandonReleasableLocked(durable string) bool {
-	return durable != _EMPTY_ && !mqttIsSharedDurable(durable) && !mqttDurIsSlotOnlyClass(durable) &&
+	return durable != _EMPTY_ && !mqttIsSharedDurable(durable) &&
 		durable != sess.pubRelDurable()
 }
 

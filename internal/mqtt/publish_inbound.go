@@ -554,24 +554,6 @@ func mqttQoS2FormCandidates(pp *mqttPublish, delivered int, retained bool, noLoc
 		// then never write the claim it must hold before delivering. See
 		// qos2_release_claim.go.
 		"release claim": mqttQoS2ClaimRecordMax(),
-		// ASSIGNMENT CLAIM form: the shared-subscription election record on
-		// $MQTT_qos2assign. Payload-independent like the two above, and unbudgeted it
-		// wedges the group durable from the other side — no election can be won, so
-		// nothing is ever acked. See qos2_shared_affine.go.
-		"assignment claim": mqttQ2AffClaimRecordMax(),
-		// AFFINE COPY form: the copy written when this message is delivered to a shared
-		// subscription at effective QoS 2 and moved onto the chosen session's own
-		// subject. Same class of eternal wedge: the claim never materializes, the group
-		// delivery is never acked, and AckWait retries forever. The subscription
-		// identifier and Retain As Published option that size it belong to a SUBSCRIBE
-		// that has not happened yet, so both are budgeted at their maximum.
-		"affine copy": mqttQ2AffineFormMax(pp, retained),
-		// AFFINE PUBREL form: the stored PUBREL that completes an affine copy, which
-		// since the PUBREC proof also NAMES the assignment it completes. Its own
-		// alternative, never folded into the affine copy's bound: the two never coexist
-		// in one stored message, so summing them would reject PUBLISHes no real later
-		// form justifies. See qos2_shared_affine.go.
-		"affine pubrel": mqttQ2AffPubRelFormMax(),
 	}
 }
 

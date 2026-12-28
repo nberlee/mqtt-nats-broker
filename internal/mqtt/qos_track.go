@@ -17,7 +17,6 @@
 package mqtt
 
 import (
-	"errors"
 	"slices"
 	"time"
 	"weak"
@@ -412,7 +411,7 @@ func (sess *mqttSession) trackPublishRetained(qos byte) uint16 {
 // isNew is true only where this call ALLOCATED the identifier, which is exactly the
 // set of deliveries owing a durable in-flight register (R1/R6). Such an entry is
 // returned marked regPending and MUST NOT be transmitted until
-// storeInflightRegister has confirmed it — the caller either confirms it or removes
+// its admission has confirmed it — the caller either confirms it or removes
 // it. See inflight_register.go.
 func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
 	return sess.trackPublishAs(jsDur, jsAckSubject, origin, false)
@@ -647,20 +646,13 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 // Stops a PI from being tracked as a PUBLISH. It can still be in use for a
 // pending PUBREL.
 //
-// Also returns the affine assignment claim this delivery came from, when it came
-// from one: every terminal path for a session-affine shared QoS 2 delivery
-// (PUBREC, expiry, Maximum Packet Size discard) has to record the affine side as
-// complete on that claim, and the claim identity is only reachable through the
-// pending entry being removed here. Empty for every ordinary delivery. See
-// qos2_shared_affine.go.
-//
 // Lock held on entry
-func (sess *mqttSession) untrackPublish(pi uint16, why mqttUntrackReason) (jsAckSubject, q2AffClaim, q2AffCopy string) {
+func (sess *mqttSession) untrackPublish(pi uint16, why mqttUntrackReason) (jsAckSubject string) {
 	ack := sess.untrackPublishEntry(pi, why)
 	if ack == nil {
-		return _EMPTY_, _EMPTY_, _EMPTY_
+		return _EMPTY_
 	}
-	return ack.jsAckSubject, ack.q2AffClaim, ack.q2AffCopy
+	return ack.jsAckSubject
 }
 
 // untrackPublishEntry is untrackPublish returning the whole removed entry, so a
@@ -727,12 +719,10 @@ func (sess *mqttSession) untrackPublishEntry(pi uint16, why mqttUntrackReason) *
 // exchange's PUBREL record is the only cross-restart evidence, so that PUBREL must not be
 // acknowledged away (see mqttProcessPubComp).
 type mqttRetiredSource struct {
-	pi         uint16 // the identifier whose exchange retired this source
-	regSeq     uint64 // the register's current sequence: CAS base while unmarked, delete target once settled
-	nonce      string // the register's identity, so a later CAS can prove the record is ours
-	q2AffClaim string // preserved across the rewrite; empty for an ordinary delivery
-	q2AffCopy  string // the copy SUBJECT this delivery carried, which binds the claim reference to it (issue #69)
-	durable    bool
+	pi      uint16 // the identifier whose exchange retired this source
+	regSeq  uint64 // the register's current sequence: CAS base while unmarked, delete target once settled
+	nonce   string // the register's identity, so a later CAS can prove the record is ours
+	durable bool
 }
 
 // retireSourceLocked records that a QoS 2 source delivery is past PUBREC while its
@@ -744,8 +734,7 @@ type mqttRetiredSource struct {
 // trackPublish suppresses the redelivery — works only until PUBCOMP: untrackPubRel
 // removes the pendingPubRel entry the guard tests, and the very next redelivery then
 // re-sends the payload of an exchange the client has already COMPLETED. A fact about
-// the source has to outlive the identifier's bookkeeping, which is the same shape the
-// affine path already uses (its claim's AffineDone flag) and for the same reason.
+// the source has to outlive the identifier's bookkeeping.
 //
 // The set is drained by settleRetiredSource, which is why it cannot grow with traffic: an
 // entry costs one map slot until the first delivery attempt whose acknowledgement is
@@ -805,159 +794,10 @@ func (sess *mqttSession) sourceRetiredLocked(jsDur string, sseq uint64) bool {
 	return owed
 }
 
-// settleRetiredAffineSource is settleRetiredSource for a SESSION-AFFINE shared QoS 2
-// copy, and it exists because that copy's claim owes an affine-side completion that
-// an ordinary source ack does not discharge.
-//
-// The route here is the one issue #69's review found unowned. A successful PUBREC stores
-// the correlated PUBREL BEFORE it records AffineDone, so a crash between the two
-// leaves both the PUBREL and the register; on restart the PUBREL wins over
-// pendingPublish, the live register is classified RETIRED rather than restored, and
-// its claim reference lands in mqttRetiredSource. Nothing then discharged the affine
-// side: the affine delivery callback went straight to trackPublish, which returns
-// identifier zero because the restored PUBREL already reserves that source, and
-// returned without acknowledging the copy — so the copy NAK-looped and the claim
-// never completed, which is issue #69's own harm re-entered through recovery.
-//
-// Three dispositions, and the ORDER inside each is the correctness property:
-//
-//   - The claim record is gone or unreadable: acknowledge NOTHING and keep the
-//     retirement. An absent claim is not a fact (feedback_absence_is_not_a_fact), so
-//     the copy NAKs and a later attempt resolves it.
-//   - The claim names a DIFFERENT incarnation: that is a positive fact — a live
-//     record naming another copy subject — so this copy can never be delivered by
-//     anybody. Confirm-ack it and clear the retirement, and write NOTHING onto the
-//     replacement: it made no delivery and must not be credited with one.
-//   - The claim is this copy's own incarnation: record AffineDone FIRST, fenced to
-//     that incarnation, then confirm the copy ack, then clear the retirement and its
-//     register. A failure at either of the first two steps retains BOTH cleanup
-//     records so the next redelivery retries — persist before ack, ack before
-//     forget, exactly as mqttFinishQ2AffineDelivery and secureRetiredSource require.
-//
-// Lock NOT held on entry: every step issues a JetStream request.
-func (sess *mqttSession) settleRetiredAffineSource(c *client, jsDur string, sseq uint64,
-	reply, deliveredCopy, claimSubject, carriedCopy string) {
-
-	as := sess.asm
-	if as == nil {
-		return
-	}
-	as.mu.RLock()
-	ackHook := as.testQ2AffCopyAck
-	as.mu.RUnlock()
-	confirm := func(reply string) error {
-		_, err := sess.submitSourceAck(reply, true, nil)
-		return err
-	}
-	if ackHook != nil {
-		confirm = ackHook
-	}
-	// The pair comes from the RETIREMENT's own durable record, not from arguments derived
-	// at this delivery: the register is what survived the restart, and the delivered
-	// subject only says which copy is in hand. Falling back to the caller's values would
-	// make the persisted pair dead data — which is how a mutation removing it survived.
-	sess.mu.Lock()
-	if rs := sess.srcAckOwed[mqttDeferredKey{jsDur, sseq}]; rs != nil {
-		if rs.q2AffClaim != _EMPTY_ {
-			claimSubject = rs.q2AffClaim
-		}
-		if rs.q2AffCopy != _EMPTY_ {
-			carriedCopy = rs.q2AffCopy
-		}
-	}
-	sess.mu.Unlock()
-
-	// The copy IN HAND is bound to the carrier FIRST, before any arm that can acknowledge
-	// one, because what an acknowledgement destroys is the copy in hand and not the
-	// carrier. Every disposition below proves something about carriedCopy; only this
-	// equality makes that proof a statement about the message actually being settled.
-	//
-	// Review found the previous order wrong for exactly that reason: the superseded arm
-	// proved the CARRIER belonged to an older incarnation and then acknowledged whatever
-	// was delivered, so a third, cross-assignment copy passed the successor guard and was
-	// destroyed — a live assignment's message, lost, with its claim stranded.
-	//
-	// Reaching this refusal means the message at this retirement's own source sequence is
-	// not the copy the carrier names, which the pair's source binding refuses on recovery
-	// and which no in-process path can produce (the retirement carries the very subject its
-	// delivery was handed). A stream sequence names one immutable message, so the safe
-	// direction is to acknowledge nothing.
-	if deliveredCopy != _EMPTY_ && deliveredCopy != carriedCopy {
-		c.Warnf("MQTT: refusing to settle retired affine QoS 2 source %s/%d: the copy in hand is %q while the "+
-			"retirement carries %q, so nothing here may acknowledge either", jsDur, sseq, deliveredCopy, carriedCopy)
-		sess.refuseQ2AffCopy(reply)
-		return
-	}
-
-	// ONE helper turns the carried pair back into a claim, so this route is bound exactly
-	// as the live one is: attributable record, and it must name the copy the carrier was
-	// created for.
-	claim, cerr := as.q2AffClaimForCarriedCopy(claimSubject, carriedCopy)
-	switch {
-	case errors.Is(cerr, errQ2AffCarriedCopySuperseded):
-		// A SUPERSEDED INCARNATION of this claim subject: the live record is attributable
-		// and names a different copy, so nothing will ever authorize the one this
-		// retirement carries. Disposing of it is what keeps the redelivery from NAK-looping
-		// for the life of the session, and the equality above is what makes the disposal
-		// safe — the copy in hand IS the carrier this arm just proved superseded, so it is
-		// neither the successor's own nor some third assignment's.
-		//
-		// A caller with NO copy in hand (a settlement driven from the retirement alone)
-		// reaches here having proven nothing about what an acknowledgement would destroy,
-		// so disposal is refused: the superseded copy is collected by the delivery gate's
-		// own terminal arm on its next redelivery, where a delivered subject exists.
-		if deliveredCopy == _EMPTY_ {
-			c.Warnf("MQTT: refusing to settle retired affine QoS 2 source %s/%d: its carrier %q is superseded but "+
-				"no copy is in hand, so nothing here may acknowledge one", jsDur, sseq, carriedCopy)
-			return
-		}
-		if aerr := confirm(reply); aerr != nil {
-			c.Warnf("MQTT: could not acknowledge a superseded affine QoS 2 copy for retired source %s/%d: %v", jsDur, sseq, aerr)
-			return
-		}
-		sess.clearRetiredSource(c, jsDur, sseq)
-		return
-	case cerr != nil:
-		// Unattributable or unreadable: this route both acknowledges and mutates, so it
-		// refuses like every other direct decision path. Nothing is acked and the
-		// retirement is kept for a later attempt.
-		c.Warnf("MQTT: refusing to settle retired affine QoS 2 source %s/%d: %v", jsDur, sseq, cerr)
-		sess.refuseQ2AffCopy(reply)
-		return
-	case claim == nil:
-		sess.refuseQ2AffCopy(reply) // absent: never guess
-		return
-	}
-	// The SAME nonce-fenced finish path the live delivery uses — record AffineDone,
-	// then confirm the copy ack, then reap — rather than a second transition site of its
-	// own. The plan requires that reuse, and the reason is not tidiness: an independent
-	// CAS here would be an eleventh claim-transition call site with its own
-	// load-to-transition window, needing its own fence and its own mutation to prove it.
-	// A failure inside it acknowledges nothing, which is exactly what must happen: the
-	// retirement then stays for the next redelivery to retry.
-	// Only a CONFIRMED copy acknowledgement licenses forgetting the retirement: it is
-	// what suppresses redelivery, so clearing it on an unproven ack would leave the copy
-	// re-offerable with the state that governs it already gone. A recorded-but-unacked
-	// outcome therefore leaves the retirement for the next redelivery to retry.
-	if _, acked := c.mqttFinishQ2AffineDelivery(claimSubject, carriedCopy, reply); !acked {
-		return
-	}
-	sess.clearRetiredSource(c, jsDur, sseq)
-}
-
-// clearRetiredSource drops a settled SOURCE retirement. It may reap an ordinary
-// PUBLISH-phase register whose source is complete, but an explicitly past-PUBREC
-// whole-life owner remains for PUBCOMP's terminal cleanup. Retired describes the source
-// and is deliberately not treated as a second slot phase. Split out of
-// settleRetiredSource so the affine route above reaches the identical cleanup after its
-// own, longer proof.
-func (sess *mqttSession) clearRetiredSource(c *client, jsDur string, sseq uint64) {
-	sess.mu.Lock()
-	rs := sess.srcAckOwed[mqttDeferredKey{jsDur, sseq}]
-	sess.mu.Unlock()
-	sess.clearRetiredSourceMatching(c, jsDur, sseq, rs)
-}
-
+// clearRetiredSourceMatching drops a settled SOURCE retirement, if it is still the one the caller
+// settled. It may reap an ordinary PUBLISH-phase register whose source is complete, but an
+// explicitly past-PUBREC whole-life owner remains for PUBCOMP's terminal cleanup. Retired
+// describes the source and is deliberately not treated as a second slot phase.
 func (sess *mqttSession) clearRetiredSourceMatching(c *client, jsDur string, sseq uint64, expected *mqttRetiredSource) {
 	key := mqttDeferredKey{jsDur, sseq}
 	sess.mu.Lock()
@@ -1018,7 +858,7 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 	if terminal {
 		return // The terminal continuation owns settlement, including an unresolved ACK advance.
 	}
-	if !mqttDurIsSlotOnlyClass(jsDur) && !mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(jsDur), jsDur, sseq) {
+	if !mqttSourceAckReplyBinds(reply, mqttStreamName, jsDur, sseq) {
 		return
 	}
 	if _, err := sess.submitSourceAck(reply, true, nil); err != nil {
@@ -1028,7 +868,7 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 	}
 	// The source is provably gone, so its suppression can be removed. The slot is a
 	// separate obligation: if its slot has durably crossed PUBREC it remains the
-	// identifier's owner until PUBCOMP, and clearRetiredSource's phase gate preserves it.
+	// identifier's owner until PUBCOMP, and clearRetiredSourceMatching's phase gate preserves it.
 	// The CONFIRMED acknowledgement is exact proof for a recovery record of the same source.
 	sess.mu.Lock()
 	sess.fastRecoveryProveSourceLocked(jsDur, sseq, 0, _EMPTY_)
@@ -1126,12 +966,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		pi         uint16
 		sseq       uint64
 		ackSubject string
-		// jsDur is which consumer the sequence belongs to. Required, not
-		// decorative: the reap reconciliation below checks sequences against
-		// $MQTT_msgs, and a session-affine shared QoS 2 entry's sequence is a
-		// $MQTT_out sequence in a completely different sequence space. Checking one
-		// against the other would misread a live copy as reaped, release its packet
-		// identifier and skip its redelivery. See qos2_shared_affine.go.
+		// jsDur is which consumer the sequence belongs to: a delivery is (durable, sequence).
 		jsDur string
 		// hint: a restored allocation's redelivery hint or an entry's replay hint
 		// (qos1_restore.go, replay_hint.go), claimed only if it survives to the
@@ -1213,15 +1048,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			relNaks = append(relNaks, pendingNak{pi, ack.sseq, ack.jsAckSubject, _EMPTY_, false})
 		}
 	}
-	// The affine QoS 2 delivery path has to be re-established on resume for the
-	// same reason the PUBREL one does: its consumer may hold a started delivery
-	// this session owns, and nothing else recreates the delivery subscription when
-	// the resumed session restores no shared QoS 2 subscription.
-	q2AffGen := sess.q2AffGen
-	q2AffDur := _EMPTY_
-	if sess.q2AffConsumer != nil {
-		q2AffDur = sess.q2AffConsumer.Durable
-	}
 	// Any pending PUBREL (including a placeholder created at PUBREC before its
 	// delivery recorded an ack subject) needs the PUBREL delivery subscription.
 	hasPendingPubRel := len(sess.pendingPubRel) > 0
@@ -1273,13 +1099,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		kept := make([]pendingNak, 0, len(pubNaks))
 		var gone []pendingNak
 		for _, n := range append(pubNaks[:len(pubNaks):len(pubNaks)], readOnly...) {
-			if n.jsDur == q2AffDur && q2AffDur != _EMPTY_ {
-				// A session-affine QoS 2 copy: its sequence is a $MQTT_out sequence,
-				// so the $MQTT_msgs checks below say nothing about it. NAK it directly
-				// (JetStream ignores an ack for a delivery it does not recognize).
-				kept = append(kept, n)
-				continue
-			}
 			reaped := n.sseq < firstSeq
 			if !reaped {
 				if _, err := jsa.loadMsg(mqttStreamName, n.sseq); err != nil && !isErrorOtherThan(err, JSNoMessageFoundErr) {
@@ -1362,32 +1181,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// by the QoS2 subscribe path, so ensure it exists here whenever any PUBREL is
 	// pending (a resume may restore no QoS2 subscription, and a placeholder created
 	// at PUBREC may not yet carry an ack subject). Spec5 [MQTT-4.4.0-1].
-	if q2AffGen != _EMPTY_ {
-		// FIRST, and before the consumer work below. Advance every assignment this
-		// incarnation's stored PUBRELs prove the client answered PUBREC for, so the
-		// reconciliation that follows cannot report one of them as a LOST delivery. It
-		// runs here rather than beside recoverQ2AffClaims because it must run even when
-		// affine restoration fails — that is the path on which the reap has no other
-		// owner. See reconcileQ2AffPubRelProofs.
-		proofEvidence := sess.reconcileQ2AffPubRelProofs(c)
-		// Standalone caller, so it opens its own record transaction and passes the
-		// token down. See sess_recordtx.go.
-		tok := sess.beginRecordTx()
-		_, err := sess.ensureQ2AffineConsumerSubscription(c, tok)
-		if terr := sess.endRecordTx(tok); terr != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		if err != nil {
-			c.Errorf("Unable to re-establish session-affine QoS 2 delivery on resume: %v", err)
-		} else if sess.asm != nil {
-			// Reconcile the assignments this generation still owns: complete the ones
-			// whose copy is already gone, and reap the ones whose source message no
-			// longer exists. Both would otherwise sit forever, and a stalled claim
-			// makes every contender wait on a winner with nothing left to deliver.
-			sess.asm.recoverQ2AffClaims(sess.idHash, q2AffGen, proofEvidence)
-		}
-	}
-
 	if hasPendingPubRel {
 		if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
 			c.Errorf("Unable to re-establish PUBREL delivery on resume: %v", err)
@@ -1407,8 +1200,8 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// MaxAckPending, which PUBRELs have already acked out of. Spec5 [MQTT-3.3.4-9].
 	//
 	// EVERY TERM IS READ HERE, under one lock, and not at the top of the pass. Between
-	// the two points this function reserves reaped-source entries, replays PUBRELs and
-	// restores the affine path, and each of those moves a term: a reserved entry leaves
+	// the two points this function reserves reaped-source entries and replays
+	// PUBRELs, and each of those moves a term: a reserved entry leaves
 	// the NAK set while still holding its slot, and a PUBREC replaces a PUBLISH with a
 	// PUBREL. Refreshing one term against a stale other is worse than refreshing none —
 	// the PUBLISH leaves the fresh count while its replacement is missing from the old

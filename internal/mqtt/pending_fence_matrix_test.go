@@ -37,8 +37,6 @@ func t36LifecycleRows() []t36Row {
 		{"02-fence-wins", t36Row02FenceWins},
 		{"03-admission-wins", t36Row03AdmissionWins},
 		{"04-ordinary-unresolved-handle", t36Row04UnresolvedHandle},
-		{"05-affine-paused-write", t36Row05AffinePausedWrite},
-		{"06-affine-ambiguous-return", t36Row06AffineAmbiguousReturn},
 		{"07-failed-occupant-marking-then-crash", t36Row07FailedOccupantMarkingThenCrash},
 		{"08-both-completion-orders", t36Row08BothCompletionOrders},
 		{"09-disposal-continuation-identity", t36Row09DisposalContinuationIdentity},
@@ -134,7 +132,7 @@ func (f *t36Fix) cancelUnderReservation(t *testing.T) {
 }
 
 func (f *t36Fix) admit() bool {
-	return f.e.sess.admitInflightPublish(f.e.c, f.pi, f.qos, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil)
+	return f.e.sess.admitInflightPublish(f.e.c, f.pi, f.qos, f.dur, f.sseq, f.nonce, nil)
 }
 
 func (f *t36Fix) register(t *testing.T) (*mqttInflightRecord, *StoredMsg) {
@@ -435,153 +433,6 @@ func t36Row04UnresolvedHandle(t *testing.T) {
 	if x := f.exchange(); x != nil {
 		t.Fatalf("a batch that never left lands no exchange, got %+v", x)
 	}
-}
-
-// t36Affine is an EXPERIMENTAL AFFINE (slot-only) allocation, admitted through its own store path.
-type t36Affine struct {
-	*t36Fix
-	// The LATE PAIR's licence witness: its register sequence, and whether its unsent marker for
-	// this allocation stood right after the write; deletes records every register delete.
-	mu          sync.Mutex
-	lateSeq     uint64
-	markerStood bool
-	deletes     func() []uint64
-}
-
-func newT36Affine(t *testing.T, clientID string) *t36Affine {
-	t.Helper()
-	e := testNewInflightEnv(t, clientID)
-	f := &t36Fix{e: e, dur: mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + nuid.Next()[:6], qos: 2, sseq: 9}
-	f.track(t)
-	a := &t36Affine{t36Fix: f}
-	a.deletes = f.recordDeletes()
-	return a
-}
-
-// writeLate performs the late pair's REAL write and witnesses its licence state.
-func (a *t36Affine) writeLate(t *testing.T, subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
-	seq, err := a.e.asm.jsa.storeInflightPair(subject, regExpect, markerExpect, r)
-	if err == nil {
-		load := a.e.asm.loadInflightMarker(mqttMarkerCallerEvidence, subject)
-		a.mu.Lock()
-		a.lateSeq, a.markerStood = seq, mqttMarkerNamesAllocation(load, a.nonce)
-		a.mu.Unlock()
-	}
-	return seq, err
-}
-
-// affineSettled asserts what every affine row requires: nothing fabricated (no exchange: the
-// class has none), and the late pair either PRESERVED (register and marker kept) or cleaned up
-// only as a whole pair (the marker-backed cleanup).
-func (a *t36Affine) affineSettled(t *testing.T) {
-	t.Helper()
-	if x := a.exchange(); x != nil {
-		t.Fatalf("an affine delivery has no exchange, so none may be fabricated: %+v", x)
-	}
-	rec, smsg := a.register(t)
-	marker, _ := a.e.loadMarker(t, a.pi)
-	if smsg == nil && marker != nil && marker.Nonce == a.nonce {
-		// The cleanup confirms the register's delete and only sends the marker's, so the marker
-		// may still be read here; a pair that stays split fails the wait.
-		a.e.waitMarkerAbsent(t, a.pi)
-		marker = nil
-	}
-	switch {
-	case smsg != nil && rec != nil && rec.Nonce == a.nonce:
-		if !mqttDurIsSlotOnlyClass(rec.Dur) {
-			t.Fatalf("the preserved pair must stay slot-only: %+v", rec)
-		}
-		if marker == nil {
-			t.Logf("observed: the late affine register is preserved without its marker (transmitted or consumed)")
-		} else {
-			t.Logf("observed: the late affine pair is PRESERVED (register and marker kept)")
-		}
-	case smsg == nil && marker == nil:
-		// THE CLEANUP'S LICENCE: the cancellation's evidence survived (the in-memory cancelled
-		// entry), and the pair may go only on its STANDING marker — witnessed as standing right
-		// after the late write, with the cleanup deleting exactly that register.
-		a.mu.Lock()
-		lateSeq, stood := a.lateSeq, a.markerStood
-		a.mu.Unlock()
-		if lateSeq == 0 || !stood {
-			t.Fatalf("the late pair was removed without its marker standing (seq %d, marker stood %v)", lateSeq, stood)
-		}
-		if !t36Contains(a.deletes(), lateSeq) {
-			t.Fatalf("the late register %d was not removed by an exact delete, deletes %v", lateSeq, a.deletes())
-		}
-		t.Logf("observed: the late affine pair was cleaned up as a whole on its standing marker")
-	default:
-		t.Fatalf("the affine pair was split: register %+v, marker %+v", rec, marker)
-	}
-}
-
-// Row 5: the affine ladder pauses after its ownership check, before its write; the fence lands and
-// is disposed of by provenance alone; the resumed pair lands and is preserved.
-func t36Row05AffinePausedWrite(t *testing.T) {
-	a := newT36Affine(t, "f088-t36-05")
-	var once atomic.Bool
-	var disposed atomic.Bool
-	a.e.asm.mu.Lock()
-	a.e.asm.testInflightStorePair = func(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
-		if subject == a.subject && r != nil && r.Nonce == a.nonce && once.CompareAndSwap(false, true) {
-			a.cancel(t)
-			if ok, _ := a.fenceStands(t); ok {
-				a.disposeFence(t)
-				disposed.Store(true)
-			}
-			return a.writeLate(t, subject, regExpect, markerExpect, r)
-		}
-		return a.e.asm.jsa.storeInflightPair(subject, regExpect, markerExpect, r)
-	}
-	a.e.asm.mu.Unlock()
-	a.e.sess.storeInflightRegister(a.e.c, a.pi, a.qos, a.dur, a.sseq, a.nonce, _EMPTY_, _EMPTY_)
-	if !once.Load() {
-		t.Fatal("fixture: the affine write was never reached")
-	}
-	if !disposed.Load() {
-		t.Fatal("fixture: the slot-only fence must land through storePendingFenceCAS and be disposed of")
-	}
-	a.affineSettled(t)
-}
-
-// Row 6: an AMBIGUOUS affine write (it lands, its response reports failure) after the fence's
-// disposal; subtest ambiguous-then-success: the ladder's next attempt succeeds. The earlier
-// landing is preserved, not counted settled by the later success, and nothing is fabricated.
-func t36Row06AffineAmbiguousReturn(t *testing.T) {
-	run := func(t *testing.T, name string, thenSucceed bool) {
-		a := newT36Affine(t, name)
-		var calls atomic.Int32
-		a.e.asm.mu.Lock()
-		a.e.asm.testInflightStorePair = func(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
-			if subject != a.subject || r == nil || r.Nonce != a.nonce {
-				return a.e.asm.jsa.storeInflightPair(subject, regExpect, markerExpect, r)
-			}
-			n := calls.Add(1)
-			if n == 1 {
-				a.cancel(t)
-				if ok, _ := a.fenceStands(t); ok {
-					a.disposeFence(t)
-				}
-				if _, err := a.writeLate(t, subject, regExpect, markerExpect, r); err != nil {
-					t.Errorf("fixture: the ambiguous write must land: %v", err)
-				}
-				return 0, errors.New("test: the affine write's response was lost")
-			}
-			if thenSucceed {
-				return a.e.asm.jsa.storeInflightPair(subject, regExpect, markerExpect, r)
-			}
-			return 0, errors.New("test: the affine write was refused")
-		}
-		a.e.asm.mu.Unlock()
-		a.e.sess.storeInflightRegister(a.e.c, a.pi, a.qos, a.dur, a.sseq, a.nonce, _EMPTY_, _EMPTY_)
-		if calls.Load() == 0 {
-			t.Fatal("fixture: the affine write was never reached")
-		}
-		t.Logf("observed: %d affine write attempt(s)", calls.Load())
-		a.affineSettled(t)
-	}
-	t.Run("ambiguous", func(t *testing.T) { run(t, "f088-t36-06a", false) })
-	t.Run("ambiguous-then-success", func(t *testing.T) { run(t, "f088-t36-06b", true) })
 }
 
 // Row 7: the admission lands, its cancellation is SAVED with the record, the register's own

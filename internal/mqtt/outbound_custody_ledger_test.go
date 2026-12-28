@@ -200,7 +200,7 @@ func TestCustodyMetadataRemovalReleasesNothing(t *testing.T) {
 		t.Fatalf("B was not given an identifier after A's ending was observed: %d (new=%v)", bPI, bNew)
 	}
 	bNonce := f.e.nonceOf(bPI)
-	if !sess.admitInflightPublish(f.e.c, bPI, 2, testRealPubRelSrcDur, bSeq, bNonce, _EMPTY_, _EMPTY_, nil) {
+	if !sess.admitInflightPublish(f.e.c, bPI, 2, testRealPubRelSrcDur, bSeq, bNonce, nil) {
 		t.Fatal("B was refused by the admission after A's ending was observed")
 	}
 	bLin := f.e.linOf(t, bPI)
@@ -294,7 +294,7 @@ func TestCustodyRefusedAdmissionReleasesAtLadderEnd(t *testing.T) {
 	e.sess.mu.Unlock()
 	nonce := e.nonceOf(pi)
 	e.acceptUnderServingAuthority(t)
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil) {
 		t.Fatal("fixture: an admission whose every batch was refused was admitted")
 	}
 	// ROUTE WITNESS: the refusal came from the ladder's composed batches, not from readiness.
@@ -485,7 +485,7 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 	e.sess.mu.Unlock()
 	nonce := e.nonceOf(pi)
 	e.acceptUnderServingAuthority(t)
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil) {
 		t.Fatal("fixture: an admission whose every attempt was refused was admitted")
 	}
 	if refusedWrites.Load() == 0 {
@@ -511,7 +511,7 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 	nonce2 := e.sess.pendingPublish[pi2].regNonce
 	delete(e.sess.pendingPublish, pi2)
 	e.sess.mu.Unlock()
-	if e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, sseq, nonce2, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, sseq, nonce2, nil) {
 		t.Fatal("an allocation abandoned before admission was admitted")
 	}
 	if reached.Load() {
@@ -603,7 +603,7 @@ func TestCustodyLateCallbackOfAnOldGeneration(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, nonce, _EMPTY_, _EMPTY_, nil)
+		e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, nonce, nil)
 	}()
 	select {
 	case <-committed:
@@ -1370,7 +1370,7 @@ func TestCustodyPairReplacementMovesOneCharge(t *testing.T) {
 	if c := testCustodyCapacity(sess); c != 1 {
 		t.Fatalf("fixture: one charge (the occupant's) before the replacement, capacity %d", c)
 	}
-	if !sess.admitInflightPublish(f.e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if !sess.admitInflightPublish(f.e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil) {
 		t.Fatal("the pair replacement was refused")
 	}
 	heir, _ := f.register(t)

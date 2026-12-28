@@ -179,12 +179,12 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 			return
 		}
 		if r.Kind == mqttResourcePubRelConsumer {
-			// THE PUBREC PROOFS BEFORE THE PUBREL CONSUMER. Its records go with it ($MQTT_out is
-			// interest-retained), and an affine assignment may have nowhere else recording that the
-			// client answered PUBREC. Where the generation enrolled an affine consumer, its
-			// readiness — which asserts those proofs secured — must stand first.
-			if ok, why := as.pubRelDisposalPrerequisites(root); !ok {
-				s.Debugf("MQTT recovery pass: the PUBREL consumer of %q/%q is withheld: %s", root.ID, root.Gen, why)
+			// ITS RECORDS GO WITH IT ($MQTT_out is interest-retained), so it is disposed of only while
+			// every resource record of the generation is one this broker can read: an unreadable one
+			// may name this consumer, as the removed shared QoS 2 experiment's did (`pubrel_dur`).
+			if _, unreadable, err := as.enumerateGenerationResources(root.ID, root.Epoch, root.Gen); err != nil || unreadable > 0 {
+				s.Debugf("MQTT recovery pass: the PUBREL consumer of %q/%q is withheld: the generation's resources "+
+					"could not be read whole (%v, %d unreadable)", root.ID, root.Gen, err, unreadable)
 				return
 			}
 		}
@@ -208,34 +208,6 @@ func (as *mqttAccountSessionManager) discardOneObligation(s *Server, root *mqttR
 // The next visit re-reads: a deleted sequence is not proof that its subject is now empty.
 func (as *mqttAccountSessionManager) deleteDiscardRecord(seq uint64) error {
 	return as.jsa.deleteMsg(mqttSessStreamName, seq, true)
-}
-
-// pubRelDisposalPrerequisites reports whether a discarded generation's PUBREL consumer may be
-// disposed of: it may unless the generation enrolled an affine consumer whose readiness — the
-// assertion that the PUBREC proofs its PUBREL records carry are secured — does not stand yet.
-func (as *mqttAccountSessionManager) pubRelDisposalPrerequisites(root *mqttRecoveryRoot) (bool, string) {
-	res, unreadable, err := as.enumerateGenerationResources(root.ID, root.Epoch, root.Gen)
-	if err != nil || unreadable > 0 {
-		return false, fmt.Sprintf("the generation's resources could not be enumerated (%v, %d unreadable)", err, unreadable)
-	}
-	affine := false
-	for i := range res {
-		if res[i].Kind == mqttResourceAffineConsumer {
-			affine = true
-			break
-		}
-	}
-	if !affine {
-		return true, _EMPTY_
-	}
-	ready, lerr := as.jsa.loadAffineReadiness(root.ID, root.Epoch, root.Gen)
-	if lerr != nil {
-		return false, fmt.Sprintf("the affine readiness could not be read: %v", lerr)
-	}
-	if ready == nil {
-		return false, "the affine readiness does not stand yet"
-	}
-	return true, _EMPTY_
 }
 
 // mqttTestRecoveryConsumerDeleteHookV, when set, replaces the executor's physical consumer delete,
@@ -305,7 +277,7 @@ func mqttResourceConsumerStream(k mqttResourceKind) (string, bool) {
 	switch k {
 	case mqttResourceSourceConsumer:
 		return mqttStreamName, true
-	case mqttResourcePubRelConsumer, mqttResourceAffineConsumer:
+	case mqttResourcePubRelConsumer:
 		return mqttOutStreamName, true
 	}
 	return _EMPTY_, false

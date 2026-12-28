@@ -39,7 +39,7 @@ func testReleaseFacts() mqttAdoptedReleaseFacts {
 func TestMetadataReleaseWaitsForTheRightThings(t *testing.T) {
 	const id, gen = "client-a", testGen
 
-	// THE POSITIVE CONTROL, first: all four facts, release permitted. Without it every refusal
+	// THE POSITIVE CONTROL, first: all three facts, release permitted. Without it every refusal
 	// below would be satisfied by a gate that refused everything.
 	if err := mqttAdoptedReleaseAuthorized(id, gen, testReleaseFacts()); err != nil {
 		t.Fatalf("a generation with every fact established was refused: %v", err)
@@ -355,7 +355,7 @@ func TestAClosureCannotAllocateInventory(t *testing.T) {
 	closing.Extra = append(closing.Extra, []mqttTransitionMember{
 		// SEALED, so this fixture reaches the rule it is about. A closing batch's ledger
 		// must be the sealed one — that is its own rule, and an OPEN body here would be
-		// refused by it before the binding below was ever consulted.
+		// refused by it before the duty was ever consulted.
 		testLedgerMember(t, e, 0, testInventoryLedger(e, mqttGenLedgerSealed, 1)),
 		testDutyMember(t, e, 0, testDuty(e, 1, mqttDutyCleanup, r.Inc,
 			mqttDutyNotYetActionable)),
@@ -364,8 +364,8 @@ func TestAClosureCannotAllocateInventory(t *testing.T) {
 	if cerr == nil {
 		t.Fatalf("a closure allocated a duty in the generation it was ending")
 	}
-	if !strings.Contains(cerr.Error(), "which it does not enrol") {
-		t.Fatalf("the allocation refusal did not come from the enrolment binding: %v", cerr)
+	if msg := cerr.Error(); !strings.Contains(msg, `of class "duty"`) || !strings.Contains(msg, "and nothing else") {
+		t.Fatalf("the allocation refusal did not come from the closing kind's member rule: %v", cerr)
 	}
 }
 

@@ -974,7 +974,7 @@ func TestMQTTInflightReconnectAcceptSaveCreditsInheritedVerdict(t *testing.T) {
 	// keeps its identifier reserved. Capture its identity now, to assert exactly that below.
 	// Then inject the PROVEN-UNSENT entry the credit subject needs, on the SAME group durable
 	// so the same purge reaches it: a confirmed register whose PUBLISH has not gone out, which
-	// is the shape storeInflightRegister leaves before the first send (its marker sequence is
+	// is the shape admission leaves before the first send (its marker sequence is
 	// what says the unsent marker is still there).
 	const unsentPI = uint16(0xF01)
 	var sentNonce, groupDur string
@@ -1246,56 +1246,6 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 		t.Fatalf("the slot is not under this incarnation's custody to begin with (%+v)", rec)
 	}
 
-	// FIRST, THE WITHHOLDING RULE ITSELF: while the slot is ACTIVE (a live action), a
-	// custody transfer must be refused. That refusal is the step which leaves the
-	// predecessor's claim behind and creates the stall this test then exercises.
-	//
-	// STATED PRECISELY, because it is narrower than it looks: this drives the transfer
-	// helper directly on an active slot. It does NOT resume a second session object, does
-	// not install a successor's withheld reservation through recovery, and does not
-	// witness a consumer delivery refused while the predecessor is still active. Those
-	// belong to the recovery path and are covered by the unit tests over
-	// claimRecoveredInflight; what is real here is everything after the drain — the
-	// consumer's own re-offer, the repair, the client's PUBCOMP and the released
-	// Receive Maximum slot.
-	activeProbe := *rec
-	// An action is the TOKEN, not a phase: the slot stays in the phase it reached and
-	// gains a token. Staging a phase here would stage nothing.
-	activeProbe.ActionToken = mqttNewInflightNonce()
-	activeProbe.ActionClaim, activeProbe.ActionClaimSeq = activeProbe.Claim, activeProbe.ClaimSeq
-	withheldSeq, err := asm.jsa.storeInflightCAS(subject, smsg.Sequence, &activeProbe)
-	if err != nil {
-		t.Fatalf("installing the active slot: %v", err)
-	}
-	sess.mu.Lock()
-	beforeClaim := sess.regClaim
-	sess.mu.Unlock()
-	if ok := sess.transferCustodyForAdmission(sess.c, subject, withheldSeq, &activeProbe); ok {
-		t.Fatal("custody was transferred out from under a LIVE action: the action is its " +
-			"holder's capability and the transfer must be withheld until it drains")
-	}
-	activeNow, activeMsg, err := asm.jsa.loadInflightRecord(subject)
-	if err != nil || activeNow == nil {
-		t.Fatalf("reloading the active slot: %v", err)
-	}
-	if activeNow.Claim == beforeClaim && activeNow.ActionToken == _EMPTY_ {
-		t.Fatal("the fixture did not actually hold an active slot; the withholding assertion " +
-			"above proves nothing")
-	}
-
-	// NOW THE DRAIN: the action goes away and the predecessor's claim stays, which is
-	// exactly what startActionDrain leaves behind and exactly where the stall begins.
-	drained := *activeNow
-	drained.State = mqttInflightPubRelReady
-	drained.ActionToken, drained.ActionClaim, drained.ActionClaimSeq = _EMPTY_, _EMPTY_, 0
-	if _, err := asm.jsa.storeInflightCAS(subject, activeMsg.Sequence, &drained); err != nil {
-		t.Fatalf("draining the action: %v", err)
-	}
-	rec, smsg, err = asm.jsa.loadInflightRecord(subject)
-	if err != nil || rec == nil || smsg == nil {
-		t.Fatalf("reloading the drained slot: %v", err)
-	}
-
 	stalled := *rec
 	stalled.Claim = mqttNewInflightNonce()
 	if stalled.ClaimSeq > 0 {
@@ -1327,7 +1277,6 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 		}
 		return nil
 	})
-	_ = ourClaim
 
 	// The client completes it, and the identifier's Receive Maximum slot is released:
 	// the next message arrives, which a stalled session could not deliver.
@@ -1353,7 +1302,7 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 //
 // Mutation M1: reinstate dup from dcount > 1 and consume it at the sender — the first
 // PUBLISH then arrives with DUP set.
-func TestMQTTAffineRefusalBeforeTrackingSendsFirstPublishWithoutDup(t *testing.T) {
+func TestMQTTRefusalBeforeTrackingSendsFirstPublishWithoutDup(t *testing.T) {
 	// NOT parallel: the pre-send hook is process-global.
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
@@ -2079,8 +2028,7 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	// AckWait re-offer that gets PAST the expiry gate opens a send section and attempts
 	// this same intent delete, so a rising count is proof of exactly the event the
 	// property needs: a re-offer that MET the held entry with the interval elapsed. A
-	// delivery-callback counter would not do for the affine path, which has its own
-	// callback, and a sleep proves nothing on either.
+	// sleep proves nothing.
 	var reoffers atomic.Int32
 	restore := setMQTTTestMarkerDeleteHook(func(caller, subject string, seq uint64) error {
 		if caller == mqttMarkerCallerSender && ambiguous.Load() {
@@ -2164,100 +2112,6 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	}
 	testInflightCompleteQoS2(t, cs, rs, gotPI)
 	testMQTTFlush(t, cs, nil, rs)
-}
-
-// X6a (holistic round 2, finding 1, AFFINE path): the same property on the shared QoS 2
-// affine callback, which had its own expiry gate. Mutation M67: gate that callback on
-// !transmitted alone.
-func TestQ2AffExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
-	// NOT parallel: the marker delete hook is process-global.
-	b := testQ2AffSetup(t, "x6aff")
-	c, r := b.member(t, "x6affA", 300)
-	defer c.Close()
-
-	var ambiguous atomic.Bool
-	ambiguous.Store(true)
-	sectionPI := make(chan uint16, 1)
-	// THE RE-OFFER COUNTER LIVES HERE, on the hook that is already load-bearing. Every
-	// AckWait re-offer that gets PAST the expiry gate opens a send section and attempts
-	// this same intent delete, so a rising count is proof of exactly the event the
-	// property needs: a re-offer that MET the held entry with the interval elapsed. A
-	// delivery-callback counter would not do for the affine path, which has its own
-	// callback, and a sleep proves nothing on either.
-	var reoffers atomic.Int32
-	restore := setMQTTTestMarkerDeleteHook(func(caller, subject string, seq uint64) error {
-		if caller == mqttMarkerCallerSender && ambiguous.Load() {
-			reoffers.Add(1)
-			select {
-			case sectionPI <- testInflightPIFromMarkerSubject(t, subject):
-			default:
-			}
-			return errors.New("test: the intent delete's response was lost")
-		}
-		return nil
-	})
-	defer restore()
-
-	cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "x6aff-pub", cleanStart: true}, b.o.MQTT.Host, b.o.MQTT.Port)
-	defer cp.Close()
-	testMQTTReadConnAckV5(t, rp)
-	testMQTTPubV5Props(t, cp, rp, 2, false, 1, b.topic, []byte("held"), mqttV5PropsWithExpiry(30))
-
-	if _, pl, _, _, got := testMQTTTryReadPublishV5(r, 800*time.Millisecond); got {
-		t.Fatalf("nothing may be written while the intent is unresolved, got %q", pl)
-	}
-	var pi uint16
-	select {
-	case pi = <-sectionPI:
-	case <-time.After(5 * time.Second):
-		t.Fatal("no send section reached the intent window")
-	}
-	testMQTTWaitSendSectionClosed(t, testInflightSession(t, b.s, "x6affA"), pi)
-	ack, tracked := testInflightEntry(t, b.s, "x6affA", pi)
-	if !tracked || !ack.intentUnresolved {
-		t.Fatalf("the ambiguous intent must leave THIS entry held unresolved, got tracked=%v %+v",
-			tracked, ack)
-	}
-	// TWO INSTRUMENTS, and they measure different halves of one property.
-	//
-	// The re-offer counter proves re-offers actually MET the held entry while the interval
-	// was elapsed — without it the assertions below are about an entry nothing examined.
-	// The clock counter proves WHERE the gate stopped: only an entry classified
-	// proven-unsent reaches the interval arithmetic, so an unresolved one must never read
-	// this clock at all. Mutation M64 (gate on !transmitted alone) turns that zero into a
-	// read, an expiry and a released identifier.
-	var clockReads atomic.Int32
-	base := reoffers.Load()
-	unclock := setMQTTTestExpiryNow(func() time.Time {
-		clockReads.Add(1)
-		return time.Now().Add(60 * time.Second)
-	})
-	defer unclock()
-	testInflightRequireReoffers(t, &reoffers, base, 2)
-	if n := clockReads.Load(); n != 0 {
-		t.Fatalf("an entry held with an UNRESOLVED intent must never reach the expiry "+
-			"arithmetic — its marker may already be gone, so it may have reached the client — "+
-			"but the gate's clock was read %d times", n)
-	}
-	ack2, tracked2 := testInflightEntry(t, b.s, "x6affA", pi)
-	if !tracked2 {
-		t.Fatalf("the held identifier %d was released by an elapsed expiry", pi)
-	}
-	ack = ack2
-	if ack.transmitted || ack.markerSeq == 0 || !ack.intentUnresolved {
-		t.Fatalf("the unresolved entry keeps its captured marker and is not transmitted, got %+v", ack)
-	}
-	asm := testMQTTGetAccountSessionManager(t, b.s, "x6affA")
-	if smsg, err := asm.jsa.loadLastMsgFor(mqttSessStreamName, ack.slot.name.subject); err != nil || smsg == nil {
-		t.Fatalf("the register must survive an elapsed expiry while the intent is unresolved: msg=%v err=%v", smsg, err)
-	}
-
-	ambiguous.Store(false)
-	flags, gotPI, _ := testMQTTReadPubV5Raw(t, r, b.topic, []byte("held")) // the fixed header: its DUP bit
-	if gotPI != pi || flags&mqttPubFlagDup != 0 {
-		t.Fatalf("want the held identifier %d with DUP=0, got pi=%d flags=%x", pi, gotPI, flags)
-	}
-	b.completeExchange(t, c, r, gotPI)
 }
 
 // T2 (issue #101, arm A, on the wire). The message must not be lost.
@@ -2370,7 +2224,7 @@ func realPubRelScan(asm *mqttAccountSessionManager, subject string) ([]mqttStore
 		}
 		records = append(records, mqttStoredPubRel{
 			seq: smsg.Sequence, pi: shape.pi, srcDur: shape.srcDur, srcSeq: shape.srcSeq,
-			affRef: shape.affRef, owner: shape.owner, shapeErr: derr,
+			owner: shape.owner, shapeErr: derr,
 		})
 	}
 }

@@ -778,7 +778,7 @@ func mqttZeroIf(cond bool, v int) int {
 // this packet — so a group durable is never deleted while the persisted record
 // might still claim membership. A re-SUBSCRIBE of a pre-existing filter keeps its
 // membership and runtime state. The connection is closing regardless. Spec5 [4.8.2].
-func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs []*subscription, consSnap map[string]*ConsumerConfig, snap *mqttSubSnapshot, q2AffPrePacket bool) {
+func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs []*subscription, consSnap map[string]*ConsumerConfig, snap *mqttSubSnapshot) {
 	// Restore EVERYTHING the packet mutated — the membership maps AND sess.cons —
 	// before the confirm-save, so the record is written from a fully rolled-back
 	// view: a QoS0->QoS1 upgrade's new consumer must not be persisted under the
@@ -891,21 +891,11 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 	// the pre-adoption one: it claims nothing started since the adoption. Classifying those
 	// deliveries now, under this same lock, is what stops the reactivated drain acking away
 	// a source it owes — and the cancel half is not optional, because a callback parked in
-	// storeInflightRegister would otherwise confirm and transmit a sequence this drain does
+	// runInflightAdmission would otherwise confirm and transmit a sequence this drain does
 	// not claim (confirmInflightRegister checks the pending entry's identity, never drain
 	// membership).
 	rollbackWithdrawn := sess.reclassifyReactivatedDrainsLocked(reactivated, mqttLicenceOf(c))
 	sess.mu.Unlock()
-	// Detach a session-affine QoS 2 path this packet provisioned, BEFORE the
-	// confirm-save: the restored record must not name a consumer that is about to
-	// be deleted. The deletion itself waits for that save to be confirmed, exactly
-	// as the packet's other consumers do. A path that predates the packet is left
-	// alone. Spec5 [4.8.2].
-	var q2AffUnwind mqttQ2AffUnwind
-	if !q2AffPrePacket {
-		// disposeNow: unchanged here too; see the note at the unused-path unwind.
-		q2AffUnwind = sess.prepareQ2AffineUnwind(c, true)
-	}
 	outcome, err := sess.saveClassified(tok)
 	if err != nil {
 		// Could not confirm the rolled-back record. Do not release/delete anything
@@ -933,13 +923,7 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 			// source is simply re-offered under a fresh one.)
 			sess.reopenTeardownDelivery(rollbackClosed)
 			sess.unvoidRegNonces(rollbackVoided)
-			// Same reasoning for the affine path: nothing was deleted, so the session
-			// must go back to describing the resources that are still live.
-			sess.restoreQ2AffineUnwind(q2AffUnwind)
-			// And the shared membership, LAST — after the affine unwind, because a shared
-			// QoS 2 membership with no affine generation is a record shape
-			// mqttValidateRecordAffinePair refuses, so this order keeps the in-memory
-			// pairing that shape rests on. Only on THIS arm: an ambiguous rollback may
+			// And the shared membership. Only on THIS arm: an ambiguous rollback may
 			// have stored exactly the rolled-back record, and the resolver settles it by
 			// re-attempting those bytes. See restoreAttemptedShared. issue #43.
 			sess.restoreAttemptedShared(attemptedShared)
@@ -969,14 +953,14 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 			// discover them.
 			withdrawn := rollbackWithdrawn
 			sess.retainOnLanded(func(rtok recordTx) {
-				sess.finishSubscribeRollback(c, rtok, subs, added, rollbackCancels, snap, q2AffUnwind, rollbackSurv)
+				sess.finishSubscribeRollback(c, rtok, subs, added, rollbackCancels, snap, rollbackSurv)
 				sess.voidRegistersOnStream(c, withdrawn, mqttLicenceOf(c))
 			})
 		}
 		c.Errorf("MQTT: unable to persist rolled-back session after SUBSCRIBE failure: %v", err)
 		return
 	}
-	sess.finishSubscribeRollback(c, tok, subs, added, rollbackCancels, snap, q2AffUnwind, rollbackSurv)
+	sess.finishSubscribeRollback(c, tok, subs, added, rollbackCancels, snap, rollbackSurv)
 	// Confirmed, so the verdicts naming these pairs are durable and the never-transmitted
 	// registers and markers may go, exactly as commitDrains hands a staged drain's over.
 	sess.voidRegistersOnStream(c, rollbackWithdrawn, mqttLicenceOf(c))
@@ -997,7 +981,7 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 //
 // No lock held on entry.
 func (sess *mqttSession) finishSubscribeRollback(c *client, tok recordTx, subs []*subscription, added []addedCons,
-	cancels []mqttRegCancellation, snap *mqttSubSnapshot, q2AffUnwind mqttQ2AffUnwind,
+	cancels []mqttRegCancellation, snap *mqttSubSnapshot,
 	surv mqttSharedSurvivors) {
 	// The rolled-back record is confirmed, so the restored view is the settled one: a
 	// retention the rollback put back is accounted for by the pre-packet state it restored.
@@ -1006,7 +990,6 @@ func (sess *mqttSession) finishSubscribeRollback(c *client, tok recordTx, subs [
 	sess.mu.Unlock()
 	// Durable in the rolled-back record already; the tombstone is cleanup.
 	sess.secureRegCancellations(c, tok, cancels, mqttLicenceOf(c))
-	sess.finishQ2AffineUnwind(c, q2AffUnwind)
 
 	// A raw subscription "existed before" this packet if the restored membership
 	// still holds its filter. The level-up sid ("<mainsid without .>> fwc") maps

@@ -146,7 +146,7 @@ func (f *testSharedHandBackFix) reoffer(t *testing.T, qos byte) {
 //
 // Mutations: M7b (no binding for shared -> the late PUBACK advances nothing), M15/M16 (the gate's
 // predicate -> a positive ACK is observed), M23 (the deletion gate refuses the typed proof -> the
-// register and binding never go), M9 (shared stays slot-only -> no durable abandonment).
+// register and binding never go), M9 (shared writes no exchange arrow -> no durable abandonment).
 func TestSharedDenyNeverAcksTheGroupSource(t *testing.T) {
 	f := testSharedTransmitted(t, "shared-handback-t7")
 	sess := f.e.sess
@@ -400,7 +400,7 @@ func TestSharedQoS0EmitsNothingUnderHandBack(t *testing.T) {
 // after that cleanup.
 //
 // Mutations: M15 (the gate's predicate is the shared prefix alone -> this acknowledgement is handed
-// back), M9 (shared stays slot-only -> the exchange never reaches Terminal).
+// back), M9 (shared writes no exchange arrow -> the exchange never reaches Terminal).
 func TestSharedPubAckSettlesTheSourceThroughTheTerminalContinuation(t *testing.T) {
 	f := testSharedTransmitted(t, "shared-puback-t8")
 	sess := f.e.sess

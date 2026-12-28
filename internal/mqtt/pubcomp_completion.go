@@ -37,8 +37,7 @@ import "time"
 // The same worker, with an empty ack set, owns every terminal cleanup of a RECORDED ordinary
 // completion that did not settle inline — the drain's, the handler's, recovery's — so none of
 // them depends on a structure a delivered entry can displace (the cleanup-ownership property;
-// consults 23-24). Affine slots keep retainAndReconcileTerminal: a different class,
-// defined once by mqttDurIsSlotOnlyClass.
+// consults 23-24).
 //
 // # What it does not do
 //
@@ -72,7 +71,7 @@ type mqttPubCompOwed struct {
 // completion is already recorded.
 //
 // JOINS a record already gathering acks for this exchange rather than starting another worker.
-// Reserves the identifier as retainAndReconcileTerminal did — the terminal placeholder, installed
+// Reserves the identifier with the terminal placeholder, installed
 // only when nothing reserves the identifier (never over a delivered entry, which reserves it
 // itself, or over a successor).
 //
@@ -166,7 +165,7 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		sess.releaseTerminalReservation(ref)
 		return
 	}
-	res := sess.mqttTerminalizeOnPubComp(c, ref)
+	res := sess.mqttTerminalizeOnPubComp(ref)
 	if !res.recorded {
 		sess.schedulePubCompOwed(c, rec)
 		return
@@ -190,7 +189,7 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		// retained slot unexcluded.
 		sess.releaseRetainedTerminalReservation(c, ref)
 	case mqttTerminalHeldByAction:
-		if sess.answerLocalAction(ref.name.pi, res.heldToken, false) {
+		if sess.answerLocalAction(ref.name.pi, res.heldToken) {
 			// THIS process's live action holds exactly the observed token, so its drain carries
 			// the cleanup (startActionDrain -> the paired drain completion) and its hold reserves
 			// the identifier.
@@ -235,9 +234,8 @@ func (sess *mqttSession) retirePubCompOwed(rec *mqttPubCompOwed) {
 }
 
 // answerLocalActionLocked is the delegation of an answered exchange's terminal cleanup to this
-// process's live action, and it reports whether that delegation is sound: for an ordinary
-// exchange the live action must hold exactly the token finalize observed
-// (localActionHoldingLocked); for the slot-only class, any send hold reserving the identifier.
+// process's live action, and it reports whether that delegation is sound: the live
+// action must hold exactly the token finalize observed (localActionHoldingLocked).
 // The action that holds EXACTLY the observed token is marked answered BEFORE the caller releases
 // the terminal reservation, so no gap opens in which an acquired-but-unbound redelivery finds
 // neither the reservation nor the mark and writes a PUBREL the client has already answered. Only
@@ -245,22 +243,19 @@ func (sess *mqttSession) retirePubCompOwed(rec *mqttPubCompOwed) {
 // takeover reused the session) still owes its PUBREL and is never marked.
 //
 // sess.mu must be held.
-func (sess *mqttSession) answerLocalActionLocked(pi uint16, token string, slotOnly bool) bool {
+func (sess *mqttSession) answerLocalActionLocked(pi uint16, token string) bool {
 	act := sess.localActionHoldingLocked(pi, token)
 	if act != nil {
 		act.pubCompAnswered = true
-	}
-	if slotOnly {
-		return sess.sendReservedLocked(pi)
 	}
 	return act != nil
 }
 
 // answerLocalAction is answerLocalActionLocked taking the session lock itself.
-func (sess *mqttSession) answerLocalAction(pi uint16, token string, slotOnly bool) bool {
+func (sess *mqttSession) answerLocalAction(pi uint16, token string) bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	return sess.answerLocalActionLocked(pi, token, slotOnly)
+	return sess.answerLocalActionLocked(pi, token)
 }
 
 // registeredActionLocked reports whether act — this exact holder object, not merely one carrying

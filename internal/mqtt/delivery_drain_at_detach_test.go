@@ -1075,7 +1075,7 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 		sess.subs = map[string]byte{}
 		sess.cons = map[string]*ConsumerConfig{}
 		sess.drains, sess.drainByDur, sess.adoptedDrains, sess.sharedSubs = nil, nil, nil, nil
-		sess.q2AffConsumer, sess.pubRelConsumer = nil, nil
+		sess.pubRelConsumer = nil
 	}
 	shapes := []shape{
 		{"ordinary membership", func() {
@@ -1117,10 +1117,9 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 				"$share/g2/other": {QoS: 1, Main: mqttSharedAcquisition{Inc: 1}},
 			}
 		}, []string{sharedMain, sharedUp, sharedOther}, []string{sharedUpAtMainInc, sharedOtherInc, "dur-never"}},
-		{"affine and PUBREL", func() {
-			sess.q2AffConsumer = &ConsumerConfig{Durable: "dur-aff"}
+		{"PUBREL", func() {
 			sess.pubRelConsumer = &ConsumerConfig{Durable: "dur-pubrel"}
-		}, []string{"dur-aff", "dur-pubrel"}, []string{"dur-never"}},
+		}, []string{"dur-pubrel"}, []string{"dur-never"}},
 	}
 	for _, sh := range shapes {
 		t.Run(sh.name, func(t *testing.T) {
@@ -1147,9 +1146,6 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 				for _, n := range mqttSharedGroupNamesFor(key, m) {
 					rendered = append(rendered, n.durable)
 				}
-			}
-			if rec.Q2Aff != nil {
-				rendered = append(rendered, rec.Q2Aff.Durable)
 			}
 			if rec.PubRel != nil {
 				rendered = append(rendered, rec.PubRel.Durable)
@@ -1403,7 +1399,7 @@ func TestUnreferencedDurableMarkerIsSkippedByEveryReader(t *testing.T) {
 
 // T16: a marker whose durable a LIVE ownership other than an ordinary membership references
 // still counts: a surviving UNSUBSCRIBE drain, an adopted drain, a shared level-up membership,
-// the affine QoS 2 durable.
+// the PUBREL durable.
 func TestMarkersOfLiveOwnershipStillCount(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1426,9 +1422,9 @@ func TestMarkersOfLiveOwnershipStillCount(t *testing.T) {
 			_, _, up := mqttSharedNames("lu", "live", 6)
 			return up
 		}},
-		{"affine QoS 2 durable", func(sess *mqttSession) string {
-			sess.q2AffConsumer = &ConsumerConfig{Durable: "dur-aff-" + nuid.Next()}
-			return sess.q2AffConsumer.Durable
+		{"PUBREL durable", func(sess *mqttSession) string {
+			sess.pubRelConsumer = &ConsumerConfig{Durable: "dur-pubrel-" + nuid.Next()}
+			return sess.pubRelConsumer.Durable
 		}},
 	}
 	for _, c := range cases {

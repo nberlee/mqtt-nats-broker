@@ -234,8 +234,7 @@ func TestADrainAfterTheReservationOpenedLeavesNoVerdict(t *testing.T) {
 // be, so there is nothing to call void, and the entry goes with the cancellation. The admission
 // entered afterwards writes nothing.
 //
-// Mutation M6: the verdict is staged whatever the custody -> it stays; the slot-only exclusion is
-// dropped -> the slot-only verdict goes.
+// Mutation M6: the verdict is staged whatever the custody -> it stays.
 func TestACancellationBeforeTheReservationOpensStagesNoVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -268,19 +267,6 @@ func TestACancellationBeforeTheReservationOpensStagesNoVerdict(t *testing.T) {
 			testRequireNoDurableVerdict(t, f.e)
 		})
 	}
-	t.Run("a slot-only allocation still stages its verdict", func(t *testing.T) {
-		// Its store takes no reservation, so the absence of one says nothing.
-		e := testNewInflightEnv(t, "void-slot-only")
-		dur := mqttQ2AffineConsumerDurablePrefix + nuid.Next()
-		e.sess.mu.Lock()
-		pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 41, 1), mqttOfferOrigin{})
-		nonce := e.sess.pendingPublish[pi].regNonce
-		e.sess.voidRegistrationsLocked(dur, mqttLicenceOf(e.c))
-		e.sess.mu.Unlock()
-		if !testVoidVerdict(e.sess, nonce) || !testEntryStands(e.sess, pi) {
-			t.Error("a slot-only store that may be out lost its verdict or its reservation")
-		}
-	})
 	t.Run("a stale licence is refused", func(t *testing.T) {
 		f := newT36Fix(t, "void-stale-licence")
 		f.e.sess.mu.Lock()

@@ -49,7 +49,7 @@ func testRow2OpenSection(t *testing.T, clientID string, qos byte) *testRow2PubSe
 		t.Fatalf("the section did not open with its output object: ok=%v out=%v", ok, tok.out)
 	}
 	cur, _, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil || cur.State != mqttInflightPublish || mqttDurIsSlotOnlyClass(cur.Dur) {
+	if err != nil || cur == nil || cur.State != mqttInflightPublish {
 		t.Fatalf("the fixture must be an ordinary publish slot: %+v (%v)", cur, err)
 	}
 	return &testRow2PubSection{e: e, tc: tc, pi: pi, subject: subject, tok: tok}

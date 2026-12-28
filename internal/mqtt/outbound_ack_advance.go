@@ -16,7 +16,6 @@ package mqtt
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 )
 
 // The acknowledgement-driven advance (issue #107 row 3): one CLIENT ACKNOWLEDGEMENT moves the
@@ -302,11 +301,10 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 	}
 	switch slotTo {
 	case mqttInflightPublishTerminal:
-		// THE PUBLISH TERMINAL ARROW IS TRANSMISSION-BOUND AND REFUSES A LIVE TOKEN. These are
-		// the guards casInflightSlot(mqttSlotAdvanceAcknowledgedTerminal) applies at the store,
-		// reconstructed here because the authority batch bypasses that path: the exact-sequence
-		// CAS then keeps them true at commit. A PUBREC is deliberately neither (see
-		// intendPubRelSlot).
+		// THE PUBLISH TERMINAL ARROW IS TRANSMISSION-BOUND AND REFUSES A LIVE TOKEN: a PUBACK
+		// names one transmission, and terminal authority recorded over a successor would license
+		// disposing of an exchange the client never answered. The exact-sequence CAS keeps both
+		// true at commit. A PUBREC is deliberately neither (see intendPubRelSlot).
 		if reg.Acq != r.Acq {
 			return nil, fmt.Errorf("acknowledgement advance of exchange %q answers transmission %d while the slot "+
 				"stands at transmission %d: an acknowledgement answers ONE transmission", cur.Nonce, r.Acq, reg.Acq)
@@ -443,61 +441,32 @@ func (jsa *mqttJSA) opAdvanceExchangeAck(r *mqttAdvanceExchangeAckRequest) (mqtt
 	return jsa.commitOp(tr)
 }
 
-// mqttAckExchangeClass is what an acknowledgement of one in-flight slot must advance.
-type mqttAckExchangeClass uint8
-
-const (
-	// mqttAckSlotOnly: an experimental affine slot. No exchange exists for that class (its
-	// conversion is issue #300's), so the slot's own arrow is the whole record of the answer.
-	mqttAckSlotOnly mqttAckExchangeClass = iota + 1
-	// mqttAckExchange: an ordinary obligation standing beside its exchange. The answer is one
-	// fact about both records, so both move in ONE atomic batch.
-	mqttAckExchange
-	// mqttAckRefused: an ordinary slot whose exchange is absent, unreadable or names another
-	// obligation. No route is licensed; the caller writes nothing and keeps its continuation.
-	mqttAckRefused
-)
-
-// ackExchangeFor is THE acknowledgement class gate, the one definition every acknowledgement
-// arrow (PUBACK, refused PUBREC, successful PUBREC) consults.
+// ackExchangeFor is THE acknowledgement gate, the one definition every acknowledgement arrow
+// (PUBACK, refused PUBREC, successful PUBREC, PUBCOMP) consults: it returns the readable exchange
+// that stands beside the slot, and the answer moves both in ONE atomic batch.
 //
-// The class is the source durable's prefix (consult 17), decided BEFORE any read: an affine slot
-// has no exchange. Every other slot — a shared-group QoS 1 slot included since 7a — is ORDINARY. An
-// ORDINARY slot is admitted beside its exchange in one
-// opAdmitPublish batch, so an ordinary slot without a readable matching exchange is either a
-// transient read failure or a shape this broker does not write — and neither licenses the
-// slot-only arrow, which would leave the exchange at PUBLISH for recovery to call delivery owed
-// (consult 20, superseding consult 18's "explicit absence means a legacy register").
+// A slot is admitted beside its exchange in one opAdmitPublish batch, so a slot without a
+// readable matching exchange is either a transient read failure or a shape this broker does not
+// write — and neither licenses an arrow on the slot alone, which would leave the exchange at
+// PUBLISH for recovery to call delivery owed (consult 20, superseding consult 18's "explicit
+// absence means a legacy register"). On false the caller writes nothing and keeps its
+// continuation.
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) ackExchangeFor(cur *mqttInflightRecord, gen string) (mqttAckExchangeClass, *mqttOutboundExchange) {
+func (sess *mqttSession) ackExchangeFor(cur *mqttInflightRecord, gen string) (*mqttOutboundExchange, bool) {
 	if cur == nil || sess.asm == nil {
-		return mqttAckRefused, nil
-	}
-	if mqttDurIsSlotOnlyClass(cur.Dur) {
-		return mqttAckSlotOnly, nil
+		return nil, false
 	}
 	x, _, err := sess.jsa.loadOutboundExchange(sess.id, sess.asm.sessStreamEpoch, gen, cur.Lin)
 	if err != nil || x == nil || x.Nonce != cur.Lin || x.PI != cur.PI {
-		return mqttAckRefused, nil
+		return nil, false
 	}
 	// The pair must state one shared dependency (or none): a contradiction is a shape this broker
 	// does not write, and no acknowledgement route is licensed over it.
 	if mqttCheckSharedAcqPair(cur, x) != nil {
-		return mqttAckRefused, nil
+		return nil, false
 	}
-	return mqttAckExchange, x
-}
-
-// mqttDurIsSlotOnlyClass is the class half of ackExchangeFor, stated once: the EXPERIMENTAL
-// affine source durable, which has no exchange (its conversion and storeInflightRegister's final
-// deletion are issue #300's). A shared-group durable is not in it: since 7a a shared QoS 1 delivery
-// is admitted through the authority and is ordinary everywhere (outbound_shared_acq.go). Callers
-// holding only a slot REFERENCE (the terminal-cleanup dispositions) ask it directly rather than
-// restating the prefix; an ordinary slot answers false whatever its exchange read would say, so an
-// unreadable exchange never selects a slot-only route.
-func mqttDurIsSlotOnlyClass(dur string) bool {
-	return strings.HasPrefix(dur, mqttQ2AffineConsumerDurablePrefix)
+	return x, true
 }
 
 // advanceExchangeAck is the one route both acknowledgement callers take to the atomic advance,

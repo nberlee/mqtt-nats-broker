@@ -20,10 +20,9 @@ import "testing"
 // planted Ordinary entry is visibly a claim the fixture makes rather than an accident of a literal.
 
 // testOpenStoreCustody opens the allocation's admission custody, as production does before any
-// ordinary register store (the authority admission opens it, openAdmissionCustodyLocked). A test
-// that drives the standalone store door — whose only production caller is the affine delivery —
-// with an ORDINARY durable states that precondition here; without it the landing promotes
-// nothing, because an Ordinary entry exists only under custody.
+// register store (openAdmissionCustodyLocked). A test that drives the ladder itself
+// (testStoreRegister) states that precondition here; without it the landing promotes nothing,
+// because an Ordinary entry exists only under custody.
 func testOpenStoreCustody(t *testing.T, sess *mqttSession, pi uint16) {
 	t.Helper()
 	sess.mu.Lock()

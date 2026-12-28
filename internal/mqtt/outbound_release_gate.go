@@ -30,7 +30,7 @@ import (
 // old generation, and physical deletion becomes a duty like any other, authorized later by the
 // resource CAS. Question 5 is emphatically NOT "stop waiting" — it is "wait for the right thing".
 //
-// # The four facts
+// # The three facts
 //
 //  1. COMMITTED CLOSURE. The closure record exists and the generation's ledger is SEALED at a
 //     bound. This is what makes "no new duty can enter G" a fact rather than a race: without it
@@ -43,12 +43,10 @@ import (
 //     surviving duties are not abandoned, they are ENROLLED, and some broker serving the account
 //     will come back for them. Releasing metadata while a duty exists that nothing will ever
 //     traverse is the real hazard here, and this is the condition that excludes it.
-//  4. THE AFFINE TARGET IS ITSELF ENROLLED. It lives in a transient teardown object built
-//     inside finishAdoptedTeardown, so nothing durable names it — a crash after metadata
-//     release loses it outright. It must already belong to the inventory. (The shared group
-//     durables are not this gate's: a generation's shared ACQUISITIONS are released by the
-//     shared closing from the generation's own acquisition ledger, behind a gate of their
-//     own, before this one is consulted. See shared_lifecycle_ops.go.)
+//
+// The shared group durables are not this gate's: a generation's shared ACQUISITIONS are released
+// by the shared closing from the generation's own acquisition ledger, behind a gate of their own,
+// before this one is consulted. See shared_lifecycle_ops.go.
 //
 // # Why an open cursor cannot be required on its own
 //
@@ -190,7 +188,7 @@ func mqttAdoptedReleaseBlockedBy(id, gen string, f mqttAdoptedReleaseFacts) []mq
 	// A ROOT IS OWNERSHIP BECAUSE AN IMPLEMENTED EXECUTOR OWNS WHAT IT LEADS TO (issue #107 7d). Every
 	// closed generation is a discarded one (issue #133), and the executor performs a discarded
 	// generation's retirement in full — every obligation ended and its records deleted, every
-	// consumer disposed of, authorized and deleted, the affine and retained work as before — so a
+	// consumer disposed of, authorized and deleted, the retained work as before — so a
 	// reachable root is durable recovery ownership even while a supported step is withheld.
 	if !f.RootEnrolled {
 		switch {

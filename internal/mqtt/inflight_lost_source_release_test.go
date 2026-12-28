@@ -15,6 +15,7 @@ package mqtt
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nats-io/nuid"
@@ -68,7 +69,7 @@ func TestMQTTInflightRecoveryConsumesAProvenUnsentRegisterOverALostSource(t *tes
 			e := testNewInflightEnv(t, "client-f102-"+nuid.Next())
 			dur := e.sess.idHash + "_" + nuid.Next()
 
-			// An ordinary (QoS 2) SINGLETON: not shared, not affine, not cancelled, not
+			// An ordinary (QoS 2) SINGLETON: not shared, not cancelled, not
 			// retired, no drain. Every one of those is diverted before the routing site,
 			// so a fixture carrying one would never reach the arm under test.
 			sseq := e.publishSource(t, dur)
@@ -374,87 +375,52 @@ func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) 
 	}
 }
 
-// TestMQTTInflightLostSourceDropSurvivesTheClaimContest covers the two rebuild sites that
-// can carry the routed verdict away.
-//
-// A plain QoS 2 PUBLISH-phase register on a non-shared durable is a CUSTODY candidate, so
-// it goes through claimRecoveredTransferableInflight and comes back as a REBUILT
-// mqttRecoveredInflightReg. The routing verdict was decided before that contest, so a
-// rebuild that forgets to carry it turns a droppable pair back into a reservation. Every
-// ordinary register is QoS 2, so every issue #104 fixture enters the contest; this one pins the
-// rebuild arms by name.
-//
-// Two arms, because the rebuilds are not interchangeable. The successful CAS and the
-// moved-and-ours reread each produce an eligible PUBLISH register that returns to the
-// marker-proven arm. The THIRD rebuild — the action/terminal reread — yields
-// mqttInflightClaimWithheld and is routed to pastPubRec, which never comes back here, so
-// no issue #104 oracle covers it and the plan says so rather than pretending otherwise.
-func TestMQTTInflightLostSourceDropSurvivesTheClaimContest(t *testing.T) {
+// TestMQTTInflightLostSourceDropWritesNoRegister pins that recovery consumes a proven-unsent
+// QoS 2 pair over a Lost source on the body it read. No pass rewrites a register to take custody
+// of it, so a store that fails every register write changes nothing about the drop.
+func TestMQTTInflightLostSourceDropWritesNoRegister(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		// faultFirstStore makes the custody CAS LAND and then report failure, which is the
-		// lost-response shape: the reread finds this session's own claim at a moved
-		// sequence and adopts the body. That is the second rebuild site.
-		faultFirstStore bool
-	}{
-		{name: "custody CAS succeeds"},
-		{name: "moved and ours", faultFirstStore: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			e := testNewInflightEnv(t, "client-f102-contest-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+	e := testNewInflightEnv(t, "client-lost-source-no-write-"+nuid.Next())
+	dur := e.sess.idHash + "_" + nuid.Next()
 
-			// QoS 2, non-shared, publish, not retired, not cancelled: a custody candidate.
-			// Proven-unsent over a Lost source, so the drop is what must survive.
-			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
-			if _, mk := e.loadMarker(t, pi); mk == nil {
-				t.Fatal("fixture: the marker must be present, or this is not the drop arm")
-			}
+	sseq := e.publishSource(t, dur)
+	pi := e.track(t, dur, sseq, 2)
+	if _, mk := e.loadMarker(t, pi); mk == nil {
+		t.Fatal("fixture: the marker must be present, or this is not the drop arm")
+	}
 
-			e.asm.mu.Lock()
-			e.asm.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
-				return mqttInflightSourceLost
-			}
-			if tc.faultFirstStore {
-				jsa := &e.asm.jsa
-				faulted := false
-				e.asm.testInflightStore = func(subject string, expectSeq uint64, r *mqttInflightRecord) (uint64, error) {
-					seq, err := jsa.storeInflightCAS(subject, expectSeq, r)
-					if !faulted && err == nil {
-						// LANDED, then reported lost. Faulted once only: the contest's
-						// reread has to meet the write, not a second fault.
-						faulted = true
-						return 0, errors.New("test: the custody CAS response was lost")
-					}
-					return seq, err
-				}
-			}
-			e.asm.mu.Unlock()
+	var writes atomic.Int32
+	e.asm.mu.Lock()
+	e.asm.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
+		return mqttInflightSourceLost
+	}
+	e.asm.testInflightStore = func(string, uint64, *mqttInflightRecord) (uint64, error) {
+		writes.Add(1)
+		return 0, errors.New("test: recovery wrote a register")
+	}
+	e.asm.mu.Unlock()
 
-			e.forgetInMemory()
-			if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
-				t.Fatalf("recoverInflightRegisters: %v", err)
-			}
+	e.forgetInMemory()
+	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
+		t.Fatalf("recoverInflightRegisters: %v", err)
+	}
 
-			e.sess.mu.Lock()
-			_, entry := e.sess.pendingPublish[pi]
-			incomplete := e.sess.piSpaceIncomplete
-			e.sess.mu.Unlock()
-			if incomplete {
-				t.Fatal("fixture: the identifier space was withheld, so nothing was decided " +
-					"about the register under test")
-			}
-			if entry {
-				t.Fatalf("packet identifier %d was reserved after the claim contest: the "+
-					"routed source verdict did not survive the rebuild, so a proven-unsent "+
-					"pair over a source nothing can re-offer was restored instead of consumed", pi)
-			}
-			if e.registerPresent(t, e.regSubject(pi)) {
-				t.Fatal("the durable register survived the drop")
-			}
-		})
+	e.sess.mu.Lock()
+	_, entry := e.sess.pendingPublish[pi]
+	incomplete := e.sess.piSpaceIncomplete
+	e.sess.mu.Unlock()
+	if incomplete {
+		t.Fatal("fixture: the identifier space was withheld, so nothing was decided " +
+			"about the register under test")
+	}
+	if entry {
+		t.Fatalf("packet identifier %d was reserved: a proven-unsent pair over a source "+
+			"nothing can re-offer was restored instead of consumed", pi)
+	}
+	if e.registerPresent(t, e.regSubject(pi)) {
+		t.Fatal("the durable register survived the drop")
+	}
+	if n := writes.Load(); n != 0 {
+		t.Fatalf("recovery wrote %d registers; a register's ownership is its exchange's", n)
 	}
 }

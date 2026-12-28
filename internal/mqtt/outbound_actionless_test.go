@@ -182,14 +182,13 @@ func TestTheActionlessWriterRefusesConcatenatedFrames(t *testing.T) {
 	}
 }
 
-// TestQoS12FrameRequiresActionByClass pins bindSection's rule: a QoS 1/2 frame may take the
-// raw branch only on a slot-only (experimental affine) slot, whatever else its section carries.
+// TestQoS12FrameRequiresAction pins bindSection's rule: a QoS 1/2 frame may never take the raw
+// branch, whatever else its section carries.
 //
 // The empty-subject case is the one this rule closes. acquirePublishAction already refuses such a
 // section, but the raw branch must not depend on a precondition three calls away: a QoS 1/2 frame
 // with no slot name and no acquisition is refused at the writer, never written raw.
-func TestQoS12FrameRequiresActionByClass(t *testing.T) {
-	affine := mqttQ2AffineConsumerDurablePrefix + "grp"
+func TestQoS12FrameRequiresAction(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		qos     byte
@@ -200,7 +199,6 @@ func TestQoS12FrameRequiresActionByClass(t *testing.T) {
 		{"ordinary QoS 1, named slot", 1, "$MQTT_ord", "$MQTT.inflight.x", true},
 		{"ordinary QoS 2, EMPTY slot subject", 2, "$MQTT_ord", "", true},
 		{"ordinary QoS 1, EMPTY slot subject", 1, "", "", true},
-		{"affine QoS 2 (issue #300)", 2, affine, "$MQTT.inflight.y", false},
 		{"QoS 0", 0, "$MQTT_ord", "$MQTT.inflight.z", false},
 	} {
 		var tok mqttSendToken

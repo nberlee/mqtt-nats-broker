@@ -114,10 +114,8 @@ type mqttSession struct {
 	//
 	// Guarded by mu. See classifyQoS2ReleaseAgainstRetirement.
 	retiredGenProven string
-	// asm is the account session manager this session belongs to. Needed by the
-	// shared QoS 2 affinity protocol, whose durable state (the assignment claims)
-	// is account-scoped and reached through instance-scoped helpers, from paths
-	// like clear() that are handed no other account context.
+	// asm is the account session manager this session belongs to, for paths like
+	// clear() that are handed no other account context.
 	asm         *mqttAccountSessionManager
 	subs        map[string]byte     // Key is MQTT SUBSCRIBE filter, value is the subscription QoS
 	noLocalSubs map[string]struct{} // Set of SUBSCRIBE filters that carry the v5 No Local option
@@ -381,7 +379,7 @@ type mqttSession struct {
 	subGate        atomic.Pointer[mqttSubGate]
 	subGateGen     atomic.Uint64
 	pubRelConsumer *ConsumerConfig
-	// pubRelVerified is the PUBREL path's equivalent of q2AffReady: this connection
+	// pubRelVerified says that this connection
 	// has PROVEN the durable exists, rather than trusting a config restored from the
 	// record. Every restore starts it false. See
 	// ensurePubRelConsumerSubscription.
@@ -400,35 +398,6 @@ type mqttSession struct {
 	pubRelIndex *mqttPubRelIndex
 	seq         uint64
 
-	// Session-affine delivery of started shared-subscription QoS 2 messages.
-	// q2AffGen is this session incarnation's durable generation: it namespaces the
-	// copy subject, the consumer durable and the deliver subject, because idHash
-	// alone is reused by a later clean session of the same client ID. Minted at
-	// first provisioning, persisted, restored, and dropped by clear().
-	//
-	// q2AffReady is the ONLY thing a move may consult. It means "the consumer and
-	// its delivery subscription exist AND the session record naming them is
-	// saved" — a non-nil config proves neither, and $MQTT_out is interest-retained,
-	// so a copy stored before the consumer exists is silently discarded by a store
-	// that returns success. Every restore starts it false. See
-	// ensureQ2AffineConsumerSubscription and qos2_shared_affine.go.
-	q2AffGen              string
-	q2AffConsumer         *ConsumerConfig
-	q2AffSubscribed       bool
-	q2AffDeliverySubject  string
-	q2AffDeliverySubjectB []byte
-	q2AffReady            bool
-	// q2AffClosing / q2AffInFlight / q2AffCond are the move-operation lifecycle
-	// fence. A move captures readiness under mu, releases it, then performs
-	// JetStream operations, so a delayed claim CAS could otherwise land AFTER
-	// clear() finished — creating a claim for a terminated generation that stalls
-	// the group delivery forever, since contenders wait on a `claimed` record.
-	// clear() sets q2AffClosing (no new move may start), then waits on q2AffCond
-	// until q2AffInFlight drains, and only then scans and terminates the claims.
-	q2AffClosing  bool
-	q2AffInFlight int
-	q2AffCond     *sync.Cond
-
 	// pendingPublish maps packet identifiers (PI) to JetStream ACK subjects for
 	// QoS1 and 2 PUBLISH messages pending delivery to the session's client.
 	pendingPublish map[uint16]*mqttPending
@@ -444,14 +413,6 @@ type mqttSession struct {
 	// ALONE: no pending-entry replacement, untrack or teardown path edits it, which is what lets
 	// it survive a redelivered PUBREL replacing the terminal placeholder (pubcomp_completion.go).
 	pubCompOwed map[mqttPubCompKey]*mqttPubCompOwed
-	// refusedCarriers remembers which PUBREL RECORDS this connection has already
-	// reported as carrying an affine reference this broker does not write, keyed by
-	// (PUBREL durable, stream sequence). A refused carrier is withheld and re-offered by
-	// AckWait forever, so the diagnostic explaining it is said once per record rather
-	// than once per attempt. See noteQ2AffCarrierRefused for why it is keyed by the
-	// record and not by the packet identifier or the pending entry.
-	refusedCarriers map[mqttDeferredKey]struct{}
-
 	// cpending maps delivery attempts (that come with a JS ACK subject) to
 	// existing PIs.
 	cpending mqttConsumerPending // composite key: jsDur, sseq; see qos_consumer_pending.go
@@ -743,16 +704,6 @@ type mqttSession struct {
 	releaseDelay time.Duration
 	// testCustodyDriver instruments the dispatcher (issue #99 T2*); nil in production, read under mu.
 	testCustodyDriver *mqttCustodyDriverSeams
-	// resumeLineage carries, across the bounded re-runs of ONE recoverInflightRegisters
-	// invocation, every sequence a custody rewrite authoritatively moved each register
-	// through, keyed by the register's nonce. A pass that ends in Reclassify has already
-	// LANDED its rewrites (A→B) but never reached its apply phase; the next pass rewrites
-	// again (B→C) and, seeing only [B,C], would leave the live entry aimed at dead A —
-	// which terminal cleanup's freshness fence then reads as a concurrent rewrite and
-	// preserves forever. Seeding each pass's chain from this map makes it [A,B,C]. Live
-	// only for the duration of the invocation; nil otherwise.
-	resumeLineage map[string][]uint64
-
 	// deferred records QoS 1/2 delivery ATTEMPTS that reached a callback and were
 	// withheld, not transmitted: by trackPublish at the effective in-flight cap
 	// (Receive Maximum / MaxAckPending), by the restore verdict or a detached or
@@ -887,16 +838,6 @@ type mqttPersistedSession struct {
 	AcqReleases []mqttSharedAcqRef         `json:"acq_releases,omitempty"`
 	Cons        map[string]*ConsumerConfig `json:"cons,omitempty"`
 	PubRel      *ConsumerConfig            `json:"pubrel,omitempty"`
-	// Q2Aff / Q2AffGen are the session-affine QoS 2 delivery path for shared
-	// subscriptions: the consumer that delivers copies of started deliveries this
-	// session owns, and the generation that namespaces all three of its names.
-	// Because the generation is in EVERY name, a leaked affine consumer can never
-	// expose one session's in-flight message to another. A record carrying any
-	// qos-2 entry in SharedSubs must carry a Q2AffGen; one that does not is refused
-	// rather than interpreted (see mqttValidateRecordAffinePair).
-	// Spec5 [4.8.2]; see qos2_shared_affine.go.
-	Q2Aff    *ConsumerConfig `json:"q2aff,omitempty"`
-	Q2AffGen string          `json:"q2affgen,omitempty"`
 	// Gen is this session incarnation's generation, which namespaces every
 	// resource named after idHash alone (the PUBREL path, the inbound QoS 2 hold
 	// subjects). It is mandatory. A record without one predates generations and is

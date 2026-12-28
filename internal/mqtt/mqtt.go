@@ -261,12 +261,10 @@ const (
 	mqttPubRelDeliverySubjectPrefix = mqttPrefix + "deliver.pubrel."
 	mqttPubRelConsumerDurablePrefix = "$MQTT_PUBREL_"
 
-	// Stream name and subject prefix for shared-subscription QoS 2 assignment
-	// claims: one durable record per (group durable, source sequence) naming the
-	// session generation that owns a STARTED delivery. Permanent retention,
-	// MaxMsgsPer:1, read by direct subject lookup and never consumed. This is the
-	// arbitration record that keeps a started shared QoS 2 delivery with its
-	// chosen client for as long as it exists. See qos2_shared_affine.go.
+	// Stream name and subject prefix of the shared-subscription QoS 2 assignments. Format 4
+	// creates the stream, and nothing writes to it since the experiment that did was removed:
+	// it stays until a format break drops it (issue #313), and startup refuses one that holds
+	// a record (refuseQoS2AssignRecords).
 	mqttQoS2AssignStreamName          = "$MQTT_qos2assign"
 	mqttQoS2AssignStreamSubjectPrefix = mqttPrefix + "qos2.assign."
 
@@ -291,16 +289,6 @@ const (
 	// deletes, so that immunity is given up and the exposure is stated there. See
 	// shared_lifecycle.go.
 	mqttSharedLifecycleStreamSubjectPrefix = mqttPrefix + "shared."
-
-	// Generation-scoped names for a session's affine QoS 2 delivery path on
-	// $MQTT_out: the per-claim copy subject prefix, the internal deliver subject
-	// prefix, and the consumer durable prefix. All three embed the session's
-	// durable generation so a leaked consumer from an earlier generation of the
-	// same client ID can neither read a new generation's copies nor inject into
-	// its delivery subscription. See qos2_shared_affine.go.
-	mqttQ2AffineSubjectPrefix         = mqttPrefix + "out.q2."
-	mqttQ2AffineDeliverPrefix         = mqttPrefix + "deliver.q2."
-	mqttQ2AffineConsumerDurablePrefix = "$MQTT_Q2AFF_"
 
 	// Internal names for MQTT 5.0 Shared Subscriptions ("$share/{ShareName}/
 	// {filter}"). All three are derived deterministically from a hash of the
@@ -376,7 +364,7 @@ const (
 	// delivery, sent WITH a reply subject so JetStream answers once it has been
 	// applied. The ordinary sendAck path is fire-and-forget, which is fine when a
 	// lost ack only costs a redelivery — but not when a durable record is deleted
-	// on the strength of it. See qos2_shared_affine.go.
+	// on the strength of it.
 	mqttJSAAckConfirm = "AC"
 
 	// This is how long to keep a client in the flappers map before closing the
@@ -440,9 +428,8 @@ var (
 	// nothing "because JetStream re-pushes the message at exactly that point
 	// anyway" — true only while AckWait is inside the cap. With a configured
 	// AckWait above it the wait ends long before any redelivery, which is why a
-	// timed-out wait is a DISTINCT verdict from a refusal and why the two classes
-	// carrying no withheld marker (PUBREL, affine copies) NAK on it rather than
-	// returning. See mqttTransmissionTimedOut.
+	// timed-out wait is a DISTINCT verdict from a refusal and why PUBREL, the class
+	// carrying no withheld marker, NAKs on it rather than returning. See mqttTransmissionTimedOut.
 	mqttPhaseGateWaitMax = newMQTTKnob(30 * time.Second)
 )
 
@@ -775,9 +762,4 @@ type mqtt struct {
 	inAbortMu    sync.Mutex
 	inAbort      chan struct{}
 	inAbortFired bool
-
-	// experimentalSharedQoS2 enables the parked session-affine shared QoS 2
-	// path. Production leaves this false, capping only shared subscriptions at
-	// QoS 1. Tests of the preserved experimental implementation opt in.
-	experimentalSharedQoS2 bool
 }

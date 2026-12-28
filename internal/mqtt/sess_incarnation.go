@@ -10,9 +10,7 @@
 // so a paused broker can verify its claim, let a peer finish the whole teardown
 // and create a new session, and only then complete its delete.
 //
-// So the names carry an incarnation generation instead, exactly as the
-// session-affine QoS 2 path already does with q2AffGen (see
-// qos2_shared_affine.go): a late delete from a retired generation cannot name a
+// So the names carry an incarnation generation instead: a late delete from a retired generation cannot name a
 // resource a FRESH INCARNATION owns, because a fresh incarnation mints a new
 // generation and therefore new names. That much is harmless by construction, with no
 // atomicity requirement anywhere.
@@ -105,8 +103,7 @@ func mqttValidSessEpoch(s string) bool {
 }
 
 // mqttValidSessGen reports whether s is a well-formed incarnation generation:
-// exactly mqttSessGenLen characters of the NUID base-62 alphabet. Same rule, and
-// same reasoning, as mqttValidQ2AffGen — an out-of-alphabet body of the right
+// exactly mqttSessGenLen characters of the NUID base-62 alphabet. An out-of-alphabet body of the right
 // length must not be admitted into the identity space, and empty must not collapse
 // "no identity" into it — which is also why an absent generation is rejected rather
 // than accepted as a distinct, unscoped mode.
@@ -155,8 +152,7 @@ func mqttPubRelNames(idHash, gen string) (subject, deliverSubject, durable strin
 }
 
 // mqttValidatePubRelNames checks a PUBREL consumer's config against the three names
-// the given session generation must own. Mirror of mqttValidateQ2AffineNames, and used
-// for the same reason: the durable NAME is what attributes a consumer to a session, so
+// the given session generation must own: the durable NAME is what attributes a consumer to a session, so
 // a config that disagrees with its own name cannot be attributed at all and must not
 // be acted on. The orphan sweep applies it at discovery and again immediately before
 // the delete.

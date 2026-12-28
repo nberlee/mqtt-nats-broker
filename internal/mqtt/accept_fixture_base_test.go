@@ -25,11 +25,9 @@ import (
 // testAcceptAndBind commits one acceptance of whatever shape the standing authority calls for,
 // with a session record derived from the standing one (or a minimal one over none), and binds
 // it. gen, when set, is the generation the fixture expects the lifecycle to allocate.
-func testAcceptAndBind(t *testing.T, jsa *mqttJSA, domainTk, id, epoch, txn, gen, tenure string, clean bool,
-	retire mqttClosingTargets) (*mqttAuthorityTransition, uint64) {
-
+func testAcceptAndBind(t *testing.T, jsa *mqttJSA, domainTk, id, epoch, txn, gen, tenure string, clean bool) (*mqttAuthorityTransition, uint64) {
 	t.Helper()
-	bt, bseq, _ := testAcceptAndBindAs(t, jsa, domainTk, id, epoch, txn, gen, tenure, clean, retire, false)
+	bt, bseq, _ := testAcceptAndBindAs(t, jsa, domainTk, id, epoch, txn, gen, tenure, clean, false)
 	return bt, bseq
 }
 
@@ -39,7 +37,7 @@ func testAcceptWithWillAnchor(t testing.TB, asm *mqttAccountSessionManager, clie
 	t.Helper()
 	txn := mqttNewInflightNonce()
 	bt, _, anchor := testAcceptAndBindAs(t, &asm.jsa, asm.domainTk, clientID, asm.sessStreamEpoch, txn, _EMPTY_,
-		mqttNewInflightNonce(), false, mqttClosingTargets{}, true)
+		mqttNewInflightNonce(), false, true)
 	if anchor == nil {
 		t.Fatalf("the delay-capable acceptance of %q allocated no Will anchor", clientID)
 	}
@@ -47,7 +45,7 @@ func testAcceptWithWillAnchor(t testing.TB, asm *mqttAccountSessionManager, clie
 }
 
 func testAcceptAndBindAs(t testing.TB, jsa *mqttJSA, domainTk, id, epoch, txn, gen, tenure string, clean bool,
-	retire mqttClosingTargets, willDelayCapable bool) (*mqttAuthorityTransition, uint64, *mqttWillAnchor) {
+	willDelayCapable bool) (*mqttAuthorityTransition, uint64, *mqttWillAnchor) {
 
 	t.Helper()
 	al := jsa.loadOutboundAuthority(id, epoch)
@@ -68,7 +66,7 @@ func testAcceptAndBindAs(t testing.TB, jsa *mqttJSA, domainTk, id, epoch, txn, g
 	}
 	ca, err := jsa.composeAcceptance(mqttAcceptRequest{
 		ID: id, Epoch: epoch, Txn: txn, Tenure: tenure, Nonce: "intent-" + txn,
-		At: time.Now().UnixNano(), CleanStart: clean, Retire: retire, WillDelayCapable: willDelayCapable,
+		At: time.Now().UnixNano(), CleanStart: clean, WillDelayCapable: willDelayCapable,
 		RecordExists: recordExists, DisplacedMarker: displaced,
 	}, al, reg)
 	if err != nil {

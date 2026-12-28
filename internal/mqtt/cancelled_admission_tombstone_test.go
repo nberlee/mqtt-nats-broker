@@ -193,7 +193,7 @@ func testTombstoneLateAdmission(t *testing.T, clientID string, window testTombst
 		e.asm.mu.Unlock()
 	})
 
-	w.confirmed = e.sess.admitInflightPublish(e.c, pi, qos, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	w.confirmed = e.sess.admitInflightPublish(e.c, pi, qos, dur, sseq, nonce, nil)
 	mu.Lock()
 	defer mu.Unlock()
 	if fixtureErr != "" {
@@ -388,18 +388,6 @@ func TestOwnOccupantCancellationIsTheOnlyAdoptedRewrite(t *testing.T) {
 		if mqttOwnOccupantCancellation(ref, r) {
 			t.Errorf("%s was adopted as this allocation's own occupant cancellation", tc.name)
 		}
-	}
-	// The slot-only (experimental affine) class, with an identity that matches: refused by its
-	// class alone.
-	affine := ref
-	affine.dur = mqttQ2AffineConsumerDurablePrefix + "x"
-	slotOnly := own()
-	slotOnly.Dur = affine.dur
-	if !affine.matchesRecord(slotOnly) {
-		t.Fatal("fixture: the slot-only record must match its reference's identity")
-	}
-	if mqttOwnOccupantCancellation(affine, slotOnly) {
-		t.Error("the slot-only class was adopted as an ordinary occupant cancellation")
 	}
 	if mqttOwnOccupantCancellation(ref, nil) {
 		t.Error("an absent record was adopted")

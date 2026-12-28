@@ -278,14 +278,12 @@ func TestClearResetsPerConnectionDeliveryFlags(t *testing.T) {
 		t.Fatalf("createOrRestoreSession: %v", err)
 	}
 
-	// The state a connection that used both delivery paths leaves behind.
+	// The state a connection that used PUBREL delivery leaves behind.
 	sess.mu.Lock()
 	genBefore := sess.gen
 	pubRelDeliverBefore := sess.pubRelDeliverySubject
 	sess.pubRelSubscribed = true
 	sess.pubRelVerified = true
-	sess.q2AffSubscribed = true
-	sess.q2AffReady = true
 	sess.mu.Unlock()
 
 	if err := sess.clear(false); err != nil {
@@ -307,11 +305,5 @@ func TestClearResetsPerConnectionDeliveryFlags(t *testing.T) {
 	}
 	if sess.pubRelVerified {
 		t.Fatal("pubRelVerified survived clear(): the retired consumer is not evidence for the new incarnation")
-	}
-	if sess.q2AffSubscribed {
-		t.Fatal("q2AffSubscribed survived clear()")
-	}
-	if sess.q2AffReady {
-		t.Fatal("q2AffReady survived clear()")
 	}
 }

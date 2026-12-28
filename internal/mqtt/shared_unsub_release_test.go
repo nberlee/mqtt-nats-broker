@@ -575,7 +575,7 @@ func TestSubscribeRollbackKeepsAnOverlappingOwnMembership(t *testing.T) {
 	survSub := x.seedJoin(t, levelUp, 6, "n-surv", added[:len(added)-2]+mqttMultiLevelSidSuffix)
 
 	tok := sess.beginRecordTx()
-	sess.rollbackSubscribePacket(x.c, tok, nil, consSnap, snap, true)
+	sess.rollbackSubscribePacket(x.c, tok, nil, consSnap, snap)
 	if err := sess.endRecordTx(tok); err != nil {
 		t.Fatalf("closing the record transaction: %v", err)
 	}
@@ -623,7 +623,7 @@ func TestSubscribeRollbackStillReleasesWhatItCreated(t *testing.T) {
 	sub := x.seedJoin(t, target, 5, "n-plainadd", added)
 
 	tok := sess.beginRecordTx()
-	sess.rollbackSubscribePacket(x.c, tok, nil, consSnap, snap, true)
+	sess.rollbackSubscribePacket(x.c, tok, nil, consSnap, snap)
 	if err := sess.endRecordTx(tok); err != nil {
 		t.Fatalf("closing the record transaction: %v", err)
 	}
@@ -671,7 +671,7 @@ func TestSubscribeRollbackKeepsAPlainDollarShareSubscription(t *testing.T) {
 	sess.mu.Unlock()
 
 	tok := sess.beginRecordTx()
-	sess.rollbackSubscribePacket(x.c, tok, []*subscription{sub}, consSnap, snap, true)
+	sess.rollbackSubscribePacket(x.c, tok, []*subscription{sub}, consSnap, snap)
 	if err := sess.endRecordTx(tok); err != nil {
 		t.Fatalf("closing the record transaction: %v", err)
 	}

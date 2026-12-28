@@ -32,11 +32,10 @@ import (
 // custody, with no PUBREL record stored, and forgets everything in memory — a restart.
 func testSeedOwedSlot(t *testing.T, e *testInflightEnv, token string) (pi uint16, subject string) {
 	t.Helper()
-	// AN ACCEPTED RECORD. The predecessor's stamp is kept OLDER than this session's acceptance
-	// so the fixture also stands for the slot-only contest's ordering; on this ORDINARY slot the
-	// stamp decides nothing (issue #107 7b) and the connection's accepted entitlement does. Established
-	// the way testReadyForPubRelDelivery does it, minus that helper's in-memory slot store —
-	// these gates run against real JetStream.
+	// AN ACCEPTED RECORD. The predecessor's stamp is kept OLDER than this session's acceptance,
+	// as a real one is; the stamp decides nothing (issue #107 7b) and the connection's accepted
+	// entitlement does. Established the way testReadyForPubRelDelivery does it, minus that helper's
+	// in-memory slot store — these gates run against real JetStream.
 	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
 	testConnIdentity(t, e, e.c)
 	// The session must be BOUND to this connection before its record is saved, or the
@@ -112,7 +111,7 @@ func TestMQTTRecoveryMaterializesAnOwedPubRelRecord(t *testing.T) {
 			// THE CLAIM STAMP DECIDES NOTHING ON AN ORDINARY SLOT (issue #107 7b, T12's owed route):
 			// ownership is the connection's accepted entitlement, compared inside the batch, so
 			// the materialization succeeds under the predecessor's stamp and PRESERVES it. A
-			// custody transfer (the deleted transferCustodyForAdmission arm) would rewrite it,
+			// custody transfer would rewrite it,
 			// and a re-added claim-equality check (M16) would refuse, leaving nothing
 			// materialized.
 			if cur.Claim != testOwedPredecessorClaim {

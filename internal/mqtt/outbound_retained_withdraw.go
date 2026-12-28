@@ -16,7 +16,7 @@ package mqtt
 // Withdrawing an admitted, proven-unsent retained exchange (issue #107 7c).
 //
 // THE ENTRY IS THE OBLIGATION UNTIL THE WITHDRAWAL IS CONFIRMED. The ordinary proven-unsent door
-// (dropProvenUnsentPublishEntry) untracks first and ignores the delete's outcome, because a
+// (dropProvenUnsentEntryFor) untracks first and ignores the delete's outcome, because a
 // source-backed exchange has a redelivery to repair a delete that failed. A retained exchange has
 // none: an untrack before the confirmation would leave its register standing at PUBLISH with no
 // owner and its identifier excluded against an absence that never comes. So here the entry stays

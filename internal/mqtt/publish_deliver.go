@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -315,7 +314,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	}
 	if sess.terminalSourceHeldLocked(sub.mqtt.jsDur, offeredSeq) {
 		var wake []mqttInflightSlotRef
-		if mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(sub.mqtt.jsDur),
+		if mqttSourceAckReplyBinds(reply, mqttStreamName,
 			sub.mqtt.jsDur, offeredSeq) {
 			for key, w := range sess.terminalSources {
 				if key.dur == sub.mqtt.jsDur && key.sseq == offeredSeq &&
@@ -500,8 +499,8 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// subscription to copy delivery terms from, so its drain installs at qos 0 and every
 	// claim it holds would stop here. An UNSUBSCRIBE- or downgrade-staged drain copies a
 	// positive QoS at staging, so for those this changes nothing. Shared consumers are
-	// never drained (stageDrain refuses a DeliverGroup), so sharedQoS0 and the affine move
-	// below are unreachable for a claimed sequence.
+	// never drained (stageDrain refuses a DeliverGroup), so sharedQoS0
+	// is unreachable for a claimed sequence.
 	if qos == 0 && !sharedQoS0 && !drainClaimed && !standingFast {
 		col.unlockAndFlush(sess)
 		return
@@ -570,8 +569,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 			return
 		}
 		if sub.mqtt.shared {
-			// Handed back PACED, on the same backoff the affine refusals use, and
-			// that shared rule is load-bearing rather than tidiness. When the denied
+			// Handed back PACED, and the backoff is load-bearing rather than tidiness. When the denied
 			// member is the ONLY one, there is no eligible member to hand it to and no
 			// event that resolves it, so a fixed delay is not a retry: it is an
 			// unbounded loop against `MaxDeliver` of -1, at whatever rate the constant
@@ -684,47 +682,6 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		return
 	}
 
-	// A shared-subscription delivery at effective QoS 2 is MOVED, never tracked
-	// here: the exchange has to complete with the client the server chose, and a
-	// message pending on the group durable is redelivered to whichever member
-	// AckWait reaches next. The move takes durable ownership of it and hands it to
-	// this session's own consumer. Spec5 [MQTT-4.8.2-5]; see
-	// qos2_shared_affine.go.
-	//
-	// Unconditional, deliberately: there is no "only if this delivery already
-	// started" test, because `started` reads in-memory tracking maps that say
-	// nothing after a restart, a failover, or on another broker.
-	//
-	// Re-checked here because the move is IRREVERSIBLE and takes several round
-	// trips: it claims durable ownership of the message for this session. The guard
-	// above ran before all of that, so an identity revoked in between would
-	// otherwise acquire ownership it is no longer entitled to. An indeterminate
-	// answer withholds without acknowledging, exactly as the guard's own
-	// indeterminate arm does -- the message must survive for the next connection.
-	if sub.mqtt.shared && qos == 2 {
-		if cc.checkSubDeliveryVerdict(strippedSubj, string(sub.queue)) != mqttSubDeliverAllow {
-			col.unlockAndFlush(sess)
-			return
-		}
-		groupDurable := sub.mqtt.jsDur
-		col.unlockAndFlush(sess)
-		var props []byte
-		if h != nil {
-			props = h.props
-		}
-		sess.moveStartedSharedQoS2(cc.srv, cc.mqtt.asm, &mqttQ2AffMoveInput{
-			groupDurable: groupDurable,
-			natsSubject:  strippedSubj,
-			reply:        reply,
-			props:        props,
-			msg:          msg,
-			retained:     retainAsPub,
-			subID:        subID,
-			maxPayload:   atomic.LoadInt32(&cc.mpay),
-		})
-		return
-	}
-
 	sseq, _, _, _, _ := ackReplyInfo(reply)
 	// A source RETIRED by an unproven acknowledgement is past PUBREC: its payload must
 	// never go out again, whatever the identifier bookkeeping now says. Tested BEFORE
@@ -756,7 +713,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// EXCHANGE's own QoS is known, and where it is not this refuses BEFORE allocating.
 	//
 	// The exchange's QoS lives on the pending entry, seeded on recovery from the in-flight
-	// register. Without one, the value that would reach storeInflightRegister below is
+	// register. Without one, the value that would reach admission below is
 	// min(published, sub.mqtt.qos) — and on this drain sub.mqtt.qos is 0, so it is 0: an
 	// invented QoS for an exchange whose own is unrecoverable. The send section already
 	// refuses a zero-QoS entry rather than guessing; this is that same refusal moved
@@ -856,7 +813,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	var regNonce string
 	var expirable bool
 	// The entry an expiry discard below decides about, sampled now whatever its age: the discard
-	// removes only this allocation (dropProvenUnsentEntry).
+	// removes only this allocation (dropProvenUnsentEntryFor).
 	var sampled *mqttEntryIdentity
 	if ack := sess.pendingPublish[pi]; pi != 0 && ack != nil {
 		expirable = sess.provenUnsentReleasableLocked(ack)
@@ -971,10 +928,9 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		// EVERY SUPPORTED DELIVERY IS ADMITTED THROUGH THE OUTBOUND OBLIGATION AUTHORITY (issue #107).
 		// A fresh allocation reaches here only from a shared group: an ordinary QoS 2 one was
 		// collected for its batch above, an ordinary QoS 1 one is a fast entry, and a claimed
-		// re-offer is never allocated. A shared-group delivery — QoS 1 only, a QoS 2 one was diverted
-		// to the affine move above — carries the exact acquisition its source depends on
-		// (admitSharedInflightPublish, 7a); one with no held acquisition is refused there, never
-		// admitted without one.
+		// re-offer is never allocated. A shared-group delivery — QoS 1 only — carries the exact
+		// acquisition its source depends on (admitSharedInflightPublish, 7a); one with no held
+		// acquisition is refused there, never admitted without one.
 		if !sess.admitSharedInflightPublish(cc, pi, qos, sub.mqtt.jsDur, sseq, regNonce, sharedDep, col.life) {
 			return
 		}
@@ -1207,7 +1163,7 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 
 	hdr, _ := pc.msgParts(rmsg)
 	// ONE decode, before anything is derived from any single header. See
-	// mqttDecodeStoredPubRel: the identifier, the exchange owner, the affine reference
+	// mqttDecodeStoredPubRel: the identifier, the exchange owner
 	// and the source correlation are one shape, and a record only some of whose headers
 	// are legal is evidence of nothing.
 	shape, derr := mqttDecodeStoredPubRel(hdr)
@@ -1229,7 +1185,6 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 	}
 	pi := shape.pi
 	corr := mqttPubRelCorrelation{SrcDur: shape.srcDur, SrcSeq: shape.srcSeq, Ok: shape.srcDur != _EMPTY_}
-	affRef := shape.affRef
 
 	// The owner identity is REQUIRED and was decided by the decode above — before the
 	// drain interaction, before either pending map is touched, before any
@@ -1362,7 +1317,7 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 	//
 	// A refusal returns WITHOUT acknowledging, so AckWait re-offers the record. That is
 	// the whole cost of being wrong here, and it is why the refusal is safe to make.
-	act, admitted := sess.admitStoredPubRel(cc, pi, owner, reply, corr, affRef)
+	act, admitted := sess.admitStoredPubRel(cc, pi, owner, reply, corr)
 	if !admitted {
 		return
 	}
@@ -1440,27 +1395,14 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 	// action, which admitStoredPubRel never returns; it stays as a defensive branch.
 	if existing, ok := sess.pendingPubRel[pi]; act == nil && ok && existing != nil && existing.jsAckSubject != _EMPTY_ {
 		if sseq, _, _, _, _ := ackReplyInfo(reply); sseq != 0 && existing.sseq != 0 && sseq != existing.sseq {
-			// Read UNDER the lock. pubRelConsumer is written under sess.mu by teardown
-			// and by consumer recreation, so reading it after the unlock below is a data
-			// race — and one that would key this record's bookkeeping by an empty or
-			// replacement durable rather than by the record's own.
-			dupDur := sess.pubRelDurable()
 			sess.mu.Unlock()
-			// The duplicate is DISCHARGED before it is acknowledged, not simply
-			// discarded. Several PUBREL records under one identifier is a supported
-			// stale-broker shape, and this one may carry the only reference to an
-			// assignment DIFFERENT from the tracked entry's — acking it away would
-			// destroy that proof and let a later resume infer a loss for a message the
-			// client answered. Run outside sess.mu, exactly as the PUBCOMP arm does,
-			// and on a refusal leave the record for AckWait to re-offer.
-			if !sess.dischargeQ2AffPubRelProof(cc, pi, mqttDeferredKey{dupDur, sseq}, affRef) {
-				return
-			}
+			// Several PUBREL records under one identifier is a supported stale-broker
+			// shape, and a duplicate is acknowledged rather than transmitted.
 			_, _ = sess.submitSourceAck(reply, false, nil)
 			return
 		}
 	}
-	// THE SEND SECTION. mqttEnqueuePubResponse is a synchronous socket write: its write
+	// THE SEND SECTION. The PUBREL emission is a synchronous socket write: its write
 	// deadline bounds how long it can block, not whether anything happens meanwhile, so
 	// between here and its return a PUBCOMP for an EARLIER copy of this
 	// same PUBREL can free the identifier and bumpPI can re-mint it — a new PUBLISH
@@ -1519,11 +1461,9 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 		// closure). Not trackAsPubRel-then-attach: that published a replacement and a mapping
 		// before anything knew the resident was this exchange's, and built the delivered entry
 		// from the resident's (possibly lineage-less) evidence rather than the action's. The
-		// stored record's affine reference goes on with it — read off the RECORD, because the
-		// connection completing this exchange is usually not the one that stored the PUBREL —
-		// and so do the acquired slot and the issue #95 handoff. A refusal changes nothing; the
+		// acquired slot and the issue #95 handoff go on with it. A refusal changes nothing; the
 		// defers above end the send token and drain the action, and AckWait re-offers.
-		if !sess.bindActionToPubRelLocked(pi, act, reply, affRef) {
+		if !sess.bindActionToPubRelLocked(pi, act, reply) {
 			sess.mu.Unlock()
 			return
 		}
@@ -1555,7 +1495,7 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 	if act != nil {
 		sess.mu.Lock()
 		// The entry the write goes out through must still be one that ACTS for this exchange
-		// (an Ordinary or Affine entry of the action's nonce), checked in the same section
+		// (an acting entry of the action's nonce), checked in the same section
 		// that enters the write.
 		if !sess.pubRelWriteKindLocked(pi, act) {
 			sess.mu.Unlock()
@@ -1585,16 +1525,10 @@ func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, rep
 		if cc.mqttWriteAuthorizedPubRel(pi, ticket, trace) == mqttOutputPrevented {
 			possiblyEmitted = false
 		}
-	case act != nil && !mqttDurIsSlotOnlyClass(act.slot.dur):
+	case act != nil:
 		// An ordinary holder with no acquisition to consume writes nothing, whatever let it
 		// this far: its bytes are exactly the output the authority never authorized.
 		return
-	case act != nil:
-		// A slot-only holder (experimental affine, issue #300) keeps the raw emitter. It reports
-		// no result, so its attempt keeps its PUBCOMP unit whatever happened: the conservative
-		// side, a reservation rather than a freed identifier (issue #118).
-		possiblyEmitted = true
-		cc.mqttEnqueuePubResponse(mqttPacketPubRel, pi, trace)
 	}
 }
 
@@ -1720,23 +1654,18 @@ type mqttPreparedPublish struct {
 	flags  byte
 	header []byte
 	// out and requireAction bind the frame to its send section's acquisition (issue #107 row 2):
-	// requireAction marks every QoS 1/2 frame that is not on a slot-only (experimental affine,
-	// issue #300) slot, which is written only through the authorized boundary and only for out's
-	// clean acquisition. Unset for QoS 0 and for slot-only QoS 1/2.
+	// requireAction marks every QoS 1/2 frame, which is written only through the authorized
+	// boundary and only for out's clean acquisition. Unset for QoS 0.
 	out           *mqttPublishOutput
 	requireAction bool
 }
 
-// bindSection binds a prepared frame to the section that will transmit it. Whether its QoS 1/2
-// frame must consume an acquisition is the slot's CLASS, the one statement every acquisition and
-// acknowledgement arrow asks, never a caller's flag.
-//
-// The class is the WHOLE condition (issue #107 WP-F). A QoS 1/2 frame reaches the raw branch of
-// mqttEnqueuePreparedPublishMsgTo only on a slot-only slot; any other one with no acquisition,
-// including one whose slot was never named, is refused there rather than written raw.
+// bindSection binds a prepared frame to the section that will transmit it. EVERY QoS 1/2 frame
+// must consume an acquisition (issue #107 WP-F): one with none, including one whose slot was never
+// named, is refused at the write (mqttEnqueuePreparedPublishMsgTo) rather than written raw.
 func (p *mqttPreparedPublish) bindSection(tok mqttSendToken) {
 	p.out = tok.out
-	p.requireAction = p.qos > 0 && !mqttDurIsSlotOnlyClass(tok.slot.dur)
+	p.requireAction = p.qos > 0
 }
 
 // mqttPreparePublishMsgTo performs ADMISSION for an outbound PUBLISH: the Sparkplug and

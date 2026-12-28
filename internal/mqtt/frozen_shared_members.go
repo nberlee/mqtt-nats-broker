@@ -33,7 +33,7 @@ import (
 // authority's acceptance nonce, the record's marker nonce — and recomposes only on a READABLE
 // witness that is not ours. An unreadable witness licenses nothing.
 //
-// Per-client closing members (the ledger, the root, the affine enrolment) move only with the
+// Per-client closing members (the ledger and the root) move only with the
 // client's authority, which the resolvers already re-read. The session record does not, and the
 // resolvers keep their own record re-read for it.
 

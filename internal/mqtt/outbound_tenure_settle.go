@@ -180,7 +180,7 @@ func (sess *mqttSession) settleTenureVisit(ent mqttOutboundEntitlement, classifi
 // not available), so the job retries rather than guessing.
 func (sess *mqttSession) classifyForSettlement(ent mqttOutboundEntitlement, r *mqttOutboundResource) (string, string, error) {
 	// THE PUBREL CONSUMER IS NEVER SETTLED: it is one stable name per generation, never in Cons or
-	// Drains, reused by the successor's ensure. Payload and affine kinds have their own retirement.
+	// Drains, reused by the successor's ensure. The payload kind has its own retirement.
 	if r.Kind != mqttResourceSourceConsumer {
 		return mqttSettleKindSkipped, _EMPTY_, nil
 	}

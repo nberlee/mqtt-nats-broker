@@ -164,7 +164,7 @@ func TestAResumeRetiresAVerdictNoRegisterCanCarry(t *testing.T) {
 // TestAResumeKeepsAVerdictItCannotProveVoid: one row per condition of the proof, each the only one
 // that fails. Every row first requires that the same session without the fault loses its verdict.
 //
-// Mutations, each failing its row: N1 the gate is ignored; N2 the listing's last sequence is ignored;
+// Mutations, each failing its row: N2 the listing's last sequence is ignored;
 // N4 the listed registers are ignored; N6 the reservation is ignored; N7 only a reservation whose
 // lineage still stands counts; N8 the entries of either map are ignored; N9 another generation's
 // ledger answers.
@@ -181,7 +181,6 @@ func TestAResumeKeepsAVerdictItCannotProveVoid(t *testing.T) {
 		fault func(*testing.T, *t36Fix)
 		at    func(int32, mqttAuthorityLoad) mqttAuthorityLoad
 	}{
-		{name: "the experimental gate is on", fault: func(_ *testing.T, f *t36Fix) { f.e.c.mqtt.experimentalSharedQoS2 = true }},
 		{name: "the listing does not reach the serving authority", at: func(_ int32, load mqttAuthorityLoad) mqttAuthorityLoad {
 			load.seq = math.MaxUint64
 			return load

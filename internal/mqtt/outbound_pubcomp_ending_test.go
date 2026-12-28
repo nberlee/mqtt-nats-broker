@@ -175,7 +175,7 @@ func testIsPubCompAdvance(req *mqttAdvanceExchangeAckRequest, nonce string) bool
 // verdict is neither "release owed" nor "drain owed", the slot is disposed, and the identifier is
 // free for the next delivery.
 //
-// Mutation M1: PUBCOMP's exchange arm back to the slot-only CAS -> the exchange stays at
+// Mutation M1: PUBCOMP's exchange arm back to a CAS of the slot alone -> the exchange stays at
 // PUBREC-observed and the verdict is release owed. M10: the destination-only arrow map -> the
 // PUBCOMP member becomes publish_terminal and is refused.
 func TestOrdinaryPubCompEndsTheExchange(t *testing.T) {
@@ -213,7 +213,7 @@ func TestOrdinaryPubCompEndsTheExchange(t *testing.T) {
 // holder's own drain then completes both records INLINE.
 //
 // Mutation M2: OutstandingOutput hard-wired false -> the boundary refuses Terminal over a live
-// token and no pending-drain is recorded. M4: the drain completion kept slot-only -> the
+// token and no pending-drain is recorded. M4: the drain completion writes the slot alone -> the
 // exchange stays pending-drain.
 func TestPubCompOverALivePubRelActionPendsItsDrain(t *testing.T) {
 	t.Parallel()
@@ -231,7 +231,7 @@ func TestPubCompOverALivePubRelActionPendsItsDrain(t *testing.T) {
 	live := testSlotRefAt(t, sess, pi, mqttInflightPubRelReady, true)
 	before, _, _ := sess.asm.loadInflightRecord(live.name.subject)
 
-	res := sess.mqttTerminalizeOnPubComp(c, live)
+	res := sess.mqttTerminalizeOnPubComp(live)
 	if !res.recorded || res.outcome != mqttTerminalHeldByAction || res.heldToken != act.token {
 		t.Fatalf("PUBCOMP over a live action concluded %+v, want recorded HeldByAction naming token %q", res, act.token)
 	}
@@ -264,8 +264,8 @@ func TestPubCompOverALivePubRelActionPendsItsDrain(t *testing.T) {
 // unsettled finalize goes to the completion worker even with a delivered entry standing.
 //
 // Mutation M16: the drain hands mqttOpOutcome.Seq to finalize -> (a)'s freshness fence refuses
-// and no inline delete happens. M17: the drain's indeterminate finalize goes to
-// retainAndReconcileTerminal -> (c) never retries over the delivered entry.
+// and no inline delete happens. M17: the drain's indeterminate finalize gets
+// no worker -> (c) never retries over the delivered entry.
 func TestDrainCompletionFinalizesFromTheSlotSequence(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -290,11 +290,10 @@ func TestDrainCompletionFinalizesFromTheSlotSequence(t *testing.T) {
 				t.Fatalf("the PUBREL action was not acquired")
 			}
 			live := testSlotRefAt(t, sess, pi, mqttInflightPubRelReady, true)
-			if res := sess.mqttTerminalizeOnPubComp(c, live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
+			if res := sess.mqttTerminalizeOnPubComp(live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
 				t.Fatalf("PUBCOMP over a live action concluded %+v", res)
 			}
-			// A DELIVERED entry stands for the identifier, as a redelivered PUBREL leaves it: the
-			// shape retainAndReconcileTerminal refuses to enrol over.
+			// A DELIVERED entry stands for the identifier, as a redelivered PUBREL leaves it.
 			sess.mu.Lock()
 			sess.pendingPubRel[pi] = &mqttPending{jsAckSubject: "$JS.ACK.test.delivered", slot: live}
 			sess.mu.Unlock()
@@ -385,7 +384,7 @@ func TestPubCompAndTheDrainInEveryOrder(t *testing.T) {
 			}
 			return write()
 		})
-		res := sess.mqttTerminalizeOnPubComp(c, live)
+		res := sess.mqttTerminalizeOnPubComp(live)
 		if !firstRefused.Load() || calls.Load() < 2 {
 			t.Fatalf("the forced order did not happen (first refused=%v, attempts=%d)", firstRefused.Load(), calls.Load())
 		}
@@ -416,7 +415,7 @@ func TestPubCompAndTheDrainInEveryOrder(t *testing.T) {
 				pubcompRan.CompareAndSwap(false, true) {
 				// The drain read pubrel_ready and is about to clear its token there: PUBCOMP
 				// commits first.
-				if res := sess.mqttTerminalizeOnPubComp(c, live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
+				if res := sess.mqttTerminalizeOnPubComp(live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
 					t.Errorf("the interleaved PUBCOMP concluded %+v", res)
 				}
 				seq, err := asm.jsa.storeInflightCAS(subject, expectSeq, r)
@@ -470,7 +469,7 @@ func TestPubRelAcquisitionAgainstPubComp(t *testing.T) {
 			}
 			return write()
 		})
-		res := sess.mqttTerminalizeOnPubComp(c, ref)
+		res := sess.mqttTerminalizeOnPubComp(ref)
 		if act == nil || !firstRefused.Load() {
 			t.Fatalf("the forced order did not happen (acquired=%v, first refused=%v)", act != nil, firstRefused.Load())
 		}
@@ -497,7 +496,7 @@ func TestPubRelAcquisitionAgainstPubComp(t *testing.T) {
 		// pre-PUBCOMP register and must be refused once the PUBCOMP has landed.
 		hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 			if tr.Attempt.Kind == mqttTransitionAcquireAction && pubcompRan.CompareAndSwap(false, true) {
-				if res := sess.mqttTerminalizeOnPubComp(c, ref); !res.recorded {
+				if res := sess.mqttTerminalizeOnPubComp(ref); !res.recorded {
 					t.Errorf("the interleaved PUBCOMP is unrecorded: %+v", res)
 				}
 				seq, err := send()
@@ -534,7 +533,7 @@ func TestTwoCompletersOfOneExchange(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	_, _, sess, c, pi, nonce, ref := testPubRelReady(t, o, s, "f105-two-completers")
+	_, _, sess, _, pi, nonce, ref := testPubRelReady(t, o, s, "f105-two-completers")
 	var calls, landed atomic.Int32
 	var nested atomic.Bool
 	testSetAckAdvance(t, sess, func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -544,7 +543,7 @@ func TestTwoCompletersOfOneExchange(t *testing.T) {
 		if calls.Add(1) == 1 {
 			// THE SECOND COMPLETER runs to completion between the first one's read and commit.
 			nested.Store(true)
-			if res := sess.mqttTerminalizeOnPubComp(c, ref); !res.recorded {
+			if res := sess.mqttTerminalizeOnPubComp(ref); !res.recorded {
 				t.Errorf("the second completer is unrecorded: %+v", res)
 			}
 		}
@@ -554,7 +553,7 @@ func TestTwoCompletersOfOneExchange(t *testing.T) {
 		}
 		return out, err
 	})
-	res := sess.mqttTerminalizeOnPubComp(c, ref)
+	res := sess.mqttTerminalizeOnPubComp(ref)
 	if !nested.Load() {
 		t.Fatalf("the second completer never ran")
 	}
@@ -596,7 +595,7 @@ func TestPubCompResolvesALostResponseInline(t *testing.T) {
 			s := testMQTTRunServer(t, o)
 			defer testMQTTShutdownServer(s)
 
-			_, _, sess, c, pi, nonce, ref := testPubRelReady(t, o, s, "f105-lost-"+strings.ReplaceAll(tc.name, " ", "-"))
+			_, _, sess, _, pi, nonce, ref := testPubRelReady(t, o, s, "f105-lost-"+strings.ReplaceAll(tc.name, " ", "-"))
 			seams := testObservePubComp(t, sess)
 			var calls atomic.Int32
 			testSetAckAdvance(t, sess, func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -619,7 +618,7 @@ func TestPubCompResolvesALostResponseInline(t *testing.T) {
 				}
 				return write()
 			})
-			res := sess.mqttTerminalizeOnPubComp(c, ref)
+			res := sess.mqttTerminalizeOnPubComp(ref)
 			if int(calls.Load()) != len(tc.plan) {
 				t.Fatalf("PUBCOMP made %d attempts, want %d", calls.Load(), len(tc.plan))
 			}

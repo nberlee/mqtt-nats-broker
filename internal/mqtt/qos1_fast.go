@@ -195,7 +195,7 @@ func (sess *mqttSession) fastCkFencedLocked() bool {
 // its subscription is not a group's, it is not a drained claim, and its durable is an ordinary
 // source durable. Everything else keeps the durable path (QoS 2, shared, retained, drains).
 func mqttFastRouteEligible(qos byte, shared, drainClaimed bool, jsDur string) bool {
-	return qos == 1 && !shared && !drainClaimed && jsDur != _EMPTY_ && !mqttDurIsSlotOnlyClass(jsDur)
+	return qos == 1 && !shared && !drainClaimed && jsDur != _EMPTY_
 }
 
 // abandonFastAllocation releases a fresh fast allocation whose first attempt never started: no
@@ -494,7 +494,7 @@ func (sess *mqttSession) retryFastSettlement(rec *mqttFastSettlement) {
 	if !settled {
 		// The source may be settled without this confirmation: its consumer's ack floor passed it,
 		// or the consumer is PROVEN deleted (an authoritative not-found, never a timeout).
-		ci, lerr := sess.jsa.lookupConsumer(mqttInflightSourceStream(rec.key.jsDur), rec.key.jsDur)
+		ci, lerr := sess.jsa.lookupConsumer(mqttStreamName, rec.key.jsDur)
 		settled = (lerr != nil && !isErrorOtherThan(lerr, JSConsumerNotFoundErr)) ||
 			(lerr == nil && ci != nil && ci.AckFloor.Stream >= rec.key.sseq)
 	}
@@ -843,7 +843,7 @@ func (sess *mqttSession) fastSourceVerdictLocked(durable string) mqttFastSourceS
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) judgeFastSource(durable string, v *mqttFastSourceVerdict) {
-	stream := mqttInflightSourceStream(durable)
+	stream := mqttStreamName
 	si, serr := sess.jsa.lookupStream(stream)
 	ci, cerr := sess.jsa.lookupConsumer(stream, durable)
 	state := mqttFastSourcePending

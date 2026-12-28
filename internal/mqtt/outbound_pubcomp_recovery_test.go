@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nuid"
 )
 
 // Recovery and the recovered PUBREC for an ordinary exchange, on the real store: the terminal
@@ -49,7 +51,7 @@ func testAdmittedPublishWorld(t *testing.T, clientID string, sseq uint64) (*test
 // drained-intent late-store shape, and returns its sequence.
 func testStoreCanonical(t *testing.T, e *testInflightEnv, pi uint16, nonce string, sseq uint64) uint64 {
 	t.Helper()
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, sseq, _EMPTY_, _EMPTY_, _EMPTY_)
+	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, sseq, _EMPTY_)
 	resp, err := e.asm.jsa.storeMsg(e.sess.pubRelSubject, hdrLen, msg)
 	if err != nil || resp == nil || resp.Sequence == 0 {
 		t.Fatalf("storing the canonical PUBREL: %+v (%v)", resp, err)
@@ -84,7 +86,7 @@ func testSlotAt(t *testing.T, e *testInflightEnv, subject string) *mqttInflightR
 // T14. Route B for an ORDINARY slot records the PUBREC the stored record proves on its exchange,
 // then rebinds the canonical tuple.
 //
-// Mutation M25: route B's ordinary arm reverted to the slot-only CAS -> the exchange stays PUBLISH.
+// Mutation M25: route B reverted to a CAS of the slot alone -> the exchange stays PUBLISH.
 func TestRouteBRecordsTheRecoveredPubRec(t *testing.T) {
 	t.Run("both steps", func(t *testing.T) {
 		t.Parallel()
@@ -94,6 +96,7 @@ func TestRouteBRecordsTheRecoveredPubRec(t *testing.T) {
 		if got := testExchangePhaseOf(t, e, lin); got != mqttExchangePublish {
 			t.Fatalf("the fixture's exchange starts at phase %d", got)
 		}
+		admitted := testSlotAt(t, e, subject)
 		if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 			t.Fatalf("recoverInflightRegisters: %v", err)
 		}
@@ -103,6 +106,99 @@ func TestRouteBRecordsTheRecoveredPubRec(t *testing.T) {
 		}
 		if got := testExchangePhaseOf(t, e, lin); got != mqttExchangePubRecObserved {
 			t.Fatalf("route B left the exchange at phase %d, want PUBREC-observed", got)
+		}
+		if slot.Claim != admitted.Claim || slot.ClaimSeq != admitted.ClaimSeq {
+			t.Fatalf("route B changed the slot's claim to %q/%d, want %q/%d kept",
+				slot.Claim, slot.ClaimSeq, admitted.Claim, admitted.ClaimSeq)
+		}
+		e.sess.mu.Lock()
+		_, asPublish := e.sess.pendingPublish[pi]
+		_, mapped := e.sess.cpending[testRealPubRelSrcDur][testRealPubRelSrcSeq]
+		pending, incomplete := e.sess.pendingPubRel[pi], e.sess.piSpaceIncomplete
+		e.sess.mu.Unlock()
+		if mapped {
+			t.Fatal("the PUBLISH half's source mapping survived the handoff: a later offer would route into it")
+		}
+		if asPublish || pending == nil {
+			t.Fatalf("recovered maps: asPublish=%v pendingPubRel=%+v", asPublish, pending)
+		}
+		if incomplete {
+			t.Fatal("an exact route-B handoff made the identifier space incomplete")
+		}
+	})
+	// The PUBREL record is read after the LAST register batch. A peer that stores it while this pass
+	// is still loading registers would otherwise be missed, the slot restored as an ordinary PUBLISH,
+	// and a payload the client answered with PUBREC sent again. The slot is in the final batch, so a
+	// read placed between batches reads before the slot itself was loaded.
+	t.Run("the record is stored after the last register batch", func(t *testing.T) {
+		t.Parallel()
+		e := testNewInflightEnv(t, "f105-routeb-batches")
+		testReadyForRealPubRelDelivery(t, e)
+		// Subjects sort as strings, so identifier 9999 follows every filler in 1..1024.
+		const target = uint16(9999)
+		e.sess.mu.Lock()
+		e.sess.last_pi = target - 1
+		e.sess.mu.Unlock()
+		if pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2); pi != target {
+			t.Fatalf("fixture: admitted at identifier %d, want %d", pi, target)
+		}
+		e.sess.mu.Lock()
+		idHash, gen := e.sess.idHash, e.sess.gen
+		e.sess.mu.Unlock()
+		subject := mqttInflightSubject(idHash, gen, target)
+		admitted := testSlotAt(t, e, subject)
+		var batches int
+		var canon uint64
+		var targetBatch int
+		e.asm.mu.Lock()
+		e.asm.testInflightEnumerate = func(filter string) (map[string]uint64, error) {
+			subjects, _, err := e.asm.jsa.streamSubjects(mqttSessStreamName, filter)
+			if err != nil || filter != mqttInflightWalkFilter(idHash, gen) {
+				return subjects, err // the marker walk lists through the same seam
+			}
+			for pi := uint16(1); pi <= mqttInflightLoadBatch; pi++ {
+				subjects[mqttInflightSubject(idHash, gen, pi)] = 1 // gone by the time it is loaded
+			}
+			return subjects, nil
+		}
+		e.asm.testInflightLoadMulti = func(subjects []string) ([]*JSApiMsgGetResponse, error) {
+			resps, err := e.asm.jsa.loadLastMsgForMulti(mqttSessStreamName, subjects)
+			if err != nil {
+				return resps, err
+			}
+			if _, perr := mqttParseInflightSubject(subjects[0]); perr != nil {
+				return resps, nil // a batch of duties or markers
+			}
+			batches++
+			for _, s := range subjects {
+				if s == subject {
+					targetBatch = batches
+					canon = testStoreCanonical(t, e, target, admitted.Nonce, testRealPubRelSrcSeq)
+				}
+			}
+			return resps, nil
+		}
+		e.asm.mu.Unlock()
+		t.Cleanup(func() {
+			e.asm.mu.Lock()
+			e.asm.testInflightEnumerate, e.asm.testInflightLoadMulti = nil, nil
+			e.asm.mu.Unlock()
+		})
+		if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
+			t.Fatalf("recoverInflightRegisters: %v", err)
+		}
+		if batches < 2 || targetBatch != batches {
+			t.Fatalf("fixture: the slot must be in the last of several batches, got batch %d of %d", targetBatch, batches)
+		}
+		slot := testSlotAt(t, e, subject)
+		if slot == nil || slot.State != mqttInflightPubRelReady || slot.PubRelStreamSeq != canon {
+			t.Fatalf("route B left the slot at %+v, want pubrel_ready naming %d", slot, canon)
+		}
+		e.sess.mu.Lock()
+		_, asPublish := e.sess.pendingPublish[target]
+		e.sess.mu.Unlock()
+		if asPublish {
+			t.Fatal("a route-B exchange was installed as an ordinary PUBLISH delivery")
 		}
 	})
 	t.Run("the rebind fails after the PUBREC commits", func(t *testing.T) {
@@ -132,6 +228,39 @@ func TestRouteBRecordsTheRecoveredPubRec(t *testing.T) {
 		}
 		if got := testExchangePhaseOf(t, e, lin); got != mqttExchangePubRecObserved {
 			t.Fatalf("the cut left the exchange at phase %d, want PUBREC-observed", got)
+		}
+	})
+	t.Run("the rebind lands behind a lost response", func(t *testing.T) {
+		t.Parallel()
+		e, pi, subject, _ := testAdmittedPublishWorld(t, "f105-routeb-rebind-lost", testRealPubRelSrcSeq)
+		canon := testStoreCanonical(t, e, pi, e.nonceOf(pi), testRealPubRelSrcSeq)
+		var lost atomic.Bool
+		e.asm.mu.Lock()
+		e.asm.testInflightStore = func(s string, expect uint64, r *mqttInflightRecord) (uint64, error) {
+			seq, err := e.asm.jsa.storeInflightCAS(s, expect, r)
+			if err == nil && s == subject && r.State == mqttInflightPubRelReady && !lost.Swap(true) {
+				return 0, errors.New("test: response lost")
+			}
+			return seq, err
+		}
+		e.asm.mu.Unlock()
+		t.Cleanup(func() { e.asm.mu.Lock(); e.asm.testInflightStore = nil; e.asm.mu.Unlock() })
+		if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
+			t.Fatalf("recoverInflightRegisters: %v", err)
+		}
+		if !lost.Load() {
+			t.Fatal("the rebind was never attempted")
+		}
+		if slot := testSlotAt(t, e, subject); slot == nil || slot.State != mqttInflightPubRelReady || slot.PubRelStreamSeq != canon {
+			t.Fatalf("the landed rebind left the slot at %+v, want pubrel_ready naming %d", slot, canon)
+		}
+		e.sess.mu.Lock()
+		_, asPublish := e.sess.pendingPublish[pi]
+		pending, incomplete := e.sess.pendingPubRel[pi], e.sess.piSpaceIncomplete
+		e.sess.mu.Unlock()
+		if asPublish || pending == nil || incomplete {
+			t.Fatalf("a rebind that landed was not adopted: asPublish=%v pendingPubRel=%+v incomplete=%v",
+				asPublish, pending, incomplete)
 		}
 	})
 	// The first attempt, and the last of the foreground budget (whose loss only the exhaustion's
@@ -404,7 +533,7 @@ func TestDirectArrowRefusesAnOrdinaryPublishOrigin(t *testing.T) {
 	e.sess.mu.Lock()
 	_, _, pubRelDur := mqttPubRelNames(e.sess.idHash, e.sess.gen)
 	e.sess.mu.Unlock()
-	if act, _ := e.sess.acquireActionFromPublish(e.c, *ref, testLinOf(e.sess, ref), pubRelDur, canon); act != nil {
+	if act, _ := e.sess.acquireActionFromIntent(e.c, *ref, testLinOf(e.sess, ref), pubRelDur, canon); act != nil {
 		t.Fatalf("the direct arrow acquired from an ordinary publish slot: %+v", act)
 	}
 	if after := testSlotAt(t, e, subject); after == nil || after.State != mqttInflightPublish || after.ActionToken != _EMPTY_ {
@@ -425,7 +554,7 @@ func TestDirectArrowRefusesAnOrdinaryPublishOrigin(t *testing.T) {
 // the worker settles each outcome by its own rule.
 func TestTerminalCleanupOwnersSettleByOutcome(t *testing.T) {
 	t.Run("recovery's indeterminate finalize: the worker owns it and the resume continues", func(t *testing.T) {
-		// Mutation M20: recovery's default arm back to retainAndReconcileTerminal -> no worker.
+		// Mutation M20: recovery's default arm enrols nothing -> no worker.
 		t.Parallel()
 		w := testNewPubCompWorld(t, "f105-t12a")
 		// A RESUME has no in-memory PUBREL entry; with one, recovery leaves the slot to it.
@@ -464,7 +593,7 @@ func TestTerminalCleanupOwnersSettleByOutcome(t *testing.T) {
 		asm.mu.Unlock()
 		t.Cleanup(func() { asm.mu.Lock(); asm.testInflightPubRelScan = nil; asm.mu.Unlock() })
 		ref := testSlotRefAt(t, w.e.sess, w.seed.pi, mqttInflightPubRelReady, false)
-		if res := w.e.sess.mqttTerminalizeOnPubComp(w.e.c, ref); !res.recorded || res.outcome != mqttTerminalIndeterminate {
+		if res := w.e.sess.mqttTerminalizeOnPubComp(ref); !res.recorded || res.outcome != mqttTerminalIndeterminate {
 			t.Fatalf("the held cleanup concluded %+v", res)
 		}
 		_, _, _, before, _ := w.obs.snapshot()
@@ -611,7 +740,7 @@ func TestTerminalCleanupOwnersSettleByOutcome(t *testing.T) {
 			e.asm.mu.Unlock()
 		})
 		ref := testSlotRefAt(t, e.sess, seed.pi, mqttInflightPubRelReady, false)
-		res := e.sess.mqttTerminalizeOnPubComp(e.c, ref)
+		res := e.sess.mqttTerminalizeOnPubComp(ref)
 		if !failed.Load() || !res.recorded || res.outcome != mqttTerminalIndeterminate {
 			t.Fatalf("the fixture did not produce a recorded, unsettled completion: %+v", res)
 		}
@@ -680,5 +809,119 @@ func TestPubCompLandsOverAnAuthorityWrite(t *testing.T) {
 	}
 	if got := testRealExchangePhase(t, w.e, w.seed); got != mqttExchangeTerminal {
 		t.Fatalf("the re-attempted PUBCOMP left the exchange at phase %d", got)
+	}
+}
+
+// TestUnresolvedTerminalAdvanceRefusesTheResume covers the difference between "not mine to finish"
+// and "I could not find out".
+//
+// A revived pubrel_ready slot beside a Terminal exchange is finished, so recovery owes it the advance
+// that makes its delete legal. If that advance fails and recovery simply continues, the CONNECT is
+// ACCEPTED with the identifier's reservation standing and nothing left to retry it: one transient
+// store failure consumes a Receive Maximum slot for good on a session that looks healthy. So an
+// unresolved advance refuses the resume, and the next CONNECT retries it against a working store. A
+// live action is somebody else's to converge and refuses nothing.
+func TestUnresolvedTerminalAdvanceRefusesTheResume(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// readback alters the slot the advance is classified on after its write failed.
+		readback   func(*mqttInflightRecord)
+		wantRefuse bool
+	}{
+		// The write never landed and the slot is still ours, still ready.
+		{"unresolved advance refuses", func(*mqttInflightRecord) {}, true},
+		// An action arrived while the advance was in flight.
+		{"a live action is not ours to finish", func(r *mqttInflightRecord) {
+			r.ActionToken = mqttNewInflightNonce()
+			r.ActionClaim, r.ActionClaimSeq = r.Claim, r.ClaimSeq
+		}, false},
+		// Our own advance landed and only its response was lost.
+		{"an ambiguously landed advance proceeds", func(r *mqttInflightRecord) {
+			r.State = mqttInflightPubRelTerminal
+		}, false},
+		// A body that does not correspond to the subject it was loaded from resolves nothing.
+		{"an unattributable readback refuses", func(r *mqttInflightRecord) { r.PI++ }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := testNewInflightEnv(t, "terminal-advance-"+nuid.Next())
+			testReadyForRealPubRelDelivery(t, e)
+			testWireInflightEnv(t, e)
+			seed := testSeedRealPubRelReady(t, e)
+			_, smsg, err := e.asm.loadInflightRecord(seed.subject)
+			if err != nil || smsg == nil {
+				t.Fatalf("loading the ready slot: %v", err)
+			}
+			revived := *testRealSlot(t, e, seed)
+			ref := mqttSlotRefFromRecord(seed.subject, smsg.Sequence, &revived)
+			if !e.sess.mqttTerminalizeOnPubComp(*ref).outcome.completed() {
+				t.Fatal("fixture: the PUBCOMP did not complete the exchange")
+			}
+			waitFor(t, "the completed exchange's slot to go", func() bool { return testRealSlot(t, e, seed) == nil })
+			if got := testExchangePhaseOf(t, e, seed.lin); got != mqttExchangeTerminal {
+				t.Fatalf("fixture: the completed exchange stands at phase %d", got)
+			}
+			if _, err := e.asm.jsa.storeInflightCAS(seed.subject, 0, &revived); err != nil {
+				t.Fatalf("reviving the slot: %v", err)
+			}
+			testRestart(e)
+			lostSourceHook(e, mqttInflightSourceComplete)
+
+			var advances atomic.Int32
+			var failing atomic.Bool
+			failing.Store(true)
+			e.asm.mu.Lock()
+			e.asm.testInflightStore = func(s string, expect uint64, r *mqttInflightRecord) (uint64, error) {
+				if failing.Load() && s == seed.subject && r.State == mqttInflightPubRelTerminal {
+					advances.Add(1)
+					return 0, errors.New("test: the terminal advance failed")
+				}
+				return e.asm.jsa.storeInflightCAS(s, expect, r)
+			}
+			e.asm.testInflightLoad = func(s string) (*mqttInflightRecord, *StoredMsg, error) {
+				rec, smsg, err := e.asm.jsa.loadInflightRecord(s)
+				if failing.Load() && advances.Load() > 0 && s == seed.subject && err == nil && rec != nil {
+					cp := *rec
+					tc.readback(&cp)
+					rec = &cp
+				}
+				return rec, smsg, err
+			}
+			e.asm.mu.Unlock()
+			_, rerr := e.sess.recoverInflightRegisters(e.c)
+			if advances.Load() == 0 {
+				t.Fatal("recovery never attempted the terminal advance, so this test says nothing about how an " +
+					"unresolved one is dispositioned")
+			}
+			switch {
+			case tc.wantRefuse && rerr == nil:
+				t.Fatal("recovery accepted a resume whose required terminal advance never resolved: the " +
+					"identifier stays reserved with nothing left to retry it")
+			case !tc.wantRefuse && rerr != nil:
+				t.Fatalf("recovery refused a resume it had no unresolved work in: %v", rerr)
+			}
+			if !tc.wantRefuse {
+				return
+			}
+			// The refusal preserved the evidence, and the next resume finishes the work.
+			if slot, _, err := e.asm.jsa.loadInflightRecord(seed.subject); err != nil || slot == nil ||
+				slot.State != mqttInflightPubRelReady {
+				t.Fatalf("the refusal rewrote the slot: %+v (%v)", slot, err)
+			}
+			failing.Store(false)
+			if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
+				t.Fatalf("the retry against a working store still refused the resume: %v", err)
+			}
+			waitFor(t, "the retry to delete the finished slot", func() bool {
+				_, smsg, err := e.asm.jsa.loadInflightRecord(seed.subject)
+				return err == nil && smsg == nil
+			})
+			waitFor(t, "the finished identifier's reservation to go", func() bool {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				held := e.sess.pendingPubRel[seed.pi]
+				return held == nil || held.jsAckSubject != _EMPTY_
+			})
+		})
 	}
 }

@@ -32,8 +32,8 @@ import (
 // and inventory mutation the transition authorizes. Each member carries its own
 // Nats-Expected-Last-Subject-Sequence, so a failing CAS on any member rejects the whole
 // batch and nothing is stored. The binding between members is ATOMICITY, never a
-// cross-subject expectation — the same reasoning storeInflightPair and the accept batch
-// already rest on, and the reason these records share a stream with the registers.
+// cross-subject expectation — the same reasoning the accept batch
+// already rests on, and the reason these records share a stream with the registers.
 //
 // The outcome member is create-only, and that is what makes an ambiguous attempt decidable.
 // An attempt whose acknowledgement is lost cannot be resolved by looking for its effect:
@@ -436,9 +436,9 @@ type mqttAuthorityTransition struct {
 	Closure *mqttGenClosure
 
 	// Retire is the retirement a closing transition carries (the teardown claim, the clean-start
-	// handoff), threaded here for the boundary's ownership, reason and affine-target checks. It is
-	// transient: the permanent record of what was authorized is the generation's Outstanding
-	// entry, the closure and the enrolled affine resource, so it is never serialized.
+	// handoff), threaded here for the boundary's ownership and reason checks. It is transient: the
+	// permanent record of what was authorized is the generation's Outstanding entry and the
+	// closure, so it is never serialized.
 	Retire *mqttRetirementRequest
 
 	Extra []mqttTransitionMember
@@ -1015,27 +1015,15 @@ func mqttKindCloses(k mqttTransitionKind) bool {
 	return k == mqttTransitionTeardownClaim || k == mqttTransitionAcceptHandoff
 }
 
-// mqttCheckClosingEnrolment is the one permission a closing transition has over members.
+// mqttCheckClosingEnrolment is the one permission a closing transition has over members: the SEALED
+// ledger of the generation it closes, and that generation's recovery root with its shard header.
 //
-// # What it admits, and why only this
-//
-// A DISCARDING generation's AFFINE CONSUMER has to be enrolled before its metadata is released,
-// because the session record is what names it and the release is what deletes it. The enrolment
-// is a cleanup duty, a duty needs an ORDINAL, and only the ledger allocates one — which the SEAL
-// forbids after. Closure is the last act able to take one, so the enrolment rides in the batch
-// that closes, or it cannot exist at all. (The shared group durables used to be enrolled here
-// too; they are no longer resources of this authority — a generation's shared ACQUISITIONS are
-// released by the shared closing from its own acquisition ledger, shared_lifecycle_ops.go.)
-//
-// That is a reason to admit EXACTLY those members and nothing else. A closure carrying an
-// exchange would admit work into a generation it is ending; one carrying a source consumer would
+// Everything a generation owns was provisioned under a serving authority and is already enrolled
+// with its duties, so a closure creates no resource and allocates no duty. A closure carrying an
+// exchange would admit work into a generation it is ending; one carrying a consumer would
 // provision under an authority that is about to stop serving; one carrying a continuation would
-// advance an entry whose sweep may already have passed it. Each of those is a write no rule about
-// a closing kind has ever looked at, which is what the finding underneath this permission was.
+// advance an entry whose sweep may already have passed it. Each is refused here.
 func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransition) error {
-	// AT MOST ONE affine target: a generation holds one affine consumer, and a second would name
-	// one no retirement selected.
-	affineSeen := false
 	if t.Closure == nil {
 		return fmt.Errorf("a %s transition carries %d member(s) without writing a closure: the "+
 			"only members a closing kind may carry are the enrolment of the generation it is "+
@@ -1043,21 +1031,6 @@ func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransit
 	}
 	gen := t.Closure.Gen
 	idHash := getHash(a.ID)
-	// THE ENROLMENT IS ONE-TO-ONE, and the duties are bound to it in BOTH directions. The
-	// coverage rule binds a created resource to the duties that must name it; nothing bound a
-	// duty to a resource this batch created, so a closure could otherwise allocate an ordinal
-	// for any reference it liked — which is the hole this whole permission was carved out of.
-	enrolled := map[string]struct{}{}
-	for _, e := range t.Extra {
-		cls, ok := mqttOutboundObligationClass(e.subj)
-		if !ok || cls != mqttResourceClassTk || e.expect != 0 {
-			continue
-		}
-		toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
-		if len(toks) == 4 {
-			enrolled[toks[3]] = struct{}{}
-		}
-	}
 	for _, e := range t.Extra {
 		// THE DIRECTORY CLASSES TRAVEL WITH A CLOSURE, and only with one. They are not obligation
 		// classes — no admission may ever carry one — and their whole rule set is the batch-level
@@ -1072,133 +1045,32 @@ func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransit
 			return fmt.Errorf("a %s transition carries member %q, which is no obligation class",
 				a.Kind, e.subj)
 		}
-		toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
-		switch cls {
-		case mqttResourceClassTk:
-			if len(toks) != 4 || toks[1] != idHash || toks[2] != gen {
-				return fmt.Errorf("a %s transition enrols resource %q, which is not in the "+
-					"generation %q its closure names", a.Kind, e.subj, gen)
-			}
-			if e.expect != 0 {
-				return fmt.Errorf("a %s transition rewrites resource %q at sequence %d: an "+
-					"enrolment creates an incarnation and never replaces one",
-					a.Kind, e.subj, e.expect)
-			}
-			r, derr := mqttDecodeOutboundResource(e.body, a.ID, a.Epoch, gen, toks[3])
-			if derr != nil {
-				return fmt.Errorf("a %s transition carries an unsupported resource on %q: %w",
-					a.Kind, e.subj, derr)
-			}
-			// THE KIND IS THE PERMISSION, and there is exactly one.
-			//
-			// Everything else a generation owns was provisioned under a serving authority and is
-			// already enrolled. An AFFINE CONSUMER is the exception: the session created it, but
-			// it is keyed by an affine generation that outlives incarnations, so no
-			// session-generation fact could ever authorize deleting one — which is why the
-			// closure is where it becomes a duty. (A group durable used to be the second kind
-			// admitted here, as one the generation held without provisioning; it is no longer a
-			// resource of this authority at all.)
-			//
-			// AND IT IS ADMITTED ONLY BY A CLOSURE, which discards (issue #133).
-			switch r.Kind {
-			case mqttResourceAffineConsumer:
-				if t.Closure == nil {
-					return fmt.Errorf("a %s transition enrols affine consumer %q under no closure",
-						a.Kind, toks[3])
-				}
-				// AND IT IS THE CONSUMER THE STANDING RETIREMENT NAMED, not merely a
-				// well-formed one.
-				//
-				// The disposition says the generation's obligations are abandoned; it says
-				// nothing about WHICH consumer that licenses deleting. Every field the executor
-				// acts on is derived from the resource's own AffGen, so a finalization that
-				// preserves the closing generation, the PENDING state, the cleanup duty and the
-				// root — and substitutes another correctly derived affine target — would send
-				// the pass to discard that generation's assignments and delete its consumer,
-				// which may be the SUCCESSOR'S. Trusting the acceptance's choice of target does
-				// not license changing that choice during finalization.
-				if affineSeen {
-					return fmt.Errorf("a %s transition enrols two affine consumers: a "+
-						"generation holds one, and a second names a consumer no retirement "+
-						"selected", a.Kind)
-				}
-				affineSeen = true
-				ret := mqttStandingRetirement(t)
-				if ret == nil {
-					return fmt.Errorf("a %s transition enrols affine consumer %q with no "+
-						"standing retirement to have selected it", a.Kind, toks[3])
-				}
-				if r.AffGen != ret.AffineGen || r.Name != ret.AffineDurable ||
-					r.PubRelDur != ret.PubRelDurable {
-					return fmt.Errorf("a %s transition enrols affine consumer %q naming "+
-						"generation %q, durable %q and PUBREL durable %q, while the standing "+
-						"retirement names %q, %q and %q: the enrolment is bound to the target "+
-						"the acceptance selected", a.Kind, toks[3], r.AffGen, r.Name,
-						r.PubRelDur, ret.AffineGen, ret.AffineDurable, ret.PubRelDurable)
-				}
-			default:
-				return fmt.Errorf("a %s transition enrols resource %q of kind %q: a closure may "+
-					"enrol its generation's own affine consumer, and nothing else", a.Kind, toks[3], r.Kind)
-			}
-		case mqttDutyClassTk, mqttLedgerClassTk:
-			if len(toks) < 3 || toks[1] != idHash || toks[2] != gen {
-				return fmt.Errorf("a %s transition carries inventory member %q, which is not in "+
-					"the generation %q its closure names", a.Kind, e.subj, gen)
-			}
-			if cls != mqttDutyClassTk {
-				// AND THE LEDGER IT CARRIES IS THE SEALED ONE. The enrolment's whole claim to
-				// completeness is that the act which allocates is the act which seals, so no
-				// further ordinal can be taken in that generation afterwards. Checking only the
-				// ledger's GENERATION left that a property of the composer: a batch carrying an
-				// otherwise valid enrolment beside a ledger body still OPEN closes the
-				// generation with its inventory unsealed, and then a later disposal — which is
-				// permitted to name an earlier generation — allocates into an inventory this
-				// act was supposed to have shut. The completeness the release gate reads off
-				// that generation would then be a snapshot again.
-				led, derr := mqttDecodeGenLedger(e.body, a.ID, a.Epoch, gen)
-				if derr != nil {
-					return fmt.Errorf("a %s transition carries an unsupported ledger on %q: %w",
-						a.Kind, e.subj, derr)
-				}
-				if led.State != mqttGenLedgerSealed {
-					return fmt.Errorf("a %s transition closes generation %q while leaving its "+
-						"inventory at state %d: closure is the last act able to take an ordinal, "+
-						"so the act that allocates is the act that seals",
-						a.Kind, gen, led.State)
-				}
-				break
-			}
-			if len(toks) != 4 {
-				return fmt.Errorf("a %s transition carries a malformed duty subject %q",
-					a.Kind, e.subj)
-			}
-			// A DUTY A CLOSURE ALLOCATES NAMES A RESOURCE THIS BATCH ENROLLED. Anything else is
-			// an ordinal taken for a reference the enrolment is not about, in an inventory this
-			// same act is sealing shut behind it.
-			ord, oerr := mqttParseOrdinal(toks[3])
-			if oerr != nil {
-				return fmt.Errorf("a %s transition carries duty member %q with a malformed "+
-					"ordinal: %w", a.Kind, e.subj, oerr)
-			}
-			d, derr := mqttDecodeDutyEntry(e.body, a.ID, a.Epoch, gen, ord)
-			if derr != nil {
-				return fmt.Errorf("a %s transition carries an unsupported duty on %q: %w",
-					a.Kind, e.subj, derr)
-			}
-			if d.Kind != mqttDutyCleanup {
-				return fmt.Errorf("a %s transition allocates a %q duty: a closure's enrolment "+
-					"reserves the CLEANUP of the durables it names and nothing else",
-					a.Kind, d.Kind)
-			}
-			if _, ok := enrolled[d.Ref]; !ok {
-				return fmt.Errorf("a %s transition allocates a cleanup duty naming %q, which it "+
-					"does not enrol: an ordinal taken for a reference this batch is not about "+
-					"lands in an inventory the same act seals shut behind it", a.Kind, d.Ref)
-			}
-		default:
+		if cls != mqttLedgerClassTk {
 			return fmt.Errorf("a %s transition carries member %q of class %q: a closure carries "+
-				"its generation's affine enrolment and its inventory, and nothing else",
+				"its generation's sealed inventory ledger and recovery root, and nothing else",
 				a.Kind, e.subj, cls)
+		}
+		toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
+		if len(toks) < 3 || toks[1] != idHash || toks[2] != gen {
+			return fmt.Errorf("a %s transition carries inventory member %q, which is not in "+
+				"the generation %q its closure names", a.Kind, e.subj, gen)
+		}
+		// AND THE LEDGER IT CARRIES IS THE SEALED ONE. Checking only the ledger's GENERATION would
+		// leave that a property of the composer: a batch carrying a ledger body still OPEN closes
+		// the generation with its inventory unsealed, and then a later disposal — which is
+		// permitted to name an earlier generation — allocates into an inventory this act was
+		// supposed to have shut. The completeness the release gate reads off that generation would
+		// then be a snapshot again.
+		led, derr := mqttDecodeGenLedger(e.body, a.ID, a.Epoch, gen)
+		if derr != nil {
+			return fmt.Errorf("a %s transition carries an unsupported ledger on %q: %w",
+				a.Kind, e.subj, derr)
+		}
+		if led.State != mqttGenLedgerSealed {
+			return fmt.Errorf("a %s transition closes generation %q while leaving its "+
+				"inventory at state %d: closure is the last act able to take an ordinal, "+
+				"so the act that ends the generation is the act that seals",
+				a.Kind, gen, led.State)
 		}
 	}
 	return nil
@@ -1735,7 +1607,7 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 		// retirement dominates the cancellation wherever it is read. The create-only (pending)
 		// form is never retired: nothing was ever transmitted under it.
 		if !rec.Cancelled || (rec.Retired && e.expect == 0) || rec.State != mqttInflightPublish ||
-			rec.ActionToken != _EMPTY_ || rec.PI != name.pi || mqttDurIsSlotOnlyClass(rec.Dur) {
+			rec.ActionToken != _EMPTY_ || rec.PI != name.pi {
 			return fmt.Errorf("a tombstone-register transition writes %q with a body that is not an ordinary "+
 				"cancellation tombstone at its publish", e.subj)
 		}
@@ -1766,8 +1638,7 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 		if derr != nil {
 			return fmt.Errorf("a rebind-canonical transition carries an unsupported register on %q: %w", e.subj, derr)
 		}
-		if rec.State != mqttInflightPubRelReady || rec.ActionToken != _EMPTY_ || rec.PubRelStreamSeq == 0 ||
-			mqttDurIsSlotOnlyClass(rec.Dur) {
+		if rec.State != mqttInflightPubRelReady || rec.ActionToken != _EMPTY_ || rec.PubRelStreamSeq == 0 {
 			return fmt.Errorf("a rebind-canonical transition writes %q with a body that is not an ordinary "+
 				"untokened pubrel_ready slot", e.subj)
 		}
@@ -1927,7 +1798,7 @@ func mqttCheckTransitionMember(a *mqttTransitionAttempt, idHash, closureGen stri
 	// The obligation classes an admission installs are carried BY DESIGN, and are checked
 	// against this transition's own identity rather than merely permitted.
 	if cls, ok := mqttOutboundObligationClass(e.subj); ok {
-		return mqttCheckObligationMember(a, idHash, closureGen, cls, e)
+		return mqttCheckObligationMember(a, idHash, cls, e)
 	}
 	// THE DIRECTORY CLASSES ARE ADMITTED ONLY BY A CLOSING TRANSITION, and only far enough to
 	// reach the batch-level rules in checkRecoveryEnrolment, which decide everything about them:
@@ -2046,7 +1917,7 @@ func mqttCheckTransitionMember(a *mqttTransitionAttempt, idHash, closureGen stri
 		//
 		// Until the ordinary-PUBLISH path was converted this arm refused a nonzero
 		// expectation outright, because replacement was the slot state machine's decision
-		// applied by storeInflightRegister, and validating an expectation here as well would
+		// applied by a standalone write, and validating an expectation here as well would
 		// have been a SECOND definition of a legal register step.
 		//
 		// The conversion removed the first definition instead of adding a second: the
@@ -2103,7 +1974,7 @@ func mqttKindEndsEarlierGeneration(k mqttTransitionKind) bool {
 // and exchange a body claims to be about, and the decoders refuse a body that disagrees with
 // its own name. That is what stops a transition installing a well-named obligation whose
 // contents belong to something else.
-func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, closureGen, cls string,
+func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, cls string,
 	e mqttTransitionMember) error {
 
 	toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
@@ -2181,12 +2052,6 @@ func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, closureGen, cls
 		// Every other kind still admits only its own generation: an ADMISSION that could
 		// name another generation's resource would let a fresh obligation take a dependency
 		// on something a closed generation owns.
-		// A CLOSING TRANSITION'S ENROLMENT NAMES THE GENERATION ITS CLOSURE NAMES, and that is
-		// the only cross-generation permission besides disposal's. It is narrow in both
-		// directions: closureGen is empty unless this transition WRITES the closure, and the
-		// enrolment's own rules below require the resource to be the affine consumer enrolled
-		// there. A finalization that installs a successor may therefore enrol the predecessor's
-		// affine consumer, and may do nothing else across the boundary.
 		// AND AN ENDING KIND'S HOLD RELEASE names its obligation's own generation, which is an
 		// earlier one when a G1 obligation ends while G2 serves (issue #107 7c-lc, P-4); what such a
 		// member may change is confined by checkResourceOverwrites.
@@ -2194,7 +2059,7 @@ func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, closureGen, cls
 		// dispose-resource disposes it (confined by checkResourceOverwrites to ended holds).
 		if a.Kind != mqttTransitionDisposeResource && a.Kind != mqttTransitionReleaseHolds &&
 			!mqttKindEndsEarlierGeneration(a.Kind) &&
-			toks[2] != a.Gen && !(closureGen != _EMPTY_ && toks[2] == closureGen) {
+			toks[2] != a.Gen {
 			return fmt.Errorf("transition %q carries resource %q, which names generation %q rather than %q",
 				a.Txn, e.subj, toks[2], a.Gen)
 		}
@@ -2909,20 +2774,12 @@ func (jsa *mqttJSA) checkCreatedResources(a *mqttTransitionAttempt, prev *mqttOu
 		if cls, ok := mqttOutboundObligationClass(e.subj); !ok || cls != mqttResourceClassTk || e.expect != 0 {
 			continue
 		}
-		// AND ONLY TWO KINDS MAY DO IT. Provisioning is new work and requires a serving
+		// AND ONLY ONE KIND MAY DO IT. Provisioning is new work and requires a serving
 		// authority; disposal is permitted after closure, so a creation carried by a
 		// disposal would provision under a closed generation through the other kind.
-		//
-		// A CLOSING KIND IS THE SECOND, and only for the closure's ENROLMENT: the affine
-		// consumer is keyed by a generation that outlives incarnations, and closure is the last
-		// act able to allocate the ordinal its cleanup duty needs.
-		// mqttCheckClosingEnrolment validates that shape on the same batch — the kind, the
-		// generation, and the one-to-one binding to the duties allocated beside it — so this
-		// rule admits the kind and that one decides the content.
-		if a.Kind != mqttTransitionProvisionResource && !mqttKindCloses(a.Kind) {
+		if a.Kind != mqttTransitionProvisionResource {
 			return fmt.Errorf("transition %q of kind %q creates the resource on %q: only a "+
-				"provision-resource transition provisions one, and only a closing transition "+
-				"enrols one", a.Txn, a.Kind, e.subj)
+				"provision-resource transition provisions one", a.Txn, a.Kind, e.subj)
 		}
 		toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
 		if len(toks) != 4 {
@@ -3359,37 +3216,6 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 	// provisioning is a claim the store can refute — this is contract 4's class at the
 	// resource boundary, the same shape as a manifest sealed READY over unverified bytes.
 	sealable := func(r *mqttOutboundResource) error {
-		// AN AFFINE CONSUMER'S SEAL RESTS ON THE READINESS ASSERTION, and on nothing the caller
-		// says. Sealing it is what makes its cleanup authorizable, and its cleanup deletes the
-		// consumer whose records carry the only evidence that a client answered PUBREC — so the
-		// seal may not be written before the proofs are secured and the assignments' discard
-		// disposition is established.
-		//
-		// WHAT THIS ESTABLISHES IS WHOM THE ASSERTION IS ABOUT: the record must decode, be
-		// complete, and name exactly this client, this account recovery epoch, this generation,
-		// this affine generation and this durable. It does NOT establish that the acts ran —
-		// matching identifiers are not evidence of work — so the producers are enumerated and
-		// audited under "The trusted producer set" in docs/ARCHITECTURE.md, and a premature
-		// record written by a producer that skipped the acts would satisfy this rule. That limit
-		// is stated rather than implied.
-		if r.Kind == mqttResourceAffineConsumer {
-			ready, lerr := jsa.loadAffineReadiness(r.ID, r.Epoch, r.Gen)
-			if lerr != nil {
-				return fmt.Errorf("its readiness assertion could not be read: %w", lerr)
-			}
-			if ready == nil {
-				return fmt.Errorf("no readiness assertion stands for generation %q, so nothing "+
-					"says its PUBREC proofs are secured or its assignments discarded", r.Gen)
-			}
-			if ready.AffGen != r.AffGen || ready.Durable != r.Name ||
-				ready.PubRelDur != r.PubRelDur {
-				return fmt.Errorf("the readiness assertion for generation %q covers %q/%q with "+
-					"proofs from %q, and this resource is %q/%q with proofs in %q, so it asserts "+
-					"nothing about this consumer", r.Gen, ready.AffGen, ready.Durable,
-					ready.PubRelDur, r.AffGen, r.Name, r.PubRelDur)
-			}
-			return nil
-		}
 		if r.Kind != mqttResourceRetainedPayload {
 			return nil
 		}
@@ -3442,7 +3268,7 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 	// ownedLive answers whether a resource whose NAME is governed by an ownership record (the
 	// source and PUBREL consumers, §5.1) may have a new dependency admitted against it: its
 	// name must stand LIVE and be owned by exactly this incarnation. A resource kind whose
-	// name the ownership record does not govern (an affine consumer, a payload) passes — its
+	// name the ownership record does not govern (a payload) passes — its
 	// lifecycle is arbitrated elsewhere. The read is client-agnostic-free here: the resource
 	// record already names this client (a.ID), so the strict loader is right.
 	ownedLive := func(r *mqttOutboundResource) error {
@@ -3949,22 +3775,6 @@ func mqttCheckResourceStep(a *mqttTransitionAttempt, cur, next *mqttOutboundReso
 		// added after authorization, a re-authorization, a second cleanup.
 		return fmt.Errorf("transition %q moves resource %q from state %d to %d, which its "+
 			"retirement does not permit", a.Txn, cur.Inc, cur.State, next.State)
-	}
-	return nil
-}
-
-// mqttStandingRetirement is the retirement the acceptance selected targets in, or nil.
-func mqttStandingRetirement(t *mqttAuthorityTransition) *mqttRetirementRequest {
-	if t == nil {
-		return nil
-	}
-	// A standalone teardown carries its retirement on the transition itself, read from the
-	// durable receipt the operation validated; a handoff carries it on the predecessor's
-	// pending intent. Neither reads whatever a predecessor happens to hold.
-	if t.Attempt != nil && (t.Attempt.Kind == mqttTransitionTeardownClaim || t.Attempt.Kind == mqttTransitionAcceptHandoff) {
-		// A Clean Start acceptance carries the predecessor's retirement on the transition too: it
-		// is composed from the displaced record's targets in the one batch (accept_shapes.go).
-		return t.Retire
 	}
 	return nil
 }

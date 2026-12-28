@@ -911,7 +911,7 @@ func testDrainStorePubRelRecord(t *testing.T, sess *mqttSession) uint64 {
 	// synthetic nonce that differs from the slot is contradictory and admission refuses it
 	// (Decision 5). This stands in for the record a real broker would have stored.
 	msgId := mqttPubRelMsgId(idHash, dur, sseq, attempt)
-	natsMsg, headerLen := mqttNewCorrelatedPubRel(pi, owner, dur, sseq, msgId, _EMPTY_, _EMPTY_)
+	natsMsg, headerLen := mqttNewCorrelatedPubRel(pi, owner, dur, sseq, msgId)
 	resp, err := sess.jsa.storeMsg(subject, headerLen, natsMsg)
 	if err != nil {
 		t.Fatalf("storing the correlated PUBREL record: %v", err)

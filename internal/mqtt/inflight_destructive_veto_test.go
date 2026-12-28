@@ -257,7 +257,7 @@ func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.
 
 	// PUBCOMP for copy 1, through the real handler, while the action is live — with every
 	// PUBREL-subject scan COUNTED. Terminal cleanup's disposal of canonical and duplicate
-	// records, and its affine discharge, all begin with that scan, so a scan here is disposal
+	// records begins with that scan, so a scan here is disposal
 	// work started under a holder that may still transmit. The gate would still refuse the
 	// final delete; only this observation catches cleanup that runs everything before it
 	// (mutation M91b, which the slot assertions below cannot see).

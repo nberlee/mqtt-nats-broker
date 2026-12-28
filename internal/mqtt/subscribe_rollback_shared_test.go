@@ -62,11 +62,10 @@ func testMQTTSubV5NoSubAck(t *testing.T, c net.Conn, pi uint16, subID int, filte
 }
 
 // issue #43. rollbackSubscribePacket's definite-failure arm restores sess.cons, the delivery
-// subscriptions it closed, the register nonces it voided and the affine QoS 2 path it
-// unwound — and used to forget sess.sharedSubs / rapSubs / subIDs. A shared filter's
-// membership is persisted EAGERLY, per filter, before its group consumer exists, so the
-// packet has already made a durable attempt the final save's failure did not undo. The
-// next save from the session then rewrote the record WITHOUT the membership while the
+// subscriptions it closed and the register nonces it voided — and used to forget sess.sharedSubs /
+// rapSubs / subIDs. A shared filter's membership is persisted EAGERLY, per filter, before its group
+// consumer exists, so the packet has already made a durable attempt the final save's failure did
+// not undo. The next save from the session then rewrote the record WITHOUT the membership while the
 // group durable was live, and no sweep reclaims a $MQTT_msgs group durable.
 //
 // Every fixture here is MQTT 5: in 3.1.1 "$share/..." is a literal plain filter and no

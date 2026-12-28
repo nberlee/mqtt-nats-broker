@@ -1188,7 +1188,7 @@ func TestRetirementLetsALandedBatchSettle(t *testing.T) {
 // returns, or tests whether the callback's lifecycle still lasts before any fresh work of its own,
 // or does only settlement of a decision it already made (an acknowledgement of a declined offer, a
 // withheld record, an abandonment, a log line, a test seam). The collector's plain flush, which
-// reports nothing, does not appear at all. The issue #300 affine move is the one exception.
+// reports nothing, does not appear at all.
 func TestDeliveryOfferStartsNoWorkAfterAStoppingFlush(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "publish_deliver.go", nil, 0)
@@ -1269,18 +1269,6 @@ func TestDeliveryOfferStartsNoWorkAfterAStoppingFlush(t *testing.T) {
 		}
 		return false
 	}
-	affine := func(rest []ast.Stmt) bool {
-		found := false
-		for _, s := range rest {
-			ast.Inspect(s, func(n ast.Node) bool {
-				if c, ok := n.(*ast.CallExpr); ok && callName(c) == "moveStartedSharedQoS2" {
-					found = true
-				}
-				return true
-			})
-		}
-		return found
-	}
 	// guards reports whether cond makes its body run only when the flush reported the lifecycle
 	// over: !flush(), or a conjunction with !flush() as a conjunct.
 	var guards func(cond ast.Expr) bool
@@ -1341,7 +1329,7 @@ func TestDeliveryOfferStartsNoWorkAfterAStoppingFlush(t *testing.T) {
 							break
 						}
 					}
-					if !ok && !affine(rest) {
+					if !ok {
 						report(st, "fresh work follows a flush without a lifecycle check")
 					}
 				}

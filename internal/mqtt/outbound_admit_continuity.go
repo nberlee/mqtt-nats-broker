@@ -83,8 +83,7 @@ func (sess *mqttSession) admissionContinuityLocked(dur string, seq uint64) *mqtt
 }
 
 // installAdmissionContinuityLocked records the continuity of an abandoned admission whose attempt
-// the ledger reports landed or unsettled. The ledger-admitted classes (ordinary and shared): the
-// experimental slot-only class has no ledger admission and is issue #300's, and a retained copy
+// the ledger reports landed or unsettled. The source-backed classes only (ordinary and shared): a retained copy
 // has no source delivery to refuse.
 //
 // It takes the abandoned allocation's identity by value (its source delivery (dur, seq), nonce,
@@ -95,8 +94,7 @@ func (sess *mqttSession) admissionContinuityLocked(dur string, seq uint64) *mqtt
 // Session lock held on entry.
 func (sess *mqttSession) installAdmissionContinuityLocked(pi uint16, dur string, seq uint64, nonce, lin string,
 	retained bool, reply string, lic mqttDestroyLicence) bool {
-	if nonce == _EMPTY_ || sess.custody == nil || sess.asm == nil || !lic.entOK ||
-		mqttDurIsSlotOnlyClass(dur) || retained {
+	if nonce == _EMPTY_ || sess.custody == nil || sess.asm == nil || !lic.entOK || retained {
 		return false
 	}
 	if lin == _EMPTY_ {

@@ -134,7 +134,7 @@ func TestWithdrawalReleasesAndAbandonmentKeepsTheHolds(t *testing.T) {
 	for _, qos := range []byte{2} {
 		f := testWithdrawAdmitted(t, "holds-withdraw-q"+string('0'+qos), qos)
 		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), true)
-		if removed, _ := f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil)); removed == nil {
+		if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil).removed == nil {
 			t.Fatalf("QoS %d: the disposal found no entry to remove", qos)
 		}
 		f.requireWithdrawnAndGone(t)
@@ -451,7 +451,7 @@ func TestEndingBatchCarriesNoUnrelatedResource(t *testing.T) {
 			return send()
 		}
 		jsa.testTransitionCommit.Store(&hook)
-		f.e.sess.dropProvenUnsentPublishEntry(f.pi, mqttTestLicence(f.e.sess, nil))
+		f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil)
 		jsa.testTransitionCommit.Store(nil)
 		testRequireRefusal(t, refusal, "a resource member is an edge change")
 		if r, _, _ := jsa.loadOutboundResource(id, epoch, f.gen, "inc-other"); r.Prov == mqttProvisioningSealed {

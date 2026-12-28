@@ -15,7 +15,6 @@ package mqtt
 
 import (
 	"errors"
-	"sync/atomic"
 )
 
 // What a recovery pass may DO about an outstanding duty (issue #107, row 6).
@@ -27,21 +26,16 @@ import (
 // attempted — but "would be refused" is not a design. So the set this pass performs is written
 // down, and everything else is withheld by a stated rule:
 //
-//	authorize-deletion, for an AFFINE resource   -> performed
-//	cleanup, for an AFFINE resource              -> performed: the physical delete, then the
-//	                                                completion and the duty's resolution in ONE batch
 //	may-resolve                                  -> performed: the entry is continued to terminal
-//	the affine readiness work, for a DISCARDING
-//	closed generation                            -> performed, under the pass's budget
-//	the provisioning SEAL of a ready affine
-//	resource                                     -> performed
 //	provision / cleanup, for a RETAINED PAYLOAD  -> performed, BEFORE classification: one step of
 //	                                                the copy's reclamation (issue #107 7c,
 //	                                                outbound_retained_reclaim.go), whose boundary
 //	                                                arms decide whether the copy may close
 //	authorize-deletion / cleanup, a SOURCE or
-//	PUBREL consumer of a DISCARDED generation    -> performed (issue #107 7d); in a live generation their
-//	                                                retirement is the session's
+//	PUBREL consumer of a DISCARDED generation    -> performed (issue #107 7d): the physical delete, then
+//	                                                the completion and the duty's resolution in ONE
+//	                                                batch. In a live generation their retirement is
+//	                                                the session's
 //	                                                (outbound_source_retire.go). Shared group
 //	                                                durables are no resource kind at all
 //	                                                (shared_lifecycle.go)
@@ -108,8 +102,7 @@ func (as *mqttAccountSessionManager) executeRecoveryDuty(s *Server, root *mqttRe
 	}
 	v := as.jsa.classifyOutstandingDutyIn(root.ID, root.Epoch, root.Gen, discarded, d.Entry)
 	if v.Disposition == mqttDutyWithheld && s.debugEnabled() {
-		// Before the census split, so a resolved exchange the census sweeps is reported too. An
-		// affine cleanup's prerequisites may still advance below, hence "classified".
+		// Before the census split, so a resolved exchange the census sweeps is reported too.
 		s.Debugf("MQTT recovery: duty %d (%s) of generation %q of client %q (epoch %q) is classified "+
 			"withheld: %s", d.Ord, d.Entry.Kind, root.Gen, root.ID, root.Epoch, v.Why)
 	}
@@ -136,15 +129,6 @@ func (as *mqttAccountSessionManager) executeRecoveryDuty(s *Server, root *mqttRe
 		// WITHHELD. The duty stays outstanding and the sweep comes back for it, which is the
 		// honest answer for conditional work that is not yet possible and for anything this
 		// broker could not read.
-		//
-		// A cleanup duty withheld on an UNSEALED affine resource is the case this pass can
-		// advance rather than merely re-read: the readiness work, and then the seal. That work
-		// MUTATES — it secures proofs, marks assignments discarded and may reap them — so it
-		// needs the same authority the acting branches do.
-		if !as.recoveryActorIsAuthorized(s, root, "advancing the prerequisites of") {
-			return true
-		}
-		as.advanceAffinePrerequisites(s, root, d, b, stop)
 	}
 	return true
 }
@@ -206,11 +190,11 @@ func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRe
 		return
 	}
 	stream, isConsumer := mqttResourceConsumerStream(r.Kind)
-	if !isConsumer || (r.Kind != mqttResourceAffineConsumer && !mqttResourceLogicalUseKind(r.Kind)) {
-		// THE TRANSFERRED CONSUMER KINDS: the affine one, and — in a discarded generation, the only
-		// place their cleanup duty classifies as owed work without a live route's decision — the
-		// source and PUBREL consumers (issue #107 7d). Shared group durables are not a resource kind at
-		// all; they are released by arbitration on their own group record (shared_lifecycle_ops.go).
+	if !isConsumer {
+		// THE TRANSFERRED CONSUMER KINDS are the source and PUBREL consumers of a discarded
+		// generation, the only place their cleanup duty classifies as owed work without a live
+		// route's decision (issue #107 7d). Shared group durables are not a resource kind at all; they
+		// are released by arbitration on their own group record (shared_lifecycle_ops.go).
 		return
 	}
 
@@ -234,10 +218,9 @@ func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRe
 	outcome, ok, waited := as.deleteRecoveryConsumer(s, root, stream, r, b, stop)
 	if !ok {
 		// AN AMBIGUOUS DELETE RECORDS NOTHING. The duty stays DELETE_AUTHORIZED and the next pass
-		// re-acts, which is safe here for a reason worth stating rather than assuming: the affine
-		// durable's name carries the AFFINE generation, and a source or PUBREL name was RETIRED by
-		// the authorization itself, so a late or duplicated delete names a consumer no live session
-		// can hold — a fresh one is never given a retired name.
+		// re-acts, which is safe here for a reason worth stating rather than assuming: a source or
+		// PUBREL name was RETIRED by the authorization itself, so a late or duplicated delete names a
+		// consumer no live session can hold — a fresh one is never given a retired name.
 		return
 	}
 	// A DELETE THAT WAITED FOR ITS PACED SLOT (issue #212) RE-ADMITS ITS COMPLETION: the step's
@@ -269,77 +252,6 @@ func (as *mqttAccountSessionManager) resolveRecoveryDuty(s *Server, root *mqttRe
 	txn := mqttNewInflightNonce()
 	if err := as.jsa.opResolveDuty(root, d, txn); err != nil {
 		s.Debugf("MQTT recovery pass: resolving duty %d of %q/%q: %v", d.Ord, root.ID, root.Gen, err)
-	}
-}
-
-// advanceAffinePrerequisites moves a WITHHELD affine cleanup one step closer to actionable.
-//
-// A cleanup duty for an affine resource is withheld while its provisioning is PENDING — "a delayed
-// create may still land under its name" — and the seal is what ends that. The seal needs the
-// readiness assertion, so this is where the two meet:
-//
-//	readiness stands, provisioning PENDING -> SEAL it. This is the finisher for the window a
-//	                                          teardown leaves when it crashes after writing
-//	                                          readiness, and for the one where no teardown runs at
-//	                                          all after the readiness work has been done.
-//	no readiness                           -> the pass performs the readiness work itself
-//	                                          (performAffineReadiness: securing the PUBREC proofs
-//	                                          and establishing the assignments' discard
-//	                                          disposition, under its one readiness attempt); it is
-//	                                          NOT inferred from the resource alone.
-func (as *mqttAccountSessionManager) advanceAffinePrerequisites(s *Server, root *mqttRecoveryRoot,
-	d mqttSweptDuty, b *mqttRecoveryBudget, stop func() bool) {
-
-	if d.Entry == nil || d.Entry.Kind != mqttDutyCleanup {
-		return
-	}
-	if !b.spend(1) {
-		return
-	}
-	r, rseq, rerr := as.jsa.loadOutboundResource(root.ID, root.Epoch, root.Gen, d.Entry.Ref)
-	if rerr != nil || r == nil {
-		return
-	}
-	if r.Kind != mqttResourceAffineConsumer || r.State != mqttResourceLive ||
-		r.Prov != mqttProvisioningPending || len(r.Deps) > 0 {
-		return
-	}
-	if !b.spend(1) {
-		return
-	}
-	ready, lerr := as.jsa.loadAffineReadiness(root.ID, root.Epoch, root.Gen)
-	if lerr != nil {
-		// UNREADABLE IS NOT ABSENT. A readiness record this broker cannot interpret may be the
-		// one whose prerequisites license this seal.
-		s.Debugf("MQTT recovery pass: the affine readiness of %q/%q could not be read: %v",
-			root.ID, root.Gen, lerr)
-		return
-	}
-	if ready == nil {
-		// NO ASSERTION YET, so the pass does the work itself. This is the finisher for the
-		// window a closure leaves when no teardown ever runs for that generation — a discarding
-		// finalization replaces the predecessor's metadata, so there is no marked record for the
-		// teardown sweep to adopt, and "the successor's acceptance will do it" names a live
-		// caller rather than a restartable one.
-		as.performAffineReadiness(s, root, r, b, stop)
-		return
-	}
-	// THE ASSERTION MUST BE ABOUT THIS CONSUMER. The write boundary checks this too, and the two
-	// are not redundant: this tells the pass why it may not compose the seal, and the boundary
-	// refuses a batch assembled by anything at all.
-	if ready.AffGen != r.AffGen || ready.Durable != r.Name || ready.PubRelDur != r.PubRelDur {
-		s.Warnf("MQTT recovery pass: the affine readiness of %q/%q covers %q/%q and the enrolled "+
-			"consumer is %q/%q, so it asserts nothing about this cleanup",
-			root.ID, root.Gen, ready.AffGen, ready.Durable, r.AffGen, r.Name)
-		return
-	}
-	if !b.spend(2) {
-		return
-	}
-	txn := mqttNewInflightNonce()
-	if serr := as.jsa.opSealAffineProvisioning(root, r, rseq, txn); serr != nil {
-		s.Debugf("MQTT recovery pass: sealing the provisioning of %q/%q/%q: %v",
-			root.ID, root.Gen, r.Inc, serr)
 	}
 }
 
@@ -464,106 +376,6 @@ func (as *mqttAccountSessionManager) retireRecoveryRoot(s *Server, root *mqttRec
 	}
 }
 
-// performAffineReadiness does the two prerequisite acts and then asserts them.
-//
-// # The entitlement is the generation's own durable CLOSURE
-//
-// Not a teardown's transient target, not a marked record, and not a liveness check: the closure
-// says this generation ENDED with its obligations abandoned (every closure discards, issue #133).
-// That is the fact the acts rest on, and it is permanent.
-//
-// # The targets come from the resource record
-//
-// The affine durable, its affine generation and the PUBREL consumer whose records carry the proofs
-// are all on the enrolment, so the work needs no session object and no membership: everything a
-// transient teardown would have held is named durably. The session built here is a HANDLE to the
-// JSA and the account manager, created on the retiring generation so every name it derives is
-// that incarnation's; it provisions nothing.
-//
-// # Partial work never licenses the assertion
-//
-// Both helpers run under this pass's budget, charging per record. An exhausted charge fails the
-// act, and readiness is written only after BOTH report completion — so an interrupted walk leaves
-// exactly the durable facts it already committed (a secured proof, a discarded claim), which are
-// repeatable, and the next pass walks from the start.
-func (as *mqttAccountSessionManager) performAffineReadiness(s *Server, root *mqttRecoveryRoot,
-	r *mqttOutboundResource, b *mqttRecoveryBudget, stop func() bool) {
-
-	if !b.spend(1) {
-		return
-	}
-	if _, _, status := as.jsa.loadGenClosure(root.ID, root.Epoch, root.Gen); status != mqttOutboundValid {
-		// AN UNREADABLE OR ABSENT CLOSURE ESTABLISHES NOTHING. Without it there is no
-		// entitlement, so the pass does no act at all. A standing one discards (issue #133).
-		return
-	}
-
-	opts := s.getOpts()
-	sess := mqttSessionCreate(&as.jsa, root.ID, getHash(root.ID), root.Gen, 0, _EMPTY_, _EMPTY_, opts)
-	sess.asm = as
-	sess.domainTk = as.domainTk
-	target := &mqttTeardownTarget{
-		id: root.ID, idHash: getHash(root.ID), gen: root.Gen,
-		pubRelDur: r.PubRelDur, q2AffGen: r.AffGen, q2AffDur: r.Name,
-	}
-	// ONE ATTEMPT PER PASS, run to COMPLETION, and CANCELLABLE between RECORD UNITS.
-	//
-	// The walk this work performs is account-wide and cannot be filtered: assignment claims are
-	// keyed by group durable, not by client. Charging it against the per-operation budget would
-	// not bound it, it would STARVE it — a stable population larger than one pass means the
-	// budget expires before the end, every pass repeats the same prefix, and readiness is never
-	// published for any generation. So the bound is a COUNT, and what protects the sweep
-	// goroutine is cancellation rather than accounting.
-	//
-	// SAY THE GRANULARITY EXACTLY, because the useful contract is narrower than "every store
-	// operation". The check below runs between the enumeration's own reads and before each
-	// record's processing unit begins. A unit already ENTERED runs to its end: it may perform
-	// nested reads, up to mqttQ2AffClaimAttempts load/CAS rounds, and its mutations — and on the
-	// discard side one reap, which re-reads the claim and may itself perform another bounded
-	// advance and a delete. Cancellation is a stop between units, not a transactional prohibition
-	// on writes already licensed by the unit in progress. What that buys is what the sweep
-	// goroutine needs: shutdown waits for one bounded unit rather than for the whole account.
-	//
-	// The spending of the attempt also ENDS THE PASS after this root (walkRecoveryShard), which
-	// is what stops a root whose resolution fails permanently from taking the attempt forever.
-	if !b.takeReadinessAttempt() {
-		return
-	}
-	charge := func() bool { return stop == nil || !stop() }
-	// SIGNALLED, so a test can request shutdown at the first store operation of this walk rather
-	// than at some call count it had to measure. What bounds the walk is cancellation, and a
-	// cancellation is only demonstrable from inside it.
-	if h := mqttTestRecoveryReadinessHookV.Load(); h != nil {
-		(*h)()
-	}
-
-	// THE PUBREC PROOFS FIRST, because they live in the records the cleanup will destroy, and
-	// then the discard disposition, which is what tells a contender the delivery died with its
-	// session rather than being available to redistribute. This is the same order the teardown
-	// runs them in, and the order is the point rather than the caller.
-	if perr := sess.secureQ2AffPubRelProofsCharged(target, charge); perr != nil {
-		s.Debugf("MQTT recovery pass: securing the PUBREC proofs of %q/%q: %v",
-			root.ID, root.Gen, perr)
-		return
-	}
-	if derr := as.discardQ2AffClaimsForCharged(getHash(root.ID), r.AffGen, charge); derr != nil {
-		s.Debugf("MQTT recovery pass: discarding the assignments of %q/%q: %v",
-			root.ID, r.AffGen, derr)
-		return
-	}
-	if !b.spendProgress(1) {
-		return
-	}
-	admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }
-	if rerr := as.jsa.publishAffineReadiness(&mqttAffineReadiness{
-		ID: root.ID, Epoch: root.Epoch, Gen: root.Gen,
-		AffGen: r.AffGen, Durable: r.Name, PubRelDur: r.PubRelDur,
-	}, admit); rerr != nil {
-		s.Debugf("MQTT recovery pass: asserting the affine readiness of %q/%q: %v",
-			root.ID, root.Gen, rerr)
-	}
-}
-
 // transferredCleanupKind reports whether this cleanup duty's resource is one this change's pass
 // may act on at all.
 //
@@ -571,23 +383,16 @@ func (as *mqttAccountSessionManager) performAffineReadiness(s *Server, root *mqt
 // no verdict is computed for a duty this pass will not act on. An unreadable resource is NOT
 // transferred: a record this broker cannot read is one it may neither act on nor reason about.
 //
-// The affine consumer is transferred by its enrolment; a source or PUBREL consumer only in a
-// DISCARDED generation (issue #107 7d), where no live route remains to retire it. In a live generation
-// their retirement is the session's (outbound_source_retire.go).
+// A source or PUBREL consumer is transferred only in a DISCARDED generation (issue #107 7d), where no
+// live route remains to retire it. In a live generation its retirement is the session's
+// (outbound_source_retire.go).
 func (as *mqttAccountSessionManager) transferredCleanupKind(root *mqttRecoveryRoot, inc string, discarded bool) bool {
 	r, _, err := as.jsa.loadOutboundResource(root.ID, root.Epoch, root.Gen, inc)
 	if err != nil || r == nil {
 		return false
 	}
-	return r.Kind == mqttResourceAffineConsumer || (discarded && mqttResourceLogicalUseKind(r.Kind))
+	return discarded && mqttResourceLogicalUseKind(r.Kind)
 }
-
-// mqttTestRecoveryReadinessHookV fires once per readiness walk the recovery pass performs, after
-// the attempt is taken and before the first store operation.
-//
-// A package-level seam because the walk is reached through helpers that hold no test state, and
-// the fact under test is WHEN cancellation lands.
-var mqttTestRecoveryReadinessHookV atomic.Pointer[func()]
 
 // recoveryActorIsAuthorized reads the client's authority before this pass MUTATES anything on its
 // behalf, and says so in the operator's words when it cannot.
@@ -597,10 +402,8 @@ var mqttTestRecoveryReadinessHookV atomic.Pointer[func()]
 // Every duty whose act is a RECORD is protected without it: the act CASes the authority and
 // `commitAuthorityTransition` refuses a batch with no predecessor. That made a per-branch check
 // look redundant — and it was, right up until a branch whose act is PHYSICAL. The consumer delete
-// CASes nothing, so nothing downstream refuses it; the readiness work secures proofs, marks
-// assignments discarded and may reap them, and the seal that would have been refused comes after
-// all of it. Both were reached with no authority read, and in both the refusal arrived after the
-// irreversible half.
+// CASes nothing, so nothing downstream refuses it; it was reached with no authority
+// read, and the refusal arrived after the irreversible half.
 //
 // So the check is placed where the pass DISPATCHES work, covering the family rather than the
 // instance: `mqttResourceDeleteAuthorized` and an enrolled closure say a past batch licensed an

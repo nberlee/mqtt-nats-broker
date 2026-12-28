@@ -33,7 +33,7 @@ var mqttCustodyReobserveBudget = 8
 // ---------------------------------------------------------------------------
 
 // receiveMaxOccupancyLocked is the Receive Maximum occupancy: every custody charge the ledger
-// holds, every scheduling entry it does NOT own (experimental affine, issue #300; ordinary QoS 1 on
+// holds, every scheduling entry it does NOT own (ordinary QoS 1 on
 // the fast path; an entry not yet admitted), and every owed recovery record no entry stands for.
 //
 // An entry is the ledger's when it is marked custody, or when the ledger holds its
@@ -1095,11 +1095,10 @@ func (sess *mqttSession) removeLineageProjectionsLocked(gen, lin string) {
 			continue
 		}
 		switch {
-		case p.kind == mqttPendingHold && (p.terminalReconcile || mqttInflightTerminalPhase(p.slot.state) ||
-			p.awaitingPubCompOwner != 0):
+		case p.kind == mqttPendingHold && (mqttInflightTerminalPhase(p.slot.state) || p.awaitingPubCompOwner != 0):
 			// A TERMINAL-phase entry holds its identifier through the slot's cleanup, which the
 			// exchange's ending PRECEDES: its lifetime is nonce-keyed (releaseTerminalReservation,
-			// the PUBCOMP conversion, the reconcile continuation), not the lineage's.
+			// the PUBCOMP conversion), not the lineage's.
 		case p.kind == mqttPendingOrdinary && p.jsAckSubject != _EMPTY_ && sess.pubCompEmittableOwnerLocked(pi) != 0:
 			// A PUBREL this connection possibly transmitted and whose PUBCOMP it still owes: the
 			// ending revokes its authority, not the handler's ability to settle the slot through
@@ -1157,12 +1156,11 @@ func (sess *mqttSession) ordinaryProjectionHeldLocked(gen string, rec *mqttInfli
 }
 
 // recoveryInstallRefusedLocked applies the gate to one entry the resume is about to install or
-// reactivate: true when rec is an ORDINARY register and the gate refuses. The experimental
-// slot-only class has no exchange and is outside the invariant.
+// reactivate: true when rec is an ORDINARY register and the gate refuses.
 //
 // Lock held on entry.
 func (sess *mqttSession) recoveryInstallRefusedLocked(rec *mqttInflightRecord, p *mqttPending) bool {
-	if rec == nil || mqttDurIsSlotOnlyClass(rec.Dur) {
+	if rec == nil {
 		return false
 	}
 	return p == nil || !sess.ordinaryProjectionHeldLocked(sess.gen, rec)
@@ -1196,7 +1194,7 @@ func (sess *mqttSession) seedUndecidedRecoveredCustodyLocked(census *mqttCustody
 	// genuine cancellation — its marker standing with no recovered output token — to the
 	// cancellation disposition before any restore, so the cancellation bit alone no longer
 	// excludes a lineage from custody.
-	if rec != nil && !mqttDurIsSlotOnlyClass(rec.Dur) && rec.Lin != _EMPTY_ &&
+	if rec != nil && rec.Lin != _EMPTY_ &&
 		!sess.custody.hasExchange(sess.gen, rec.Lin) &&
 		sess.inventoryUndecidedLocked(census, rec.Lin) {
 		sess.custody.seedProvisionalExchange(sess.gen, rec.Lin, rec.PI)

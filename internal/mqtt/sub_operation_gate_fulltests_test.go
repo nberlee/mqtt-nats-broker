@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -240,68 +241,53 @@ func TestLiveSubUnprovableOwnershipIsNotAcknowledged(t *testing.T) {
 	}
 }
 
-// TestLiveSubQuietPacketOpensDespiteAnAmbiguousAncillaryWrite pins an ordering that reads
-// like a defect, and it exists because a review round read it as one.
+// TestLiveSubQuietPacketOpensDespiteAnUnresolvedWrite pins an ordering that reads like a defect:
+// a packet that committed no trigger and met no CAS rejection opens the gate BEFORE
+// mqttProcessSubs asks whether the session carries an unresolved write. It installed nothing, so
+// the open releases only traffic whose interest predates it, and refusing would turn a failure
+// of one filter into a refusal of the connection (docs/CONFORMANCE.md, "A quiet packet opens its
+// gate even when it left an ancillary record write ambiguous").
 //
-// THE SHAPE. The quiet branch — no trigger committed AND no record write CAS-rejected —
-// opens the gate BEFORE mqttProcessSubs checks isSeqUncertain. So a packet whose ancillary
-// save went AMBIGUOUS opens the gate while the session carries an unresolved write, and an
-// unresolved write is an outcome nobody READ: it includes "CAS-rejected, response lost".
+// The unresolved write is staged where the packet's filters are done, and the store then loses
+// every write, so the resolver that runs before the SUBACK cannot settle it either.
 //
-// WHY IT STANDS. A quiet packet installed NOTHING, so the open releases only traffic backed
-// by interest that PREDATES the packet. Withholding it would give one packet type a stronger
-// delivery guarantee than this broker provides for any other ambiguous record write, and it
-// would convert an ambiguous affine provisioning failure into a connection-level refusal —
-// the contract the affine items own, and the one the wider trigger predicate already broke
-// once, for 1352 tests. The exposure is stated as a residual in docs/CONFORMANCE.md.
+// Mutation: hoist the isSeqUncertain check above the quiet branch -> the connection is refused.
 //
-// THE ROUTE, which is a production one. A shared QoS 2 filter provisions the session-affine
-// delivery path BEFORE the group consumer is created, so a suppressed provisioning save is
-// ambiguous, fails the FILTER and continues: no group consumer, therefore no trigger, and no
-// CAS rejection either — on a session that is now uncertain.
-//
-// WHAT IS ASSERTED, all four, because each one is a way the ordering could be broken without
-// the others noticing: the packet is ACKNOWLEDGED with exactly 0x80 for the failed filter;
-// the ownership CAS never runs, since nothing raised the question; the connection stays LIVE,
-// which is the affine contract; and the generic resolver's attempt happens BEFORE the SUBACK
-// is enqueued, proved by the store count, while the session stays uncertain because the
-// suppression is permanent — so the residual's honest form is "may continue serving until
-// settlement converges", not "the window is brief".
-//
-// Kills M34: hoisting isSeqUncertain above the quiet branch.
-//
-// Not parallel: both seams are package-global.
-func TestLiveSubQuietPacketOpensDespiteAnAmbiguousAncillaryWrite(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
+// Not parallel: the seams are package-global.
+func TestLiveSubQuietPacketOpensDespiteAnUnresolvedWrite(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
 	const clientID = "quietunc"
-	const filter = "$share/qugrp/qu/topic"
-
-	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   clientID,
-		cleanStart: true,
-	}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTReadConnAckV5(t, r)
+	cc := testMQTTGetClient(t, s, clientID)
+	sess := cc.mqtt.sess
 
-	// Counts only. Two attempts are expected: the affine provisioning save, and the generic
-	// resolver's re-attempt from mqttResolveAfterPacket — which the readLoop runs BEFORE it
-	// enqueues the SUBACK, so observing the SUBACK with a count of 2 is what orders them.
-	var stores atomic.Int32
-	h := func(sess *mqttSession, resp *JSPubAckResponse, err error) (*JSPubAckResponse, error) {
-		if sess != nil && sess.id == clientID {
-			stores.Add(1)
+	// The shared filter fails after its raw subscription, before any group consumer: no trigger.
+	sess.asm.mu.Lock()
+	sess.asm.testSubFilterFail = func(exit, _ string) error {
+		if exit == "raw" {
+			return errors.New("test: the filter failed")
 		}
-		return resp, err
+		return nil
 	}
-	mqttTestSessStoreResultHookV.Store(&h)
-	defer mqttTestSessStoreResultHookV.Store(nil)
+	sess.asm.mu.Unlock()
 
-	// The proof must NOT run: this packet raised no ownership question.
+	var quiet atomic.Bool
+	h := func(facts mqttSubPacketFacts, err error) {
+		quiet.Store(err == nil && !facts.ownershipQuestionRaised())
+		mqttTestSessStoreSuppressV.Store(true)
+		sess.mu.Lock()
+		sess.seqUncertain = true
+		sess.mu.Unlock()
+	}
+	mqttTestSubPacketFactsHookV.Store(&h)
+	defer mqttTestSubPacketFactsHookV.Store(nil)
+	defer mqttTestSessStoreSuppressV.Store(false)
+
 	var sawCAS atomic.Bool
 	ph := func(b string) {
 		if b == "after-ownership-cas" {
@@ -311,65 +297,17 @@ func TestLiveSubQuietPacketOpensDespiteAnAmbiguousAncillaryWrite(t *testing.T) {
 	mqttTestSharedArbitratePauseV.Store(&ph)
 	defer mqttTestSharedArbitratePauseV.Store(nil)
 
-	mqttTestSessStoreSuppressV.Store(true)
-	defer mqttTestSessStoreSuppressV.Store(false)
-
-	vh := newMQTTWriter(0)
-	vh.WriteUint16(2)
-	vh.WriteVarInt(0)
-	vh.WriteBytes([]byte(filter))
-	vh.WriteByte(2)
-	w := newMQTTWriter(0)
-	w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
-	w.WriteVarInt(vh.Len())
-	w.Write(vh.Bytes())
-	if _, werr := testMQTTWrite(c, w.Bytes()); werr != nil {
-		t.Fatalf("Error writing SUBSCRIBE: %v", werr)
+	codes := testMQTTSubV5(t, c, r, 2, []mqttV5SubFilter{{topic: "$share/qugrp/qu/topic", opts: 1}})
+	if !quiet.Load() {
+		t.Fatal("fixture: the packet raised the ownership question, so it is not a quiet one")
 	}
-
-	pt, pl, ready := testMQTTReadPacketReady(r, 5*time.Second)
-	if !ready {
-		t.Fatal("the broker answered nothing: an ambiguous affine provisioning save is a " +
-			"PER-FILTER failure, so this packet is owed a SUBACK carrying 0x80")
+	if len(codes) != 1 || codes[0] != mqttSubAckFailure {
+		t.Fatalf("SUBACK reasons %v, want [0x80]: only the filter failed", codes)
 	}
-	if pt&mqttPacketMask != mqttPacketSubAck {
-		t.Fatalf("packet 0x%02x, want SUBACK: refusing here would convert an ambiguous "+
-			"affine provisioning failure into a connection-level refusal, which is the "+
-			"contract the affine items own", pt&mqttPacketMask)
-	}
-
-	// SUBACK body: packet identifier, properties, then one reason code.
-	start := r.pos
-	if pl < 4 {
-		t.Fatalf("SUBACK payload is %d bytes, too short to carry a reason code", pl)
-	}
-	reason := r.buf[start+pl-1]
-	r.pos = start + pl
-	if reason != mqttSubAckFailure {
-		t.Fatalf("SUBACK reason = 0x%02x, want 0x80: the filter DID fail, and a success code "+
-			"here would tell the client it holds a shared subscription this packet never "+
-			"installed", reason)
-	}
-
 	if sawCAS.Load() {
-		t.Fatal("the packet reached the ownership CAS although it committed no trigger and " +
-			"had no CAS rejection: the proof is not free, and running it here would write " +
-			"the record on behalf of a packet that installed nothing")
+		t.Fatal("a packet that installed nothing reached the ownership CAS")
 	}
-	if got := stores.Load(); got < 2 {
-		t.Fatalf("session-record store attempts = %d, want at least 2: the provisioning "+
-			"save, and the generic resolver's re-attempt, which the readLoop must make "+
-			"BEFORE enqueueing this SUBACK", got)
-	}
-
-	cc := testMQTTGetClient(t, s, clientID)
-	if cc.mqtt == nil || cc.mqtt.sess == nil {
-		t.Fatal("the connection lost its session although the packet was acknowledged")
-	}
-	if !cc.mqtt.sess.isSeqUncertain() {
-		t.Fatal("the session is no longer uncertain, so this fixture is not measuring the " +
-			"case it names: with the store permanently suppressed the resolver cannot " +
-			"classify the write, which is exactly why the residual cannot claim the " +
-			"window is brief")
+	if !sess.isSeqUncertain() {
+		t.Fatal("fixture: the write was resolved, so the ordering was not measured")
 	}
 }

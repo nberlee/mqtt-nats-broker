@@ -260,7 +260,7 @@ store: a persistent session's queued QoS 1 message, a retained message, an inbou
 exchange held between PUBREC and PUBREL, an outbound QoS 2 exchange resuming at PUBREL, a
 shared-group member's restored subscription, and a discarded session's closed authority.
 `$MQTT_willq` and `$MQTT_qos2assign` are empty in the scenario (a delayed Will needs a
-session-expiry clock; the assignment stream is affine-only), so the fixture tests their
+session-expiry clock; nothing writes the assignment stream), so the fixture tests their
 configuration and stamps only. The fixture is a store directory rather than a logical dump
 because sequences are identities in this design and a replay would renumber them; that a
 later nats-server opens the floor version's store is nats-server's own contract (see
@@ -316,11 +316,11 @@ envelope is stored with it on `$MQTT_msgs`):
 
 | Header | Carried on | Meaning |
 |---|---|---|
-| `Nmqtt-Pub` | live publication, `$MQTT_msgs`, the QoS 2 HOLD on `$MQTT_qos2in`, the affine copy on `$MQTT_out` | the message came from MQTT; its value is the QoS |
+| `Nmqtt-Pub` | live publication, `$MQTT_msgs`, the QoS 2 HOLD on `$MQTT_qos2in` | the message came from MQTT; its value is the QoS |
 | `Nmqtt-NoLocal` | live publication, `$MQTT_msgs`, HOLD | the No Local stamp taken at ownership; verifiable only by the run that wrote it |
-| `Nmqtt-Ret` | live publication, `$MQTT_msgs`, HOLD, affine copy | published with RETAIN, for Retain As Published |
-| `Nmqtt-Props` | live publication, `$MQTT_msgs`, HOLD, affine copy | the MQTT 5.0 PUBLISH properties, base64 |
-| `Nmqtt-Subject` | HOLD, affine copy | the original subject |
+| `Nmqtt-Ret` | live publication, `$MQTT_msgs`, HOLD | published with RETAIN, for Retain As Published |
+| `Nmqtt-Props` | live publication, `$MQTT_msgs`, HOLD | the MQTT 5.0 PUBLISH properties, base64 |
+| `Nmqtt-Subject` | HOLD | the original subject |
 | `Nmqtt-Mapped` | HOLD | the subject mapping applied at PUBLISH |
 | `Nmqtt-Q2Gen` | HOLD, the terminal tombstone on `$MQTT_qos2in` | the inbound exchange's immutable generation |
 | `Nmqtt-Q2Done` | terminal tombstone | the exchange ended; exactly `1` |
@@ -328,11 +328,8 @@ envelope is stored with it on `$MQTT_msgs`):
 | `Nmqtt-Q2SrcDur` | stored PUBREL | the source delivery's durable |
 | `Nmqtt-Q2SrcSeq` | stored PUBREL | the source delivery's stream sequence |
 | `Nmqtt-Q2Owner` | stored PUBREL | the outbound exchange nonce; mandatory |
-| `Nmqtt-Q2AffClaim` | stored PUBREL | the affine assignment claim answered |
-| `Nmqtt-Q2AffCopy` | stored PUBREL | the affine copy subject delivered |
-| `Nmqtt-Q2Claim` | affine copy | the claim that authorizes the copy |
-| `Nmqtt-Q2Aff` | affine copy | the winning session generation |
-| `Nmqtt-SubId` | affine copy | the MQTT 5.0 Subscription Identifier decided at move time |
+| `Nmqtt-Q2AffClaim` | nothing this broker writes; a stored PUBREL that carries it is refused | written only by the removed shared QoS 2 experiment |
+| `Nmqtt-Q2AffCopy` | nothing this broker writes; a stored PUBREL that carries it is refused | written only by the removed shared QoS 2 experiment |
 | `Nmqtt-RTopic` | retained record on `$MQTT_rmsgs` | the MQTT topic |
 | `Nmqtt-ROrigin` | retained record | the JSA identity of the broker that stored it |
 | `Nmqtt-RFlags` | retained record | the PUBLISH flags |
@@ -646,27 +643,29 @@ emission.
 The first supported alpha caps **shared** subscriptions at granted QoS 1. A shared
 filter requesting QoS 2 is accepted and persisted at QoS 1; ordinary non-shared QoS 2
 is unaffected, and MQTT 5 still reports that shared subscriptions are available. The
-production-default gate therefore prevents a new SUBSCRIBE from provisioning the
-session-affine shared-QoS-2 resources described later in this document.
+clamp is unconditional: no option raises it.
 
-Those resources and their implementation remain in the repository as experimental work,
-not as a supported persistence contract. The current gate is a programmatic test option
-which the production command does not expose. If experimental shared-QoS-2 state exists,
-turning that gate off is unsupported: operators must reset it rather than expect the broker
-to reinterpret the membership as QoS 1 or unwind it through incomplete cleanup machinery.
-Detection, migration, rollback, backup/restore and downgrade compatibility for experimental
-state are not promised. An incompatible build requires an all-brokers-stopped reset of all
-seven broker-owned streams, with the data loss described under "The seven streams are one
-recreation unit".
+The experimental implementation that granted shared QoS 2 in a test build is removed
+([issue #312](https://github.com/nberlee/mqtt-nats-broker/issues/312)). Its replacement is
+decided and not built ("Decision: a shared QoS 2 delivery is elected and stored in one
+batch"; [issue #313](https://github.com/nberlee/mqtt-nats-broker/issues/313)). State only
+that build could write is **refused where it is decoded**, never skipped and never read
+around, and the remedy is the same for all of it: stop the account's brokers and recreate
+the broker-owned streams ("The seven streams are one recreation unit").
 
-The architecture sections about affine claims, copies, consumers and correlated PUBRELs
-describe that code for as long as it is in the tree. It is to be replaced, not completed
-("Decision: a shared QoS 2 delivery is elected and stored in one batch"). Unless a section
-explicitly says otherwise, they describe the experimental path and do not widen the
-acceptance criteria of a supported-alpha change. A supported session/QoS fix may break that
-path; its affine-only fallout is accumulated in
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) instead of repaired
-or migrated as part of the general change.
+| Stored state | What refuses it | Effect |
+|---|---|---|
+| a session record with a `q2aff` or `q2affgen` member, whatever its value; a shared membership above QoS 1; a `cons` or `drains` consumer named `$MQTT_Q2AFF_*` | every decode of a session record | the client's CONNECT is refused, Clean Start included; expiry and the sweeps leave the record as it stands |
+| an in-flight register with a `q2aff` or `q2affcopy` member, or whose source durable is `$MQTT_Q2AFF_*` | the register decode | as any register shape this broker does not write |
+| a stored PUBREL carrying `Nmqtt-Q2AffClaim` or `Nmqtt-Q2AffCopy`, or whose source durable is `$MQTT_Q2AFF_*` | the correlation decode | as any correlation this broker does not write |
+| an outbound resource of kind `affine`, or one with an affine member | the resource decode | as any resource shape this broker does not write; the PUBREL consumer it names stands with it |
+| a delivery checkpoint of a `$MQTT_Q2AFF_*` consumer | the checkpoint decode | as any checkpoint this broker does not write |
+| any record on `$MQTT_qos2assign` | startup, on the stream's message count | the broker does not start |
+
+The refused session record still **protects** what it references: the orphan sweeps read
+its consumer and generation references, so a refusal never turns another session's or its
+own durable into an orphan, and they go on past it, because nothing ever removes the
+record.
 
 **Every sequence identity is scoped to one stream incarnation.** A `$MQTT_*` stream whose
 sequence space restarts breaks every mechanism in this design that treats a stream
@@ -1069,20 +1068,17 @@ either source, a threshold set on the consumer itself or the stream's
 requests zero. (Since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
 this broker requests a threshold for none of the plain QoS 1/2 source or PUBREL consumers
 and has no option that would: they are created with no threshold and admission refuses one
-whose effective configuration carries one.) One consequence of that substitution, for the
-affine owner's create path specifically, is
-[issue #98](https://github.com/nberlee/mqtt-nats-broker/issues/98); the other consumer
-families are not audited here either way. `decDeliveryCount` no longer creates a map entry
-or underflows when decrementing an absent sequence, a fix to redelivery bookkeeping in the
-direction of fewer spurious `rdc` keys. `rebuildDedupe` reads `lmsgId` from the last
-stored message up front instead of inside its scan loop, which is recovery-path only and
-does not touch the dedup map's independence from message removal. And two Raft changes sit
-next to the readiness envelope without moving it: `isLeaderOverrun` gained an
-estimated-byte threshold *in addition to* its entry-count one, so a node pauses at least
-as readily as before, and `Processed` gained an R1-only fast election reset. Neither
-touches `n.observer || n.paused || n.processed < n.commit`, the refusal the envelope is,
-to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `depproof`'s
-`m-behind-campaign` mutates it.
+whose effective configuration carries one.) The other consumer families are not audited
+here either way. `decDeliveryCount` no longer creates a map entry or underflows when
+decrementing an absent sequence, a fix to redelivery bookkeeping in the direction of fewer
+spurious `rdc` keys. `rebuildDedupe` reads `lmsgId` from the last stored message up front
+instead of inside its scan loop, which is recovery-path only and does not touch the dedup
+map's independence from message removal. And two Raft changes sit next to the readiness
+envelope without moving it: `isLeaderOverrun` gained an estimated-byte threshold *in
+addition to* its entry-count one, so a node pauses at least as readily as before, and
+`Processed` gained an R1-only fast election reset. Neither touches `n.observer || n.paused
+|| n.processed < n.commit`, the refusal the envelope is, to which 2.15.1 added `n.scaleUp`
+(see the v2.15.0 → v2.15.1 audit above); `depproof`'s `m-behind-campaign` mutates it.
 
 - **Per-subject CAS** (`Nats-Expected-Last-Subject-Sequence`). A store carrying it is
   accepted only if the subject's last sequence matches, **except for an expectation of
@@ -1135,11 +1131,8 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   mechanisms also cover ambiguous acknowledgements, out-of-band deletion and stream
   recreation, which are not proposal-ordering questions, and each remaining per-stream
   finding owns its own consequence audit. Every write to `$MQTT_qos2in` carries its
-  expectation ([issue #36](https://github.com/nberlee/mqtt-nats-broker/issues/36)), and
-  every claim write to `$MQTT_qos2assign` is funnelled through one CAS helper that always
-  emits its expectation
-  ([issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37)), so neither needs
-  lineage; `$MQTT.inflight.` reached the same verdict on lineage
+  expectation ([issue #36](https://github.com/nberlee/mqtt-nats-broker/issues/36)), so it
+  needs no lineage; `$MQTT.inflight.` reached the same verdict on lineage
   ([issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38)), and the reachable
   defect it found is remedied by identity conditioning plus bounded destruction rather
   than lineage. A rejection is reported structurally (`JSStreamWrongLastSequenceErrF`
@@ -1438,8 +1431,8 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   since it has no consumers). Two of the four reach the cap on independent axes:
   `$MQTT_msgs` carries one durable per subscription, shared group and drain, so a
   deployment reaches 1000 there and SUBSCRIBE begins failing with
-  `JSMaximumConsumersLimitErr` (10026); `$MQTT_out` carries per-session PUBREL and affine
-  durables, which scale with concurrent sessions instead. The cap is charged on **new
+  `JSMaximumConsumersLimitErr` (10026); `$MQTT_out` carries one PUBREL durable per
+  session, which scales with concurrent sessions instead. The cap is charged on **new
   consumer admission only** — an adopt of an existing name is exempt — so what fails is a
   create of a consumer not yet present, not steady state. Nothing in either stream's shape
   explains the refusal.
@@ -1519,8 +1512,8 @@ per-owner:
 | `$MQTT_msgs` | plain stores with per-message TTL; durable, drained and shared queue consumers, each with an explicit `MaxAckPending`; consumer deletes; `loadMsg` by sequence; **no message delete, no purge** | **`InterestPolicy`**; `MaxMsgsPer` unlimited; no global limits; no `MaxMsgSize` cap (a review round proposed a threshold at the broker's max payload, since the PUBLISH admission preflight bounds the complete stored form; disproven — QoS 1/2 Will stores bypass that preflight, so no positive cap is provably inert); **`AllowMsgTTL` required** (every broker accepts MQTT 5.0, so any stored PUBLISH may carry a `Nats-TTL` for Message Expiry); no `Sources`; no `SubjectDeleteMarkerTTL`; `MaxConsumers` unlimited (one durable per subscription/group/drain); `ConsumerLimits.MaxAckPending` fatal when non-zero and **below** the broker's effective cap; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyDelete`/`DenyPurge` (no message delete or purge exists; the consumer deletes are `CONSUMER.DELETE` requests, which `DenyDelete` does not gate); `Discard` (inert with every limit unlimited); **`ConsumerLimits.InactiveThreshold`** (runtime refusal by the drain and shared/affine guards, and by [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) admission, which refuses a depended-on source consumer unless the stream limit reads verified-zero and the consumer's effective threshold is zero, a snapshot at admission and not a fence; waived at startup because a limit can be imposed later; see below); `Duplicates` (best-effort narrowing only) |
 | `$MQTT_rmsgs` | per-topic store with TTL incl. empty-body tombstones (the durable deletion authority); batched `loadLastMsgForMulti` reads; **no explicit message-delete or purge API calls**; one ephemeral `AckNone` consumer per broker, with `IdleHeartbeat`, which this owner both CREATES and DELETES by name — the delete is what gives a retried initialization a fresh `DeliverAll` position, and a mid-run reset its `DeliverByStartSequence` resume at W+1 (see "Per-run ephemeral consumer identity" and "The retained index is ordered by stream sequence") | `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1`; no global limits; no `MaxMsgSize` cap; **`AllowMsgTTL` required** (as on `$MQTT_msgs`); no `SubjectDeleteMarkerTTL` (markers were evaluated and declined by [issue #63](https://github.com/nberlee/mqtt-nats-broker/issues/63): they require `AllowRollup`, which the shared shape refuses; a marker SOURCED in from an upstream is recognised and applied as a deletion); `MaxConsumers` unlimited (one ephemeral consumer per broker); the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | **`DenyDelete`** (the owner issues no MESSAGE delete — the tombstone plus `MaxMsgsPer: 1` store-time replacement carry correctness, and both that eviction and TTL expiry are store-internal reaping `DenyDelete` does not gate — and the CONSUMER deletes it does issue are `CONSUMER.DELETE` requests, which `DenyDelete` does not gate either); `DenyPurge`; **`Sources`** (supported cross-account retained topology); `ConsumerLimits.*` (a hostile limit already fails the consumer create at initialization, naming the consumer) |
 | `$MQTT_qos2in` | hold/claim CAS at `<idHash>.<gen>.<PI>` (+ `.rel` sibling), exact-sequence deletes, confirmed exact-subject hold purge (discard + orphan sweep), bounded walk | `LimitsPolicy`; `DiscardOld`; `MaxMsgsPer: 1`; no global limits; no `MaxMsgSize` cap; `DenyDelete` fatal; **`DenyPurge` fatal** (blocks the confirmed exact-subject hold purge); no `Sources`; no `SubjectDeleteMarkerTTL`; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `MaxConsumers`/`ConsumerLimits` (no consumers); `AllowMsgTTL`; `Duplicates` |
-| `$MQTT_qos2assign` | create-only claim CAS, transition CAS, exact-sequence reap; no purge, no consumers | as `$MQTT_qos2in` but `DenyPurge` waived; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyPurge` (nothing purges by subject); `MaxConsumers`/`ConsumerLimits`; `AllowMsgTTL` |
-| `$MQTT_out` | append-only stores (one a create-only CAS), per-session PUBREL + affine durables, interest-based drop, and **delete of an exact sequence** (a materialization attempt withdrawing a copy no claim of its incarnation can authorize); **no purge** | **`InterestPolicy`**; `MaxMsgsPer` unlimited; no global limits; no `MaxMsgSize` cap; no `Sources`; no `SubjectDeleteMarkerTTL`; `MaxConsumers` unlimited (two durables per session); **`ConsumerLimits.InactiveThreshold` fatal** (it would reap a disconnected session's affine consumer, and the PUBREL consumer an admitted QoS 2 obligation depends on, whose interest-retained records are its completion evidence; admission and PUBREL re-materialisation re-check the stream limit at runtime, and admission the consumer's effective threshold too); `ConsumerLimits.MaxAckPending` fatal when non-zero and below the effective cap; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | **`DenyDelete` fatal** (a disowned copy could not be withdrawn and would NAK-loop behind the fail-closed delivery gate for the session's life); `DenyPurge` (nothing purges by subject); `Discard` (inert); `AllowMsgTTL`; `Duplicates` (best-effort narrowing only) |
+| `$MQTT_qos2assign` | nothing: it holds no record, and startup refuses one that does. It stays because it is part of format 4 | as `$MQTT_qos2in` but `DenyPurge` waived; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | `DenyPurge` (nothing purges by subject); `MaxConsumers`/`ConsumerLimits`; `AllowMsgTTL` |
+| `$MQTT_out` | append-only stores (one a create-only CAS), per-session PUBREL durables, interest-based drop, and **delete of an exact sequence** (a PUBREL whose exchange is over, or a re-materialised one that lost its bind); **no purge** | **`InterestPolicy`**; `MaxMsgsPer` unlimited; no global limits; no `MaxMsgSize` cap; no `Sources`; no `SubjectDeleteMarkerTTL`; `MaxConsumers` unlimited (one durable per session); **`ConsumerLimits.InactiveThreshold` fatal** (it would reap the PUBREL consumer an admitted QoS 2 obligation depends on, whose interest-retained records are its completion evidence; admission and PUBREL re-materialisation re-check the stream limit at runtime, and admission the consumer's effective threshold too); `ConsumerLimits.MaxAckPending` fatal when non-zero and below the effective cap; the **account recovery epoch** in `Metadata`, required to match this account's (unrelated keys accepted) — every broker-owned stream carries it, which is what makes the seven ONE recreation unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)) | **`DenyDelete` fatal** (a disowned copy could not be withdrawn and would NAK-loop behind the fail-closed delivery gate for the session's life); `DenyPurge` (nothing purges by subject); `Discard` (inert); `AllowMsgTTL`; `Duplicates` (best-effort narrowing only) |
 
 Three asymmetries in that table are deliberate, and each is pinned by an
 acceptance test so an over-strict "fix" fails:
@@ -1542,12 +1535,8 @@ acceptance test so an over-strict "fix" fails:
   limit ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7c-lc; the waiver is a startup waiver only), and the paths that cannot
   tolerate a stream-forced limit (a drain, from either of its two entry points, and
-  shared/affine consumers) refuse it at **runtime**, which also covers a limit
-  imposed after startup — a startup check could not (see
-  `docs/CONFORMANCE.md`). **That runtime cover is not complete on the affine side**:
-  the refusals are the contender's on-behalf materialization and the storage-conflict
-  recovery, while the affine *owner's* normal create validates identity names and never
-  reads the threshold back. [issue #98](https://github.com/nberlee/mqtt-nats-broker/issues/98).
+  shared consumers) refuse it at **runtime**, which also covers a limit imposed after
+  startup — a startup check could not (see `docs/CONFORMANCE.md`).
 - **`Sources` is waived on `$MQTT_rmsgs` only** — sourcing is additive, so it is
   fatal exactly where a foreign record could occupy a protocol CAS slot, and
   cross-account retained sourcing is a supported topology.
@@ -3331,8 +3320,7 @@ durable name is deterministic per generation but the config around it is not, so
 branches of one generation can hold different configs for one durable. Nothing else is
 carried — `Will`, `ExpiryInterval`, `DisconnectedAt` and `Clean` are per-connection terms
 the reconnecting CONNECT establishes, `Origin`/`ID` are identity, `Gen`/`WID`/`PWID` are
-the anchor, `Q2Aff*` belongs to the affine path's own reclaim, `Teardown` is a marker, and
-`SharedSubs` and `AcqReleases` are excluded
+the anchor, `Teardown` is a marker, and `SharedSubs` and `AcqReleases` are excluded
 ([issue #159](https://github.com/nberlee/mqtt-nats-broker/issues/159)). A shared
 membership is not a replayable grant term: it names acquisitions whose disposition is
 arbitrated across the session record, the generation's acquisition ledger and the group
@@ -3791,13 +3779,13 @@ NATS traffic on those subjects:
 | `$MQTT.inbox.<...>` | replies to requests the NATS client library makes on the service connection (the startup JetStream probe) |
 | `$MQTT.uinfo.<nuid>` | replies to auth passthrough's identity requests, collected on the service connection |
 | `$MQTT.willq.[<domain>.]<hash>.<will id>` | delayed-Will outbox |
-| `$MQTT.qos2.in.<hash>.<gen>.<pi>[.rel]`, `$MQTT.out.pubrel.<hash>.<gen>`, `$MQTT.out.q2.<hash>.<gen>.<claim>.<nonce>` | inbound QoS 2 move state and its release claim, outbound PUBREL state, and session-affine shared QoS 2 copies |
-| `$MQTT.qos2.assign.<group-durable>.<seq>` | shared-subscription QoS 2 assignment claims |
+| `$MQTT.qos2.in.<hash>.<gen>.<pi>[.rel]`, `$MQTT.out.pubrel.<hash>.<gen>` | inbound QoS 2 move state and its release claim, and outbound PUBREL state |
+| `$MQTT.qos2.assign.>` | bound by `$MQTT_qos2assign`; nothing publishes on it |
 | `$MQTT.inflight.<hash>.<gen>.<pi>` | outbound in-flight registers: the durable identity of a started QoS 1/2 delivery |
 | `$MQTT.inflight.<hash>.<gen>.<pi>.unsent` | the sibling **unsent marker**: present ⇔ nothing transmitted under this identifier yet, so the outgoing DUP flag derives from its absence ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)) |
 | `$MQTT.shared.grp.<qkey>`, `$MQTT.shared.shl.<hash>.<gen>` | the shared-group **group record** (live incarnation, holder count, retiring incarnations), never deleted within the recovery epoch, and the per-generation **acquisition ledger** (acquisitions held, tenure, seal), created by the generation's first acquisition and purged when the generation retires |
-| `$MQTT.inflight.ob.<class>.<...>` | the outbound obligation authority's records, one class token each (`auth`, `lreg`, `closed`, `txn`, `cert`, `shard`, `root`, `led`, `duty`, `own`, `done`, `rel`, `res`, `pay`, `chunk`, `rdy`, `xch`, `act`) |
-| `$MQTT.sub.<nuid>`, `$MQTT.sub.<run id>.rmsgs.<g>`, `$MQTT.sub.<run id>.sessw`, `$MQTT.deliver.pubrel.<hash>.<gen>`, `$MQTT.deliver.q2.<hash>.<gen>`, `$MQTT.qsub.<qkey>_<inc>` | delivery subjects, all on the service connection: per-subscription, the retained observer, the session-record watch, PUBREL, affine shared QoS 2, and a shared group's (one token after `qsub.`, whatever the incarnation) |
+| `$MQTT.inflight.ob.<class>.<...>` | the outbound obligation authority's records, one class token each (`auth`, `lreg`, `closed`, `txn`, `cert`, `shard`, `root`, `led`, `duty`, `own`, `done`, `rel`, `res`, `pay`, `chunk`, `xch`, `act`) |
+| `$MQTT.sub.<nuid>`, `$MQTT.sub.<run id>.rmsgs.<g>`, `$MQTT.sub.<run id>.sessw`, `$MQTT.deliver.pubrel.<hash>.<gen>`, `$MQTT.qsub.<qkey>_<inc>` | delivery subjects, all on the service connection: per-subscription, the retained observer, the session-record watch, PUBREL, and a shared group's (one token after `qsub.`, whatever the incarnation) |
 
 The table describes the families; it is not the permission contract, which grants or
 denies `$MQTT.>` whole (see "The permission contract"), and no test proves it complete.
@@ -3828,13 +3816,12 @@ so the namespace is closed on every path a client can reach:
   stop its reclamation, so with a valid generation it is expired and reaped as
   ordinary state whenever it passes the remaining checks those paths apply to any
   record (the whole record decodes, so no null or shared consumer entry anywhere in
-  `Cons`, and its affine QoS 2 pair validates); one that fails them is reclaimed by
-  nothing either. The realistic record has **no** generation — this deny predates
-  generation-scoped naming, so a broker old enough to have written a reserved
-  membership wrote no `gen` either — and such a record is reclaimed by nothing until
-  the streams are recreated (see the teardown section). The reserved check therefore
-  runs *before* the generation check, so the operator is told which key is at fault
-  rather than only that the generation is missing.
+  `Cons`); one that fails them is reclaimed by nothing either. The realistic record has
+  **no** generation — this deny predates generation-scoped naming, so a broker old enough
+  to have written a reserved membership wrote no `gen` either — and such a record is
+  reclaimed by nothing until the streams are recreated (see the teardown section). The
+  reserved check therefore runs *before* the generation check, so the operator is told
+  which key is at fault rather than only that the generation is missing.
 - **Will topics** in the namespace are rejected at CONNECT: `0x05` in 3.1.1,
   `0x87` in 5.0. A Will never passes through the PUBLISH path, and a *delayed*
   Will is replayed from the outbox over the service connection where the client's
@@ -3914,8 +3901,8 @@ it restores. A drain's subscription carries its filter's key as well, derived
 from the drain's sid: while it drains it never reaches the decision (a claimed
 drained sequence keeps the exemption described under "Retirement and
 disposal"), but a re-SUBSCRIBE adopts that subscription in place as ordinary
-membership, and from then on it decides. Only shared and affine installs carry
-no key, because No Local is a Protocol Error on a shared subscription.
+membership, and from then on it decides. Only shared installs carry no key, because No
+Local is a Protocol Error on a shared subscription.
 
 **Retained replay is a different fact.** A replay is a fresh forwarding under
 the subscription being created, so it keeps the plain origin marker stored with
@@ -4207,10 +4194,11 @@ one snapshot, and `docs/CONFORMANCE.md` for the residuals that follow.
 
 **Decided 2026-12-28
 ([issue #173](https://github.com/nberlee/mqtt-nats-broker/issues/173)): the
-session-affine implementation described in the next section is replaced, not
-completed.** Nothing of the replacement is built. Until it is, a shared filter is
-granted at most QoS 1 ("Shared-subscription QoS boundary"), and the work is under
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300).
+experimental session-affine implementation is replaced, not completed.** It has been
+removed ([issue #312](https://github.com/nberlee/mqtt-nats-broker/issues/312)), and
+nothing of the replacement is built. Until it is, a shared filter is granted at most QoS 1
+("Shared-subscription QoS boundary"), and the work is
+[issue #313](https://github.com/nberlee/mqtt-nats-broker/issues/313).
 
 *What is decided.* A QoS 2 delivery to a member of a shared group becomes an obligation
 of that member's session, and everything it needs is on `$MQTT_sess`: the election that
@@ -4236,17 +4224,17 @@ Four rules bind whatever is built:
 
 *What decided it.*
 
-- **One stream can commit it, two cannot.** The experiment elects on `$MQTT_qos2assign`
-  and copies to `$MQTT_out`, while the session's authority is on `$MQTT_sess`. An atomic
-  batch covers one stream, so no election there can depend on the authority in the same
+- **One stream can commit it, two cannot.** The experiment elected on `$MQTT_qos2assign`
+  and copied to `$MQTT_out`, while the session's authority is on `$MQTT_sess`. An atomic
+  batch covers one stream, so no election there could depend on the authority in the same
   commit ([issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109)), and the
-  source is acknowledged on a proof that is not atomic.
+  source was acknowledged on a proof that is not atomic.
 - **The parts exist on the supported path.** Shared QoS 1 is admitted under the
   authority, and a retained QoS 2 delivery already keeps its message and its PUBREL on
   `$MQTT_sess`.
-- **The experiment has fallen behind.** Of 267 tests of the affine path and its cleanup,
-  30 fail, the same 30 on a second run; 15 of them were on record. The cluster tests of
-  that path were not run.
+- **The experiment had fallen behind.** Of 267 tests of its path and cleanup, 30 failed,
+  the same 30 on a second run; 15 of them were on record. The cluster tests of that path
+  were not run.
 
 *What it costs.*
 
@@ -4298,755 +4286,6 @@ an ownership record may go. The second needs evidence this decision does not hav
 refusal above was shown with its steps one after another, not racing on three replicas,
 and after a power loss `$MQTT_msgs` can give a sequence that a surviving record names to
 another message.
-
-## Session-affine shared-subscription QoS 2
-
-**This section and its subsections describe the experimental implementation, which is to
-be deleted** (the decision above). No production configuration reaches it.
-
-A QoS 2 message delivered to an MQTT 5.0 Shared Subscription is pending on the
-queue-delivered **group** durable from the moment its PUBLISH is sent until the
-client's PUBREC. Left there, a member leaving in that window makes AckWait offer
-the started message to a different member — which MQTT 5.0 [4.8.2] forbids. The
-broker therefore takes durable ownership of a started delivery and moves it off
-the group durable entirely. Implementation and its invariants are in
-`internal/mqtt/qos2_shared_affine.go`.
-
-Two durable pieces:
-
-| what | where | written by |
-|---|---|---|
-| assignment claim, one per `(group durable, source sequence)` | `$MQTT_qos2assign`, `$MQTT.qos2.assign.<group-durable>.<seq>` | a **create-only** CAS elects the winner; every later transition is a CAS at the record's exact sequence. Seven of the ten transitions also assert the winner's identity, and **four assert the claim's INCARNATION** (below); the transitions that assert neither record owner-independent facts about the source message or the session and rest on the per-subject CAS alone |
-| affine copy of the message | `$MQTT_out`, `$MQTT.out.q2.<client-id-hash>.<generation>.<claim-hash>.<incarnation>` | a **create-only** CAS, so exactly one of several legitimate materializers wins |
-
-The claim is the arbitration record and it is honored **indefinitely** — not for
-the lifetime of a deduplication window. `Nats-Msg-Id` on the copy store is an
-optimization that narrows a duplicate-copy window; ownership never rests on it,
-for the same reason the inbound move protocol does not rest on it.
-
-**Session generation.** `<client-id-hash>` is a hash of the client ID, so a later
-clean session of the same client reuses it. A random 22-character generation,
-persisted with the session record, therefore scopes all three affine names — the
-copy subject, the consumer durable `$MQTT_Q2AFF_<hash>_<generation>`, and its
-deliver subject `$MQTT.deliver.q2.<hash>.<generation>` — so a leaked consumer from
-an earlier generation can neither read a new generation's copies nor inject into
-its delivery subscription. On resume the three are validated together and a
-mismatch **fails closed**: the consumer that cannot be accounted for may still
-hold an in-flight PUBLISH, so it is preserved for diagnosis rather than replaced.
-
-**Claim incarnation, and why the subject is not an identity.** The election is a
-create-only CAS, so a claim subject can be won **again** after its record is reaped —
-by a group delivery callback that was already dispatched when the reap happened, which
-`DeliverNew` on the group durable cannot cancel. `Winner`, `Gen` and `ClaimHash` are
-identical across those attempts, and a stream sequence is not an identity — a
-`$MQTT_qos2assign` whose sequence space restarts reissues them, which no supported
-operation now produces on its own
-([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70) made the
-broker-owned streams one recreation unit, and
-a supported reset takes the referenced state with the claims), but administrative
-deletion and partial restore still do. So the record carries a `Nonce`, minted
-once at the election and never rewritten, and it does three things:
-
-- It scopes the **copy subject**, so a replacement can neither read, adopt nor lose
-  the copy of the incarnation it replaced. Without it both incarnations derive one
-  subject, and a superseded materializer's withdrawal destroys the replacement's copy.
-- It scopes the copy's **`Nats-Msg-Id`**, because a dedupe entry outlives its message:
-  an incarnation-blind key would make a replacement's store onto its own fresh subject
-  a silent no-op for the whole `Duplicates` window, so that claim would never
-  materialize. This is not the attempt-scoped identity
-  [issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67) refuted —
-  one incarnation
-  has many delivery attempts and every one produces the same key, which is what keeps
-  a retry idempotent — so the value is taken from the PERSISTED claim, never from an
-  election candidate that may have lost.
-- It **fences the transitions that state something about one incarnation's own copy**:
-  the `claimed → materialized` phase, `AffineDone`, `Lost`, and the source-gone
-  `Discarded`. `advanceQ2AffClaim` checks it after loading the record and **before**
-  mutating — deciding afterwards is too late, because the write has already moved the
-  successor's record. `SourceAcked` is a fact about the source MESSAGE and the teardown
-  discards are facts about the SESSION, so those opt out and apply to whichever
-  incarnation holds the subject.
-
-**What the carriers hold is the copy SUBJECT, not the incarnation.** An actor holding a
-delivered copy derives the incarnation from that subject. Where no delivered subject is at
-hand — the pending entry and the in-flight register, which the PUBREC, expiry and
-oversize-discard paths reach holding a packet identifier and nothing else — the pair
-`(claim subject, copy subject)` is carried instead, and every use binds the two. A bare
-incarnation is not enough: it says which incarnation a claim
-reference belongs to but never WHICH COPY, so a carrier naming another live claim's
-subject together with that claim's own valid incarnation is internally consistent and
-still about a different delivery. Crediting it would record a completion on a claim that
-never delivered anything, and the delivery gate's terminal branch then disposes of that
-claim's copy — the message is lost, which is
-[issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69)'s failure in
-a different disguise.
-
-Three checks make a carried pair usable, and none of them follows from the others:
-
-- **the record's own shape** (`mqttInflightRecordIdentityOK`): a register naming a claim
-  whose carried copy yields no incarnation is REFUSED rather than interpreted, because
-  `_EMPTY_` is `advanceQ2AffClaim`'s deliberate opt-out and would silently disable the
-  fence;
-- **the claim must name THIS copy** (`q2AffClaimForCarriedCopy`, the single place a
-  carried pair becomes a claim), which is what refuses a reference to a foreign claim. A
-  mismatch is treated as a SUPERSEDED INCARNATION, the one mismatch that licenses
-  disposing of the copy, only when the mismatching copy is a copy of THAT assignment under
-  another incarnation: same owner, same generation, same claim hash, differing in the
-  incarnation token and nothing else, which is the only shape a reap-and-re-election
-  produces. That is one predicate (`q2AffCopyIsSupersededIncarnationOf`) rather than a
-  comparison repeated per site, and **both** disposing paths use it: the retirement route,
-  and the delivery gate, which takes its claim subject from the copy's own HEADER and so
-  can meet a copy persisted on one assignment's subject under another assignment's header.
-  Bare subject inequality is a weaker statement (the assignment whose copy subject it
-  actually is may be perfectly live), so acknowledging it away loses that message and
-  strands its claim without `AffineDone`. A cross-assignment mismatch is a persisted shape
-  this broker does not write, so it is refused, paced, and left for an actor with
-  evidence.
-
-  On the retirement route the distinction is load-bearing rather than cosmetic: the
-  transition refuses either way, but the retirement it leaves behind outlives it and settles
-  on the copy in hand at the next redelivery;
-- **on recovery, the register's own SOURCE must PROVE the pair.** For an affine delivery
-  the source IS the copy, so a pair is installed only where the source is LIVE and the
-  stored message at the register's `Dur`/`Seq` is on the carried copy subject, the one
-  fact neither of the other two checks can see. The predicate is positive: an
-  indeterminate consumer lookup, an indeterminate message read and an authoritatively
-  absent consumer install no pair, because nothing licenses installing an authoritative
-  pair on the strength of a source that was never read. A COMPLETE source is outside the
-  predicate, because no pair is installed for one: that register is dropped as a delivery
-  whose exchange finished. The source is read anyway to classify the register, so the
-  check costs no extra request.
-
-  An unproven register is then reserved rather than interpreted, and it joins the
-  **duplicate-source grouping as an unowned member** rather than being set aside on its
-  own. That difference is the whole protection: an unproven pair does not prove the
-  identifier was never transmitted — the client may hold THAT identifier rather than a
-  sibling's — so setting it aside would turn a two-member group into a one-member one and
-  install the sibling as an authoritative singleton *with* a `cpending` mapping, which the
-  source's redelivery then follows to re-send the payload under a second identifier.
-  Reserving both identifiers does not prevent that; only withholding the mapping does. As
-  an unowned member it poisons every sibling of its source, exactly as a register whose
-  claim could not be established does: every identifier reserved, no record installed, no
-  source mapping, and new outbound QoS 1/2 allocation withheld for the session. The
-  reservation is also marked so no terminal path settles the record — the client's own next
-  acknowledgement must not delete the evidence an operator has to look at.
-
-**A refused copy is handed back on an exponential backoff, never on a plain NAK.** Every
-refusal on the affine delivery path — an unreadable claim record, an absent one, an
-unattributable one, a phase not yet advanced, and the retired settlement's own refusals —
-goes through one helper that NAKs *with a delay*. A plain NAK is re-offered immediately, so
-a refusal state that PERSISTS becomes a request storm: every delivery a claim
-load and a log line. Those states
-are not exotic — `docs/CONFORMANCE.md` states three windows in which a copy legitimately
-outlives the claim that would authorize it, and an unavailable backend produces the same
-shape for as long as it lasts — so the storm is reachable in ordinary degraded operation.
-
-The delay doubles from 100 ms to a 30-second cap, and it is derived from **JetStream's own
-delivery count** for that message, so it needs no per-copy state: nothing to grow, nothing
-to evict, nothing a restart loses. The first refusal is paced at the base delay, which
-keeps the common interleaving fast — a copy delivered before its claim's phase advance is
-normal, since the copy is stored before the record is advanced — while a sustained refusal
-settles at the cap, which paces its diagnostics with it. A payload nats-server cannot parse
-is treated as a plain NAK (`consumer.go`), so the wire form has its own test.
-
-**Claim state.** A claim carries a monotonic phase (`claimed` → `materialized`,
-"was a copy provably created at some earlier instant?") plus three independent
-completion facts:
-`SourceAcked` (the group delivery's ack is proven committed), `AffineDone` (the
-copy reached a terminal state) and `Discarded` (the owning session ended). Every
-transition preserves facts already proven, and a claim may be deleted only when
-`SourceAcked ∧ (AffineDone ∨ (Discarded ∧ the copy is authoritatively absent))`.
-`Discarded` deliberately does **not** imply `SourceAcked`: reaping a discarded
-claim whose group ack never committed would let the source redelivery elect a
-fresh winner. For the same reason the group ack is proven by a JetStream double
-ack: `confirmSourceAckAndRecord` records `SourceAcked` only once `submitSourceAck`
-reports it confirmed, never on the ordinary fire-and-forget `sendAck`.
-
-A fifth field, `Lost`, records the one outcome that is neither completion nor a
-permitted discard: the affine consumer was destroyed out of band, and interest
-retention took its pending copies with it, so delivery of a QoS 2 message the
-broker accepted can no longer be PROVEN. `Lost` is terminal (no contender waits
-on it, and the group delivery is released) but never reapable, because the record
-is the only durable evidence of that unproven outcome and a clean reap would
-erase it. `Lost` and `AffineDone` are mutually exclusive and are not
-independently merged: whichever the durable record already proved stands, unless
-`PubRecProven` is present, which outranks both (below).
-
-**`Lost` is not proof that the message failed to reach the client**, and the
-distinction is operator-facing. The write order that justifies the inference
-holds for the JetStream copy acknowledgement, not for the client's PUBREC, which
-is answered before `AffineDone` is recorded — see the write-order paragraph
-below. A client may therefore have received and acknowledged the PUBLISH while
-the assignment looks lost. Nothing is redistributed and the client is not
-deprived.
-
-**A sixth field, `PubRecProven`, records that proof, and it is its own
-field rather than a reuse of `AffineDone` for a reason that is not stylistic
-(below).** The
-stored PUBREL is the durable, account-wide record that the client answered
-PUBREC, so it NAMES the assignment it completes — as a bound
-`(claim subject, copy subject)` pair, never the claim subject alone, because a
-claim subject is reused by a later incarnation and a bare reference would credit
-a successor claim with a delivery it never made (the
-[issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69) loss).
-`PubRecProven` is set only by the two routes that hold such a
-resolved carrier: the owner's resume pass and the PUBCOMP arm below.
-
-`PubRecProven` is the ONLY fact in the record that outranks `Lost`. `Lost` is an
-inference from an absent copy — "could not prove", not "never delivered" — and an
-inference must never outrank a proof, so `mergeProven` clears `Lost` when
-`PubRecProven` is present, in either arrival order, so a `Lost` that
-wins a cross-broker race is still corrected.
-
-**Generic `AffineDone` is deliberately NOT given that power.** It means *terminal
-copy disposition* and is written by seven routes — the session discarded, a
-redelivery under an already-terminal claim, a subscribe denial, expiry, an
-oversize discard, retired-source settlement, and the ordinary PUBREC. One of
-those is the delivery gate's own `AffineDone || Lost` arm, so if `AffineDone`
-outranked `Lost` then "this claim is already `Lost`" would become the reason to
-clear `Lost`, confirm the copy acknowledgement and reap — laundering an unproven
-outcome into a clean deletion. That path is reachable, not theoretical: a delayed
-materializer holding a `claimed` snapshot can store a copy while recovery is
-committing `Lost`, and the restored consumer delivers it.
-
-A record asserting `PubRecProven ∧ Lost`, or `PubRecProven ∧ ¬AffineDone`, is one
-this broker does not write. Both are REFUSED by the shape validator rather than
-normalised by the next merge, and the refusal is checked before the
-already-proven short circuit on both proof routes.
-
-**The reference is resolved on resume, before any loss can be inferred.**
-`reconcileQ2AffPubRelProofs` runs as the first step of the affine half of
-`resendPendingRedelivery`: it walks this incarnation's stored PUBRELs, resolves
-each bound reference through the single helper `q2AffClaimForCarriedCopy`, records
-`PubRecProven` through the ordinary fenced transition, and **performs the reap
-itself**. The reap cannot be discharged by ordering, because the
-recovery-and-reap route is skipped whenever affine consumer restoration fails —
-which is also why the pass runs before that restoration rather than beside
-`recoverQ2AffClaims`. It needs no consumer: it walks `$MQTT_out` by subject and
-writes to `$MQTT_qos2assign`. It is *not* serialized against affine deliveries —
-the restore gate opens first — so a restored callback may be proving the same
-claim concurrently; that is a fenced race, and the fence is the transition's
-nonce-and-copy CAS, which both parties take.
-
-The pass reports whether its evidence is COMPLETE, and `recoverQ2AffClaims`
-refuses to infer a loss on anything less. An absent copy is only evidence of a
-loss once the thing that would refute it has actually been looked for; concluding
-one from a search that failed is a guess, not a fail-closed reading. The next
-resume simply tries again. The loss diagnostic is also emitted only once its CAS
-has landed, so a write that lost its race announces no loss that was
-never recorded.
-
-**PUBCOMP will not acknowledge a PUBREL away while the proof it carries is
-unrecorded**, and it holds the reservation while it refuses. The obligation is
-resolved BEFORE the pending entry is removed, and the entry is untracked only on
-the path that will acknowledge: the allocator reads `pendingPubRel`, and
-`receiveMaxOccupancyLocked` counts an entry the custody ledger does not own, so an entry
-removed and then withheld frees its packet identifier, a later exchange re-mints it
-after a wrap, and when the original
-redelivers the duplicate branch acknowledges it away — destroying the evidence
-the withholding existed to protect. The final re-lock re-validates four things
-before removing anything, because the resolution ran without the session lock:
-the connection still owns the session, the entry is still present, it still names
-the same `(durable, sequence)`, and it still carries an acknowledgement subject.
-An AckWait redelivery of the same record is allowed through, which is why the
-acknowledgement subject is taken from the untrack rather than from the earlier
-copy. A claim that is authoritatively ABSENT acknowledges rather than wedging —
-with no record there is nothing for a later resume to report untruthfully, and
-withholding would hold the exchange on something that can never reappear — while
-an unreadable one, an unsupported shape and a malformed carrier all withhold. A refused
-carrier is reported ONCE per RECORD per connection: AckWait re-offers a withheld record
-forever, so warning on every attempt is unbounded output about one unchanging fact — and
-keying that suppression by anything coarser than the record silences a genuinely different
-one, since several PUBREL records legitimately share a packet identifier. The same
-discharge guards the **duplicate-record branch** of the PUBREL delivery callback: several
-PUBREL records under one packet identifier is a supported stale-broker shape, and the
-duplicate may carry the only reference to a *different* assignment, so it is discharged
-before it is acknowledged away rather than simply discarded.
-
-The reference's own validation is exact rather than lenient, because a lenient reading
-fails OPEN: a value that parses but is not one the broker emits resolves to an absent
-claim, and absence is an acknowledging outcome. So each header must appear **exactly
-once** — reading the first of two would silently pick one of two assignments — and the
-claim subject's sequence must be canonical, the value `strconv.FormatUint` produces, not
-merely something `ParseUint` accepts.
-
-The loss report is worded as **PROVISIONAL**, and when a proof CLEARS a `Lost` that was
-already recorded the report is RETRACTED in the log. There is deliberately **no ordering
-rule** between the two, because the code could not keep one: the record is the authority
-and the log is a derived view of it, the two cannot be made transactional, and a concurrent
-proof can clear the verdict and reap the claim between recovery's CAS and its own log line.
-Wording the report provisionally removes that requirement instead of adding machinery to
-meet it, so either interleaving reads truthfully.
-
-A superseded broker's PUBREL store is not CAS-conditioned, so it can
-land after this incarnation's scan completed and its verdict was written and logged; the
-proof then clears `Lost` and the claim is reaped, so without the retraction the operator is
-left with an erroneous report and nothing durable contradicting it.
-
-The loss diagnostic is likewise emitted only for a loss that is ON the record the
-transition left behind. A nil error is not the verdict: the transition reports success for
-a write `mergeProven` turned into a no-op, which is exactly what a concurrent
-`PubRecProven` does, and for a record that vanished between the reading and the write.
-
-**Teardown records the proofs before it destroys them.** Deleting the PUBREL consumer
-drops its records with it, and the discard that follows preserves any `Lost` already on the
-claim — which `reapable` then refuses forever, leaving an authoritative record calling a
-delivered message lost. So `deleteTeardownTargets` reconciles every stored PUBREL's
-reference into its assignment BEFORE that delete, and fails closed on a walk it could not
-complete or a claim it could not read, since the teardown is re-driven and the cost of
-failing closed is a retry. It runs for an ADOPTED teardown too — the broker that deletes
-the consumer is the one that owes the reconciliation — and every step is idempotent. The
-one case that proceeds rather than failing closed is a reference this broker does not
-write: it identifies no assignment, so no retry could succeed and failing closed would
-wedge the teardown forever.
-
-What that reconciliation does NOT do is fence the writer: it is not atomic with the
-delete, so a broker still serving the retiring generation can store a proof-bearing PUBREL
-inside the interval between the scan and the deletion. Closing that needs a durable
-mechanism: writer quiescence, a retention handoff, or a claim-side intent. A
-store-then-verify read of the generation's standing does not close it, on two independent
-counts: the verifying read is not crash-persistent, so a writer that stops between its
-store and its read reopens the window; and the arm such a read would take does not clear a
-`Lost` already on the claim.
-
-The residuals this leaves are stated in `docs/CONFORMANCE.md`.
-
-**Releasing the group source is authorized by evidence, never by the phase.** The
-phase is a record of the past: `$MQTT_out` is interest-retained, so the copy a
-`materialized` claim names can be dropped with its consumer afterwards, while the
-source ack is irreversible and releases the message from the shared group forever.
-So `materializeQ2AffCopy` proves the copy with a PRESENCE CHECK on the copy
-subject, and `sourceAckAuthorized` admits the ack on
-`copyPresent ∨ AffineDone ∨ Discarded ∨ Lost ∨ SourceAcked` and on nothing else.
-`PubRecProven` adds no disjunct, because it implies `AffineDone`.
-
-Three consequences, all deliberate:
-
-- **A store RESPONSE is not evidence, in either direction.** A success can be a
-  no-interest store that kept nothing; a rejected create-only CAS means "the
-  subject is not empty", not "a copy is there now". Both outcomes therefore
-  converge on one presence check rather than only the rejected one.
-- **An already-`materialized` claim is re-verified and never re-stored.** An absent
-  copy under it is ambiguous — consumed by its own delivery, or dropped with its
-  consumer — and a replacement would be a copy no delivery may publish.
-- **A failed materialization does not end the attempt.** The claim is re-read and a
-  terminal fact still authorizes the release, because `reapable` refuses without
-  `SourceAcked`: withholding it would make every discarded claim permanently
-  unreapable. `Discarded` is required here, not merely permitted.
-
-Where nothing is authorized the move proves nothing, writes nothing and acks
-nothing, leaving the source for AckWait. For a claim that reached `materialized`
-that refusal still does not resolve anything, and the delivery waits for its owner
-— [issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68)'s
-residual 8. For a claim that never did, the contender now RESTORES the
-winner's destroyed consumer and materializes onto it (see "On-behalf restoration"
-below), so the stall is closed without the owner. The residual it keeps —
-a consumer deleted between the final proof and the ack — is stated in
-`docs/CONFORMANCE.md`; `CONSUMER.DELETE` is unconditioned, so no finite check
-closes it.
-
-**The retry bound is conditional, and it was measured rather than assumed**
-(`TestQ2AffCopyStoreWithNoInterestSequenceAndDedupe`). The create-only expectation
-is checked against the current last message on the SUBJECT, so an absent subject
-accepts expected `0` however many no-interest stores preceded it — a retry is never
-rejected as a CAS conflict. Deduplication is checked afterwards, and its entry
-outlives the message it was recorded for, so a retry carrying the copy's stable
-`Nats-Msg-Id` stores nothing even with interest present. Once retaining interest
-exists and remains, suppression therefore lasts at most the stream's **configured**
-duplicate window — the validator WAIVES `Duplicates` rather than fixing it, so an
-accepted `$MQTT_out` may carry any window. Where interest never returns there is no
-bound at all, and that indefinite stall is
-[issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68)'s. Varying
-the msg-id per attempt
-is **refused**: expect-0 succeeds on a now-empty subject, so a stale materializer
-would store a second copy that NAKs forever once its claim is reaped.
-
-Telling the two apart is a matter of WRITE ORDER, not of observation. `AffineDone`
-is recorded **before** the copy is acked, so an absent copy under a claim that
-never reached `AffineDone` was never acked **by the JetStream delivery** — it was
-dropped with its consumer. Every broker reads that identically, which an "I saw the
-consumer disappear" flag could not: the broker that observed it may be gone, or the
-consumer may have been recreated, by the time anyone reconciles.
-
-**That inference is about the copy ack, and it does NOT extend to the client's
-PUBREC.** `mqttProcessPublishReceived` calls `trackAsPubRel` and stores the
-correlated PUBREL *before* it reaches `mqttFinishQ2AffineDelivery`, which is what
-records `AffineDone`. So PUBREC, then a broker stop, then an out-of-band consumer
-destruction leaves `materialized ∧ ¬AffineDone ∧ copy absent` for a message the
-client has already answered. Two decisions rest on the distinction:
-
-- Re-materializing a `materialized` claim is **refused**, precisely because a
-  replacement copy there can become a second PUBLISH for an exchange already past
-  PUBREC.
-- The `Lost` that owner-side recovery would record for this shape on the absent copy alone
-  is a **false loss report**. It is not a conformance defect (`Lost` releases the group
-  delivery without re-offering the message, so nothing is redistributed), but it is
-  untruthful, so the stored PUBREL names the assignment it completes, and
-  `reconcileQ2AffPubRelProofs` resolves that reference before any loss can be inferred,
-  recording `PubRecProven`, which outranks `Lost`. See the `PubRecProven` paragraphs
-  above.
-
-That inference is authoritative **while the owning session record still exists**.
-Once it is gone, a legitimate teardown deleting the consumer and an out-of-band
-destruction of it are indistinguishable — both leave a materialized claim with no
-copy and no `AffineDone` — so orphan reconciliation records `Discarded` rather
-than `Lost`. A `Lost` flag already committed is never reaped and is corrected only
-by a `PubRecProven` that a surviving PUBREL still licenses; what cannot always be
-recovered is a loss that happened before the session record disappeared and was
-never observed by the owner. See "Orphan reconciliation". The inverted
-window (recorded, not yet acked) is benign and self-correcting: the copy stays
-live, a live copy always keeps its claim (`reapable` requires the copy to be
-authoritatively absent), and the redelivered copy is disposed of by the delivery
-gate's terminal branch.
-
-**A provisioned path with no membership, and what removes it.** The affine path
-is provisioned in `mqttProcessSubs`' FIRST filter loop, before any filter is known
-to succeed, so it can outlive the subscription it was built for. The variants are
-told apart by their REMOVAL POINT, not by their shape:
-
-- A generation this call **minted**, whose provisioning save went AMBIGUOUS, is
-  ELIGIBLE for removal at SETTLEMENT. The settlement makes the attempt's own bytes
-  durable, so the record names the path, and nothing in the packet can undo that
-  because every save is refused while the session is unresolved. What licenses the
-  removal is that the PACKET FAILED and no NEW membership became durable — not that
-  the generation is provably empty, which it is not in general. A packet carrying a
-  SECOND shared QoS 2 filter re-enters provisioning with the consumer already
-  present, skips the save and OPENS the readiness gate on a still-unresolved
-  session, so a move can transiently claim and copy under the generation before the
-  packet's membership rollback. The reclaim therefore RETAINS the path whenever the
-  generation still owns an assignment: a failed packet is not an ended session, and
-  `Discarded` means the owning session ended, so a delivery already started to a
-  session that is still live is one [MQTT-4.8.2-5] requires it to complete — session
-  teardown is the event that may end it. The check is not check-then-act, because
-  the unwind fences and drains the path first and a detached generation admits no
-  new move. (The packet's own two unwinds still discard on a failed packet; see
-  [issue #52](https://github.com/nberlee/mqtt-nats-broker/issues/52).) The pre-affine
-  RESUME shape is different in kind: the restored record already carried shared QoS 2
-  memberships, restore loaded them before the provisioning attempt, and they survive the
-  settlement — so the path is owed to a LIVE subscription and must not be removed at all.
-  The provisioning save therefore registers a landed continuation
-  (`unwindProvisionedQ2AffineOnLanded`) that runs the ordinary three-arm unwind under the
-  resolver's token, and `hasSharedQoS2Sub()` is what tells those two apart: eligible,
-  never automatic. The guard is mandatory rather than defensive. Only a MINTED generation
-  qualifies at all: a resume that re-establishes a path the record already named reaches
-  the same save, and its generation may owe assignments to a delivery already started to
-  it. After a crash inside that window nothing removes the path at settlement, because
-  there is no longer a continuation to run: a later shared QoS 2 SUBSCRIBE REUSES it —
-  making it useful again without deleting it or releasing its cost — and session teardown
-  is what removes it.
-  Its unwind is prepared with `disposeNow` FALSE, so ownership is arbitrated before
-  anything irreversible: the cleanup record is CASed first, and only once that write
-  is confirmed are the generation's assignments discarded, its delivery subscription
-  and MaxAckPending charge released, and its consumer deleted. A remote winner that
-  took the session over and preserved the
-  generation therefore wins the CAS and keeps its started deliveries, and the
-  definite arm restores a path whose claims were never touched. This is the order
-  `claimTeardown` already uses, and it is safe to dispose late because
-  `materializeQ2AffOnBehalf` terminates a claim whose record no longer names its
-  generation. The packet's own two unwinds still dispose first; see `docs/CONFORMANCE.md`
-  and [issue #52](https://github.com/nberlee/mqtt-nats-broker/issues/52).
-- The **claim-cleanup-failure abort** and the path retained after UNSUBSCRIBE of
-  the last shared QoS 2 filter are deliberately KEPT: the path may still owe
-  outstanding assignments or started deliveries. A later SUBSCRIBE reuses them;
-  session teardown is the only thing that removes them.
-
-**A persisted qos-2 shared membership implies an affine generation.** No writer
-here can separate them: the path is provisioned in the SUBSCRIBE's first filter
-loop, before the membership is persisted, and the record builder writes
-`SharedSubs`, `Q2Aff` and `Q2AffGen` as one record. A record that does separate
-them predates the affine path, so it is **refused** rather than interpreted —
-at CONNECT, in the startup expiry sweep, at a fired expiry timer, and in
-`mqttValidateRecordAffinePair`, which the reference walk and teardown adoption
-share.
-
-Refusing it is not bookkeeping. `Q2AffGen` is what a contender compares a claim
-against to conclude its winner is gone, and an **empty** one mismatches every
-claim: read rather than refused, such a record turns a malformed shape into proof
-of absence and discards an assignment owed to a delivery already started — the
-redistribution [MQTT-4.8.2-5] forbids. `materializeQ2AffOnBehalf` therefore
-validates the winner's record **before the comparison**, not inside one of its arms,
-because the record is used in both directions: a mismatch discards the assignment,
-and a match materializes the copy and **acknowledges the group source**, which is
-irreversible and would strand the delivery on a session that can never resume. A
-record can match a claim's generation and still be uninterpretable. Its sibling
-`discardAbsentWinnerClaim` already validated before the same decision.
-
-The rule is deliberately narrow:
-shared QoS 0 and QoS 1 memberships provision no affine path, and a generation with
-no consumer config — the shape the `minted` gate is built around — is one the
-validator deliberately continues to permit.
-
-It is narrow but not literal, and the difference matters. A persisted shared QoS
-byte outside 0..2 is **also refused**, because `processSubs` CLAMPS a filter above
-QoS 2 down to 2 while restoring and the resume feeds these values in verbatim: a
-record carrying 3 becomes a live shared QoS 2 membership, so a rule matching only
-the literal 2 would pass it straight through to the destructive readers the refusal
-exists to stop. Every writer stores the value after that clamp has already bounded
-it, so no record here can carry one. Whether any writer originates that
-second shape is a pre-existing question about the affine design; it is not settled
-here, and refusing it would be a new refusal of a shape whose non-existence is
-unproven.
-
-The four enforcement points call `mqttValidateRecordAffinePair` **whole** rather than the
-membership rule alone, so the three malformed pairings it refuses for the sweep (a
-consumer config with no generation, a malformed generation, and a config whose names do
-not match its generation) refuse a CONNECT and an expiry too, rather than being resumed
-and rewritten. Splitting the predicate is the failure the validator's own comment records
-("splitting them once let adoption delete a consumer the reference walk would have refused
-to interpret"), and a record uninterpretable to the sweep is not one a resume may rewrite.
-
-Sharing the validator also means the refusal reaches `buildSessionRefs`, and there
-the consequence is scoped **by resource class**. Such a record contributes no affine
-reference while the qos-2 memberships it carries mean the session may own an affine
-consumer and outstanding claims. The consequence is **exactly one pass**, and stating it
-more broadly would be false: the reference
-walk reports the affine half indeterminate and the caller suppresses
-`reconcileOrphanQ2AffClaims` for the whole account, permanently, since nothing rewrites
-the record and expiry will not remove it either. It is not a gate over "every affine
-resource" — the retired affine **register** arm sits outside it and can still mutate
-claims, and affine consumer deletion is gone entirely
-([issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) course E).
-Its identity
-and generation are sound, so the inbound, in-flight and PUBREL references it
-contributes are complete and **those classes keep being reclaimed**.
-
-That partition is the rule the affine claim inventory already follows, for the
-reason stated at its own call site: otherwise one bad record disables every other
-class account-wide, forever, on evidence about a different resource class. A record
-whose *identity* cannot be established is the stronger case — the inbound and PUBREL
-references are derived from the id hash and the generation, so nothing about it is
-trustworthy — and that still aborts the pass outright. Both are logged as warnings;
-only a record-shaped failure carries the recreate-the-streams guidance, because a
-scan that failed on a timeout or a leader change resolves itself. The cost is stated
-in `docs/CONFORMANCE.md`.
-
-**Stream prerequisites.** `$MQTT_qos2assign` must be `LimitsPolicy` +
-`DiscardOld` + `MaxMsgsPer: 1` — permanent retention is as load-bearing as the
-per-subject singleton, because claims are read by direct subject lookup and are
-never consumed, so interest or work-queue retention would drop them. `$MQTT_out`
-must stay `InterestPolicy`: that is how a discarded session's undelivered copies
-disappear with its consumer, and it is why a copy must never be stored before its
-consumer exists (a store with no interest returns success and keeps nothing). Both
-have validators (`validateQoS2AssignStream`, `validateOutStream`) that **fail
-broker startup** rather than update a non-conforming stream in place, and the two
-lists differ deliberately: each is derived from what that stream's owner actually
-does.
-
-**Scope.** Affinity is a property of the brokers that consult `$MQTT_qos2assign`,
-which is every broker serving the account — they all run this tree (see the
-Compatibility boundary). It is stated as scope rather than as a rollout condition: a
-broker serving the same shared group without consulting the claims would redistribute
-a started delivery another broker had claimed, and there is no runtime capability gate
-that would stop it. See `docs/CONFORMANCE.md` for this and for the residual that does
-remain: a consumer deleted between the copy proof and the source ack ([issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67)).
-Packet-identifier continuity is **not** among them — the in-flight register closed it on
-every outbound path.
-
-### On-behalf restoration of a destroyed affine consumer
-
-`$MQTT_out` is interest-retained and `CONSUMER.DELETE` carries no precondition, so a
-winner's affine durable can be destroyed out of band while it is away, taking every copy
-it held. Nothing else owner-independent RESOLVES such an assignment: the dispatcher
-rereads the claim on every redelivery, the sweep skips any claim of a referenced
-generation, and `recoverQ2AffClaims` runs only from the owner's own resume. Since MQTT
-permits a session that never expires, "the owner comes back" is not a reconciler, and the
-group consumer sets no `MaxDeliver`, so the source is re-offered forever while holding a
-`MaxAckPending` slot.
-
-A contender taking such a redelivery now restores the durable from the winner's
-record and materializes onto it. **Presence and authoritative absence are not two
-paths**: the same create-or-update runs either way, differing only in which
-`MemoryStorage` it carries.
-
-- **Replayability is whole-struct equality, not a field list.** The canonical
-  configuration has a single constructor, `buildQ2AffineConsumerConfig`, and the
-  record's `Q2Aff` is accepted only when it `reflect.DeepEqual`s what that
-  constructor returns for the same names plus the record's own three variable
-  fields (`AckWait`, `MaxAckPending`, `MemoryStorage`). A list cannot close a
-  struct a dependency bump can extend, and `MaxDeliver` alone — outside every list
-  an earlier design wrote — reopens the stall. This is not defensive padding:
-  `mqttValidateRecordAffinePair` permits `Q2AffGen` with a nil `Q2Aff`, and
-  `restoreQ2AffineUnwind` produces a real names-only record whose zero values are
-  actively wrong (`AckPolicy` zero is `AckNone`, `DeliverPolicy` zero is
-  `DeliverAll`). The comparison is against the persisted REQUEST, which is what
-  the record holds.
-- **The three variable fields are bounded** at the provisionable domain: `AckWait`
-  positive, `MaxAckPending` within `1..mqttMaxAckTotalLimit` and within
-  `$MQTT_out`'s live `ConsumerLimits.MaxAckPending` when that is positive.
-- **`ConsumerLimits.InactiveThreshold` is read BEFORE the create and refused when
-  it is nonzero**, with no create attempted. nats-server substitutes the stream's
-  limit whenever the request field is zero, and this configuration deliberately
-  sends zero — so for an already-present durable a create-or-update would apply
-  the substitution and restart the deletion timer, and refusing afterwards would
-  refuse a durable the refusal itself had just made reapable. The predicate is
-  `!= 0`, not `> 0`: the field is a signed duration, and the server's own limit
-  rejection fires only for a positive limit, so a negative one would slip past and
-  mutate the durable anyway. The returned-config check stays, because the
-  pre-check is not atomic with the create.
-- **A storage type is immutable, so the contender adopts rather than imposes.** It
-  builds with the actual durable's `MemoryStorage` where one exists and the
-  record's where none does, never its own local option — the owner will meet this
-  durable later. On a create refused for that exact cause it looks up **once** and
-  retries; a second conflict refuses. Where the relookup finds the durable
-  **authoritatively gone**, the retry is issued even though it carries the same
-  value the refused request did: the obstacle has been removed, so the identical
-  request is exactly what now succeeds, and stopping on that equality would defer
-  restoration to another redelivery for no reason. One attempt is a bounded
-  fail-closed policy, not a proof the conflict cannot recur, and it is safe
-  because no copy has been stored and no source acknowledged at that point.
-- **An indeterminate lookup is not an absence.** Only `JSConsumerNotFoundErr`
-  authorizes the absent branch; a transport error, a `nil` `ConsumerInfo` and a
-  non-nil one carrying a `nil` `Config` all refuse with no create attempted.
-
-**Every refusal above is on the CONTENDER's path only, and that asymmetry is
-deliberate.** A refusal costs different things on the two paths. On the contender
-it is free: nothing is stored, no source is acked, and no client is connected to
-notice. On the owner it costs a live connection — a refusal while a saved shared
-filter is being restored at CONNECT refuses the whole CONNECT before its CONNACK
-([issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54)), so a refusal
-that persists refuses every resume. `ensureQ2AffineConsumerSubscription` therefore
-gains **no** new refusal: its initial create is unchanged and it performs no lookup
-and no stream preflight.
-
-It gains exactly one thing, and it can only turn a current failure into a success:
-**a post-failure recovery on a storage-type conflict**. `MemoryStorage` is
-immutable, and the owner rebuilds its request from the CURRENT local option while
-the durable keeps whatever it was made with — so an operator who reloads
-`consumer_memory_storage` breaks affine resume for every session whose durable
-predates the reload, permanently, with no contender involved. On that exact
-flattened cause the owner looks the durable up once and retries with the storage it
-actually has. On a failed lookup or a failed retry the caller-visible outcome and
-the reported error are unchanged from today; the lookup's own error is never
-substituted for the create's.
-
-**Why this path has that defect and its siblings do not** — which is also the
-route that would remove the residual below, if it is ever worth taking.
-`ensurePubRelConsumerSubscription` verifies before it creates: it looks the
-durable up, marks it verified and RETURNS when it is there, and reaches its
-current-option create only when the durable is confirmed absent. An absent
-durable cannot conflict on an immutable field, so a reload never reaches one. The
-per-subscription consumers escape for the SAME reason, not because of their
-names: a persisted `sess.cons[sid]` is verified by the resume reconciliation
-phase and then adopted IN PLACE at CONNECT, with no create-or-update carrying
-current options. Their `nuid`-bearing identities are minted only where there is
-no present consumer to conflict with — a genuinely new subscription, or repair
-after the old durable was found authoritatively absent — so the `nuid` protects
-those cases rather than the reload. The affine path is the
-deviant: it issues an unconditional create-or-update, deliberately, because that
-create doubles as the verification that a persisted config still describes a
-consumer which exists and still looks like this. That is what puts the current
-local option in front of an existing durable, and it is the whole origin of the
-conflict this recovery absorbs.
-
-It first reads the live stream and **declines to retry at all** while
-`ConsumerLimits.InactiveThreshold` is nonzero. The refused create mutated nothing,
-because JetStream checks convergence before it applies anything; the retry is
-accepted and would therefore have the stream's limit substituted into it, arming a
-deletion timer on a durable the failure had left alone. A retry whose response is
-then lost would report failure while leaving that durable due to be reaped with the
-session's interest-retained copies — an unresumable session turned into a losing
-one. Monotonicity is about state as well as about the caller's outcome, and this is
-where the two could have diverged.
-
-The read is **not atomic** with the retry, so a limit landing between them still
-reaches it. That window is stated in `docs/CONFORMANCE.md` with the three
-conditions it needs: consumer create carries no
-precondition, so nothing here can fence the update against a concurrent stream
-change, and the debris it leaves is the same one an ordinary owner create already
-produces under the same mutation.
-
-### What the write audit established, and the gaps it found
-
-*[issue #131](https://github.com/nberlee/mqtt-nats-broker/issues/131)
-[issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37),
-[issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67),
-[issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68),
-[issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69) and
-[issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70) are
-authoritative for these mechanisms, arms, directions and remedies. This section
-summarises and references them, as the compatibility boundary's precedent prescribes; it
-is not a second authority.*
-
-[issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37) audited every
-mutation this protocol makes against `test/depproof/`'s route
-inventory. **Every claim write carries its per-subject expectation**, because they are all
-funnelled through one CAS helper that emits `JSExpectedLastSubjSeq` unconditionally: the
-election is create-only (expectation `0`), every later transition CASes at the sequence its
-own attempt loaded, and the reap deletes an exact sequence. Seven of the ten transitions
-additionally assert the winner's identity. Of the three that do not, the **two
-`SourceAcked` writes** rest on the per-subject CAS alone — a fact about the source MESSAGE
-applies to whichever incarnation holds the subject — while **`AffineDone` is
-owner-independent but incarnation- and copy-fenced**: it states something about ONE
-incarnation's own copy, so it asserts the claim's `Nonce` and requires the record to still
-name the copy the delivery carried
-([issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69)).
-Owner-independent is therefore not the same as
-unfenced, and removing that fence would not be consistent with this audit. The server-side
-contract for those writes is **inherited from
-[issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34) rather than
-re-proved here**, per "Trusting the backend"; no lineage is carried on this stream and none
-is needed, because a create has no base to descend from and a transition that CASes at a
-base it read already answers "is this record still mine?" more strongly than a parent
-pointer would. Nothing purges this stream, and the startup validators refuse every
-configuration that would evict a claim with no writer at all.
-
-**The gaps are on the other side of the protocol — the copies, not the claims.** The one
-operation that carries no condition is `CONSUMER.DELETE` on `$MQTT_out`: the API has no
-precondition field, so it removes whatever consumer holds that name when it applies, and
-because the stream is interest-retained that destroys every copy the consumer still held.
-Four defects follow, each resting on a premise of its own:
-
-- **[issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67): the copy is proven
-  before its source is released.** A store onto a deleted consumer succeeds and keeps
-  nothing, so every route proves the copy with a presence check and releases the source
-  only on `copyPresent ∨ AffineDone ∨ Discarded ∨ Lost ∨ SourceAcked`. Because
-  `CONSUMER.DELETE` carries no precondition, the guarantee is conditioned on a fresh but
-  **non-atomic** observation. The residual spans the final copy lookup through any
-  intervening claim load or CAS retry to the confirmed source ack (no bound narrower than
-  that is claimed) and is stated in `docs/CONFORMANCE.md`.
-- **[issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68)**: a live
-  generation reference makes the sweep skip every claim of that generation. It does so
-  deliberately: it carries no payload, so it could only resolve such a claim by asserting
-  a fact it cannot prove. The STALL does not wait for the owner: a group redelivery does
-  carry the payload, and restores the winner's consumer on its behalf. Two things remain:
-  settled claims of a live generation are not reaped
-  (**[issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69)**'s fence), and a
-  `materialized` claim whose copy is gone is owner-dependent, which is why the `Lost`
-  narrative in `docs/CONFORMANCE.md` holds only for a session that comes back.
-- **[issue #69](https://github.com/nberlee/mqtt-nats-broker/issues/69): no claim is reaped
-  under a copy it may still authorize.** The reaper takes its copy-absence reading AFTER
-  its own last write (its `SourceAcked` transition) and immediately before the delete, so
-  a copy stored during that round trip is seen; a materialization attempt WITHDRAWS the
-  exact copy sequence it proved present once it proves no claim of that copy's incarnation
-  remains; and the claim carries an INCARNATION, so a replacement election can neither
-  adopt a superseded copy nor be written to by a superseded actor. A copy whose claim is
-  gone is one the delivery gate can only NAK, forever, holding a `MaxAckPending` slot. A
-  PUBREC that leaves the affine side unproven additionally RETIRES its source, so the
-  register it retains is read as "past PUBREC" rather than as a live PUBLISH, gated on a
-  SUCCESSFUL PUBREC, because a rejected delivery stores no PUBREL and therefore has no
-  PUBCOMP at which an unlanded durable mark could be retried. The stated guarantee is
-  **re-scoped**, as [issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67)'s
-  was: the withdrawal is a compensation rather than an arbitration (claim and copy are on
-  separate streams and JetStream cannot commit to both together), so a copy stranded by an
-  attempt that crashed, whose delete was unconfirmed, or whose final claim reading was
-  indeterminate is bounded by ordinary teardown, or by the gate disposing it once a later
-  incarnation holds the subject, and is otherwise retained. See `docs/CONFORMANCE.md`.
-- **[issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)**: durable records
-  persist identities other streams issue, so recreating a proper subset of the
-  broker-owned streams loses accepted messages, delivers an OLD payload for a new message,
-  or NAK-loops orphaned copies forever. The seven broker-owned streams are therefore one
-  recreation unit (see the Compatibility boundary).
-
-Two consequences on this path are
-**[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s** rather than ours.
-The contender's discard arm firing on an absent winner record rests on
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s own falsified
-premise; the different-generation reading is settled on the clean-start route, where
-teardown marks every assignment of the retiring generation `Discarded` before deleting its
-consumer. And the orphan sweep deletes no affine consumer
-([issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) course E): every
-positive authorization for that delete was sought and refused, so the route is gone rather
-than guarded, and the accepted price is the correlated leak in `docs/CONFORMANCE.md`.
 
 ## UNSUBSCRIBE drain
 
@@ -5280,11 +4519,10 @@ delivery subscription until `restoreDrains` installs one.
 `rollbackSubscribePacket` restores both drain maps from a shallow snapshot, so the
 reactivated object is the **pre-adoption** drain and claims nothing started since. Enrolling
 is not enough on its own: a callback parked in its register write (the admission ladder
-`runInflightAdmission`, behind both `admitInflightPublish` and the affine `storeInflightRegister`)
-confirms against the
-pending **entry's** identity, not against drain membership, so an allocation merely *skipped*
-would confirm and transmit a sequence the reactivated drain does not claim. The cancel half
-therefore untracks the entry as well as recording its verdict.
+`runInflightAdmission`) confirms against the pending **entry's** identity, not against
+drain membership, so an allocation merely *skipped* would confirm and transmit a sequence
+the reactivated drain does not claim. The cancel half therefore untracks the entry as well
+as recording its verdict.
 
 A reactivated drain is not *staged*, so `commitDrains` would never collect its withdrawals
 and the rollback's own cancellation list is built from the packet's newly created consumers,
@@ -5892,15 +5130,14 @@ verdict may be acted on.
 
 **Validation is whole-struct and closed by construction.** Every `ConsumerConfig` field
 carries exactly one disposition, enforced by a reflection bijection, because a list of
-fields worth checking cannot close a struct a dependency bump can extend — the same
-reasoning the affine path records. Three fields are legitimately variable across members
-and are bounded rather than ignored; two are server-normalized and compared against an
-**expected value** rather than accepted from the live consumer, since copying `MaxDeliver`
-would admit a durable that discards a delivery after one attempt; one, `Metadata`, is
-server-**owned**, its content moving with the dependency, and is constrained instead by
-requiring it to carry nothing but the three named server keys. A test measures the
-normalized set against a real create, so the expected values are observed rather than
-remembered.
+fields worth checking cannot close a struct a dependency bump can extend. Three fields are
+legitimately variable across members and are bounded rather than ignored; two are
+server-normalized and compared against an **expected value** rather than accepted from the
+live consumer, since copying `MaxDeliver` would admit a durable that discards a delivery
+after one attempt; one, `Metadata`, is server-**owned**, its content moving with the
+dependency, and is constrained instead by requiring it to carry nothing but the three
+named server keys. A test measures the normalized set against a real create, so the
+expected values are observed rather than remembered.
 
 **What this establishes is CONFIGURATION evidence, never OWNERSHIP evidence.** A present
 canonical durable does not prove this broker still owns the membership the restore is keyed
@@ -5973,11 +5210,10 @@ acquisition retires the group durable. Unarbitrated, A would restore that member
 anyway and serve the group. "Serves" includes
 **acknowledging**: the QoS 1/2 delivery callback acks and drops on a reserved-subject
 violation, on No Local suppression, and delivers-and-acks a shared QoS 0 member. A
-subscribe deny on the ordinary shared group consumer hands the message back rather than
-acking it, for the reason given under the delivery guards below; it stays terminal on the
-affine shared QoS 2 route, where the copy is already one session's and no other member
-can take it. The remaining entries destroy a group message for the members
-that legitimately hold the membership, which is what this section arbitrates.
+subscribe deny on the shared group consumer hands the message back rather than
+acking it, for the reason given under the delivery guards below. The remaining entries
+destroy a group message for the members that legitimately hold the membership, which is
+what this section arbitrates.
 
 **Three routes reach it, and only two of them create anything.** A resume whose durables
 all verify present-and-canonical adopts and creates nothing, yet installs delivery interest
@@ -6026,12 +5262,12 @@ signal", and "Only a held successor licenses a takeover claim".
 **Why this path needs no transmission gate.** The restore gate is armed before the first
 subscription the CONNECT installs and opens only after a confirmed success CONNACK, and
 every delivery callback consults it — the QoS 0 raw subscription, the QoS 1/2 deliver
-subject, and the PUBREL and affine subscriptions a shared QoS 2 filter provisions before
-the group consumer exists. So nothing this connection could transmit or acknowledge escapes
-the window. One caveat, which is a claim about this connection's outputs rather than about
-the group: the gate stops transmission and acknowledgement but cannot undo *queue
-selection*, so a shared QoS 0 message selected for this member while the gate is closed is
-dropped and reaches no member at all. That is the restore gate's existing residual.
+subject, and the PUBREL subscription. So nothing this connection could transmit or
+acknowledge escapes the window. One caveat, which is a claim about this connection's
+outputs rather than about the group: the gate stops transmission and acknowledgement but
+cannot undo *queue selection*, so a shared QoS 0 message selected for this member while
+the gate is closed is dropped and reaches no member at all. That is the restore gate's
+existing residual.
 
 **The trigger is restored interest, and it is stack-local.** The fact that a restore
 installed, repaired or adopted shared interest is raised at the sites that do it and
@@ -6086,10 +5322,9 @@ because the restore gate is already open on a live connection.
 
 `rollbackSubscribePacket` undoes a SUBSCRIBE whose final record save failed. On its
 **definite-failure** arm it puts back `sess.cons`, the delivery subscriptions it closed,
-the register nonces it voided and the affine QoS 2 path it unwound — and also
-`sess.sharedSubs`, `sess.rapSubs` and `sess.subIDs` for the shared keys it dropped. (The
-drain maps are not part of that arm: they are put back at the reset itself, on every arm,
-before the rollback's own save.)
+the register nonces it voided — and also `sess.sharedSubs`, `sess.rapSubs` and
+`sess.subIDs` for the shared keys it dropped. (The drain maps are not part of that arm:
+they are put back at the reset itself, on every arm, before the rollback's own save.)
 
 **Why the pre-packet snapshot is not the right value.** A shared filter's membership is
 persisted **eagerly, per filter, before its group consumer is created**, carrying the
@@ -6131,9 +5366,8 @@ restoration improves membership bookkeeping and **binds nothing atomically**.
   "existed before" test consults from the resolver, and could leave a raw subscription the
   packet *added* installed as though it predated the packet.
 
-**Ordering.** The restoration runs last in the definite arm, after the affine unwind, so a
-shared QoS 2 membership is never in memory without its affine generation — the pairing a
-record-shape validator refuses. Both restorations are synchronous and neither saves.
+**Ordering.** The restoration runs last in the definite arm. Both restorations are
+synchronous and neither saves.
 
 **What it does not cover.** Group durable reclamation across crash windows belongs to the
 shared-group lifecycle transfer: a release is a verdict in the record executed against the
@@ -6154,32 +5388,29 @@ which revives delivery interest on an existing subscription by updating its muta
 All three are the same fact — *interest was touched* — which is why the trigger is that
 rather than "a durable was created".
 
-**The instrument is the same classified record write**, reused unchanged, under the packet's
-own record transaction and placed after the packet's final save and its optional affine
-unwind, so it is the last record write of the packet and its CAS linearizes where the packet
-left the record.
+**The instrument is the same classified record write**, reused unchanged, under the
+packet's own record transaction and placed after the packet's final save, so it is the
+last record write of the packet and its CAS linearizes where the packet left the record.
 
 **When it runs is a wider question than the trigger.** The gate opens without a proof only
 for a packet that committed no trigger **and** none of whose record writes was rejected by
 its per-subject CAS. The second half is load-bearing and not obvious: the early per-filter
 membership save converts a definite rejection into a per-filter failure code and
 continues, so a record that demonstrably *moved* leaves both the trigger and the returned
-error empty. Three further writes lose the same evidence — the affine provisioning save,
-the affine unwind, and the void-register verdict store, the last reached through two
-chains and through the failed-filter cleanup as well. A packet-local fact records them;
-the rejection marker they arm is only consulted before the *next* inbound packet, which is
-far too late for a delivery callback already running.
+error empty. One further write loses the same evidence — the void-register verdict store,
+reached through two chains and through the failed-filter cleanup as well. A packet-local
+fact records them; the rejection marker they arm is only consulted before the *next*
+inbound packet, which is far too late for a delivery callback already running.
 
 **A CAS rejection, and nothing else, raises the question.** The distinction is evidential,
 and not cosmetic: a CAS rejection means the expected-sequence write was *refused*, which
 is positive evidence the subject moved; a definite local failure moved nothing and
 re-authorised nothing; and an ambiguous write is this broker's own bytes maybe-landing,
 which if they landed landed under its own CAS. Treating any failure as evidence turns an
-ordinary per-filter failure into a connection-level refusal, which is a contract the
-affine paths own rather than this one. The fact is read from the store-boundary detail,
-because the outward error is reformatted and loses its identity, and because the
-definite-failure classification deliberately merges a CAS rejection with a local failure
-and a refused transaction.
+ordinary per-filter failure into a connection-level refusal, which this path does not
+make. The fact is read from the store-boundary detail, because the outward error is
+reformatted and loses its identity, and because the definite-failure classification
+deliberately merges a CAS rejection with a local failure and a refused transaction.
 
 **An AMBIGUOUS write does not withhold the gate either, and that ordering is deliberate.**
 The quiet check precedes the unresolved-write check, so a packet whose ancillary save went
@@ -6189,30 +5420,27 @@ because a quiet packet installed **nothing**: with no trigger, no shared interes
 created or revived, so the open releases only traffic backed by interest that *predates* the
 packet.
 Withholding it would give one packet type a stronger delivery guarantee than this broker
-provides for any other ambiguous record write, and it would turn an ambiguous affine
-provisioning failure into a connection-level refusal — the contract the affine paths own.
-The read loop does attempt resolution
+provides for any other ambiguous record write. The read loop does attempt resolution
 synchronously before the failure SUBACK is enqueued, but that attempt can itself return
 unresolved, so the exposure is stated as a residual rather than as a bounded window.
 
-**The transmission gate.** Armed before the packet installs anything — before the PUBREL and
-affine subscriptions a shared QoS 2 filter provisions — and resolved exactly once through
-a defer, so an error path or an abnormal unwind cannot leave it pending. It is scoped to the
-connection that armed it *and* to a per-session generation: the first stops an abandoned
-verdict crossing into the next connection, the second stops a waiter that watched one packet's
-gate from escaping the next packet's — **up to that waiter's final read**, which is the
-honest boundary: a gate published before the read is observed by it, and a waiter past it
-is the final-check residual the generation does not reach. Its terminal state is a single
-CAS, unlike the restore
-gate's store-then-CAS pair, because this gate has more terminal paths and a losing opener
-must not be able to flip a withheld verdict to open.
+**The transmission gate.** Armed before the packet installs anything and resolved exactly
+once through a defer, so an error path or an abnormal unwind cannot leave it pending. It
+is scoped to the connection that armed it *and* to a per-session generation: the first
+stops an abandoned verdict crossing into the next connection, the second stops a waiter
+that watched one packet's gate from escaping the next packet's — **up to that waiter's
+final read**, which is the honest boundary: a gate published before the read is observed
+by it, and a waiter past it is the final-check residual the generation does not reach. Its
+terminal state is a single CAS, unlike the restore gate's store-then-CAS pair, because
+this gate has more terminal paths and a losing opener must not be able to flip a withheld
+verdict to open.
 
-All four delivery callbacks consult **both** gates, and the three that can wait — QoS 1/2
-delivery, PUBREL and the affine copy — do it through **one** wait under **one absolute
-deadline**, re-reading the current generation on each pass; two sequential waits would permit
-nearly twice the intended cap. The fourth, shared QoS 0, consults the same two verdicts
-without waiting on either and **drops**, as it does for the restore gate. Plain QoS 0
-stays ungated: it acknowledges nothing on the group's behalf.
+All three delivery callbacks consult **both** gates, and the two that can wait — QoS 1/2
+delivery and PUBREL — do it through **one** wait under **one absolute deadline**,
+re-reading the current generation on each pass; two sequential waits would permit nearly
+twice the intended cap. The third, shared QoS 0, consults the same two verdicts without
+waiting on either and **drops**, as it does for the restore gate. Plain QoS 0 stays
+ungated: it acknowledges nothing on the group's behalf.
 
 **The disposition follows the two existing precedents rather than inventing a third.** The
 FOREIGN outcome disposes — the record is not ours, so this connection may not serve the
@@ -6391,9 +5619,9 @@ release; a ledger entry may exist before the session entry commits; release requ
 settlement of the acquisition, never a comparison of two snapshots. A record whose
 `shared_subs` values are the old numeric QoS is a shape this broker no longer writes and does
 not decode, so it is **refused** by every reader through its undecodable-record arm, and
-`mqttValidateRecordAffinePair` refuses
-a membership whose references are malformed, a `foo.>` key without `up` or a `foo` key with
-one. No migration, no legacy reader (compatibility boundary).
+`mqttValidateRecordSharedMemberships` refuses a membership whose references are malformed,
+a `foo.>` key without `up` or a `foo` key with one. No migration, no legacy reader
+(compatibility boundary).
 
 **An acquisition is made once per key and reused thereafter.** Three arms, decided by the
 session's in-memory membership for the key, which the record mirrors:
@@ -6464,15 +5692,14 @@ settled by re-attempting at the observed sequences and is SETTLED when the re-re
 no longer lists the acquisition — sound because the only writers that remove an entry are
 executors of its own verdict and the closing after it sealed. **L2** follows when L1
 moved the incarnation into `retiring`: `CONSUMER.DELETE $MQTT_SHARED_<qkey>_<inc>`,
-classified removed / gone / ambiguous exactly as the affine executor classifies a delete,
-then the group CAS removing the entry; ambiguous stops there and leaves the entry
-standing for the sweep. The entry is the durable marker of unfinished reclamation, and
-`retiring(X)`'s duty survives the move to `live(Y)` because it is a member of a record a
-later join mutates but never clears. Once settled, the next record save drops the
-verdict, on the positive fact that the ledger no longer lists it — never on a failure to
-find it. Any broker that reads a record may EXECUTE its verdicts, because L1's CAS on the
-exact entry makes concurrent executors converge (one lands, the others read it unlisted
-and stop); only the record's owner may WRITE or CLEAR one.
+classified removed / gone / ambiguous, then the group CAS removing the entry; ambiguous
+stops there and leaves the entry standing for the sweep. The entry is the durable marker
+of unfinished reclamation, and `retiring(X)`'s duty survives the move to `live(Y)` because
+it is a member of a record a later join mutates but never clears. Once settled, the next
+record save drops the verdict, on the positive fact that the ledger no longer lists it —
+never on a failure to find it. Any broker that reads a record may EXECUTE its verdicts,
+because L1's CAS on the exact entry makes concurrent executors converge (one lands, the
+others read it unlisted and stop); only the record's owner may WRITE or CLEAR one.
 
 **Three settlement questions, three answers, and an unreadable ledger is inconclusive for
 all of them.** Is a release settled? — the ledger, read after our batch or its refusal, does
@@ -6870,7 +6097,7 @@ whenever a request it made goes unanswered, and `processSubs` reads it around ea
   and, in `processJSAPIReplies`, a reply that is not an answer by `mqttJSAPIUnavailable`
   (a transport 503, or a decoded 10008/10118/10119), counted once per reply. It is a
   sequence, not a count: a multi-request wait times out once.
-- **Windows.** A mark per filter per pass: in the first pass before the PUBREL and affine
+- **Windows.** A mark per filter per pass: in the first pass before the PUBREL
   provisioning, in the second at the top of the filter (acquisition, membership save, raw
   and level-up subscriptions, consumer and companion). Each error-carrying refusal site
   compares BEFORE its own compensation runs, so a compensation that goes unanswered does
@@ -6883,15 +6110,15 @@ whenever a request it made goes unanswered, and `processSubs` reads it around ea
 - **The close.** The first qualifying refusal is kept in the packet's facts and attached
   only at `processSubs`' final return, guarded by "live SUBSCRIBE, no error already": the
   per-filter rollback, the final save and the whole success tail (cancellation securing,
-  deferred teardowns, drain completion, retention settlement, the affine unwind) have run.
-  A definite final-save failure and every earlier hard exit keep their own error and
-  precedence. The error takes the path a definite final-save failure already takes:
-  `mqttProcessSubs` returns before arbitration with the shared operation gate withheld, no
-  SUBACK and no retained replay are sent, `mqttResolveAfterPacket` runs as for any packet,
-  and the DISCONNECT goes through the connection's one disconnect claim, so an owner
-  already established keeps its reason. The packet's successful memberships are in the
-  record, as for a SUBACK lost in transit; a purely plain packet arms no gate, so they may
-  deliver before the close.
+  deferred teardowns, drain completion, retention settlement) have run. A definite
+  final-save failure and every earlier hard exit keep their own error and precedence. The
+  error takes the path a definite final-save failure already takes: `mqttProcessSubs`
+  returns before arbitration with the shared operation gate withheld, no SUBACK and no
+  retained replay are sent, `mqttResolveAfterPacket` runs as for any packet, and the
+  DISCONNECT goes through the connection's one disconnect claim, so an owner already
+  established keeps its reason. The packet's successful memberships are in the record, as
+  for a SUBACK lost in transit; a purely plain packet arms no gate, so they may deliver
+  before the close.
 
 **What the window proves.** The assistant is the account's, shared by every session and by
 background work, so a moved sequence proves that some request went unanswered while this
@@ -6906,7 +6133,7 @@ consumer whose create timed out hands its claimed name to the retirement owner
 (`create-failed`) asynchronously: a create that lands before the retirement is disposed of
 by it, one that lands after lands under a RETIRED name the sweep reclaims, and a crash or
 takeover in between is left to the persisted ownership, resource and duty records and the
-successor. The PUBREL, affine and shared group consumers keep their own retirement.
+successor. The PUBREL and shared group consumers keep their own retirement.
 
 Why these choices, each against the obvious alternative:
 
@@ -6932,16 +6159,15 @@ consumer, and a client that is not required to re-subscribe waits forever
 
 **Restoration therefore runs BEFORE the CONNACK, and a filter it cannot install
 refuses the CONNECT** through the same abort discipline the section below
-describes. Five exits are reachable while restoring a saved filter — the PUBREL
-consumer, the session-affine QoS 2 consumer, the raw subject subscription, the
-plain or group JetStream consumer, and the level-up companion of the last two —
-and `processSubs` already records each outcome in the filter itself, because on a
-SUBSCRIBE those bytes become the SUBACK. `mqttFirstUnrestoredFilter` reads that
-value; it is **local failure aggregation and nothing more**. It does not arbitrate
-ownership, does not prove this broker still owns the record, does not prove a
-group durable exists, and does not prove an installed subscription yields
-end-to-end delivery. What it proves is that no step of this restoration reported
-failure, which is what the CONNACK is about to claim.
+describes. Four exits are reachable while restoring a saved filter — the PUBREL
+consumer, the raw subject subscription, the plain or group JetStream consumer, and the
+level-up companion of the last two — and `processSubs` already records each outcome in the
+filter itself, because on a SUBSCRIBE those bytes become the SUBACK.
+`mqttFirstUnrestoredFilter` reads that value; it is **local failure aggregation and
+nothing more**. It does not arbitrate ownership, does not prove this broker still owns the
+record, does not prove a group durable exists, and does not prove an installed
+subscription yields end-to-end delivery. What it proves is that no step of this
+restoration reported failure, which is what the CONNACK is about to claim.
 
 One unrestored filter refuses the whole CONNECT. A resume has no SUBACK to say
 *which* filter died, so a v5 connection learns it from the refusal itself: 0x83,
@@ -7037,7 +6263,6 @@ The four delivery callbacks, and why they differ:
 | `mqttDeliverMsgCbQoS12` | **waits**, bounded by min(AckWait, `mqttPhaseGateWaitMax`); a withheld delivery is recorded, or NAKed by its writer when it reached a predecessor connection after the successor's resume read the markers ("Delivery subscriptions are drained at detach"), so a freed slot or the resume can NAK it forward; a re-offer of a sequence that already has an exchange records nothing, because that exchange owns its replay ("A withheld marker names an unmapped source"). The recording is shared with the post-verdict re-check arm (a connection that detached, or a subscription closed, after the verdict opened) through one helper, because both owe the client the same thing, and it is written only for a delivery still OWED (`!closed \|\| phaseOwned`), never for a durable being torn down |
 | `mqttDeliverMsgCbQoS0` | **drops.** QoS 0 has no redelivery, so parking a NATS delivery goroutine on an MQTT handshake would buy nothing |
 | `mqttDeliverPubRelCb` | **waits**, then disposes by WHY the wait ended. A refusal returns silently, so JetStream redelivers on its own schedule and nothing spins against a session with no client. A TIMEOUT **NAKs**: the bound is min(AckWait, cap), so with AckWait above the cap the wait ends long before any redelivery would, and a PUBREL carries no withheld marker — without the NAK an owed one sits unsent for the rest of that AckWait on a resume that SUCCEEDED. PUBREL carries no DUP ([MQTT-3.6.1-1] fixed-header flags are 0010), so nothing further is owed |
-| `mqttDeliverQ2AffineCb` | **waits**, then disposes by why the wait ended, exactly as PUBREL does above: silent on a refusal, **NAK** on a timeout. The NAK matters most for a copy that was materialized and never delivered — absent from the resume's pending snapshot, so nothing else re-drives it. No withheld bookkeeping: DUP is the entry's own `transmitted` bit, seeded on resume from the unsent marker ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)), so a copy refused here before `trackPublish` writes no marker and its next offer is a first transmission. Waiting is what keeps the ordinary case out of it |
 
 Two orderings around it are load-bearing. The **grant point** moves after
 restoration, because its own rule is that the requested Session Expiry Interval
@@ -7046,8 +6271,8 @@ passed — restoration is now one of those things, and a granted interval of 0 o
 CONNECT that is then refused would have the close path discard a persistent
 session. And the **3.1.1 forced leave** stays *after* the CONNACK, so the
 pre-CONNACK restore must exclude shared filters for a non-v5 connection
-explicitly. Provisioning an affine consumer, a PUBREL consumer and a group join for
-memberships the forced leave then removes is what that exclusion prevents.
+explicitly. Provisioning a PUBREL consumer and a group join for memberships the forced
+leave then removes is what that exclusion prevents.
 
 One thing does move *before* the CONNACK: the leave's memberships are **parsed** there.
 A key `mqttSharedDurablesFor` cannot expand names no durable, so a leave that met one would
@@ -8116,14 +7341,14 @@ ambiguous, never definite. And "definite" is narrow by construction
 touching the store — no JetStream, no such stream, a malformed request — proves the
 delete changed nothing. A generic delete failure does not, because the file store can
 record the deletion and then fail (a compaction error persists as its write error and is
-reported on every later attempt too), so `JSStreamMsgDeleteFailedF` is
-ambiguous. **Six routes release an outbound identifier as never transmitted, and all six
-ask the same `provenUnsentReleasableLocked`**: Message Expiry on the plain callback,
-Message Expiry on the shared-QoS 2 affine callback, an UNSUBSCRIBE drain's withdrawal, the
-**resume reap** ([issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)),
-and — since [issue #103](https://github.com/nberlee/mqtt-nats-broker/issues/103) — a
-consumer teardown's **purge** and the **void staging** that runs before it. A teardown
-establishes what the TEARDOWN owes; it never establishes that the client completed, so
+reported on every later attempt too), so `JSStreamMsgDeleteFailedF` is ambiguous. **Five
+routes release an outbound identifier as never transmitted, and all five ask the same
+`provenUnsentReleasableLocked`**: Message Expiry on the delivery callback, an UNSUBSCRIBE
+drain's withdrawal, the **resume reap**
+([issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)), and — since
+[issue #103](https://github.com/nberlee/mqtt-nats-broker/issues/103) — a consumer
+teardown's **purge** and the **void staging** that runs before it. A teardown establishes
+what the TEARDOWN owes; it never establishes that the client completed, so
 `purgeConsumerPendingLocked` RESERVES a possibly-attempted entry rather than deleting it:
 identifier and Receive Maximum slot held, its register left uncollected so the ladder
 cannot destroy the owner slot the exchange still needs, and no settle parked, because
@@ -8207,12 +7432,12 @@ tests, and neither is a restatement of the other.
 
 **The routing decision is taken at ONE site, and its position is the mechanism.** A
 register is routed for source cleanup only after every exclusion above has had its chance
-to divert it — a pure cancellation, an affine register its own source does not prove, a
-drain-AMBIGUOUS source, a drain-OWNED record and a retirement each leave the loop first.
-The recovered register therefore carries a *routed* verdict whose zero value means "not
-routed", and the consume arm reads that verdict rather than re-asking the source cache.
-Re-asking would preserve every ordinary case and silently delete all five exclusions —
-most visibly the drain-owned one, which is excluded by nothing else.
+to divert it — a pure cancellation, a drain-AMBIGUOUS source, a drain-OWNED record and a
+retirement each leave the loop first. The recovered register therefore carries a *routed*
+verdict whose zero value means "not routed", and the consume arm reads that verdict rather
+than re-asking the source cache. Re-asking would preserve every ordinary case and silently
+delete all those exclusions — most visibly the drain-owned one, which is excluded by
+nothing else.
 
 **The resume reap is the live counterpart of that recovery arm.**
 `resendPendingRedelivery` reconciles the resume snapshot against `$MQTT_msgs`, and an
@@ -8271,12 +7496,8 @@ than being read as an orphan, and an absent marker is never interpreted against 
 cached register snapshot — the register's own subject is reread and that reread decides
 (rows 5-9 of the marker decision table `mqttDecideMarker` implements, numbered by the
 [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76) contract). A pass that
-ends in Reclassify is re-run, and the custody rewrites it landed are
-not lost to the re-run: each pass's rewrite chain is seeded from every earlier pass of the
-same invocation (`resumeLineage`), so a live entry left at a sequence the discarded pass
-moved through is still advanced to the current one rather than aimed at a dead sequence its
-own cleanup would then preserve as a stranger's. An identifier whose marker cannot be read
-as present-and-ours or as authoritatively absent is held **marker-opaque**: reserved,
+ends in Reclassify is re-run. An identifier whose marker cannot be read as
+present-and-ours or as authoritatively absent is held **marker-opaque**: reserved,
 unsendable, its source mapping dropped and the identifier space marked incomplete until a
 resume reads the pair whole. The generation teardown reaps registers then markers under one
 watermark, and the orphan sweep parses marker subjects and reaps each against an
@@ -8435,10 +7656,8 @@ Evidence is assembled by one loader from ONE observation — the record and the 
 (compared by nonce, so a predecessor's marker on the same subject is never borrowed) — or
 it is indeterminate. The questions the
 function deliberately does not answer, because they are different questions: source
-classification, marker validation, affine cleanup obligations, and generation-discard
-authority. None of those may independently conclude that a live incarnation's client
-obligation has ended — **with one enumerated exception, stated below, which is the
-experimental affine disposer.**
+classification, marker validation, and generation-discard authority. None of those may
+independently conclude that a live incarnation's client obligation has ended.
 
 **THE VERDICT IS NOT RELEASE EVIDENCE**
 ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)). The loader reads
@@ -8663,17 +7882,16 @@ identifier. The occupancy obligation is therefore carried into the apply phase
 
 **A LOCAL DISPOSAL OF A PROVEN-UNSENT EXCHANGE HANDS OFF TOO.** Message Expiry may drop a
 PUBLISH proven never transmitted, and a Maximum Packet Size refusal may discard one; both
-exist on the plain delivery path and on the affine one, and all four are the same operation.
-The delete each performs is licensed — the exchange provably never went out — but none
-waits on the delete's return: the plain path's source acknowledgement waits on the
-discard's WITHDRAWAL instead (below), and the affine path completes its copy. So the
-untrack is not the moment the identifier becomes free: the delete can be refused by the
-freshness fence when a peer acquired or rewrote the slot, or it can fail. The four sites
-therefore share ONE removal, `dropProvenUnsentPublishEntry`, which installs the exclusion
-under the same lock as the untrack for a register-backed entry and discharges it only on a
-confirmed absence. The population that arrives holding a register is the RECOVERED
-never-transmitted entry, restored as a live source and disposed of on a later delivery —
-which recovery's own exclusions cannot cover, because at recovery time nothing was removed.
+are the same operation. The delete each performs is licensed — the exchange provably never
+went out — but none waits on the delete's return: the source acknowledgement waits on the
+discard's WITHDRAWAL instead (below). So the untrack is not the moment the identifier
+becomes free: the delete can be refused by the freshness fence when a peer acquired or
+rewrote the slot, or it can fail. The two sites therefore share ONE removal,
+`dropProvenUnsentEntryFor`, which installs the exclusion under the same lock as the
+untrack for a register-backed entry and discharges it only on a confirmed absence. The
+population that arrives holding a register is the RECOVERED never-transmitted entry,
+restored as a live source and disposed of on a later delivery — which recovery's own
+exclusions cannot cover, because at recovery time nothing was removed.
 
 **A discard settles its source only by its own landed withdrawal.** On the plain path
 (`discardUnsentDelivery`), a register-backed discard acknowledges its source only once a
@@ -8705,9 +7923,7 @@ Nothing is persisted: after a crash the source is unacknowledged and the serving
 connection's recovery and re-offer decide it again. A REGISTERLESS discard — no admission
 was ever opened (`custody` unset), so no register exists or can land — acknowledges at
 once; an entry whose admission was opened and has not landed is kept, its source
-outstanding. The affine sites complete their copy as before: the affine pair exists only
-under the experimental gate
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
+outstanding.
 
 **A drain-claimed source's disposal hands the register to the drain.** A QoS 2 delivery
 whose send section is open when an UNSUBSCRIBE stages its drain is claimed although
@@ -8736,19 +7952,6 @@ it, and adding an exclusion would install a second owner for one identifier. The
 the entry's durable backing (its source coordinates or a validated slot) rather than its
 nonce: a register-backed retained exchange qualifies through its slot, and a retained
 allocation whose admission has not landed carries a nonce with no register behind it.
-
-**THE EXPERIMENTAL AFFINE DISPOSER IS THE ONE ENUMERATED EXCEPTION**, and it is currently
-only its NON-RESIDENT arm: that arm applies the phase, counter and live-action guards and
-mints no release authority. The RESIDENT arm still routes through the consolidated reaper,
-so the exception is not uniform across the two, and any claim that both decide their own
-release would be false of this tree. The claim above that no other decision may conclude a
-client obligation has ended is qualified by exactly this one arm. It is confined to a
-population the supported build cannot create: the sweep selects only retired affine
-registers, the affine pair is written only with the experimental gate on, and the
-production command fixes that gate off. Its consolidation and its fallout belong to
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300), which owns
-session-affine shared-subscription QoS 2. Naming the exception does not make its release
-sound; it makes the supported-boundary claim auditable.
 
 **THE DRAIN'S RELEASE IS A POSITIVE, IDENTITY-BOUND REQUEST**
 ([issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s L4). A
@@ -8925,30 +8128,29 @@ real availability cost in `docs/CONFORMANCE.md` rather than disguised as bounded
 
 The slot is the one authoritative owner; the PUBREL record is evidence and payload, not a
 second identifier claimant. At terminal, cleanup performs a complete scan of the
-incarnation's PUBREL subject, discharges affine proof before disposing every valid
-same-nonce canonical or duplicate record, rereads the slot's freshness fence, and only
-then exact-deletes it. The scan reads the session's PUBREL record index
-(`pubrel_index.go`): each disposal walks only the records stored since the previous one,
-and proves each record of its own exchange present before acting on it (an ordinary
-record's confirmed delete is that proof, a failed delete is read to tell a record gone
-from one standing, and an affine or refused record is read first), so it yields what a
-fresh walk would at that moment, at requests proportional to the new and matching records
-rather than to every outstanding exchange's canonical record. A fresh walk per PUBCOMP
-made a burst of N QoS 2 deliveries cost O(N²) store requests on the subscriber's read
-loop, where a PINGREQ waits behind them. The index belongs to one generation, records and
-cursor drop together when it passes its cap (that disposal walks afresh), and only a
-confirmed delete or a point read answering "no message" forgets a record. The terminal
-phase does not close record creation: the writers check the slot's phase and then store,
-so a writer paused across another broker's terminal cleanup can store a same-exchange
-record no later disposal finds (`docs/CONFORMANCE.md`). It also requires the named source
-to be non-reofferable for every terminal slot, not only one whose `Retired` bit is already
-set. The phase itself is durable evidence that the payload is past PUBREC; a crash may
-have landed that phase but not the later retirement mark, and deleting the slot in that
-window would let a live source be sent again. `Complete` and `Lost` are distinct—the
-latter never licenses reaping a POSSIBLY-ATTEMPTED PUBLISH-phase exchange, though a
-PROVEN-UNSENT one it does, on the marker's evidence rather than the source's—but after
-PUBCOMP both mean no source can be re-offered. A live or unknown source, incomplete scan
-or failed disposal keeps `pubrel_terminal`.
+incarnation's PUBREL subject, disposes every valid same-nonce canonical or duplicate
+record, rereads the slot's freshness fence, and only then exact-deletes it. The scan reads
+the session's PUBREL record index (`pubrel_index.go`): each disposal walks only the
+records stored since the previous one, and proves each record of its own exchange present
+before acting on it (an ordinary record's confirmed delete is that proof, a failed delete
+is read to tell a record gone from one standing, and a refused record is read first), so
+it yields what a fresh walk would at that moment, at requests proportional to the new and
+matching records rather than to every outstanding exchange's canonical record. A fresh
+walk per PUBCOMP made a burst of N QoS 2 deliveries cost O(N²) store requests on the
+subscriber's read loop, where a PINGREQ waits behind them. The index belongs to one
+generation, records and cursor drop together when it passes its cap (that disposal walks
+afresh), and only a confirmed delete or a point read answering "no message" forgets a
+record. The terminal phase does not close record creation: the writers check the slot's
+phase and then store, so a writer paused across another broker's terminal cleanup can
+store a same-exchange record no later disposal finds (`docs/CONFORMANCE.md`). It also
+requires the named source to be non-reofferable for every terminal slot, not only one
+whose `Retired` bit is already set. The phase itself is durable evidence that the payload
+is past PUBREC; a crash may have landed that phase but not the later retirement mark, and
+deleting the slot in that window would let a live source be sent again. `Complete` and
+`Lost` are distinct—the latter never licenses reaping a POSSIBLY-ATTEMPTED PUBLISH-phase
+exchange, though a PROVEN-UNSENT one it does, on the marker's evidence rather than the
+source's—but after PUBCOMP both mean no source can be re-offered. A live or unknown
+source, incomplete scan or failed disposal keeps `pubrel_terminal`.
 
 **Every mutation of a slot goes through one gated path.** `casInflightSlot` loads the
 record, proves the occupant is still this exchange, applies the phase gate, mutates
@@ -8964,9 +8166,8 @@ delete-complete, delete-never-transmitted and same-source replacement all refuse
 Cancellation writers load first and may set only their own bit while the current slot is
 still PUBLISH; a create-only pending cancellation that loses its first CAS likewise rereads
 and refuses to retarget past PUBREC. Consumer teardown uses that cancellation disposition
-so a same-exchange rewrite is tombstoned rather than mistaken for another owner's completed
-work. The no-resident-session affine sweep applies the same phase rule—absence of a local
-object does not make an explicitly past-PUBREC owner disposable.
+so a same-exchange rewrite is tombstoned rather than mistaken for another owner's
+completed work.
 
 Deletion is **subject-addressed, identity-authorized and freshness-fenced**, and those
 are three separate requirements. The subject is the address
@@ -9003,11 +8204,8 @@ or two source-correlation pairs was accepted with the reader silently choosing o
 are refused here rather than resolved by an arbitrary rule, which is the same answer a
 duplicate member gets on the register. The identifier must be present
 and nonzero, the exchange owner must be valid, and a source correlation may be absent,
-but a PARTIAL one is refused rather than read as uncorrelated.
-The affine reference is deliberately not a
-clause: a malformed one does not stop the record being transmitted, since the client is
-owed the PUBREL, but it does stop the record being acknowledged away, so it travels as the
-tri-state it is and the caller that needs it decides.
+but a PARTIAL one is refused rather than read as uncorrelated. A record of the removed
+shared QoS 2 experiment ("Shared-subscription QoS boundary") is refused as well.
 
 The identifier clause is load-bearing. Drain recovery indexes the stored PUBRELs by
 source and requires the record's identifier to equal the one the intent persisted; a
@@ -9030,12 +8228,11 @@ enumeration, never before
 stored PUBREL is evidence ABOUT a register, so an absence of one may only be read against
 a register the pass observed EARLIER than the scan. Read first, the scan answers "is there
 a record for this exchange" from a moment before that exchange's own register was looked
-at, and three consumers act on the answer: route B (a `publish` slot plus a present exact
-record), the completion verdict for a `pubrel_ready` slot, and the retired-ready custody
-test. Read early, the completion verdict would reason away a PUBREL a peer stored in
-between and delete it before the client received it, route B would retransmit a payload
-the client has already answered, and the custody test would leave predecessor custody
-standing, which admission refuses forever.
+at, and two consumers act on the answer: route B (a `publish` slot plus a present exact
+record) and the completion verdict for a `pubrel_ready` slot. Read early, the completion
+verdict would reason away a PUBREL a peer stored in between and delete it before the
+client received it, and route B would retransmit a payload the client has already
+answered.
 
 This is the ordering the marker phase already states for its own evidence — the register
 enumeration runs first and the per-exchange evidence second, never the other way round
@@ -9043,82 +8240,32 @@ enumeration runs first and the per-exchange evidence second, never the other way
 
 What the ordering does NOT establish, because a stronger reading of it is false. The scan
 is a forward cursor over PRESENTLY RETAINED records, not history, so a record created and
-deleted before the cursor reached it is absent from it — which is exactly the supported cut
-the completion verdict exists to reap. And it excludes no FUTURE store: a body the pass
-adopts LATER, from a custody contest's authoritative reread, is newer than the scan and
-therefore takes no verdict from it. Positive terminal authority — a phase this broker
-durably wrote — remains
+deleted before the cursor reached it is absent from it — which is exactly the supported
+cut the completion verdict exists to reap. And it excludes no FUTURE store. Positive
+terminal authority — a phase this broker durably wrote — remains
 [issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s
 obligation, not this one's.
 
-**A contest's OWNED result is routed by the body it ADOPTED, not by the bucket the walk
-sorted the record into
-([issue #101](https://github.com/nberlee/mqtt-nats-broker/issues/101)).** The
-claim contest's moved-and-ours arm adopts the reread
-whole, and its withheld arm intercepts only action states and terminal — so a slot a peer
-re-phased `publish -> pubrel_ready` between the walk and the landed CAS comes back OWNED
-carrying a past-PUBREC body. Routed on the pre-contest bucket it would become an ordinary
-PUBLISH register (the apply install does not inspect slot state), and a source still able
-to re-offer would have its `cpending` mapping restored too — re-sending the payload of an
-exchange the client had already answered with PUBREC.
-
-The rule is a property, not a site list:
-
-> Every recovery operation that replaces a classified register with an authoritative
-> returned body determines its subsequent disposition from that body's phase and
-> suppression flags before allowing PUBLISH grouping, send-state derivation, or
-> installation.
-
-`mqttSplitNewlyRetired` states the retirement half of this; `mqttSplitAdoptedPastPubRec`
-supplies the phase half at the two shared contests and the plain-QoS 2 contest, and the
-plain-QoS 2 contest applies the retirement half too. What each site actually routes is
-established by BEHAVIORAL regression, with targeted mutation kills over the repaired
-routing and ordering cases; it is not established by static inspection. Both questions
-are asked there because that site selects its candidates on `publish` AND not-Retired AND
-not-Cancelled, so either can have moved under the contest; a `Retired`/`publish` body
-takes the retirement path — a non-actionable reservation and source suppression — and is
-never given an invented `pubrel_ready` transition, while Retired-and-Cancelled goes the
-same way because retirement dominates cancellation and the contest's pure-cancellation
-branch does not consume it. The two past-PUBREC contests satisfy the rule through their
-own retirement refresh and explicit terminal/ready routing; an AST check keeps a reviewed
-inventory of the five DIRECT call sites, requires each to name a behavioral test that
-exists, and refuses any reference to the contest or a wrapper that appears outside a
-direct call — a method value cannot be inventoried, so it fails closed rather than being
-resolved. **That check is a review prompt, not a proof**: it does not establish routing
-correctness, and it does not discover a route reached through arbitrary indirection,
-because "no route can be added unseen" is a dataflow property and Go indirection is not a
-syntactically enumerable class.
-
-A split-off adopted body joins the POST-contest past-PUBREC reservations. It keeps its
-adopted body, sequence and lineage; it gains source suppression where
-`mqttInflightSourceMayReoffer` holds — live and unknown, never merely "not complete", since
-a lost source can never be re-offered; it is NOT re-contested, custody being already
-established and the contest having no own-claim fast path; and it takes no completion
-verdict, because the only evidence available predates its adoption. A body whose record
-this pass cannot ask about is OWED. The next resume observes it as `pubrel_ready` in its own
-initial register load, where the scan is newer than the observation and the verdict is
-legitimate — so a genuinely finished exchange is reaped there, PROVIDED its source proves
-complete. A lost or unknown source retains the reservation, which is a held identifier
-rather than a lost message, and is the conceding direction.
+**No register is contested on resume.** A register's ownership is its exchange's, so
+recovery routes each record on the body it read: no pass rewrites a register to take
+custody of it, and the connection's own entitlement decides whether the pass may act at
+all.
 
 The **scan does not filter**, and that split is load-bearing. `scanPubRelRecords` returns
 every record with its own decode verdict attached, because the dispositions genuinely
 differ: a reader that would DERIVE something — register recovery suppressing a source as
 past PUBREC, drain recovery confirming an intent — skips an unsupported record, while the
-affine-proof walk and the generation teardown must SEE it, since their question is what
-evidence is about to be destroyed with the consumer that retains it.
+terminal disposal must SEE it, since it is about to delete the slot that owns the
+identifier.
 
-**Seeing it is not acting on it.** An owner-less record carrying a well-formed affine
-reference must not resolve an assignment, record `PubRecProven`/`AffineDone` or reap the
-claim, which would suppress or retract a real loss on evidence nothing can attribute. Each
-of the four consumers states its own disposition: register recovery and drain recovery
-SKIP, the proof walk returns INCOMPLETE (the record may be the very proof it was looking
-for, so no loss may be inferred either way), and the teardown reports it and destroys it
-with its consumer. A guard requires every consumer of the scan to consult the verdict; it
+**Seeing it is not acting on it.** Each of the four consumers states its own disposition:
+register recovery and drain recovery SKIP and report how many they refused, the lookup for
+an owed PUBREL never binds to one, and the terminal disposal keeps the slot when one names
+its exchange. A guard requires every consumer of the scan to consult the verdict; it
 catches an absent check, and the behavioural tests catch a disabled one. The scan never
-drops a refused record, which would make the teardown destroy an affine PUBREC proof
-unread while reporting nothing, and the decode fills every field before returning its
-verdict: a verdict describes a record, it does not license handing on an undescribed one.
+drops a refused record, which would let the disposal free an identifier a stored PUBREL
+still names, and the decode fills every field before returning its verdict: a verdict
+describes a record, it does not license handing on an undescribed one.
 
 A stored PUBREL carries a **mandatory** `Nmqtt-Q2Owner` header naming its exchange, so
 it is evidence about one exchange rather than a claim on an identifier. Absent or
@@ -9247,29 +8394,8 @@ is UNREADABLE, which every caller already had a conservative path for: retain th
 reserve the identifier, prove nothing from the body.
 
 PUBREL admission, the durable action claim, route B, the terminal states and the
-withheld-action recovery outcome are implemented together. Recovery refreshes custody
-for quiescent, live, unretired and uncancelled QoS 2 slots, plus the narrow retired-ready
-population for which a present PUBREL record names the exact exchange. The latter is still
-actionable—the client is waiting for PUBREL—where a retired flag by itself is not authority.
-Active actions retain the custody under which they were acquired, and terminal cleanup is
-custody-agnostic.
-
-**Custody withheld at recovery is repaired at admission, not by a background worker.**
-A slot that was mid-action when a successor resumed keeps the predecessor's claim after
-that action drains: the drain clears the action fields and nothing re-runs the pre-CONNACK
-refresh for a connection that is already up. Admission would then refuse the exchange on
-every redelivery. So when a stored PUBREL passes every admission condition EXCEPT custody,
-the admitting broker moves custody itself, on that delivery, under five conditions: every
-other check passed; the standing claim is non-empty and another incarnation's; the slot is
-quiescent; this object is provably the current accepted incarnation bound to this
-connection; and the standing claim's sequence is strictly older than the proven acceptance.
-The CAS carries the exact custody tuple just observed, so a successor that transferred in
-between wins. It is attempted at most once per delivery — the retry loop is the consumer's
-own re-offer, since a refused PUBREL is never acknowledged and the PUBREL consumer has no
-delivery limit.
-
-**A transfer grants custody and never transmission.** The action CAS still has to be
-acquired afterwards, and the acceptance fence below still has to pass.
+withheld-action recovery outcome are implemented together. Admission reads the exchange's
+authority; it never moves a register's `claim`, which no reader decides by.
 
 **The transmission fence: `action CAS -> acceptance proof -> send bookkeeping -> socket
 write`.** Acquiring an action proves no other holder may act on the exchange; it does not
@@ -9282,25 +8408,13 @@ drains the action. The proof is taken BEFORE the send section, so a refusal open
 token, fills no acknowledgement subject and performs no ordered handoff.
 
 That proof is three-valued on purpose. A transient read failure is INDETERMINATE, never
-displacement: the fence refuses on anything but current, while the custody repair simply
-declines and waits for the next re-offer, so one failed read cannot abandon a repair or
-manufacture a takeover. A head record NEWER than ours is also indeterminate rather than
-foreign, because a save of ours is committed before its response is adopted and carries a
-freshly minted write identity in that window. The window this fence narrows is the
-acquisition-to-write interval; it does not close it, and a successor accepting between the
-proof and the write still transmits that exchange's own PUBREL under its own identifier,
-which the client resolves with PUBCOMP.
-
-**The claim ordering is enforced by every custody writer, before the first write.**
-Recovery's contest re-compares only after a CAS fails, which covers two writers racing one
-tuple but not two arriving in sequence: a newer owner can take custody, and a paused older
-resumer would then overwrite it with a first CAS that meets no conflict. So a record
-carrying another incarnation's claim at a strictly newer acceptance sequence is refused
-before any write. Strictly newer, because accept saves are what order two owners and the
-record CAS makes every accept sequence unique; equality between two different claims is a
-state acceptance cannot produce. A claimless record, and a claim whose sequence is zero
-(its writer had no confirmed record), are not evidence of a newer owner and are left to
-the ordered contest.
+displacement: the fence refuses on anything but current, and the record is re-offered,
+so one failed read cannot manufacture a takeover. A head record NEWER than ours is also
+indeterminate rather than foreign, because a save of ours is committed before its response
+is adopted and carries a freshly minted write identity in that window. The window this
+fence narrows is the acquisition-to-write interval; it does not close it, and a successor
+accepting between the proof and the write still transmits that exchange's own PUBREL under
+its own identifier, which the client resolves with PUBCOMP.
 
 **A required terminal advance that cannot be resolved refuses the resume.** Recovery
 proves a past-PUBREC slot finished, reserves its identifier and advances it so the delete
@@ -9323,8 +8437,7 @@ distinction is the whole design. Re-establishing the source's link to its identi
 would make the ordinary in-flight guard suppress the redelivery — but only until
 PUBCOMP, because PUBCOMP removes the pending-PUBREL entry that guard tests. From then on
 the payload of an exchange the client has already *completed* would simply be re-sent. A
-fact about the source outlives the identifier's bookkeeping; this is the same shape the
-affine path already uses (its claim's `AffineDone`) and for the same reason.
+fact about the source outlives the identifier's bookkeeping.
 
 It is recorded in **both** places, in that order: in memory first, because the PUBREL
 whose delivery is already in flight can bring a redelivery at any moment and the
@@ -9468,30 +8581,25 @@ The invariants, in the order they matter:
   An attempt that landed, or one dropped because its scope retired, which says nothing
   about whether it committed, is not that proof and the verdict stays. An allocation
   cancelled before its reservation opened has no attempt to call void, so no verdict is
-  staged at all and its entry goes with the cancellation, the identifier excluded until its
-  subject is read absent (`admissionNeverOpenedLocked`, `holdCancelledLocked`). The
-  slot-only (experimental affine) store takes no reservation and has only its own
-  no-CAS-issued exit (`releaseCancelledReservation`).
-  **A resume retires the verdicts it holds when its register listing names no register
-  at all and no write of their registers can still land** (`void_verdict_absence.go`,
+  staged at all and its entry goes with the cancellation, the identifier excluded until
+  its subject is read absent (`admissionNeverOpenedLocked`, `holdCancelledLocked`). **A
+  resume retires the verdicts it holds when its register listing names no register at all
+  and no write of their registers can still land** (`void_verdict_absence.go`,
   [issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)); an empty listing
-  alone would leave a register that lands later ordinary. Every register create commits
-  in a batch that swaps the outbound authority under its writer's generation and tenure,
-  so one of an earlier tenure is below the resume's accept or refused. The listing
-  samples the stream's last sequence before its subjects, so one whose last sequence
-  reaches an authority record already serving this tenure names every register an
-  earlier tenure left; a responder that has not applied the accept answers less and
-  proves nothing. A listing that names any register retires nothing: which nonce that
-  register carries takes a second read, and that read brings no proof that its responder
-  had applied the accept. This tenure's own attempts run in this process, each under a
-  custody reservation that opens only on a scheduling entry of its nonce, so a nonce
-  with neither has no attempt outstanding and can start none. That is asked BEFORE the
-  listing: asked at apply, a ladder that landed and returned in between would read as
-  quiet beside a listing that missed its register. The retirement is in memory under the
-  apply's lock and rides the revision machinery below; a crash before the save repeats
-  the proof at the next resume. A connection with experimental shared QoS 2 enabled
-  retires nothing this way: a slot-only create names no authority, and a persisted nonce
-  names no class.
+  alone would leave a register that lands later ordinary. Every register create commits in
+  a batch that swaps the outbound authority under its writer's generation and tenure, so
+  one of an earlier tenure is below the resume's accept or refused. The listing samples
+  the stream's last sequence before its subjects, so one whose last sequence reaches an
+  authority record already serving this tenure names every register an earlier tenure
+  left; a responder that has not applied the accept answers less and proves nothing. A
+  listing that names any register retires nothing: which nonce that register carries takes
+  a second read, and that read brings no proof that its responder had applied the accept.
+  This tenure's own attempts run in this process, each under a custody reservation that
+  opens only on a scheduling entry of its nonce, so a nonce with neither has no attempt
+  outstanding and can start none. That is asked BEFORE the listing: asked at apply, a
+  ladder that landed and returned in between would read as quiet beside a listing that
+  missed its register. The retirement is in memory under the apply's lock and rides the
+  revision machinery below; a crash before the save repeats the proof at the next resume.
   Otherwise the verdict is kept, and is self-healing: the scan that finally sees the
   register deletes it and retires the verdict then, including a register found already
   TOMBSTONED, which is proof in hand rather than an absence question. What can stay is
@@ -9683,13 +8791,12 @@ The invariants, in the order they matter:
   markers, and the retired sources) whose name carries the shared-group prefix. For
   broker-minted state that name IS the protocol fact "deliveries under this consumer are
   group deliveries": the shared names are minted in one place and no other durable class
-  can collide with the prefix (plain consumers are hash-and-nuid, PUBREL and
-  session-affine QoS 2 copies carry their own prefixes, and a drained consumer keeps its
-  plain name). For state restored from a register the name is trusted rather than
-  re-derived, the same trust every other restored identity gets. Re-purging an entry a
-  removal already voided is idempotent end to end: a known nonce is not re-voided, the
-  delete is at the exact sequence, and both release predicates key on the toucher's own
-  nonce.
+  can collide with the prefix (plain consumers are hash-and-nuid, PUBREL consumers carry
+  their own prefix, and a drained consumer keeps its plain name). For state restored from
+  a register the name is trusted rather than re-derived, the same trust every other
+  restored identity gets. Re-purging an entry a removal already voided is idempotent end
+  to end: a known nonce is not re-voided, the delete is at the exact sequence, and both
+  release predicates key on the toucher's own nonce.
 - **Both surviving closes run the purge, and the DEFERRED one runs it as a single
   classified write.** A close whose own record write was unresolved is parked and applied
   later, and that path cannot simply call the purge: the purge's third rung writes the
@@ -9871,81 +8978,13 @@ The invariants, in the order they matter:
   equally deliberate: fired at CONNECT's accept-transaction release it could inject
   uncertainty right behind a success CONNACK, with the gate held and no packet tail yet to
   resolve it.
-- **A resume claims the experimental affine registers it recovers before installing
-  them.** Only the slot-only class
-  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) is contested this
-  way. An ordinary, supported shared or retained register's ownership is its exchange's,
-  decided by the connection's accepted entitlement in the authority batch, and no decision
-  about it reads the claim stamp. For the slot-only class, a cross-broker takeover
-  constructs a new session object but preserves the session incarnation generation, so
-  that generation correctly finds the durable state but cannot distinguish the two owners.
-  Each object therefore has an unpersisted register claim. Every register write stamps it,
-  and recovery CAS-rewrites each readable live or retired register of the class with its
-  claim at the exact sequence it loaded — before the duplicate-source grouping, so that
-  even the members of a group that fails closed have moved: a reservation protects nothing
-  while the registers behind it still sit at sequences a stale close knows, and deleting
-  one would let the next resume install the survivor as authoritative, resolving by
-  deletion the ambiguity the group refused to guess about. A live member whose claim fails
-  — a concurrent resumer owns it, or it is unreadable — keeps its source identity and
-  fails its whole group closed for the same reason: installing the sibling as a singleton
-  would resolve the duplicate by the same guess through the split-claim door. The
-  single-slot subject moves, invalidating every sequence a stale close knows. If the stale
-  close deleted first, or its matching-nonce cancellation tombstone won, recovery consumes
-  that durable close decision and does not install the identifier. The negative
-  dispositions also reconcile a REUSED object's memory, because "in-memory state wins"
-  holds only for records recovery would re-install: a consumed close decision retires the
-  live entry it backed, and a poisoned group demotes a live member's entry to a bare
-  reservation and removes its source mapping — each touch guarded by the record's own
-  nonce, so an entry a newer allocation owns is never disturbed. A reservation left by a
-  LOST arbitration is marked foreign: its sequence may be the rival's, and no terminal
-  path settles a record this object does not own — the completion path's register delete
-  carries no nonce or claim check, so the mark is what keeps a stale object's late
-  acknowledgement off the rival's only durable identity. The acknowledgement paths decline
-  a foreign reservation before any state moves: a successful PUBREC would otherwise store
-  an uncorrelated PUBREL from a bodyless entry, and a later resume would then hold an
-  identifier-first record against the rival's still-live register. The reservation stands,
-  nothing durable is written, and the owner the client ends up bound to answers the
-  retransmission. A READABLE live record under an active rival's claim, observed
-  mid-barrier, is stronger than any of this: the rival claims only after its own accept
-  save, so it is durable displacement proof, and the RESUME IS REFUSED — nothing installs,
-  the CONNECT aborts, and the client's retry binds to the authoritative owner. A dead
-  rival's standing claim never reaches that re-read (the ordinary CAS at the loaded
-  sequence re-claims it), so foreign reservations arise only from unreadable records,
-  which prove nothing and stay fail-closed. There is no own-claim fast path: every
-  register of the class is rewritten on every barrier run, because the moved sequence is
-  what turns a terminal path's paused register delete into a no-op — a same-object rebind
-  between an acknowledgement's two halves legitimately reinstalls the entry, and the
-  paused durable half must not then complete the exchange invisibly. Registers dropped on
-  proof of completion reconcile memory exactly as consumed closes do (cancelled
-  reservations exempt), so such an entry is released at the next barrier run rather than
-  counting against Receive Maximum forever. An own-claim re-read is adopted only when the
-  sequence has MOVED from the attempted one: without a fast path the loaded record was
-  own-claimed already, so an unmoved re-read proves nothing about the write and is retried
-  — the move is the fence — and both exhausting those retries and an INDETERMINATE re-read
-  after a failed CAS refuse the resume rather than reserving at an unproven sequence.
-  Every contest therefore ends owned-with-a-moved-sequence, consumed as a close decision,
-  opaque from an unreadable (and therefore rewritten) record, or refused; no outcome
-  leaves an installed entry at a sequence a paused terminal path still holds. Claims are
-  ordered by their accept save's record sequence — unique by record CAS — so a contest
-  between two live resumers has exactly one newer side: the newer takes over an older
-  claim by re-targeting its CAS, the older reads displacement, and the mutual-refusal loop
-  two unordered claimants could otherwise enter cannot happen. The contest budget is
-  generous and exhausts to displacement, never to an opaque reservation: a fixed budget
-  cannot bound unbounded contenders, and the newest owner stranded behind a chain of older
-  claims would otherwise complete CONNECT with its allocation withheld. Every nonce-keyed
-  reconcile on a shared durable — ambiguous first store, retirement, cancellation and
-  pending cancellation — must also match the current claim before it may adopt a sequence
-  or rewrite the record, and so must the store's same-delivery replacement, the one
-  reconcile whose occupant carries the OTHER writer's nonce and which no nonce gate can
-  therefore cover. A mismatch abandons the stale operation without producing a competing
-  session-record verdict. The complete-source reap is deliberately claim-independent: a
-  provably complete source means the exchange terminated, and continuity protects only
-  incomplete exchanges. Plain registers are not claimed and therefore not claim-gated;
-  applying one side without the other would turn a resumed owner's own plain records into
-  foreign state. The ordinary exact-sequence delete needs no added read: the claim rewrite
-  is the fence, and a delete holding the pre-claim sequence removes nothing. Thus each
-  shared register's close-versus-resume decision is durable and consumed once at its own
-  subject sequence.
+- **A register names the session object that wrote it, and nothing decides by that.**
+  Every register body carries `claim`, a nonce of the session object that wrote it, and
+  `claimseq`, the session-record sequence that object was accepted at; a body with a live
+  action repeats both (`actclaim`, `actclaimseq`). A register's ownership is its
+  exchange's, decided by the connection's accepted entitlement in the authority batch. The
+  fields stay because they are part of format 4: the shape validator requires them past
+  PUBREC, and so does an earlier broker of the same version.
 - **A withheld delivery is never registered.** A delivery withheld by the in-flight cap
   was never sent, so it is never registered. A retained QoS 1/2 send is registered like
   any other exchange, so its identifier survives a restart ("Retained delivery through
@@ -9957,55 +8996,36 @@ The invariants, in the order they matter:
   completed exchange back in the live bucket and re-sends its payload after the client's
   PUBCOMP). The rule is one rule over the whole writer set: a re-targeted CAS starts from
   the reread and mutates only the fields the operation OWNS. Monotonic facts (`Retired`,
-  `Cancelled`) merge forward; identity facts (nonce, identifier, source, QoS, the affine
-  pair) never change under one exchange — the same-delivery takeover replaces them as a
+  `Cancelled`) merge forward; identity facts (nonce, identifier, source, QoS)
+  never change under one exchange — the same-delivery takeover replaces them as a
   SET, which is a new exchange identity taking the slot rather than a mutation of the old
-  one; and the arbitration fields (`Claim`/`ClaimSeq`) belong to the contest alone. A body
-  proposed at the caller's OWN cached sequence is exempt and stays sparse: the CAS is
-  itself the proof, because any intervening writer moved the sequence. What those writers
-  may not do is re-propose that body after a reread.
+  one; and the stamp (`Claim`/`ClaimSeq`) is the writer's own. A body proposed at the
+  caller's OWN cached sequence is exempt and stays sparse: the CAS is itself the proof,
+  because any intervening writer moved the sequence. What those writers may not do is
+  re-propose that body after a reread.
 - **`Retired` dominates `Cancelled`.** Because a re-targeted CAS rebuilds from the reread,
   the two bits can coexist durably whenever a cancellation races a retirement. One
   precedence rule decides the shape at every reader — recovery's classification, the
-  contest's close arm, the store's tombstone reap, and the affine sweep's settle gate: a
-  retirement is backed by the client's own PUBREC, so the transmission provably happened,
-  while a cancellation over a transmitted delivery is
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)'s known-false write.
-  Freeing an identifier the client holds is the catastrophic direction; holding one that
-  was actually free costs a slot. So a record carrying both is never consumed as a close
-  and never frees its identifier: it reinstates the suppression, exactly as a pure
-  retirement does.
+  close arm, and the store's tombstone reap: a retirement is backed by the client's own
+  PUBREC, so the transmission provably happened, while a cancellation over a transmitted
+  delivery is [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)'s
+  known-false write. Freeing an identifier the client holds is the catastrophic direction;
+  holding one that was actually free costs a slot. So a record carrying both is never
+  consumed as a close and never frees its identifier: it reinstates the suppression,
+  exactly as a pure retirement does.
 - **A register delete whose caller can name the NONCE and reach the VERDICT routes through
   one helper.** The boundary is a decision procedure rather than a list: a caller that
   holds or can recover the exchange nonce owes the verdict a proof, so its delete is
   confirmed and the verdict released against that proof, while a caller whose own
-  semantics already require confirmation keeps it. THREE shapes are outside it: a site
-  that cannot name a nonce at all; a site that runs the SAME discipline through a stronger
-  ladder of its own — confirmed delete, else a tombstone on the register, else the nonce
-  verdict — which is the full version of what the helper does in one step rather than a
-  bypass; and a site that can name the nonce but cannot REACH the verdict, which lives on
-  a session. The orphan sweep's affine arm is the third: with no identity-fenced session
-  resident it retains a register that CARRIES a cancellation, but a verdict held only in
-  that session's persisted `VoidedRegs` is invisible to a walk that reads registers rather
-  than records, so such a register is still deleted and its verdict stranded —
-  [issue #92](https://github.com/nberlee/mqtt-nats-broker/issues/92), part of
-  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300), pre-existing, and
-  not an alpha blocker because the stranding arm needs a register carrying both an affine
-  claim and its copy subject, which the supported default never creates. The residue is
-  one nonce per occurrence and CUMULATIVE over a generation, not bounded in aggregate. An
-  AST guard parses every production file in the package and fails on any register delete
-  outside that allow-list, so a new site cannot silently rejoin the stranding class. The
-  forget's persistence stays opportunistic, riding the existing revision machinery — the
-  same standard, and the same one-nonce crash window, the committed recovery path already
-  accepts.
-- **A sequence is applied to a live entry by LINEAGE, not by base.** A resume's operation
-  may legitimately re-target through several sequences, so it carries the chain it
-  authoritatively held the record at, and a live entry's register sequence is advanced to
-  the chain's end only when it names a link in that chain. Admitting only the base leaves
-  an entry aimed at a sequence that no longer exists when memory sits at an intermediate
-  link; admitting anything overwrites a fact this operation never saw. A record nothing
-  contested carries a one-element chain, which makes the rule exactly "unchanged since
-  the walk".
+  semantics already require confirmation keeps it. TWO shapes are outside it: a site
+  that cannot name a nonce at all; and a site that runs the SAME discipline through a
+  stronger ladder of its own — confirmed delete, else a tombstone on the register, else
+  the nonce verdict — which is the full version of what the helper does in one step rather
+  than a bypass. An AST guard parses every production file in the package and fails on any
+  register delete outside that allow-list, so a new site cannot silently rejoin the
+  stranding class. The forget's persistence stays opportunistic, riding the existing
+  revision machinery — the same standard, and the same one-nonce crash window, the
+  committed recovery path already accepts.
 - **A same-delivery takeover disposes of the occupant by what it IS.** When an
   allocation's create-only CAS meets a register naming the same source under another
   writer's nonce, the disposition follows what the occupant records. A RETIRED occupant
@@ -10017,17 +9037,14 @@ The invariants, in the order they matter:
   is why that arm is ordered ABOVE the takeover: our allocation IS the fresh first
   transmission the tombstone's freeing licensed. A LIVE occupant is replaced at its exact
   sequence, and no claim is compared
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7b): on
-  the authority-backed admission route,
-  which every supported QoS 1/2 delivery takes, the replacement batch compares the
-  connection's accepted entitlement, while the experimental affine route
-  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) writes with the
-  standalone CAS. Two outcomes other than a landed replacement are distinct. A replacement
-  whose write fails or is refused gives the allocation up, and its identifier passes to
-  identifier exclusion. A replacement whose occupant marker reads as neither the
-  occupant's nor authoritatively absent is WITHHELD: the allocation becomes a
-  marker-opaque reservation over the occupant (`docs/CONFORMANCE.md`, "An unaccountable
-  identifier space withholds new QoS 1/2 deliveries").
+  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7b): the
+  replacement batch compares the connection's accepted entitlement. Two outcomes other
+  than a landed replacement are distinct. A replacement whose write fails or is refused
+  gives the allocation up, and its identifier passes to identifier exclusion. A
+  replacement whose occupant marker reads as neither the occupant's nor authoritatively
+  absent is WITHHELD: the allocation becomes a marker-opaque reservation over the occupant
+  (`docs/CONFORMANCE.md`, "An unaccountable identifier space withholds new QoS 1/2
+  deliveries").
 - **The resume's release is STAGED by the walk and COMMITTED once the resume succeeds.**
   What it releases is a RECOVERY reservation — opaque, demoted, marker-opaque or
   placeholder — captured before the walk enumerates. Recovery runs long before the success
@@ -10222,11 +9239,9 @@ The invariants, in the order they matter:
   panic after the flip keep it. The cancellation runs in `endSendCore` behind the
   exact-token match that ends the section, so it happens once, and it removes only this
   attempt's unit: a debt still standing for an earlier written copy is the PUBCOMP the
-  client really owes. The experimental affine route's raw emitter
-  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) reports no result
-  and keeps its unit, the conservative side. The count therefore means open attempts plus
-  possibly emitted PUBRELs, less consumed PUBCOMPs, and the client, which answers exactly
-  the PUBRELs it received, can always bring it to zero.
+  client really owes. The count therefore means open attempts plus possibly emitted
+  PUBRELs, less consumed PUBCOMPs, and the client, which answers exactly the PUBRELs it
+  received, can always bring it to zero.
 
   The lineage release reads the same distinction. It converts a delivered PUBREL into a
   released delivery only for a PUBREL POSSIBLY EMITTED on its owner
@@ -10317,8 +9332,8 @@ both"), so the resume NAKs that recorded reply, verbatim, and the re-offer comes
 (`replay_hint.go`).
 
 - **Eligibility is the install's fact.** The custody-gated PUBLISH install of
-  `recoverInflightRegisters` arms an entry, and nothing else does: an acting (ordinary,
-  not affine) PUBLISH-phase entry over a source register whose recorded reply binds its
+  `recoverInflightRegisters` arms an entry, and nothing else does: an acting (ordinary)
+  PUBLISH-phase entry over a source register whose recorded reply binds its
   source. `mqttRecoveredPending` also builds the past-PUBREC placeholders and the
   marker-opaque reservations, so it never arms. A retained delivery records no source
   reply and is replayed from verified material right after the CONNACK instead
@@ -10385,8 +9400,7 @@ coordinates for a recovered PUBREL) is the offered delivery, and declines exactl
 mapped `usedForPubRel` guard does: nothing allocated, nothing acknowledged, nothing deferred.
 The source's acknowledgement always belongs to someone else — the PUBREC handler, the
 `srcAckOwed` retirement it installs when the acknowledgement is unproven (consulted before
-`trackPublish`), the drain, the intent resolver, or recovery. The slot-only (experimental
-affine) class is excluded by the source's own durable and keeps its existing order.
+`trackPublish`), the drain, the intent resolver, or recovery.
 
 **A re-offer of a source this session acknowledged is declined before allocation.**
 Under a backlog queued longer than AckWait, JetStream re-offers messages whose first
@@ -10434,13 +9448,9 @@ redeliveries.
 installer has decided the exchange complete and owns its advance to `pubrel_terminal`: the
 PUBCOMP handler's conversion (`pubCompConvertLocked`), an owed or recorded completion
 (`enrolPubCompOwed`, `retireReleasedDeliveryLocked` with a `pubCompOwed` record),
-`retainAndReconcileTerminal` (its callers are the PUBCOMP handler's arms, the drain that
-observed `pubrel_terminal`, recovery's unsettled cleanup of a finished slot, and its own
-retry), and recovery's `pastPubRecFinished` (a slot already `pubrel_terminal`, an ordinary
-`pubrel_ready` slot beside a durably Terminal exchange, or the slot-only class's own
-completion rule, under which no exact canonical record exists to withhold). It is a
-positive fact about THIS exchange, not a classification of a record from whatever entry
-holds the identifier
+and recovery's `pastPubRecFinished` (a slot already `pubrel_terminal`, or a
+`pubrel_ready` slot beside a durably Terminal exchange). It is a positive fact about THIS
+exchange, not a classification of a record from whatever entry holds the identifier
 ([issue #94](https://github.com/nberlee/mqtt-nats-broker/issues/94)), and it
 only withholds.
 
@@ -10464,14 +9474,13 @@ answered action and settles nothing.
 
 **The withheld record is never acknowledged here.** Its acknowledgement belongs to the
 PUBCOMP path: sent once the completion is recorded, or carried by the completion worker
-(`pubCompOwed`); a slot-only unrecorded completion acknowledges at once, as before.
-AckWait re-offers it until then. Once the advance lands, admission refuses the
-`pubrel_terminal` slot on its own, and once the slot is gone, the absent slot. A lineage
-release that removes a PUBCOMP-converted reservation whose captured phase is still
-`pubrel_ready` (`removeLineageProjectionsLocked`) follows the exchange's durable ending —
-the advance and the slot's re-phase are one atomic batch — so it never opens the window
-early. A takeover or clean start has no reservation; its connection admits on the durable
-slot, where a retransmission on reconnect is what [MQTT-4.4.0-1] asks for.
+(`pubCompOwed`). AckWait re-offers it until then. Once the advance lands, admission
+refuses the `pubrel_terminal` slot on its own, and once the slot is gone, the absent slot.
+A lineage release that removes a PUBCOMP-converted reservation whose captured phase is
+still `pubrel_ready` (`removeLineageProjectionsLocked`) follows the exchange's durable
+ending — the advance and the slot's re-phase are one atomic batch — so it never opens the
+window early. A takeover or clean start has no reservation; its connection admits on the
+durable slot, where a retransmission on reconnect is what [MQTT-4.4.0-1] asks for.
 
 ### A transmission is not repeated on the connection that may hold it
 
@@ -10575,8 +9584,7 @@ and *whose message is this*.
 | every whole-record rebuild — custody rewrite, phase CAS, `Retired`/`Cancelled` mark, action install | carried by the copy |
 
 The write-mode rule is not a stylistic choice. The admission ladder
-(`runInflightAdmission`, behind both `admitInflightPublish` and the affine
-`storeInflightRegister`) builds its record once and its retry loop resets the mode to a
+(`runInflightAdmission`) builds its record once and its retry loop resets the mode to a
 create-only pair **without rebuilding that record**, so a lineage chosen for a
 replacement and then carried into the retry would durably stamp a genuinely new exchange
 with an obligation the client had already discharged. The reset therefore lives beside
@@ -10591,8 +9599,7 @@ ladder applies its `Lin` before each attempt (the reset arm with no occupant, si
 previous attempt's read is stale there); the orchestrator hands that same value to
 custody as the attempt's charge, the ambiguous-attempt record stores it, and the landed
 settlement installs it. The ladder applies the `Lin` only: nothing on the ladder or
-settlement path reads `Acq`, and the affine writer stores the ladder's record verbatim,
-so its bytes are unchanged. The writers that build the batch derive it AGAIN and refuse
+settlement path reads `Acq`. The writers that build the batch derive it AGAIN and refuse
 on disagreement rather than correct it: the replacement composer
 (`mqttReplacePublishTransition`) refuses a displacing register whose `Lin` is not the
 derived one and then applies both `Lin` and `Acq`, and refuses a pair replacement's
@@ -10632,10 +9639,8 @@ terminal-completion evidence is keyed on.
 is **QoS 1 ↔ QoS 2**. A QoS 1/2 → **QoS 0** re-SUBSCRIBE is a different mechanism —
 teardown rather than transmission — and is **not** covered by this rule; it is covered
 instead by converting the consumer into a drain, under "UNSUBSCRIBE drain", with its own
-residuals for a stream-imposed inactivity limit and the CONNECT restore path. The
-**shared-affine** route is not covered either: an
-effective-QoS-2 shared delivery branches into the affine move before the identifier is
-allocated, and shared subscriptions are capped at granted QoS 1 for the alpha.
+residuals for a stream-imposed inactivity limit and the CONNECT restore path. Shared
+subscriptions are capped at granted QoS 1.
 
 A subscription's maximum QoS is an input to a message's **first** transmission and to
 nothing else. `sub.mqtt.qos` is mutable — the existing-consumer refresh arm writes the
@@ -10744,9 +9749,9 @@ could prove it was entitled to destroy
 teardown's register pass carries the watermark its own enumeration returned, and conditions
 each delete on the identity it loaded at the sequence it loaded.
 
-This is the conclusion the QoS 2 move protocol and the affine delivery path share, and it
-is why the fix is naming rather than a lock: a nonce re-check before each delete is a
-check-then-act, and no in-process lock arbitrates anything against another broker.
+This is the QoS 2 move protocol's conclusion too, and it is why the fix is naming rather
+than a lock: a nonce re-check before each delete is a check-then-act, and no in-process
+lock arbitrates anything against another broker.
 
 **The teardown claim** (`internal/mqtt/sess_teardown.go`) covers what naming
 cannot: two brokers tearing down and resuming the same record at once. Before
@@ -10782,11 +9787,10 @@ it was, and only one of the two is recoverable:
 
 - **Reserved namespace, generation valid**: the reserved key alone does not stop
   adoption. Provided the record passes the remaining checks those paths apply to any
-  record (it decodes whole, so no null or shared consumer entry anywhere in `Cons`, and
-  its affine QoS 2 pair validates), the expiry path and the orphan sweep's adoption both
-  still act on the record — the deletions they issue are
-  generation-scoped and the record's generation is sound — so the marker is finished
-  and the state is reclaimed without a CONNECT.
+  record (it decodes whole, so no null or shared consumer entry anywhere in `Cons`),
+  the expiry path and the orphan sweep's adoption both still act on the record — the
+  deletions they issue are generation-scoped and the record's generation is sound — so the
+  marker is finished and the state is reclaimed without a CONNECT.
 - **No valid generation**: nothing adopts it. `expireSessionFromRecord` refuses to act
   on a record it cannot validate, `mqttValidateTeardownTargets` rejects it through
   `mqttValidateSessionRecord`, and the orphaned-consumer sweep counts the consumers the
@@ -10856,16 +9860,15 @@ the Reason String "session is still completing the previous connection's teardow
    Released once, whichever comes first, this point or the close's own deferred release,
    so the deferred release can never release a gate a successor has since taken.
 4. **The continuation**, without the gate: the shared closing, the classification, the
-   deletions and the hold walk, the affine prerequisites, the release gate and the record
-   release. It is the same work `finishAdoptedTeardown` already runs with no gate from
-   the expiry path and the sweep: every name is the retiring generation's, it acts on the
-   removed and re-minted object or on durable state, its deleters carry their own bounds
-   (issue #66, issue #38), and the record release is sequence-targeted and classified by
-   re-reading, so a successor's record, which carries another generation, is left alone.
-   The two error arms that restore residency
-   (`errMQTTClearDrainTimeout`, `errMQTTClearRefusedUnresolved`) are produced only before
-   the claim; after the release they are refused outright rather than reinstalling the
-   retired object beside a successor.
+   deletions and the hold walk, the release gate and the record release. It is the same
+   work `finishAdoptedTeardown` already runs with no gate from the expiry path and the
+   sweep: every name is the retiring generation's, it acts on the removed and re-minted
+   object or on durable state, its deleters carry their own bounds (issue #66, issue #38),
+   and the record release is sequence-targeted and classified by re-reading, so a
+   successor's record, which carries another generation, is left alone. The two error arms
+   that restore residency (`errMQTTClearDrainTimeout`, `errMQTTClearRefusedUnresolved`)
+   are produced only before the claim; after the release they are refused outright rather
+   than reinstalling the retired object beside a successor.
 
 **The successor displaces the marked record** (`internal/mqtt/sess_teardown_displace.go`)
 instead of finishing the teardown inline when the marker's retirement is durably owned:
@@ -11078,9 +10081,9 @@ back as a fresh session.
 **What it does not subsume.** `sess.c != c` still discriminates the wrong CLIENT on a
 live incarnation; the lease discriminates the wrong INCARNATION. The record fence still
 serializes record writers and classifies ambiguity — it does not cover pre-fence map
-mutation, which is precisely why the lease exists. The inbound-release and affine
-fences still serialize their own in-flight windows for all six callers. Send
-reservations still hold identifier custody, and
+mutation, which is precisely why the lease exists. The inbound-release fence still
+serializes its own in-flight window for all six callers. Send reservations still hold
+identifier custody, and
 [issue #91](https://github.com/nberlee/mqtt-nats-broker/issues/91)'s rule that a displaced
 connection's PUBCOMP debt survives the discard is preserved by making that connection
 the authority for its own holds while nothing is bound in its place — self-clearing at
@@ -11432,17 +10435,15 @@ in `internal/mqtt/sess_teardown.go`):
    identity, `pending` true), `gen_acqs` cleared, and any pending acceptance cleared with
    its anchors;
 2. the generation's closing members (`mqttComposeClosingEnrolment`): the closure, the
-   sealed inventory ledger, the directory shard and recovery root, and the affine
-   enrolment;
+   sealed inventory ledger, and the directory shard and recovery root;
 3. the lifecycle-scoped outcome;
 4. the marker on the session record, CASed at the record's sequence: the commit.
 
-The retirement request (the ownership retired, the reason, the captured affine targets) is
-not persisted. The write boundary checks it against the serving authority and the
-enrolment carries its targets; what readers need afterwards is the outstanding entry,
-which names the teardown's kind and binds the marker by its nonce and write identity
-(`mqttCheckTeardownClaimRules` derives both from the entry the batch adds, and refuses a
-claim whose marker is not the one it names).
+The retirement request (the ownership retired, the reason) is not persisted. The write
+boundary checks it against the serving authority; what readers need afterwards is the
+outstanding entry, which names the teardown's kind and binds the marker by its nonce and
+write identity (`mqttCheckTeardownClaimRules` derives both from the entry the batch adds,
+and refuses a claim whose marker is not the one it names).
 
 The claim IS the close: claiming the record and discarding the generation are one act, so
 no reader sees a marker whose discard is undecided, or a discard whose record is not
@@ -11641,20 +10642,19 @@ a nonzero expectation on a record of the generation that retirement leaves termi
 deleted (the exchange; the changed live resource or unresolved duty), and none can be
 composed fresh from a terminal exchange, an ended resource or a terminal duty.
 
-**A generation's own evidence records are fenced the same way.** The completion
-certificate `done` (while the generation is outstanding at `open`) and affine readiness
-`rdy` (while it is current or outstanding at `open`) are created by `createFencedGenRecord`
-in a batch with the authority rewritten unchanged at the sequence it was read: no revision
-moves, a fenced or retired generation or a retiring lifecycle refuses the write, a writer
-paused across any authority write is refused by the CAS, and an authority that moved under
-it is retried, bounded. **The connection-close certificate `cert` is deliberately not
-fenced**: it is written at every connection close, and rewriting even an unchanged authority
-advances its sequence, which made every takeover's acceptance re-drive. It stays a
-create-only store, as before. A certificate grants no ownership and no completion (the
-release gate reads `done`), and token clearance needs the exact client, epoch, generation,
-run and connection plus the action and register checks, so a late certificate cannot
-revive retired work or clear a successor's tokens; the residual is in
-`docs/CONFORMANCE.md`.
+**A generation's own evidence record is fenced the same way.** The completion
+certificate `done` (while the generation is outstanding at `open`) is created by
+`createFencedGenRecord` in a batch with the authority rewritten unchanged at the sequence
+it was read: no revision moves, a fenced or retired generation or a retiring lifecycle
+refuses the write, a writer paused across any authority write is refused by the CAS, and
+an authority that moved under it is retried, bounded. **The connection-close certificate
+`cert` is deliberately not fenced**: it is written at every connection close, and
+rewriting even an unchanged authority advances its sequence, which made every takeover's
+acceptance re-drive. It stays a create-only store, as before. A certificate grants no
+ownership and no completion (the release gate reads `done`), and token clearance needs the
+exact client, epoch, generation, run and connection plus the action and register checks,
+so a late certificate cannot revive retired work or clear a successor's tokens; the
+residual is in `docs/CONFORMANCE.md`.
 
 ### Aborts are fenced, and admitted
 
@@ -11866,12 +10866,6 @@ supported outbound classes - ordinary QoS 1/2, shared-group QoS 1 (7a) and retai
   release fence (7e), a serving generation settles its displaced tenures (7f), and a
   closure certificate outlives its process and clears a dead holder's token (8c).
 
-Only the experimental **affine** route stays on the
-pre-[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) `storeInflightRegister`
-writer, and its conversion is
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s. What is documented
-for that route is a component guarantee, not the integrated one.
-
 Every accepted connection is given an immutable output binding at construction, and
 `writeSocket` consults that binding's gate under `wmu`. The gate is sealed on every close
 and on a refused CONNECT by `mqttCertifyClosed`, and by a torn `writeAuthorizedFrame`
@@ -11931,7 +10925,6 @@ register, so **token validation alone excludes it**, and a test pins that.
 | closure certificate (`cert`) | one connection, of one broker run, can emit nothing more | create-only; purged when its generation retires |
 | completion certificate (`done`) | a generation's retirement completed | create-only; purged when its generation retires |
 | directory shard (`shard`) | recovery directory position | permanent |
-| readiness (`rdy`) | affine readiness | until its generation retires |
 | recovery root (`root`) | a closed generation enrolled for recovery | deleted at its exact sequence after its completion certificate |
 | manifest (`pay`), chunk (`chunk`), retained `rel` | retained replay material and its PUBREL record | deleted at exact sequences by the named removal functions, or purged with their generation |
 
@@ -12156,19 +11149,14 @@ the gated shape (`finalizeTerminalSlot` refuses disposal while it stands); the b
 requires the pending phase exactly when a token stands.
 
 **One class gate for every acknowledgement arrow.** `ackExchangeFor` answers, once, what
-an acknowledgement of a slot must advance, and both entry points ask it. An experimental
-affine slot (its source durable carries `mqttQ2AffineConsumerDurablePrefix`) has no
-exchange — its conversion is
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s — so it is
-slot-only and no exchange is read. Every other slot, a shared-group QoS 1 slot included
-since 7a, is ORDINARY. An ORDINARY slot is admitted beside its exchange in one
-`opAdmitPublish` batch, so its acknowledgement advances both records atomically — and an
-ordinary slot whose exchange is absent, unreadable, or names another obligation is
-REFUSED: nothing is written, and the caller keeps its own continuation. There is no legacy
-route. The only non-test writer of an exchange-less register is the experimental affine
-admission, prefix-classified; an ordinary slot without its exchange is either a transient
-read failure or a shape this broker does not write, and completing it slot-only would
-leave the obligation's durable record saying nothing about the answer.
+an acknowledgement of a slot must advance, and both entry points ask it. Every slot, a
+shared-group QoS 1 slot included, is admitted beside its exchange in one
+`opAdmitPublish` batch, so its acknowledgement advances both records atomically — and a
+slot whose exchange is absent, unreadable, or names another obligation is REFUSED: nothing
+is written, and the caller keeps its own continuation. There is no legacy route. A slot
+without its exchange is either a transient read failure or a shape this broker does not
+write, and completing it on the slot alone would leave the obligation's durable record
+saying nothing about the answer.
 
 **Every acknowledgement arrow of an ordinary exchange is wired.** The terminal arm
 (`attemptTerminalRegisterRelease`'s `case mqttInflightPublish:`) carries a PUBACK to
@@ -12259,18 +11247,16 @@ the send hold, independently of the slot.
 cannot settle an ordinary exchange's terminal finalize inline — the drain's (post-batch
 read failed, indeterminate finalize, landed-lost batch), the PUBCOMP handler's
 recorded-but-indeterminate outcome and its NONLOCAL `HeldByAction`, and recovery's
-indeterminate finalize — goes to the completion worker through `ownTerminalCleanup`,
-never to `retainAndReconcileTerminal`, which refuses to enrol over a delivered entry;
-affine slots keep that helper (the class is `mqttDurIsSlotOnlyClass`'s,
-stated once, so an unreadable exchange never selects a slot-only route). Settlement is
-per outcome: `Done` releases only the nonce-bound placeholder; `RetainedReoffer` hands
-the identifier exclusion on (`releaseRetainedTerminalReservation`) and, in the same
-critical section, enrolls the slot's retained-cleanup owner (below); `HeldByAction` is
-settled only when THIS process's live action holds exactly the durable token finalize
-saw (`localActionHoldingLocked` — an exclusion or an older action reserves the identifier
-but proves nothing about which drain clears the token); otherwise the placeholder stays
-and the worker keeps re-checking. A permanently dead holder is not settled by retrying:
-its exchange reads `TerminalPendingDrain` (drain owed) and its identifier stays held.
+indeterminate finalize — goes to the completion worker through `ownTerminalCleanup`.
+Settlement is per outcome: `Done` releases only the nonce-bound placeholder;
+`RetainedReoffer` hands the identifier exclusion on (`releaseRetainedTerminalReservation`)
+and, in the same critical section, enrolls the slot's retained-cleanup owner (below);
+`HeldByAction` is settled only when THIS process's live action holds exactly the durable
+token finalize saw (`localActionHoldingLocked` — an exclusion or an older action reserves
+the identifier but proves nothing about which drain clears the token); otherwise the
+placeholder stays and the worker keeps re-checking. A permanently dead holder is not
+settled by retrying: its exchange reads `TerminalPendingDrain` (drain owed) and its
+identifier stays held.
 
 **A retained terminal slot is owned until its cleanup completes.** Every `RetainedReoffer`
 arm — the PUBCOMP handler, the completion worker, the retry worker, recovery and the
@@ -12305,16 +11291,15 @@ the drain resume (`recoverDrainPubRels`, before both its confirm and its recreat
 branch; unresolved withholds that drain for this resume), and PUBREL admission, which
 records it from the delivered record itself and then takes the direct arrow from
 `pubrel_intended`, so the live connection makes progress on the next re-offer. The
-direct arrow's `publish` origin is refused for an ordinary slot
-(`acquireActionFromPublish`); affine keeps it (a shared delivery is QoS 1 and has no PUBREL).
+direct arrow's `publish` origin is refused (`acquireActionFromIntent`).
 
 **Recovery finishes an ordinary slot only on its exchange's word.** Recovery's
 "finished" proof for a `pubrel_ready` slot — no canonical PUBREL and a complete source —
-is an ABSENCE, and since the source is acked at PUBREC it reduces to "no record". It now
-serves only the slot-only classes. An ordinary `pubrel_ready` slot is finished when its
-exchange, read for the exact obligation (epoch, generation, lineage, identifier, QoS),
-durably reads `Terminal`: positive evidence the PUBCOMP was recorded, which is the shape
-a store that revives a limit-evicted register version leaves (MAXMSGSPER-REVIVAL,
+is an ABSENCE, and since the source is acked at PUBREC it reduces to "no record". It
+decides nothing. An ordinary `pubrel_ready` slot is finished when its exchange, read for
+the exact obligation (epoch, generation, lineage, identifier, QoS), durably reads
+`Terminal`: positive evidence the PUBCOMP was recorded, which is the shape a store that
+revives a limit-evicted register version leaves (MAXMSGSPER-REVIVAL,
 `docs/known-upstream-issues.md`, reproduced on a clean shutdown). Recovery then only
 reflects that fact into the slot and finalizes it; it writes no exchange.
 `PubRecObserved` and `TerminalPendingDrain` keep the reservation.
@@ -12730,10 +11715,8 @@ re-offer of an offer still held is dropped and the held one keeps its position. 
 offer is an unacknowledged JetStream delivery exactly like those still queued in nats.go:
 if the subscription is unsubscribed (an UNSUBSCRIBE, a re-SUBSCRIBE replacing it, a server
 shutdown) neither is processed and AckWait re-offers both. A connection that detaches DRAINS
-it instead, so both are processed and recorded or NAKed ("Delivery subscriptions are drained
-at detach"). A shared subscription holds too when it is granted QoS 1 and the experimental
-affine shared QoS 2 option is off (issue #244 stage 2); with that option on it never holds,
-because the affine move ignores its flush's result and must never meet a collected run.
+it instead, so both are processed and recorded or NAKed ("Delivery subscriptions are
+drained at detach"). A shared subscription granted QoS 1 holds too (issue #244 stage 2).
 
 **The whole flush runs under the callback's one lease**, inside the incarnation lease that
 callback acquired (`leasedHandler`), so a retirement of the connection (a takeover) waits
@@ -12824,17 +11807,16 @@ re-read can land after it; a structural test refuses a plain abandonment there. 
 custody ledger is the evidence: the retry is queued only for a committed or unsettled
 attempt of the allocation's FRESH lineage, the one a create or a pair replacement stamps
 with the unsent marker; a register-only replacement continues an occupant's possibly
-transmitted obligation and is never withdrawn, and the experimental affine route opens no
-custody admission. While the admission still holds an unsettled attempt, the dispatcher's
-unit settles one of them (rotating, one abort attempt at most) and withdraws nothing, so
-an absent register cannot retire the retry before a late write lands. The dispatcher
-withdraws only after re-verifying the same allocation and lineage, a withdrawable Publish
-exchange, the allocation's unsent marker and the deciding entitlement; a successful
-withdrawal writes the cancellation tombstone, ends the exchange as `WithdrawnUnsent` and
-releases its source-consumer edge, and observing the ended exchange releases the custody
-charge. The dispatcher retires the retry only when it has evidence that this connection no
-longer owes the withdrawal, and keeps it when the evidence remains inconclusive, subject to
-the store's false no-message answer
+transmitted obligation and is never withdrawn. While the admission still holds an
+unsettled attempt, the dispatcher's unit settles one of them (rotating, one abort attempt
+at most) and withdraws nothing, so an absent register cannot retire the retry before a
+late write lands. The dispatcher withdraws only after re-verifying the same allocation and
+lineage, a withdrawable Publish exchange, the allocation's unsent marker and the deciding
+entitlement; a successful withdrawal writes the cancellation tombstone, ends the exchange
+as `WithdrawnUnsent` and releases its source-consumer edge, and observing the ended
+exchange releases the custody charge. The dispatcher retires the retry only when it has
+evidence that this connection no longer owes the withdrawal, and keeps it when the
+evidence remains inconclusive, subject to the store's false no-message answer
 ([issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)). A message-get
 reply that carries neither a message nor an error is an unread result for every caller of
 `loadLastMsgFor`, never an absence. A
@@ -12898,12 +11880,11 @@ created-exchange rule and the identifier walk at the ledger's own CAS sequence i
 ownership, the resource CAS dependency ownership against disposal, and the per-delivery action
 acquisition emission. It makes no source exclusive to one broker; that is unchanged.
 
-**What it does not batch**: a shared subscription's experimental affine QoS 2 move, a
-shared QoS 1 delivery without its exact acquisition, drain-claimed deliveries, retained
-replay, retransmissions, every replacement (decided by the single ladder after a failed
-create), and the acquisition of a retransmission, a retained delivery or a PUBREL, which
-stays one authority transition each. A capacity withholding keeps its disposal and its
-stated ordering residual (`docs/CONFORMANCE.md`).
+**What it does not batch**: a shared QoS 1 delivery without its exact acquisition,
+drain-claimed deliveries, retained replay, retransmissions, every replacement (decided by
+the single ladder after a failed create), and the acquisition of a retransmission, a
+retained delivery or a PUBREL, which stays one authority transition each. A capacity
+withholding keeps its disposal and its stated ordering residual (`docs/CONFORMANCE.md`).
 
 Batching back-to-back acknowledgement advances was evaluated and deferred. The
 measurements behind the batched admission, the batched acquisition, that evaluation and
@@ -12931,8 +11912,8 @@ entrances (`admitInflightPublish`, `admitSharedInflightPublish`, `admitThroughAu
 (`openPublishSection` stores it on the send token), and through them both acquisitions and
 the transmission. It needs no latch: a closed channel stays closed, so a reopen (an aborted
 takeover) never revives work the callback already stopped, and a connection that stopped
-serving never serves again. Sections opened elsewhere (retained replay and restore, the
-experimental affine move) carry none and are unchanged.
+serving never serves again. Sections opened elsewhere (retained replay and restore) carry
+none and are unchanged.
 
 **A started step finishes and settles; no later step starts.** The stops sit where the code
 before batching would have been between two callbacks, and each leaves the state that
@@ -13010,8 +11991,8 @@ in the broker recorded it, and the resume had nothing to NAK, so it waited for A
 **Which subscriptions.** The ordinary non-shared QoS 1/2 delivery subscription
 (`mqttDeliverMsgCbQoS12`): the ordinary install, the resume reconciliation install, and
 the two installs of an UNSUBSCRIBE drain's delivery subscription (a re-SUBSCRIBE can adopt
-one as ordinary membership in place). `processQOS12Sub` marks it (its drain cell, `mqttDetachDrain`)
-under the `sess.mu` its caller holds. Shared, session-affine QoS 2 and PUBREL deliveries keep
+one as ordinary membership in place). `processQOS12Sub` marks it (its drain cell,
+`mqttDetachDrain`) under the `sess.mu` its caller holds. Shared and PUBREL deliveries keep
 the unsubscribe.
 
 **Drain, not unsubscribe.** `closeConnection` drains a marked subscription (nats.go writes
@@ -13058,19 +12039,19 @@ keeps neither (see "Resource lifetime and shutdown release"). After the existing
 **Only a durable the record references is honored.** `recordSelectionLocked` is the
 selection `buildPersistedSessionLocked` persists (ordinary memberships, active and staged
 drains that are not removal-marked, adopted drains whose held consumer is the
-membership's, shared group durables with their incarnation, the affine and PUBREL
-durables), and `recordReferencedDurablesLocked` is the durable set of that same selection.
-Every reader that decides from markers (the freed-slot NAK, the resume's final validation,
-the two custody predicates, the handoff) and the NAK-owed decision skip a marker whose
-durable it does not contain. A reader DELETES such a marker (and its late tag) only once
-the absence is settled: no record transaction open and no record write unresolved. Every
-path that removes a membership and can restore it on a definite save failure does both
-inside one open record transaction, and an ambiguous save keeps the removal and marks the
-write unresolved, so a tentative absence is only skipped and its marker survives a
-rollback. The writer never prunes. This replaces any list of the ways ownership ends. The
-check is per durable (`recordReferencesDurableLocked`, no set built; a pass over more than
-16 distinct durables builds the set once): about 80 µs under `sess.mu` at 2000
-memberships, 200 shared memberships and 500 markers with a transaction open
+membership's, shared group durables with their incarnation, the PUBREL durable), and
+`recordReferencedDurablesLocked` is the durable set of that same selection. Every reader
+that decides from markers (the freed-slot NAK, the resume's final validation, the two
+custody predicates, the handoff) and the NAK-owed decision skip a marker whose durable it
+does not contain. A reader DELETES such a marker (and its late tag) only once the absence
+is settled: no record transaction open and no record write unresolved. Every path that
+removes a membership and can restore it on a definite save failure does both inside one
+open record transaction, and an ambiguous save keeps the removal and marks the write
+unresolved, so a tentative absence is only skipped and its marker survives a rollback. The
+writer never prunes. This replaces any list of the ways ownership ends. The check is per
+durable (`recordReferencesDurableLocked`, no set built; a pass over more than 16 distinct
+durables builds the set once): about 80 µs under `sess.mu` at 2000 memberships, 200 shared
+memberships and 500 markers with a transaction open
 (`BenchmarkReferencedDurablesUnderSessionLock`), and a settled pass prunes lingering
 markers so later passes pay nothing for them.
 
@@ -13225,10 +12206,7 @@ outstanding — and binds the packet to the register step through one function,
 action `pubrel_ready -> pubrel_ready` or the direct arrow's `pubrel_intended ->
 pubrel_ready`). Recognition is MANDATORY for an acquire-action register member: one that
 is not a recognised token acquisition is refused, never reconsidered as a replacement.
-Affine slots (`mqttDurIsSlotOnlyClass`, the same class gate every acknowledgement arrow asks)
-keep the slot machine's own CAS and write no action record; that is
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s scope boundary, not
-a fallback. A shared-group QoS 1 slot acquires through the authority since 7a.
+A shared-group QoS 1 slot acquires through the authority since 7a.
 
 **Only the holder ends live custody.** `checkLiveCustodyPreserved` holds for every
 register member of every authority transition: over an exact predecessor carrying a live
@@ -13249,8 +12227,7 @@ two locks, in order and never nested:
    `acquired -> writing` only if it is acquired, not released, not drained, still holds
    its live token and is still the identifier's registered holder — and, for an ordinary
    holder, still holds the exact action record it landed, acquired for this connection. It
-   returns an ENTRY TICKET private to that one synchronous execution; a slot-only PUBREL
-   takes the same conditional entry without an authority record, and an ordinary holder
+   returns an ENTRY TICKET private to that one synchronous execution; a holder
    without its record writes nothing;
 2. consumption and the gate are atomic against the SOCKET, under `wmu`. There the writer
    reads only execution-private state: the ticket (the request's action and the writing
@@ -13417,9 +12394,8 @@ allocation whose store is still in flight writes a create-only sparse fence on t
 subject (`markInflightRegisterCancelledPending`), carrying the written provenance
 `cancel_origin: pending-create`; every other cancellation is a CAS over an occupant and
 carries `occupant`. The provenance is written, never inferred: a fresh register's body can
-carry every other field of the sparse form. Only two writers may create a `pending-create`
-body, both create-only (the ordinary classes' tombstone-register member, and
-`storePendingFenceCAS` for the experimental slot-only class); the generic register sinks
+carry every other field of the sparse form. Only one writer may create a `pending-create`
+body, create-only (the withdrawal's tombstone-register member); the generic register sinks
 refuse it, and a fence is never advanced, acquired, replaced or withdrawn. A validated
 fence (`mqttValidPendingFence`) yields its own release authority,
 `mqttSlotPendingFenceAuthority`, checked above arm 4 and separate from it, which licenses
@@ -13430,19 +12406,19 @@ exactly the observed fence, always CONFIRMED, preserves a moved or different occ
 no exchange, writes no `WithdrawnUnsent`, releases no ledger charge and lifts no exclusion
 by itself. The rule is used by the admission classifier (`ReapPendingFenceThenRetry`), by
 the door, by `confirmInflightRegister` for our own fence, and by recovery, which diverts a
-fence right after its shape validation, before the shared-record validation and the affine
-claim pass, straight to its drop list; a fence is never restored. A fence that disposal
-left standing after a finite failure is retried by the exclusion-reclaim continuation
-(`exclusion_reclaim.go`), the owner of the identifier's exclusion: when a bound subject's
-base read finds a fence, the pass takes a fence step THROUGH THE DOOR
-(`reapLoadedRegister` with `mqttSlotDeletePendingFence` and the pass's `mqttDoorGate`)
-followed by a confirmation, and only confirmed absence counts toward the lift. Every
-request the step adds is charged to the pass's 64-request budget as issued, at most
-`mqttExclusionReclaimFenceStepMax` (six) per step; the dispatch gate is asked before each
-added request, so a shutdown issues nothing further; a pass stops on budget only before
-STARTING a fence step after it has completed one; and a per-exclusion `fenceCursor`,
-scheduling state only, rotates the steps over the exclusion's subjects by value, so a
-fence that keeps failing recurs once per traversal of its exclusion and starves nothing.
+fence right after its shape validation, before the shared-record validation, straight to
+its drop list; a fence is never restored. A fence that disposal left standing after a
+finite failure is retried by the exclusion-reclaim continuation (`exclusion_reclaim.go`),
+the owner of the identifier's exclusion: when a bound subject's base read finds a fence,
+the pass takes a fence step THROUGH THE DOOR (`reapLoadedRegister` with
+`mqttSlotDeletePendingFence` and the pass's `mqttDoorGate`) followed by a confirmation,
+and only confirmed absence counts toward the lift. Every request the step adds is charged
+to the pass's 64-request budget as issued, at most `mqttExclusionReclaimFenceStepMax`
+(six) per step; the dispatch gate is asked before each added request, so a shutdown issues
+nothing further; a pass stops on budget only before STARTING a fence step after it has
+completed one; and a per-exclusion `fenceCursor`, scheduling state only, rotates the steps
+over the exclusion's subjects by value, so a fence that keeps failing recurs once per
+traversal of its exclusion and starves nothing.
 
 **An ordinary fence of the serving generation goes only behind a confirmed authority
 advance ([issue #121](https://github.com/nberlee/mqtt-nats-broker/issues/121),
@@ -13475,17 +12451,13 @@ licence-provenance rule, stated beside it (a connectionless object keeps the fen
 it cannot tell whether another broker now serves the session), with the advance admitted
 as a background authority attempt and run on a JSA view that asks the pass's dispatch
 gate, and charges its budget, once per actual store request (`withRequestGate`: the
-authority load, the commit's predecessor readback and batch, and every read and write of the
-resolution and abort). The slot-only class has no authority to advance
-and keeps the plain disposal; its cancellation durability is
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s.
+authority load, the commit's predecessor readback and batch, and every read and write of
+the resolution and abort).
 
 Only the generation-level deletes stay outside the door — the incarnation reap of a
-discarded generation, the orphan sweep of generations no session references, and the
-settled affine register (slot-only,
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) — and a structural
-check pins that set. A cancellation's own fallback tombstone, for an ordinary obligation
-with its evidence standing, is the withdrawal's too.
+discarded generation, and the orphan sweep of generations no session references — and a
+structural check pins that set. A cancellation's own fallback tombstone, for an ordinary
+obligation with its evidence standing, is the withdrawal's too.
 
 **Readers.** A tombstone beside an ended exchange is reaped through the door by recovery's
 cancellation routing and by admission's reap-and-retry; nothing transmits it
@@ -13541,16 +12513,16 @@ expectation). The confirmation's cancelled arm therefore re-reads a register its
 never-transmitted reap could not remove, once, and hands the door the record at its
 current sequence again (`ownCancellationMovedUnder`), but only when it is that rewrite:
 this allocation's own ordinary occupant cancellation, the transmission counter the
-reference holds, no action token, publish-phase (`mqttOwnOccupantCancellation`; never the
-slot-only class or a pending fence), read before an authority that still serves the
-deciding connection's generation and tenure. Tenures never return and a successor's
-recovery acts only after its acceptance moved the authority, so the adopted record was
-written under this connection's tenure, never by a successor, and a displaced confirmation
-decides exactly as before. The adoption licenses nothing: only the sequence moves, and the
-door re-proves the destruction on the record, withdrawing the exchange on its standing
-marker before it deletes the tombstone, so the end state is that of the opposite order
-(exchange `WithdrawnUnsent`, register and marker gone). If the second pass is refused too,
-the existing fallback runs unchanged; what that leaves is stated in `docs/CONFORMANCE.md`.
+reference holds, no action token, publish-phase (`mqttOwnOccupantCancellation`; never a
+pending fence), read before an authority that still serves the deciding connection's
+generation and tenure. Tenures never return and a successor's recovery acts only after its
+acceptance moved the authority, so the adopted record was written under this connection's
+tenure, never by a successor, and a displaced confirmation decides exactly as before. The
+adoption licenses nothing: only the sequence moves, and the door re-proves the destruction
+on the record, withdrawing the exchange on its standing marker before it deletes the
+tombstone, so the end state is that of the opposite order (exchange `WithdrawnUnsent`,
+register and marker gone). If the second pass is refused too, the existing fallback runs
+unchanged; what that leaves is stated in `docs/CONFORMANCE.md`.
 
 **Admission is pinned to the connection's own entitlement.** `admitInflightPublish` captures
 the entitlement the CONNECT accept loop recorded on the connection, once, and every attempt
@@ -13697,14 +12669,13 @@ Its stated cost limits are in `docs/CONFORMANCE.md`.
 scheduling budget (`len(pendingPublish)` against MaxAckPending — it paces this broker's
 own scheduling, and JetStream enforces the consumer's cap itself) and, when the client
 advertised one, the Receive Maximum (every ledger charge, plus the scheduling entries the
-ledger does not own: experimental affine
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)), a retained
-allocation before its admission (7c), and an ordinary or shared entry before its
-conversion). The resume's replay of already-tracked deliveries is budgeted separately:
-each replayed entry is already counted, so exactly its own count comes back out while
-every other known occupancy stays counted; budgeting it as new work would replay nothing
-at saturation, and the acknowledgements that free the capacity would never come. Deferred,
-never-transmitted deliveries are new work and fill only what remains.
+ledger does not own: a retained allocation before its admission (7c), and an ordinary or
+shared entry before its conversion). The resume's replay of already-tracked deliveries is
+budgeted separately: each replayed entry is already counted, so exactly its own count
+comes back out while every other known occupancy stays counted; budgeting it as new work
+would replay nothing at saturation, and the acknowledgements that free the capacity would
+never come. Deferred, never-transmitted deliveries are new work and fill only what
+remains.
 
 **The identifier is a conjunction, checked at the allocator.** `bumpPI` hands out an
 identifier only when no map entry, no ledger entry and no live send hold holds it. Because
@@ -13778,10 +12749,8 @@ identifier):
 - **AckRoute**: a possibly attempted delivery whose entry was removed unanswered. It is
   built from the ENTRY (slot reference, nonce, lineage, acquisition, QoS, source), never
   from a record read; its register stays at `publish`. It ends on its lineage's ended
-  observation alone, shared or not, and holds no source gate. A retained or slot-only
-  (experimental affine) entry gets none: a retained register names its materialization,
-  which the entry does not carry, and the slot-only class is
-  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s.
+  observation alone, shared or not, and holds no source gate. A retained entry gets none:
+  its register names its materialization, which the entry does not carry.
 
 A HandBack replaces an AckRoute of the SAME allocation (the abandonment upgrades the
 routing binding it found); nothing else is ever overwritten, and an AckRoute never
@@ -13844,11 +12813,8 @@ acquires nothing more. The successor's recovery runs after its accept, and both 
 and the write need a held token. Every token under which a displaced holder can still
 write is therefore visible as `ActionToken` at the successor's recovery read. A landed
 acquisition whose response was lost is in the same batch and is adopted for cleanup only
-(`resolveUnacquiredPublishAction`), never for transmission. The argument covers
-authority-backed acquisition only: the slot-only class
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) takes its token by
-a standalone CAS and is excluded. The same read covers this object's own live section on a
-resident repeat recovery.
+(`resolveUnacquiredPublishAction`), never for transmission. The same read covers this
+object's own live section on a resident repeat recovery.
 
 **A possible attempt and a marker debt are independent facts.** `mqttRecoveredSend`
 carries `transmitted` (the classification: identifier held, never released as unsent,
@@ -13935,14 +12901,12 @@ lineage, identifier and the ADMITTING connection's licence (`mqttLicenceOf(c)` o
 ladder that gave up, the entitlement it admitted under), never the session's current
 binding, which after a takeover is the successor's. Only
 the ledger-admitted classes (ordinary and shared) install one: a retained copy has no
-source delivery to refuse, and the experimental slot-only class has no ledger admission
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). An abandonment
-whose register the door destroyed after reading or making its exchange ENDED (our own
-write, ended by another continuation) installs none: the zero licence it carries
-authorizes nothing, and the source is deferred as before. While the record stands,
-`trackPublish` refuses that delivery's offers, keeping only the latest acknowledgement
-subject on the record, never in `sess.deferred`. It is a refusal, not evidence: it
-authorizes no output and ends nothing on its own say-so.
+source delivery to refuse. An abandonment whose register the door destroyed after reading
+or making its exchange ENDED (our own write, ended by another continuation) installs none:
+the zero licence it carries authorizes nothing, and the source is deferred as before.
+While the record stands, `trackPublish` refuses that delivery's offers, keeping only the
+latest acknowledgement subject on the record, never in `sess.deferred`. It is a refusal,
+not evidence: it authorizes no output and ends nothing on its own say-so.
 
 **The dispatcher owns it.** Each unit takes exactly ONE step, so no unit takes two of them
 in one dispatcher row:
@@ -14003,13 +12967,8 @@ gone and Live arms
 through the authority (`admitSharedInflightPublish` -> `opAdmitPublish`) — register,
 unsent marker and exchange in one batch — acquires its output, advances on its captured
 acknowledgement, is charged by the custody ledger, and is withdrawn, abandoned and cleaned
-up by the same continuations as any other exchange. The slot-only class
-(`mqttDurIsSlotOnlyClass`) is the experimental affine route alone. Supported shared
-delivery is QoS 1: a shared QoS 2 offer is diverted to the affine move before admission,
-and the shared admission refuses any other QoS. `storeInflightRegister`'s sole remaining
-production caller is that experimental route
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) converts it and
-deletes the writer).
+up by the same continuations as any other exchange. Shared delivery is QoS 1, and the
+shared admission refuses any other QoS.
 
 **What it depends on is an ACQUISITION, not a resource.** A group consumer is held by
 several generations at once, so no per-generation resource can express it; what keeps it —
@@ -14176,7 +13135,7 @@ them (next sections but one).
 An ordinary PUBLISH that may have been transmitted and is denied by the resuming
 connection is abandoned durably. This remains a retransmission deviation.
 Drain-claimed deliveries retain their separate drain-owned disposition and its
-documented limitation; affine, retained, expiry, oversize, indeterminate authorization and
+documented limitation; retained, expiry, oversize, indeterminate authorization and
 metadata-only destruction do not acquire this abandonment rule. A SHARED-group QoS 1 delivery
 does since 7a — its abandonment is durable in the same batch — but its source is HANDED BACK
 to the group rather than acknowledged (see "A shared exchange depends on its exact
@@ -14257,7 +13216,8 @@ The source-retention rule covers every live-generation deletion entrance:
   completion and shutdown final passes.
 - `finalizeTerminalSlot` and `finalizeTerminalSlotObserved`, including correlated
   canonical/duplicate PUBREL disposal and continuation callers.
-- `clearRetiredSource`, `resolveRetiredSource` and batched recovered-source cleanup.
+- `clearRetiredSourceMatching`, `resolveRetiredSource` and batched recovered-source
+  cleanup.
 - `deleteInflightRegisterFor`, including release, rollback and delivery cleanup.
 - `deleteInflightRegisters`, `deleteInflightRegistersClassified`, collected
   recovery deletions, reconciliation and orphan cleanup.
@@ -14300,9 +13260,7 @@ generation discard.
 **Acquisition history.** A register-only replacement carries the occupant's `Acq` (the
 composer) and the write boundary requires it: a continued obligation keeps its
 transmission history, so the last acquisition stays visible to every reader and no ordinal
-whose action record already exists is re-used. The affine ladder writes its own
-replacement without that check
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
+whose action record already exists is re-used.
 
 ### The acknowledgement's phase is derived from the packet
 
@@ -14702,8 +13660,7 @@ Tracked in [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107).
 | question | root |
 |---|---|
 | which ordinary obligations exist, and their custody (charge, identifier) | the generation's **duty inventory**: the ledger's `Lo` and `Hi`, read after the accepted CONNECT's finalize, then every duty entry `Lo..Hi` at its exact address (batched), TERMINAL entries included, then the exchange each exchange duty names (`traverseGenerationInventory`, for the resume and the background reconstruction alike) |
-| which identifiers are occupied | the **register enumeration**, still: it is the only superset that covers affine, unreadable, illegal-shape and terminal-not-yet-deleted occupants |
-| slot-only (experimental affine) continuation | the PUBREL scan, still; an ordinary PUBREL record authorizes nothing by itself |
+| which identifiers are occupied | the **register enumeration**, still: it is the only superset that covers unreadable, illegal-shape and terminal-not-yet-deleted occupants |
 
 A duty entry that is missing, unreadable or undecodable below `Hi` is UNCERTAIN by its own
 address (the custody ledger holds a charge and withholds allocation until an individual
@@ -14740,9 +13697,8 @@ executes — `c.outboundEntitlement()`, immutable per connection — never a fre
 current one. The normal close passes the closing connection's (its `sess.c` is already
 cleared by then); the parked close carries it in `mqttDeferredDisconnect.lic`. The
 register's `Claim`/`ClaimSeq` stay written and structurally validated (dropping them would
-be a schema refusal), and no ordinary ownership, admission, takeover or cancellation
-decision reads them; the experimental slot-only class keeps its claim machinery
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
+be a schema refusal), and no ownership, admission, takeover or cancellation
+decision reads them.
 
 **The sole current-binding exception
 ([issue #121](https://github.com/nberlee/mqtt-nats-broker/issues/121)).** The
@@ -14852,13 +13808,12 @@ Tracked in [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107).
 
 - **Hold** (the zero value) occupies an identifier and authorizes nothing. Its sub-state
   is the reservation flags (`regPending`, `regCancelled`, `regForeign`, `markerOpaque`,
-  the recovery provenance flags, `terminalReconcile`), which no other kind carries.
+  the recovery provenance flags), which no other kind carries.
 - **Ordinary** is an ordinary exchange's projection, and exists only while the custody
   ledger holds its lineage in this generation.
 - **Retained** is a retained send's register-backed exchange with no source (before its
-  admission lands the allocation is a Hold), and **Affine** a slot-only-class exchange
-  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)), classified so
-  neither is mistaken for the others.
+  admission lands the allocation is a Hold), classified so neither is mistaken for the
+  other.
 
 Which obligation an entry stands for is its EVIDENCE (`mqttPendingEvidence`: generation,
 lineage, exchange nonce), produced by exactly three functions from a fact the caller holds
@@ -14893,7 +13848,7 @@ entry has. Install and release both run under `sess.mu`, so either order is safe
 lineage's evidence — actionable projections, allocations, the landed marker-opaque Hold,
 placeholders — and not the TERMINAL-phase ones, whose job is to hold the identifier
 through the slot's cleanup, which the ending precedes: a terminal reservation ends
-nonce-keyed (`releaseTerminalReservation`, the reconcile continuation), never by lineage.
+nonce-keyed (`releaseTerminalReservation`), never by lineage.
 A delivered Ordinary PUBREL whose PUBCOMP this connection still owes
 ([issue #91](https://github.com/nberlee/mqtt-nats-broker/issues/91)'s wire debt)
 is not removed but CONVERTED to a released delivery (`mqttNewReleasedDelivery`): a Hold
@@ -14914,25 +13869,24 @@ at that attempt's end rather than at its owner's
 send-registry rules).
 
 **The action path.** An acquired PUBREL action becomes an entry through
-`bindActionToPubRelLocked` (ordinary and affine) or `bindRetainedPubRelLocked`
-(retained). The retained binder requires the resident to be that exchange's Retained
-entry under the action's nonce and custody to hold its lineage, and maps nothing. The
-ordinary and affine binder validates before it mutates anything: the resident
-PUBREL entry is absent or carries the action's nonce, the resident PUBLISH entry passes
-the [issue #95](https://github.com/nberlee/mqtt-nats-broker/issues/95) handoff's
-ownership test, and the action is one the session may act on — an
-ordinary action while custody holds its lineage, an affine one (no exchange, no custody)
-in this generation. Only then is the entry built from the ACTION's evidence and slot and
-committed with its mapping and the handoff. A refusal changes nothing; the drain armed at
-admission gives the action back and AckWait re-offers the record. A resident that is this
-exchange's terminal reservation (`answeredByPubComp`) is refused too: the exchange was decided
+`bindActionToPubRelLocked` (ordinary) or `bindRetainedPubRelLocked` (retained). The
+retained binder requires the resident to be that exchange's Retained entry under the
+action's nonce and custody to hold its lineage, and maps nothing. The ordinary binder
+validates before it mutates anything: the resident PUBREL entry is absent or carries the
+action's nonce, the resident PUBLISH entry passes the
+[issue #95](https://github.com/nberlee/mqtt-nats-broker/issues/95) handoff's ownership
+test, and the action is one the session may act on: custody holds its lineage in this
+generation. Only then is the entry built from the ACTION's evidence and slot and committed
+with its mapping and the handoff. A refusal changes nothing; the drain armed at admission
+gives the action back and AckWait re-offers the record. A resident that is this exchange's
+terminal reservation (`answeredByPubComp`) is refused too: the exchange was decided
 complete after the callback's own check ("A PUBREL exchange decided complete is not admitted
 again"). The acquisitions create
 no entry; they refresh only the PHASE (sequence, state, acquisition, action fields) of a
 resident whose captured slot names the same subject and nonce, which is the freshness
 fence a later terminal delete is checked against. The PUBREC route's phase advance
 likewise rewrites only an entry carrying its own slot's nonce. At write entry the callback
-re-checks that the entry still ACTS for the exchange (Ordinary, Affine or Retained of the
+re-checks that the entry still ACTS for the exchange (Ordinary or Retained of the
 action's nonce).
 
 **Terminal conversions.** A PUBCOMP converts the delivered entry it completes into its
@@ -14947,12 +13901,11 @@ names only the slot nonce and is released nonce-keyed, never by lineage), a repl
 this exchange's resident that carries no delivery ACK subject, a refusal otherwise.
 
 **Marker-opaque reservations.** The conversion of an allocation whose marker could not be
-read classifies first (an affine allocation keeps HEAD's reservation, no custody
-condition). An ordinary LANDED conversion requires custody to hold the admission's own
-lineage. An ordinary OCCUPANT conversion (a withheld same-delivery replacement) stands
-over a lineage the ledger did not hold at allocation (the allocator never hands out an
-identifier the ledger holds), and that fact is carried forward by the allocation's FENCE —
-generation, connection, ledger and the ledger's `holderEpoch`, which
+read classifies first. An ordinary LANDED conversion requires custody to hold the
+admission's own lineage. An ordinary OCCUPANT conversion (a withheld same-delivery
+replacement) stands over a lineage the ledger did not hold at allocation (the allocator
+never hands out an identifier the ledger holds), and that fact is carried forward by the
+allocation's FENCE — generation, connection, ledger and the ledger's `holderEpoch`, which
 `ensureExchangeLocked`, the only place a holder is created, advances. An unchanged fence
 proves no lineage became a holder in between, so none can have been released; any change
 refuses. A refusal is local cleanup of the attempt's own allocation and mapping. The
@@ -14986,15 +13939,14 @@ over a fixture declaring one function per bypass form.
 
 **Not covered, stated.** An UNPROMOTED lineage-less placeholder whose exchange completes
 elsewhere stays a Hold (it acts for nothing) until the nonce-keyed terminal release or the
-gate-driven pass removes it, as before. Affine behaviour is unchanged
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)). Retained QoS 1/2
-is converted by 7c ("Retained delivery through the manifest", below): its acting kind
-`Retained` is custody-gated exactly as `Ordinary`, and before its admission the allocation
-is a Hold. The kind `Fast` ("The QoS 1 fast path") acts for its own allocation only: its
-evidence is the generation and allocation nonce (`mqttEvidenceFromFastAllocation`), no
-lineage; it is built only by `mqttNewFastAllocation` and `mqttNewRestoredFastAllocation`;
-`beginSendLocked` grants it a fast licence, never an action; and its Fast Hold
-(`mqttNewFastHold`) is a Hold whose source durable serves consumer retention only.
+gate-driven pass removes it, as before. Retained QoS 1/2 is converted by 7c ("Retained
+delivery through the manifest", below): its acting kind `Retained` is custody-gated
+exactly as `Ordinary`, and before its admission the allocation is a Hold. The kind `Fast`
+("The QoS 1 fast path") acts for its own allocation only: its evidence is the generation
+and allocation nonce (`mqttEvidenceFromFastAllocation`), no lineage; it is built only by
+`mqttNewFastAllocation` and `mqttNewRestoredFastAllocation`; `beginSendLocked` grants it a
+fast licence, never an action; and its Fast Hold (`mqttNewFastHold`) is a Hold whose
+source durable serves consumer retention only.
 
 ### Recovery: a bounded sweep with a two-part cursor
 
@@ -15015,10 +13967,8 @@ multiply the work budget by the number of roots it found.
 #### Closure commits with a reachable root
 
 The root is allocated by the CLOSING BATCH: the permanent transition outcome, the
-generation
-closure, the enrolment's resource and duty members, the SEALED ledger, the directory shard
-header
-taking the next ordinal, the root at that ordinal, and the authority record last. Every
+generation closure, the SEALED ledger, the directory shard header taking the next ordinal,
+the root at that ordinal, and the authority record last. Every
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
 class lives in the `$MQTT.inflight.` space of one stream and the closing is one atomic
 batch, so all of it commits together or not at all.
@@ -15056,18 +14006,7 @@ seal that generation's inventory and allocate exactly one root for it; a transit
 writes no
 closure may carry neither.
 
-What the boundary does NOT establish is that the enrolment is COMPLETE — that every
-durable the
-retiring session held is named. It cannot: the membership lives in a session record the
-accepted
-batch has already displaced, and `$MQTT_sess` carries `MaxMsgsPer: 1`, so the
-predecessor's body
-is evicted by the write that displaces it. Completeness is the closing caller's assertion,
-and the
-handoff intent carries the targets so they survive that eviction. See "The trusted
-producer set".
-
-#### Which durables a closure enrols, and the selector is the DISPOSITION
+#### A closure enrols no durable
 
 The shared group durables of the retiring membership are NOT enrolled: they are not
 resources of this authority. Their release is the shared closing's: the generation's
@@ -15076,39 +14015,11 @@ record, before the record goes on the teardown routes and by the recovery execut
 the discarding closure for a clean-start handoff ("A group durable is held by arbitration,
 not counted by a scan"; "A discarded generation retires through its recovery owner").
 
-The AFFINE consumer is enrolled by every closure, because every closure discards
-([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)): a generation that
-continues is not closed, so its affine consumer stays with the incarnation that continues
-(the affine generation outlives incarnations, which is why no session-generation fact
-could ever authorize deleting one,
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) course E). The
-enrolment rides the closing batch: the teardown claim, or a Clean Start's handoff.
-
-Ownership is therefore per TARGET: exactly one mechanism owns each durable, and which one
-is a durable fact rather than a property of whichever code path runs. A closure REQUIRES
-the enrolment of a named affine target, and its batch is refused without it.
-
-The affine resource carries the PUBREL durable as a FIELD. Securing the PUBREC proofs
-reads the
-records that consumer carries, so the readiness work needs its name after every transient
-teardown
-object is gone. Enrolling it as a resource would have given it provisioning and cleanup
-duties
-nothing here performs, and a generation carrying one could never certify. A name is data;
-nothing
-has to finish a field.
-
-The affine target is therefore named WHOLE OR NOT AT ALL: the affine durable, its affine
-generation and the PUBREL durable that carries its proofs, or none of them. Every producer
-of a retirement's descriptor — the clean start's discarding handoff request and the
-session-end teardown claim — projects through `mqttAffineRetireDescriptor`
-(`outbound_authority.go`), which drops the PUBREL name when the retiring generation holds
-no affine consumer, and `mqttValidateAffineDescriptor` stays strict: a PUBREL durable
-named alone is refused. An ordinary QoS 2 session's PUBREL consumer is not an affine
-target at all; it is a provisioned resource enrolled when it was created and retired by
-the recovery executor from that record. The clean start's TEARDOWN target still carries
-the PUBREL durable, because the post-acceptance classification partitions it; only the
-retirement's descriptor is projected.
+A source or PUBREL consumer was provisioned as a resource
+of its generation, with its cleanup duty, before its CREATE, and the recovery executor
+retires it from that record once the generation is discarded. So a closing batch carries
+the sealed ledger, the recovery root and its shard header, and nothing else; the boundary
+refuses any other member (`mqttCheckClosingEnrolment`).
 
 #### The cursor, the cycle and the horizon
 
@@ -15155,15 +14066,14 @@ ever allocated, and the walk pays for each one. Every ordinal from the header's 
 retired ones included, costs one point read, one budget unit and one of the at most 16
 ordinals an opening visits, and a cycle wraps back to ordinal 1. A broker opens at most 8
 of the 64 shards per sweep tick, from a cursor that starts at 0 when the broker starts,
-and a pass can end earlier on its budget or its readiness attempt. Reaching a root
-therefore costs a wait for its shard's turn (shard 46 opens no earlier than the sixth
-tick after a start, about 90 minutes at the default interval) and then one opening per
-up to 16 ordinals between the shard's position and the root: a walk from ordinal 1 to a
-root at ordinal 2440 needs at least 153 openings of its shard, and that full-cycle cost
-grows with every generation the shard enrolls
-([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). This is why an
-exhausted kick retries its root rather than handing it here ("A kick that spends its
-visits retries its root").
+and a pass can end earlier on its budget. Reaching a root therefore costs a wait for its
+shard's turn (shard 46 opens no earlier than the sixth tick after a start, about 90
+minutes at the default interval) and then one opening per up to 16 ordinals between the
+shard's position and the root: a walk from ordinal 1 to a root at ordinal 2440 needs at
+least 153 openings of its shard, and that full-cycle cost grows with every generation the
+shard enrolls ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211)). This
+is why an exhausted kick retries its root rather than handing it here ("A kick that spends
+its visits retries its root").
 
 #### Bounded work, with capacity reserved for progress
 
@@ -15173,17 +14083,14 @@ several records, so a unit is charged where work is DISPATCHED and its price is 
 what that dispatch costs at worst. What a unit is NOT is one round trip. An authorization
 spends two units and then calls `opAuthorizeDeletion`, which reads twice and whose
 `commitAuthorityTransition` performs further predecessor and resource validation reads
-before publishing its batch; a cleanup completion and a provisioning seal likewise carry
-nested reads their caller does not itemise. So **`mqttRecoveryOpBudget` is 512 work units,
-not 512 store calls**, and the operation count is that figure multiplied by a bounded
-per-unit constant. The bound is still a bound — every helper a unit dispatches performs a
-fixed, statically known number of reads and at most one batch — but it is work-unit
-accounting, and describing it as a store-operation limit would claim a precision the code
-does not enforce at the store-call boundary. The readiness walk is exempt from even this,
-for the reason stated below. A RESERVE is held back for the progress writes
-and is
-sized for what they cost under contention: the cursor CAS, its re-read after a lost CAS,
-and a
+before publishing its batch; a cleanup completion likewise carries nested reads their
+caller does not itemise. So **`mqttRecoveryOpBudget` is 512 work units, not 512 store
+calls**, and the operation count is that figure multiplied by a bounded per-unit constant.
+The bound is still a bound — every helper a unit dispatches performs a fixed, statically
+known number of reads and at most one batch — but it is work-unit accounting, and
+describing it as a store-operation limit would claim a precision the code does not enforce
+at the store-call boundary. A RESERVE is held back for the progress writes and is sized
+for what they cost under contention: the cursor CAS, its re-read after a lost CAS, and a
 bounded number of such conflicts. A pass begins only with enough budget for one complete
 unit.
 
@@ -15211,152 +14118,6 @@ or unreadable root is revisited on the next cycle rather than consuming every pa
 per-root
 budget stops one large generation spending the whole pass.
 
-**The readiness walk is exempt from the operation budget, and the exemption is the only
-way it converges.** The walk it performs — securing an affine generation's PUBREC proofs
-and discarding its assignment claims — is account-wide and cannot be filtered: assignment
-claims are keyed by GROUP DURABLE, not by client, so there is no subject a narrower scan
-could use. Charging that walk per record would not bound it, it would STARVE it. A claim
-population stably larger than one pass's budget means the budget expires before the end,
-every pass re-reads the same prefix and readiness is never published for any generation,
-so the seal never happens and the consumer is never reclaimed. The bound is therefore a
-COUNT — ONE attempt per pass, run to completion — and what protects the sweep goroutine is
-CANCELLATION rather than accounting.
-
-The cancellation granularity is stated exactly, because the useful contract is narrower
-than "every store operation". The shutdown check runs between the enumeration's own reads
-and before each record's PROCESSING UNIT begins. A unit already entered runs to its end:
-it performs nested reads, up to `mqttQ2AffClaimAttempts` load/CAS rounds, and its
-mutations — and on the discard side one reap, which re-reads the claim and may itself
-perform another bounded advance and a delete. So cancellation is a stop between units, not
-a transactional prohibition on writes the unit in progress has already licensed, and the
-elapsed wait is that unit's bounded operations at their own timeouts. That is what the
-sweep goroutine needs: shutdown waits for one bounded unit rather than for the whole
-account. It is also distinct from the pass's own shutdown, which still performs its
-bounded progress bookkeeping. An interrupted walk leaves exactly the durable facts it
-already committed; those are repeatable, so the next pass walks from the start and loses
-nothing but the work.
-
-**The assignment walk carries a FINITE HORIZON, and that is what makes it terminate
-at all.** Bounding how many walks a pass performs bounds nothing if one walk never
-returns, and the unbounded form reads from sequence 1 until a read reports no next
-message — so concurrent writers arriving ahead of the reader keep it running, and the
-one-attempt cap and the pass-end rule are both powerless because neither is reached
-again until the helper returns. On the shared maintenance goroutine that is not a slow
-pass; it is session expiry and both orphan sweeps stopped with it.
-
-A fixed horizon alone would be WRONG, and the reason is the stream's own shape.
-`$MQTT_Q2AFF` is `MaxMsgsPer: 1`, so advancing a claim REWRITES it at a higher sequence,
-and `confirmSourceAckAndRecord` advances a claim with no owner scoping at all. A claim of
-the generation being discarded can therefore be moved ABOVE a fixed horizon by an
-unrelated contender, and a walk that stopped there would report completion having never
-seen it — licensing the seal, the consumer's deletion, and a started delivery being
-redistributed instead of dying with its session ([MQTT-4.8.2-5]).
-
-So the walk takes an authoritative horizon, walks strictly increasing sequences within
-it, and then READS THE END AGAIN. Completion is asserted only when that later read finds
-the tail exactly where the segment ended, in the same stream incarnation. Reaching the
-horizon does not establish it alone, an initially empty stream included: it leads to the
-verification read. "No next message" does not lead there at all — it is INDETERMINATE and
-fails the segment, because the pinned server answers a failed store read the same way
-([issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)), and a
-read that asks whether the tail MOVED cannot tell an enumeration that
-finished from one that gave up. A tail that moved is followed into a new fixed segment
-beginning at the old horizon plus one, for at most **two extensions**; two is a policy
-choice rather than a correctness threshold, because what correctness this walk has comes
-from the verification read rather than from the number of tries — and that read is not
-authoritative today either
-([issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)), so the
-number is not load-bearing in either
-direction. Records a next-message read returns from ABOVE the current segment are
-neither processed nor
-advanced past. Horizon reads are cancellable like any other store operation, and a failed
-or unusable read, a horizon that went backwards, a recreated stream, an enumeration error
-or exhausted extensions all WITHHOLD readiness rather than assert it.
-
-What that argument reaches for — CONDITIONALLY, see below — is the MONOTONE DISCARD
-PREDICATE, not an atomic inventory snapshot. A
-rewrite lands at a higher sequence, never behind the cursor, so an owned claim rewritten
-during a segment landed at or below the horizon read after it and the next segment visits
-it; when the final read shows no movement, every surviving owned claim was either visited
-here or carries a discard an earlier visit wrote, because the `SourceAcked` update
-preserves `Discarded` and a claim already reaped need not still exist. The conclusion
-rests on the closed generation admitting no fresh undiscarded claim — the stable-tail
-check supplies no admission fence of its own.
-
-**THAT ADMISSION PREMISE DOES NOT HOLD AT HEAD, and the proof above is therefore
-CONDITIONAL.** `beginQ2AffOp` admits a shared QoS 2 move against LOCAL session state, and
-the claim it creates is a subject-only CAS that never contends with the generation's
-durable closure. A mover admitted before the closure and paused can resume after this
-walk's final verification read and install a fresh undiscarded claim — reachable
-cross-broker, where a successor closes the generation remotely and the old owner's
-in-memory closing flag is never set. So what this section documents is the EXECUTOR: given
-an admission closure that accounts for every previously admitted producer, the pass
-establishes readiness and completes the cleanup from persisted evidence alone, without an
-owner teardown. The missing half is
-**[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109)**, part of
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) because
-session-affine shared-subscription QoS 2 is not an alpha release feature and the premise
-[issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109) supplies is consumed
-only by this AFFINE half. It is therefore a prerequisite of EXPERIMENTAL affine recovery,
-not of [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s cutover step
-2. Until it lands, this mechanism is a non-shipping checkpoint and not an independently
-safe production cleanup transfer.
-
-**A SECOND premise is missing too, and it is independent of the first: the walk has no
-authoritative completeness evidence.** The horizon comes from a `STREAM.INFO` whose `State`
-and `Cluster.Leader` are sampled INDEPENDENTLY, so an election between the two samples
-returns a lagging follower's state carrying the new leader's name; refusing a leaderless
-answer does not close that. And the forward reads cannot tell an empty suffix from a FAILED
-STORE READ, because the pinned server maps every error from `LoadMsg`, `LoadNextMsg` and
-`LoadLastMsg` to `JSNoMessageFoundErr` — so this walk now treats a no-message response as
-INDETERMINATE and withholds, which is safe and costs it availability on a sparse or empty
-suffix that it can afford only because it does not run in production.
-
-**There is therefore no established repair to name here.** An acknowledged control marker
-bounding each segment is not one: a corrupt record is SILENTLY SKIPPED below the API
-boundary the marker protocol reasons about, and a later record, the marker included, is
-still returned SUCCESSFULLY. The requirement is a read contract in which an unreadable
-candidate cannot silently disappear from a successful enumeration while genuine exhaustion
-stays distinguishable. **No client-side protocol satisfying that has been ESTABLISHED
-under the present constraints**, which is not a claim that none can exist, and this
-document does not make the stronger one. Two narrower error-reporting paths exist, a
-direct multi-last get and a direct ordinary batch, and neither is an approved enumeration
-primitive. See **[issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)**,
-which carries the evidence and is an upstream data-layer defect tracked in
-`docs/known-upstream-issues.md`, filed as nats-server#8632.
-
-What is demonstrated here is therefore execution over the exercised fixture populations,
-conditional on BOTH premises — not affine recovery.
-
-The residual is a LATENCY one and it is stated plainly: sustained movement of the
-assignment stream postpones readiness indefinitely, and a single write inside every
-verification interval is enough — the writers need not outpace the reader. While readiness
-is withheld the physical cleanup is delayed and the recovery state is retained; no MQTT
-client observes an error for it. The bound is finite for the horizons it captured, given
-that store calls terminate, but it is not a population-independent operation or wall-clock
-bound: the attempt occupies the shared maintenance goroutine for its whole duration and
-may delay that goroutine's other work substantially. Cancellation still waits only for an
-entered bounded unit plus the pass's own progress bookkeeping. This applies to the
-RECOVERY PASS's charged walk only; the uncharged callers — the owner teardown, resume and
-the orphan inventory — keep the behaviour they had, where an incomplete result means
-something different. That leaves a known limit: **this does not establish that the
-maintenance goroutine as a whole cannot hang**, because its pre-existing orphan scan walks
-the same stream unbounded and can still keep recovery from being reached.
-
-**The single attempt is made FAIR by ending the pass with it.** The attempt is spent before
-either helper can succeed, so a root whose proof resolution fails permanently would take it
-on every pass, and because roots are visited in ordinal order the sibling visited after it
-would never get one — a stable starvation rather than an incidental one. The pass therefore
-ends after the root that spends the attempt: that root finishes its bounded visit, the
-shard's traversal position is advanced past it and PERSISTED, and no further root or shard
-is visited. The readiness quantum is the traversal quantum. The shard then resumes at the
-sibling, which meets a fresh attempt, and the failing root comes back on the next cycle.
-This uses the existing `Next`/`Cycle` state and its existing CAS — no new persisted shape,
-no separate fairness record — and costs only root throughput in a pass that attempts
-readiness. The cost is honest and pre-existing: this
-is the same walk the owner's teardown already performs inline for the same generation, so
-the pass takes on no cost the broker was not already paying, only a different actor.
-
 There is **no progress guarantee** to claim. A duty blocked on external evidence stays
 unresolved
 across arbitrarily many sweeps, and under unrestricted growth of the root population there
@@ -15375,13 +14136,14 @@ rule:
 
 | verdict | the pass |
 |---|---|
-| `authorize-deletion` / `cleanup`, for an AFFINE resource | performs it: the physical delete, then the completion and the duty's resolution in ONE batch |
+| `authorize-deletion` / `cleanup`, for a source or PUBREL consumer of a DISCARDED generation | performs it: the physical delete, then the completion and the duty's resolution in ONE batch |
+| the discard work of a DISCARDED generation's exchanges (end, clean up, dispose) | performs it, licensed by the discarding closure |
+| `provision` / `cleanup`, for a retained payload | performs one step of the copy's reclamation, before classification |
 | `may-resolve` | continues the entry to terminal |
-| the readiness work and the provisioning SEAL of an affine resource | performs both. The seal is one unit under the budget; the readiness WALK is bounded by a count instead, for the reason given under Bounded work above |
-| `authorize-deletion` / `cleanup`, any other kind | WITHHELD. `source`, `pubrel` and `payload` are deleted by paths not converted here; a shared group durable is not a resource of this authority (its deletion is the group record's, "A group durable is held by arbitration, not counted by a scan") |
+| `authorize-deletion` / `cleanup`, any other | WITHHELD. In a live generation a source or PUBREL consumer is retired by its session; a shared group durable is not a resource of this authority (its deletion is the group record's, "A group durable is held by arbitration, not counted by a scan") |
 | `deliver`, `release` | WITHHELD: both need an action acquired under a SERVING authority, which the pass holds none of |
 | `drain` | WITHHELD by rule. Acquisition fences delivery and release; it does not by itself prove a background drain impossible |
-| `provision` | WITHHELD: the materialization half is not built |
+| `provision`, any other | WITHHELD: the materialization half is not built |
 
 A retired generation's disposal runs under the CLOSED authority the client still carries:
 `dispose-resource` is permitted under any authority state and may name an EARLIER
@@ -15393,60 +14155,9 @@ WITHHOLDS every duty rather than licensing anything.
 The cleanup outcome is derived from the delete call's own result — `removed` when it
 succeeded,
 `gone` when it reported not-found — and an AMBIGUOUS delete records nothing at all. The
-next pass
-re-acts, which is safe here because the affine durable's name carries the affine
-generation: a
-late or duplicated delete names a consumer no live session can hold, since a fresh session
-mints a
-new affine generation and a new name. That property is what makes the affine transfer
-separable
-from the shared one.
-
-#### The affine cleanup's prerequisites, and who performs them
-
-Deleting the affine consumer destroys the records that carry the only evidence a client
-answered
-PUBREC. So the consumer's cleanup is not authorizable until two acts are done — the proofs
-are
-secured into their assignments, and the assignments' discard disposition is established —
-and the
-mechanism that says so is the PROVISIONING AXIS, which already states exactly this: a
-resource
-whose provisioning is unsealed may not have its deletion authorized, because a delayed
-create may
-still land under its name.
-
-The affine resource is therefore enrolled PENDING, and the seal is gated on a READINESS
-record: a
-create-only assertion naming the client, the account recovery epoch, the generation, the
-affine
-generation and the durable. The write boundary admits `PENDING -> SEALED` for an affine
-resource
-only against one that matches exactly.
-
-**Readiness is a TRUSTED ASSERTION, not a fence**, and both halves of that matter. The
-boundary
-establishes WHOM the assertion is about and that a seal cannot be written without one; it
-cannot
-establish that the acts ran, because matching identifiers are not evidence of work. A
-premature
-record written by a producer that skipped them would satisfy the rule. It also does not
-prevent a
-delayed JetStream create: a creator that read the record as absent and then paused can
-still land
-its create afterwards, because a read cannot invalidate a request already in flight.
-
-Two producers may write it — the teardown, which is the fast path, and the RECOVERY PASS,
-which is
-the finisher for the window where no teardown ever runs. A discarding finalization
-replaces the
-predecessor's metadata, so no marked record anchors a teardown for it, and "the
-successor's
-acceptance will do it" names a live caller rather than a restartable one. Both write the
-same
-create-only record, so whichever arrives second reads it as done; a conflicting one is an
-error,
-because one generation has one affine consumer.
+next pass re-acts, which is safe here because the authorization itself RETIRED the
+consumer's name: a late or duplicated delete names a consumer no live session can hold,
+since a fresh one is never given a retired name.
 
 #### Retirement: the certificate, then the root
 
@@ -15476,15 +14187,12 @@ certificate is the only claim.
 
 #### The trusted producer set
 
-Three assertions in this mechanism are trusted rather than enforced, and they are listed
-together
-so the three stay distinct and none drifts into being described as proof:
+One assertion in this mechanism is trusted rather than enforced, and it is named so that
+it does not drift into being described as proof:
 
 | assertion | producers | what the boundary enforces |
 |---|---|---|
 | a cleanup OUTCOME | the duty executor's two composers, which derive it from the delete call's own result | the value is legal, the resource stands DELETE_AUTHORIZED, the member is a legal step at its CAS expectation, the batch carries the TERMINAL cleanup duty naming that resource in that resource's own generation (`mqttRequireCleanupDutyEnding`: a cleanup completes only together with its duty), and the duty's ending is judged against the state the batch RESULTS IN. NOT the physical fact |
-| affine READINESS | the teardown routes and the recovery pass | the record decodes, every member is present and non-null, and it names exactly this client, epoch, generation, affine generation and durable. NOT that the acts ran |
-| target-set COMPLETENESS | the closing caller, carrying the targets in the handoff intent | every member is attributed, decodes and carries its duty; shapes match; nothing outside the declared set. NOT that the set is the whole set |
 
 An arbitrary batch cannot forge STATE-MACHINE SUPPORT — an unrelated or invalid member, a
 wrong
@@ -15557,28 +14265,22 @@ asks which kind is taking the ordinal. The set is closed and stated once, so a k
 added later is refused by default rather than inheriting the permission by being
 forgotten.
 
-**The enrolment rides in the transition that CLOSES the generation, and that is the one
-permission a closing kind has over members.** The enrolment must outlive the session
-record, because the record is what names the durables and the metadata release is what
-deletes it; what outlives it is a cleanup duty, a duty needs an ordinal, and only the
-ledger allocates one — which the seal forbids after. Closure is the last act able to
-take one, so the enrolment rides in the batch that closes or it cannot exist at all.
-That batch SEALS as it allocates, in one act, which is what makes the enrolment's
-completeness a fact rather than a snapshot: after it no further ordinal can be taken.
-The permission is narrow in every direction. The generation is the one the CLOSURE names
-— not the transition's own, since a discarding finalization installs its successor
-while closing its predecessor — and the cross-generation exception is reachable only by
-a transition that actually writes that closure. The resource must be the affine
-consumer. Every duty the batch allocates must name a resource the same batch enrolled,
-which is the reverse of the coverage rule and closes the same hole from the other side.
-Anything else is refused: an exchange would admit work into a generation that is ending,
-a source consumer would provision under an authority about to stop serving, and a
+**The seal rides in the transition that CLOSES the generation, and with the recovery root
+it is the one permission a closing kind has over members.** Every durable was enrolled
+with its cleanup duty when it was provisioned, so the closing batch allocates no duty. It
+seals the ledger, which is what makes the inventory's completeness a fact rather than a
+snapshot: after it no further ordinal can be taken. The permission is narrow in every
+direction. The generation is the one the CLOSURE names — not the transition's own, since a
+discarding finalization installs its successor while closing its predecessor — and the
+cross-generation exception is reachable only by a transition that actually writes that
+closure. Anything else is refused: an exchange would admit work into a generation that is
+ending, a source consumer would provision under an authority about to stop serving, and a
 continuation would advance an entry whose sweep may already have passed it.
 
 **The closing batch carries the SEALED ledger, and the boundary requires it.** The
-enrolment's claim to completeness is that the act which allocates is the act which
+inventory's claim to completeness is that the act which closes is the act which
 seals, so no further ordinal can be taken afterwards. Checking only the ledger member's
-generation would leave that to whoever composed the batch: an otherwise valid enrolment
+generation would leave that to whoever composed the batch: an otherwise valid root
 beside a ledger body still OPEN closes the generation with its inventory unsealed, and a
 later disposal — which may legitimately name an earlier generation — then allocates into
 an inventory the closure was supposed to have shut. What the release gate reads off that
@@ -15993,8 +14695,7 @@ authority: the admission dominates every attempt inside its loop, the registrati
 it, and every call of a helper that takes an admission passes one at a background site and
 nil only at a listed foreground or excluded site; no
 function that builds a transient session object outside CONNECT (the adopted teardown,
-record-driven expiry, the affine readiness) reaches an
-admission except through a registered actor.
+record-driven expiry) reaches an admission except through a registered actor.
 
 Budgets are DERIVED from the allowance. Every announced loop on
 `mqttForegroundAcquireAttempts` (6) or `mqttSubscribeClaimAttempts` (8) runs
@@ -16021,12 +14722,12 @@ one authority attempt, and none re-attempts one; the hold release that `opResolv
 re-composes is authority-free) and once per floor advancement in `concludeRecoveryRoot`,
 admitted immediately before `opAdvanceFloor`, after the position deletes, so an
 announcement landing between the two refuses it and the next visit repeats the deletes as
-already gone. The shared closing's seal, closes and releases, the completion certificate,
-the affine readiness and each generation-retirement control are admitted before every
-attempt, retries included, because each rewrites the authority (issue #133). A refused
-step leaves its duty outstanding; a refused floor leaves the root
-unconcluded and unrolled. A refusal is sticky for the visit: it admits nothing more, and
-it ends REFUSED whatever its later bookkeeping does.
+already gone. The shared closing's seal, closes and releases, the completion certificate
+and each generation-retirement control are admitted before every attempt, retries
+included, because each rewrites the authority (issue #133). A refused step leaves its duty
+outstanding; a refused floor leaves the root unconcluded and unrolled. A refusal is sticky
+for the visit: it admits nothing more, and it ends REFUSED whatever its later bookkeeping
+does.
 
 A refused visit is resumed, not charged. The prompt drive (`outbound_recovery_kick.go`)
 counts an attempt against its kick's 32 visits unless a coordinator check inside that
@@ -16070,11 +14771,9 @@ meets the occupant, and that collision is spaced too) and cleanup (marker, tombs
 complete-source reaps), and only the remainder stands against them. A failed attempt also
 resets the record's QoS with its lineage: a replacement preserves the occupant's QoS, and
 the create that follows a refused one admits a fresh exchange whose dependencies were
-assembled for the incoming QoS. The experimental affine entrance (`storeInflightRegister`,
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)) keeps three unspaced
-attempts. Exhausted, the delivery is abandoned and its source deferred, and the deferral
-is NAKed when the admission's custody reservation is released, so it is re-offered at once
-when every attempt settled and at AckWait at the latest.
+assembled for the incoming QoS. Exhausted, the delivery is abandoned and its source
+deferred, and the deferral is NAKed when the admission's custody reservation is released,
+so it is re-offered at once when every attempt settled and at AckWait at the latest.
 
 The remaining foreground authority loops are spaced the same way
 ([issue #116](https://github.com/nberlee/mqtt-nats-broker/issues/116)): each announces
@@ -16335,7 +15034,7 @@ closure discards (read once per visit), the recovery executor classifies:
 |---|---|
 | obligation that has not released its holds | `discard-exchange` |
 | obligation that released them, its `rel` or own register standing | delete them, the `rel` first |
-| source / PUBREL consumer, no decision | the `generation-discarded` decision |
+| source / PUBREL consumer, no decision | the `generation-discarded` decision; for a PUBREL consumer only while every resource record of the generation is readable, since an unreadable one may name it and its records go with it |
 | decided, still held | withheld: its holders are ended through their own duties |
 | decided, nothing holds it | authorize deletion, which retires the name |
 | deletion authorized | delete, classify, record the outcome and end the duty |
@@ -16352,10 +15051,8 @@ own generation. The census reads are charged inside the entry's own unit
 EVERY early exit — budget or shutdown — truncates the cursor before the first entry it
 did not classify. The `rel` goes before the register because the register carries the
 `rel`'s identity proof; the teardown's register reap therefore spares a discarding
-generation's retained registers. A PUBREL consumer is disposed of only once an enrolled
-affine consumer's readiness — its PUBREC proofs secured — stands. An ambiguous physical
-delete records nothing and is repeated: the name is RETIRED, so a repeat cannot reach a
-successor.
+generation's retained registers. An ambiguous physical delete records nothing and is
+repeated: the name is RETIRED, so a repeat cannot reach a successor.
 
 **The prompt drive is a caller, not a mechanism.** The teardown kicks the root as soon
 as its discarding closure stands — before, and independently of, the shared closing —
@@ -16441,11 +15138,11 @@ Every delete states its disposition (`mqttDeleteAdmission`, a parameter of
 | Delete | Disposition |
 |---|---|
 | this executor's cleanup, from the prompt drive | paced; WAITS for the slot, holding no lock and spending no visit, cancelled by shutdown or stop; the account's other kicked roots wait behind it, without bound while other paced callers keep winning the slot; after each wake the authority licensing the delete is re-read (one uncharged store read per slot retry, so under contention a kicked visit's reads exceed the pass's per-visit budget, which the periodic pass keeps), and a cleanup that waited re-admits its completion (the client, usually one that just reconnected, may have announced foreground work meanwhile; a refused completion records nothing, and the outstanding duty's retry classifies its own answer: gone, or removed if a delayed create resurrected the name meanwhile) |
-| this executor's cleanup, from the periodic pass | paced; never waits (the pass shares its goroutine with session expiry): the duty stays deletion-authorized below the cursor, and for a discarding generation the pass requests a kick, whose worker waits; a full kick set, or a live generation's affine cleanup, leaves it to the next pass |
+| this executor's cleanup, from the periodic pass | paced; never waits (the pass shares its goroutine with session expiry): the duty stays deletion-authorized below the cursor, and for a discarding generation the pass requests a kick, whose worker waits; a full kick set leaves it to the next pass |
 | the session's retirement owner | paced; a refused copy is deferred until the slot is due, without holding back its siblings |
 | the orphaned-consumer, retired shared consumer and orphaned PUBREL sweeps | paced; a refused candidate is skipped and found again by a later sweep or rotation, each sweep trying each candidate once, so a delete that keeps failing ahead of a candidate can starve it without bound (a stated residual) |
 | a shared incarnation's retirement (last-holder release, join assistance, the sweeps' retiring arms) | foreground: started by a group's last holder leaving; its retries, including a sweep of retiring entries that ambiguous deletes left, are unpaced too and may run back to back |
-| a teardown's direct deletes (awaited, no-wait, zero-record; the VACUOUS class and a teardown with no persisted record, since a discarding teardown transfers its consumers to this executor, paced above), the CONNECT path's and the retained observer's ephemeral deletes, a failed initialization's rollback, and a SUBSCRIBE rollback's affine unwind and other affine sites (a plain SUBSCRIBE rollback hands its source consumer to the retirement owner, paced above) | foreground: a client's own lifecycle, a definite absence that must precede a re-create, or the only actor that will ever name the consumer |
+| a teardown's direct deletes (awaited, no-wait, zero-record; the VACUOUS class and a teardown with no persisted record, since a discarding teardown transfers its consumers to this executor, paced above), the CONNECT path's and the retained observer's ephemeral deletes, and a failed initialization's rollback (a SUBSCRIBE rollback hands its source consumer to the retirement owner, paced above) | foreground: a client's own lifecycle, a definite absence that must precede a re-create, or the only actor that will ever name the consumer |
 
 Creates can still time out: on the store where issue #212 was seen, the owner saw one create
 timeout during a paced rollout against many during the unpaced one (`docs/CONFORMANCE.md`).
@@ -16488,8 +15185,7 @@ could block it.
 Nothing persisted or exchanged changes.
 
 **Teardown transfers rather than deletes.** `classifyTeardownGeneration`'s DISCARDING
-class hands the source, drain and PUBREL consumers to the executor exactly as it
-already handed the affine one; the PUBREC proofs are still secured first. A named
+class hands the source, drain and PUBREL consumers to the executor. A named
 durable no resource of the generation names is left standing and reported. The VACUOUS
 class (no closure, no ledger) and a teardown with no persisted record keep the direct
 delete: nothing was admitted or provisioned through the authority there, so no
@@ -16563,21 +15259,19 @@ A join landing after the driver's observation can be depended on by nothing; the
 preserves it and T3 releases it from the sealed set, never from a snapshot taken before the
 seal.
 
-**P2: the displaced record names the handoff's retirement targets, and a clean start
-never discards behind an unresolved boundary.** A clean start decides ONCE, before the
+**P2: a clean start hands off only over a proven displaced record, and never discards
+behind an unresolved boundary.** A clean start decides ONCE, before the
 retirement detaches anything, from the discard boundary's carried load,
 and the decision defaults to refusing with the incumbent intact. No record: the discard
 arm. An authority not read, indeterminate or malformed: refuse. ABSENT, CLOSED at any
 generation, or SERVING at another: the discard arm. SERVING at this object's generation:
-the record is proven at the object's exact sequence, write identity and generation, and
-the handoff takes the affine and PUBREL targets its batch's discarding closure enrols from
-THAT record, never from memory; a record gone or moved past the sequence takes the discard
-arm, whose claim is superseded and re-drives against the record that won; no write
-identity, an unreadable record, or an undecodable or foreign one at the sequence refuses.
-The handoff batch's record CAS at the proven sequence is what makes the record read the
-displaced one. Every OTHER discard — disconnect, expiry, gone-retirement, the
-pending-discard finisher — marks from the owning incarnation's own state, which is its to
-snapshot, unsaved resources included.
+the record is proven at the object's exact sequence, write identity and generation; a
+record gone or moved past the sequence takes the discard arm, whose claim is superseded
+and re-drives against the record that won; no write identity, an unreadable record, or an
+undecodable or foreign one at the sequence refuses. The handoff batch's record CAS at the
+proven sequence is what makes the record read the displaced one. Every OTHER discard —
+disconnect, expiry, gone-retirement, the pending-discard finisher — marks from the owning
+incarnation's own state, which is its to snapshot, unsaved resources included.
 
 ### A closure certificate outlives its process (issue #107 8c)
 
@@ -16636,24 +15330,23 @@ each bounded by the request timeout. A certificate first claimed after the join 
 still attempted, unjoined: the one-attempt residual, narrowed to that window.
 
 **The clearance, and its licence.** `clearCertifiedActionToken` ends one register's token
-when, and only when, all of these are proven from durable state: the register is ordinary
-(a slot-only register has no action record) and carries a token; the action record at the
-register's own (lineage, transmission counter) decodes as this client, epoch and
-generation, carries the register's identifier, and is of a kind whose token can stand in
-the register's state (a PUBLISH token survives a successful PUBREC into `pubrel_intended`
-or, retained, `pubrel_ready`; a PUBREL token stands in `pubrel_ready` and
-`pubrel_terminal`); a durable certificate names exactly that action's connection; and the
-write lands at exactly the sequence the register was read at. Never a rebase: a register
-that moved may carry a successor's acquisition, so the whole licence is proven again from
-a fresh read. The write is the register with its token, claim and claim sequence cleared
-and NOTHING else — not the phase, the transmission counter or the unsent marker. The
-certificate proves no further output; it does not say the frame was unsent, so it never
-withdraws, never abandons and never releases an identifier: whether the next transmission
-is a DUP is decided from the transmitted fact as always. In `pubrel_terminal` the token is
-the only thing keeping the exchange pending-drain, so the clearance is the paired drain
-completion — token clear and terminal advance in one batch. A write whose answer was lost
-is recognized by the identical body it leaves (the holder's own drain writes exactly that
-body), and adopted at the sequence it stands at.
+when, and only when, all of these are proven from durable state: the register carries a
+token; the action record at the register's own (lineage, transmission counter) decodes as
+this client, epoch and generation, carries the register's identifier, and is of a kind
+whose token can stand in the register's state (a PUBLISH token survives a successful
+PUBREC into `pubrel_intended` or, retained, `pubrel_ready`; a PUBREL token stands in
+`pubrel_ready` and `pubrel_terminal`); a durable certificate names exactly that action's
+connection; and the write lands at exactly the sequence the register was read at. Never a
+rebase: a register that moved may carry a successor's acquisition, so the whole licence is
+proven again from a fresh read. The write is the register with its token, claim and claim
+sequence cleared and NOTHING else — not the phase, the transmission counter or the unsent
+marker. The certificate proves no further output; it does not say the frame was unsent, so
+it never withdraws, never abandons and never releases an identifier: whether the next
+transmission is a DUP is decided from the transmitted fact as always. In `pubrel_terminal`
+the token is the only thing keeping the exchange pending-drain, so the clearance is the
+paired drain completion — token clear and terminal advance in one batch. A write whose
+answer was lost is recognized by the identical body it leaves (the holder's own drain
+writes exactly that body), and adopted at the sequence it stands at.
 
 **Where it runs.** A resume clears every certified token of its generation BEFORE its
 register walk (`clearCertifiedTokensForResume`), gated on a complete listing of the
@@ -16731,15 +15424,15 @@ clearance the section's captured facts are refreshed with the resident entry: it
 is gone by our own consumption, so it records no intent and carries DUP.
 
 **What it does not end.** A token whose holder recorded intent first (the holder may have
-written); a PUBLISH token past PUBREC or a PUBREL token (no marker stands beside them); a
-slot-only affine token; and a register whose marker the caller consumed but whose
-clearance did not land (a crash, a lost or refused write): the licence lives only in
-memory, and token beside no marker is the shape a holder past intent leaves, so nothing
-later reads it as clearable. Each is a stated residual in `docs/CONFORMANCE.md`. A
-displaced holder's discard decided before the takeover (Message Expiry, a Maximum Packet
-Size refusal) acknowledges nothing: its withdrawal is refused once the successor serves,
-or finds the token or the consumed marker, and only its own landed withdrawal settles its
-source ("A discard settles its source only by its own landed withdrawal").
+written); a PUBLISH token past PUBREC or a PUBREL token (no marker stands beside them);
+and a register whose marker the caller consumed but whose clearance did not land (a crash,
+a lost or refused write): the licence lives only in memory, and token beside no marker is
+the shape a holder past intent leaves, so nothing later reads it as clearable. Each is a
+stated residual in `docs/CONFORMANCE.md`. A displaced holder's discard decided before the
+takeover (Message Expiry, a Maximum Packet Size refusal) acknowledges nothing: its
+withdrawal is refused once the successor serves, or finds the token or the consumed
+marker, and only its own landed withdrawal settles its source ("A discard settles its
+source only by its own landed withdrawal").
 
 ### A serving generation settles its displaced tenures (issue #107 7f)
 
@@ -16867,11 +15560,9 @@ section and in the mechanism sections above. These are its boundaries:
   a HandBack or an AckRoute (`resolveAbandonedAckLocked`), never by reading an occupant by
   identifier. Ordinary
   capacity and identifier custody belong to the exchange (row 5, the custody ledger), a
-  shared-group QoS 1 one's too since 7a, a retained one's since 7c; experimental affine
-  ones are still counted from the scheduling maps until
-  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) converts them. An
-  ordinary obligation destroyed as never transmitted WITH its marker evidence ends
-  durably; without that evidence the door refuses the destruction
+  shared-group QoS 1 one's too since 7a, a retained one's since 7c. An ordinary obligation
+  destroyed as never transmitted WITH its marker evidence ends durably; without that
+  evidence the door refuses the destruction
   ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)), and an exchange
   that nothing can answer keeps its charge and identifier in the ledger until the
   generation is discarded
@@ -16879,19 +15570,13 @@ section and in the mechanism sections above. These are its boundaries:
   `docs/CONFORMANCE.md`).
 - The durable directory IS populated and IS walked: every closure allocates a reachable
   root in the same batch, an account-manager pass visits them on the periodic sweep's
-  cadence, and the executor performs the affine cleanup family end to end - authorize,
-  delete, classify, complete and resolve - then retires the generation with a
-  certificate. That affine executor is EXPERIMENTAL and its claim is CONDITIONAL on both
-  premises stated above
-  ([issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109), now
-  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s, and
-  [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)); the
-  directory, the pass and
-  the retirement machinery around it are supported infrastructure. An admission
-  allocates its obligation's duty ordinal in its own batch, and a resume roots custody
-  in that inventory (7b). Recovery still walks the in-flight registers by subject filter,
-  as the occupant superset, and still scans the PUBREL records (`scanPubRelRecords`) for
-  the canonical PUBREL: the inventory roots the restore and those walks complement it.
+  cadence, and the executor performs a discarded generation's consumer cleanup end to end
+  - authorize, delete, classify, complete and resolve - then retires the generation with a
+  certificate. An admission allocates its obligation's duty ordinal in its own batch, and
+  a resume roots custody in that inventory (7b). Recovery still walks the in-flight
+  registers by subject filter, as the occupant superset, and still scans the PUBREL
+  records (`scanPubRelRecords`) for the canonical PUBREL: the inventory roots the restore
+  and those walks complement it.
 - The duty CONTINUATIONS classify what an outstanding duty owes, and a pass acts on
   exactly the verdicts named above. `deliver`, `release`, `drain` and `provision` are
   withheld by stated rules; in a DISCARDED generation none of them is owed, and the
@@ -16913,24 +15598,22 @@ section and in the mechanism sections above. These are its boundaries:
   names is left standing and reported (`reportUnenrolledTargets`), never deleted on a
   missing record. Production claims every such name before its CREATE, so it does not
   write that shape.
-- Two MIXED emitter sites still reach the transport without passing either output
+- Two emitter sites still reach the transport without passing either output
   boundary: the generic locked emitter `mqttEnqueueProtoLocked` (one raw write) and the
   raw branch of prepared PUBLISH delivery `mqttEnqueuePreparedPublishMsgTo` (two). They
-  carry supported QoS 0 and actionless acknowledgements, and beside them the
-  obligation-carrying traffic of experimental affine QoS 2
-  ([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s), which is why
-  the cutover plan's EMPTY bypass set is not met and is not claimed. Every other emitter
+  carry QoS 0 and actionless acknowledgements, which need no output authority; the
+  cutover plan's EMPTY bypass set is not met and is not claimed. Every other emitter
   is on a boundary: CONNACK, the server, displacement and shutdown DISCONNECTs and the
   3.1.1 SUBACK write through `writeActionlessFrameBy`, which validates the bytes (a QoS
   1/2 PUBLISH, a PUBREL, a partial frame or a trailing packet is refused) and takes only
   `wmu`, so each emitter keeps its claim-and-write or write-and-record `c.mu` section
-  whole; and any QoS 1/2 frame outside the slot-only class requires its acquisition and
-  goes through `writeAuthorizedFrame`, refused rather than written raw without one. The
-  structural check parses the package and refuses any raw transport write that is neither
-  a boundary nor a recorded site, and `TestOutputBypassSetIsTheTwoMixedSites` requires the
-  recorded set to EQUAL the two mixed sites by key and count. A count cannot say which
-  traffic a site carries, so `TestSupportedObligationsNeverLeaveThroughAMixedSite` watches
-  the frames at both sites across live delivery, retransmission, retained replay, shared
+  whole; and any QoS 1/2 frame requires its acquisition and goes through
+  `writeAuthorizedFrame`, refused rather than written raw without one. The structural
+  check parses the package and refuses any raw transport write that is neither a boundary
+  nor a recorded site, and `TestOutputBypassSetIsTheTwoMixedSites` requires the recorded
+  set to EQUAL the two mixed sites by key and count. A count cannot say which traffic a
+  site carries, so `TestSupportedObligationsNeverLeaveThroughAMixedSite` watches the
+  frames at both sites across live delivery, retransmission, retained replay, shared
   delivery and the resends of a resumed session and a restarted server, and sees no QoS
   1/2 PUBLISH and no PUBREL.
 - Material REMOVAL is enforced in two places with a gap between them. The announcement —
@@ -17009,31 +15692,27 @@ prerequisite and adds no compensation.
   record of a noncurrent generation (see "Where a generation stands").
 - **[issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110)** (a failed store
   read answers as the end of a suffix enumeration). The supported suffix enumerations are
-  the next-message walks through `loadNextMsgFromSeq`: `scanPubRelRecordsCharged`
-  (`unsub_drain.go:3227`), which every PUBREL scan reaches - resume recovery
-  (`recoverInflightRegistersOnce`), drain recovery (`recoverDrainPubRels`),
-  `findOwedPubRelRecord`, and the teardown's proof walk (`secureQ2AffPubRelProofsCharged`,
-  run on every teardown that holds a PUBREL durable); the PUBREL record index terminal
-  disposal reads (`pubrel_index.go`), whose suffix walk can leave a silently skipped
-  record behind its cursor and whose candidate point read can prune a record a failed read
-  answered as absent, until the index is rebuilt past its cap or its generation ends; the
-  orphan sweep (`collectInboundQoS2Candidates`, `collectInflightCandidates`,
-  `orphan_qos2_sweep.go`); `walkSessionRecords` (`sess_record_walk.go`), the
-  session-record walk of `sweepSessionExpiries`, `sweepOrphanedConsumersBefore`,
-  `adoptAbandonedTeardowns`, `buildSessionRefs` and `sweepAcqReleaseVerdicts`, in its tail
-  above the subject listing's watermark and its whole-stream walk past one page (its loads
-  of the listed subjects are point reads: a failed one skips that record); and
-  `scanWillOutbox` (`will_outbox.go`). `sweepSharedGroupRetirements` left this list on
-  2026-11-09: it lists the group records (`streamSubjectsComplete`), defers the whole pass
-  on an incomplete listing, and loads each record by subject, so a failed point read skips
-  that group until the next pass. The two affine claim walks
-  (`qos2_shared_affine.go:3820`, `:4008`) are
-  [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)'s. The custody duty
-  traversal (`traverseGenerationInventory`) is NOT a suffix enumeration: it reads named
-  ordinals at exact subjects through `loadLastMsgForMulti`, bounded by the ledger, and an
-  unreadable ordinal is uncertain by its subject. The `STREAM.INFO` subject listings
-  (`streamSubjectsComplete`, `enumerateInflightSubjects`) are a different API and are not
-  counted here.
+  the next-message walks through `loadNextMsgFromSeq`: `scanPubRelRecords`
+  (`unsub_drain.go`), which every PUBREL scan reaches - resume recovery
+  (`recoverInflightRegistersOnce`), drain recovery (`recoverDrainPubRels`), and
+  `findOwedPubRelRecord`; the PUBREL record index terminal disposal reads
+  (`pubrel_index.go`), whose suffix walk can leave a silently skipped record behind its
+  cursor and whose candidate point read can prune a record a failed read answered as
+  absent, until the index is rebuilt past its cap or its generation ends; the orphan sweep
+  (`collectInboundQoS2Candidates`, `collectInflightCandidates`, `orphan_qos2_sweep.go`);
+  `walkSessionRecords` (`sess_record_walk.go`), the session-record walk of
+  `sweepSessionExpiries`, `sweepOrphanedConsumersBefore`, `adoptAbandonedTeardowns`,
+  `buildSessionRefs` and `sweepAcqReleaseVerdicts`, in its tail above the subject
+  listing's watermark and its whole-stream walk past one page (its loads of the listed
+  subjects are point reads: a failed one skips that record); and `scanWillOutbox`
+  (`will_outbox.go`). `sweepSharedGroupRetirements` left this list on 2026-11-09: it lists
+  the group records (`streamSubjectsComplete`), defers the whole pass on an incomplete
+  listing, and loads each record by subject, so a failed point read skips that group until
+  the next pass. The custody duty traversal (`traverseGenerationInventory`) is NOT a
+  suffix enumeration: it reads named ordinals at exact subjects through
+  `loadLastMsgForMulti`, bounded by the ledger, and an unreadable ordinal is uncertain by
+  its subject. The `STREAM.INFO` subject listings (`streamSubjectsComplete`,
+  `enumerateInflightSubjects`) are a different API and are not counted here.
 - **[issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)** (a
   point-read failure answers as absence). The CONNECT ownership reads
   (`loadOutboundAuthority` in the acceptance, the bind and their resolution, and the
@@ -17052,22 +15731,18 @@ prerequisite and adds no compensation.
   transition's create-only outcome and closure, a creation's authority
   and its first registry shard, a reopen's session record, the first name-ownership claim,
   the closure and completion certificates (`publishDurableCloseCert`,
-  `publishGenCompletionCert`), and the affine readiness record (`publishAffineReadiness`).
+  `publishGenCompletionCert`).
 
 ## Orphan reconciliation
 
 A broker that dies in the wrong window leaves durable state nothing else ever
-revisits: an inbound QoS 2 hold and its release claim on `$MQTT_qos2in`, a
-assignment claim on
-`$MQTT_qos2assign`, an orphaned `$MQTT_PUBREL_*` consumer, and the teardown marker that
-pins them in place. A session-affine `$MQTT_Q2AFF_*` consumer on `$MQTT_out` accumulates
-too and is deliberately **not** converged — see the affine subsection below. None of
-them loses a message BY ACCUMULATING — a stalled claim is honored, never released (nor is
-a stale `discarded` marker among them a counterexample any longer: it records the fence its
-writer was entitled to destroy, so a later exchange above that fence reaps it and proceeds
-— [issue #66](https://github.com/nberlee/mqtt-nats-broker/issues/66)
-mechanism 2) — but all of them accumulate. A periodic per-account sweep converges
-them
+revisits: an inbound QoS 2 hold and its release claim on `$MQTT_qos2in`, an
+orphaned `$MQTT_PUBREL_*` consumer, and the teardown marker that pins them in place. None
+of them loses a message BY ACCUMULATING — a stalled claim is honored, never released (nor
+is a stale `discarded` marker among them a counterexample any longer: it records the fence
+its writer was entitled to destroy, so a later exchange above that fence reaps it and
+proceeds — [issue #66](https://github.com/nberlee/mqtt-nats-broker/issues/66) mechanism 2)
+— but all of them accumulate. A periodic per-account sweep converges them
 (`internal/mqtt/orphan_qos2_sweep.go`), beside the existing session-expiry and
 orphaned-consumer sweeps.
 The orphaned-consumer sweep's RETIRED message consumers and derived-retired shared
@@ -17152,15 +15827,10 @@ costs a read on its next sighting, never a licence.
 current enumeration rather than as a claim that it stays complete: the `discarded` claim
 creation and the nonterminal hold purge in `reconcileOneInboundQoS2`; the
 absent-generation register delete in `reconcileOrphanInflight`; the consumer delete in
-`deleteOrphanPubRelConsumers`, whose licence is the name's RETIRED ownership (see below);
-and `discardAbsentWinnerClaim`, which is **deliberately UNGATED and out of scope** — it is
-affine assignment mutation, and
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s supported-scope
-ruling accumulates affine-only regressions under
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) instead. No
-structural guard enumerates the arms of this census: a primitive-only AST inventory cannot
-catch a new unsafe CALLER of an already-inventoried destructive helper, so it could not
-honestly claim a fifth arm cannot appear silently. The behavioral negatives with exact
+`deleteOrphanPubRelConsumers`, whose licence is the name's RETIRED ownership (see below).
+No structural guard enumerates the arms of this census: a primitive-only AST inventory
+cannot catch a new unsafe CALLER of an already-inventoried destructive helper, so it could
+not honestly claim a fifth arm cannot appear silently. The behavioral negatives with exact
 payload assertions, and their positive controls, are what protect the property.
 
 **What still runs WITHOUT proof is the non-destructive tail**, and it is what keeps the
@@ -17242,17 +15912,6 @@ once for the code, in `internal/mqtt/orphan_qos2_sweep.go`'s header. Ownership i
 alone. An incomplete walk, an undecodable record, a client ID that does not hash back to
 its subject token, or an unvalidatable generation aborts the whole destructive pass.
 
-Under a live generation reference the pass reaps claims that are already durably TERMINAL,
-and collects the retired affine `$MQTT.inflight.` register class with the copy and claim
-each names; it skips every NONTERMINAL claim of a live generation, leaving it to an owner
-resume that may never come
-([issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68)). That skip is a proof
-rather than caution — no fact such a pass could write is both true and terminal for that
-population, and writing `Discarded` there makes a concurrent materializer withdraw an
-unpublished copy for a session that never ended;
-[issue #68](https://github.com/nberlee/mqtt-nats-broker/issues/68) carries the worked
-interleaving.
-
 **Two grace policies, and neither is an age.** `mqttOrphanSweepGrace` (five
 minutes) covers construction windows — a resource created just before the record
 save that references it — and applies to teardown markers, holds, assignments and
@@ -17319,26 +15978,23 @@ that empties the subject while the payload is still there.
 The reference walk fails closed on a record it cannot interpret, but the
 post-snapshot re-reads are what actually authorize a mutation — so they apply the
 same validation, not a subset of it. A record written after the walk whose client
-ID does not hash back to its subject, whose generation is malformed, or whose
-affine pair is inconsistent is **indeterminate**, never proof of absence: reading
-it as "a valid record for a different generation" would discard a live assignment
-or delete a referenced consumer along with its interest-retained copies.
+ID does not hash back to its subject, or whose generation is malformed, is
+**indeterminate**, never proof of absence: reading it as "a valid record for a different
+generation" would delete a live session's records or a referenced consumer along with its
+interest-retained messages.
 
 **Every deletion target is validated against the record that names it.** A teardown
-adoption deletes the `Cons`, `Drains`, `PubRel` and `Q2Aff` durables a marked record
+adoption deletes the `Cons`, `Drains` and `PubRel` durables a marked record
 carries, all copied verbatim, so a record naming another session's durable would have that
 consumer deleted and its interest-retained messages with it. Each name is bound to its
-session — a plain durable is `<idHash>_<nuid>`, the PUBREL and affine ones are fully
-derived — and adoption checks all four.
+session — a plain durable is `<idHash>_<nuid>`, the PUBREL one is fully derived — and
+adoption checks all three.
 
 **PUBREL durables under a RETIRED name are reaped, and they are the only consumer class
-this pass reclaims.** (Not the only affine-consumer delete reachable from a sweep pass:
-teardown-marker adoption still reaches `deleteTeardownTargets`, as above.)
-`sweepOrphanedConsumers` lists `$MQTT_msgs` only and this pass reclaims no affine consumer
-by absence since course E, so nothing else revisits a `$MQTT_PUBREL_<idHash>_<gen>`
-consumer that a delayed CREATE resurrected under a spent name, or that a crash left
-standing between its deletion's authorization and the delete; it would hold its
-interest-retained PUBRELs forever.
+this pass reclaims.** `sweepOrphanedConsumers` lists `$MQTT_msgs` only, so nothing else
+revisits a `$MQTT_PUBREL_<idHash>_<gen>` consumer that a delayed CREATE resurrected under
+a spent name, or that a crash left standing between its deletion's authorization and the
+delete; it would hold its interest-retained PUBRELs forever.
 
 The licence is the name's RETIRED ownership record and nothing else, and the same record
 is how the candidate is found (above). RETIRED is reached solely through
@@ -17362,116 +16018,9 @@ durable, filter subject and delivery subject — cannot be attributed and is ret
 LIVE-owned and ownerless PUBREL consumers are never candidates: LIVE means an obligation
 may still depend on the name
 ([issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40) lets a
-previous owner keep serving), and a MISSING
-record is withheld, never read as permission. The class shares nothing with the affine
-inventory and is deliberately not gated on it: an unreadable assignment claim suppresses
-the affine CLAIM pass, and only that. It reads no reference either, but it runs after the
-reference walk, so a walk that fails ends the pass before it (the conservative direction).
-
-**The affine side is not a mirror image: the sweep's candidate-reclamation route no longer
-infers affine-consumer deletion from ABSENCE.** That is course E's invariant, and the
-wording is deliberate — it is not "nothing reachable from the sweep deletes an affine
-consumer", which would be false. The sweep adopts abandoned teardown markers and finishes
-them, and `deleteTeardownTargets` deletes `t.q2AffDur`; see the structural guard below for
-what that route is and is not licensed to claim. What was removed is the inference from
-absence, and the reason is that no positive fact can authorize it: a generation's standing
-is about the **session** generation while the consumer is keyed by an **affine**
-generation that outlives incarnations, so
-`refs.hasInbound(idHash, ps.Gen)` and `refs.hasAffine(idHash, ps.Q2AffGen)` are different
-keys and neither licenses the other. Consumer metadata has the same mismatch;
-`NumPending == 0` is an instantaneous observation rather than a fence; and a record
-re-read cannot tell "no session" from "a live session whose record is absent", which is
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s own
-premise. `$MQTT_out` is interest-retained, so a wrong delete destroys
-acknowledged QoS 2 payloads — and the guards that read as defenses were not: a resuming
-session ADOPTS the consumer through a create-or-update, which leaves
-`ConsumerInfo.Created` unchanged, so the instance fingerprint cannot see it.
-
-Assignments are still reconciled: an absent winner's claim is committed `Discarded`, and
-claims are deleted only through `reapQ2AffClaim`, whose predicate refuses a claim marked
-`Lost` and requires **both** `SourceAcked` and the copy to be absent. That two-sided
-requirement is what makes the removal a leak rather than a no-op: with the consumer
-retained the copy stays present, so such a claim is revisited every pass and reaped only
-once another authorized actor removes or acknowledges the copy — a completed delivery
-after an adoption, `settleRetiredAffineRegister`, or a lifecycle deletion (teardown,
-rollback, a successful unwind). The accepted price is stated in `docs/CONFORMANCE.md`:
-an unbounded correlated leak of the consumer, its copies and those claims, with no
-automatic backstop, since the affine consumer's `InactiveThreshold` is deliberately zero
-and `$MQTT_out` refuses `ConsumerLimits.InactiveThreshold`.
-
-**The acceptance condition is behavioral**:
-`TestOrphanSweepDoesNotReclaimAnAffineConsumerByAbsence` drives the real pass through every
-state that used to authorize the delete and asserts the consumer AND its exact retained
-copies survive, so a reintroduction fails it whatever syntax carries it.
-
-Beside it, `TestQ2AffineConsumerDeletesAreInventoried` is a **drift alarm and an enforced
-licence inventory**. It holds an exact, multiplicity-checked inventory of every
-`$MQTT_out` consumer delete **in the package** — five sites — each with the reason it is
-allowed to exist, plus the one call that routes a delete through a stream-generic
-ephemeral helper. It has no reachability phase. Anything uninventoried fails, a duplicate
-fails, and a stream that cannot be resolved to a named constant, a delete taken as a
-method value, or a package-level function literal all fail CLOSED.
-
-**Its claim is bounded to match its reach**, and this is deliberate: it detects direct and
-common-indirect reintroduction, and is **not** a soundness proof, because AST analysis cannot
-resolve Go function values, interface dispatch or reflection. Making it sound would need
-closed-world type-checked SSA, which is disproportionate for an alarm the behavioral test
-above does not depend on.
-
-Of the five inventoried sites, `deleteOrphanPubRelConsumers` judges only `$MQTT_PUBREL_*`;
-`ensureQ2AffineConsumerSubscription` and `finishQ2AffineUnwind` are session-fenced lifecycle
-routes whose failure has no retry anchor; and `deleteTeardownTargets` (both its PUBREL and
-its affine durable) is reached through teardown-marker adoption, and is carried as a
-**known pre-existing call site with no claim that it is race-free**: a won `claimTeardown`
-authorizes proceeding with lifecycle teardown relative to the claimed record, but it does
-not fence a stale same-affine-generation peer's `beginQ2AffOp` and create-only claim CAS,
-so `discardQ2AffClaimsFor`'s scan can be outrun. It is outside course E's change and it is
-**outside [issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s
-closure too**, deliberately: this is AFFINE state, and
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s licence
-names the SESSION generation while the affine one outlives incarnations, so no retirement
-proof can gate it. Under
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s
-supported-scope ruling that work is accumulated under
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) rather than held
-against this finding, with
-[issue #67](https://github.com/nberlee/mqtt-nats-broker/issues/67)'s proof-to-ack residual
-behind its second half.
-
-**Two abort-capable siblings carry every refusal this pass makes about a claim.**
-`advanceQ2AffClaimChecked` and `reapQ2AffClaimChecked` take a caller-supplied precheck;
-`advanceQ2AffClaim` and `reapQ2AffClaim` are thin wrappers passing nil, so their existing
-callers are unaffected. The precheck runs on EVERY attempt, against the record that
-attempt will actually CAS, after the load and the existing identity fences and **before
-`next := *cur`, before `mutate`, and before `mergeProven`** — the only placement that
-vetoes. Carrying the same condition inside `mutate` cannot veto at all: `mergeProven`
-runs after it unconditionally, and on an `AffineDone ∧ Lost` record `mergeProven` clears
-`Lost` by itself, so the CAS lands with the closure having mutated nothing, normalising
-the very shape the condition existed to refuse. The checked reaper applies its precheck
-at TWO points — its own initial load, and inside the conditional `SourceAcked` advance —
-and deliberately not a third after that advance returns, because the precheck is an
-invariant that transition preserves and a post-return call is not a fresh load.
-
-`reapQ2AffClaimChecked` also returns a typed outcome, `reaped` / `retained` /
-`indeterminate`, because a caller that deletes an in-flight register only once the claim
-it references is provably gone cannot distinguish those three from a function that
-returns nothing. An authoritatively absent claim and a not-found delete are both
-`reaped`; a refused precheck is `indeterminate`, never `retained`, since a refusal proves
-nothing about the record and must not license a dependent deletion.
-
-**The retired affine register class is collected with its copy and its claim.** A live
-record protects such a register through the INBOUND session key, a different key from the
-claim's affine one, so it needs its own arm. `settleRetiredAffineRegister` acts on what
-the register's own source proves — and for an affine delivery the source IS the copy.
-Where that source is `Complete` the exchange is over and the triple is resolved; a
-nonterminal claim of the same assignment there is a CONTRADICTION and everything is
-retained rather than trusted to the record-before-ack ordering. Where the source is
-`Live` and the message at the register's own sequence sits on the copy the register
-names, the register is durable evidence of a successful PUBREC, which licenses recording
-`AffineDone` — deleting the copy at its exact sequence with a CONFIRMED delete, reaping,
-and deleting the register LAST because it is the only proof of that licence. `Unknown`
-and `Lost` settle nothing: an unreadable source is not an absent one, and a knowably gone
-consumer means the delivery was lost rather than finished.
+previous owner keep serving), and a MISSING record is withheld, never read as permission.
+The class reads no reference, but it runs after the reference walk, so a walk that fails
+ends the pass before it (the conservative direction).
 
 No stream gains a `MaxAge`: JetStream age eviction cannot perform this ordering or
 these cross-stream proofs, so protocol state stays explicitly reconciled (every
@@ -17741,13 +16290,13 @@ What the answer yields is a **snapshot**, taken once and never refreshed:
   as the subject inside some allow entry, whatever queue the entry names; an entry's
   subject token is a wildcard only when it is a whole `*` or `>`. nats-server applies the
   ALLOW side only when it admits a SUB, which these routes do not repeat, but a resumed
-  session's restored drains and affine copies have no SUB of the current identity behind
-  them, and a SUBSCRIBE the broker granted although NATS refused it
-  (`docs/CONFORMANCE.md`, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict") must
-  not open these routes to a subject outside every allow entry or one a deny entry names;
-  a subject only a queue-scoped allow entry covers still passes, since which queue may
-  hold the subscription is NATS's decision at the SUB. The retained route keeps its DENY
-  rule (`deniesOnRetainedRoute`: deny entries and queue patterns matched with
+  session's restored drains have no SUB of the current identity behind them, and a
+  SUBSCRIBE the broker granted although NATS refused it (`docs/CONFORMANCE.md`, "The
+  SUBACK of a SUBSCRIBE can misstate NATS's verdict") must not open these routes to a
+  subject outside every allow entry or one a deny entry names; a subject only a
+  queue-scoped allow entry covers still passes, since which queue may hold the
+  subscription is NATS's decision at the SUB. The retained route keeps its DENY rule
+  (`deniesOnRetainedRoute`: deny entries and queue patterns matched with
   `SubjectMatchesFilter`, which from nats-server v2.15.3 reads a token that only begins
   with `*` literally, as `admitsDelivery` and the server itself do), at the serve on the
   copy's real subject and at the transmission
@@ -18387,38 +16936,26 @@ depends on its store returning.
 **Compatibility.** Process memory only: no persisted shape changes (an aged QoS 2 hold
 writes a value of the property it already carries).
 
-### Delivery: three guards, placed where the queue is known
+### Delivery: two guards, placed where the queue is known
 
 QoS 1/2 delivery and retained replay ride the service connection, so a wildcard
-subscription overlapping a narrower subscribe deny is not filtered by NATS.
-Three guards evaluate both sides of the snapshot's subscribe permissions per message
+subscription overlapping a narrower subscribe deny is not filtered by NATS. Two guards
+evaluate both sides of the snapshot's subscribe permissions per message
 (`checkSubDeliveryVerdict`, see "The identity snapshot"):
 
 | route | where | queue |
 |---|---|---|
 | retained replay | before packet-identifier allocation | the subscription's |
-| QoS 1/2 and shared | before the shared QoS 2 move | the subscription's |
-| affine shared QoS 2 | after the claim is validated, before `trackPublish` | derived from `claim.GroupDurable` |
-
-The affine route needs its own guard **and its own queue source**: its
-subscription is created with a nil queue, so by delivery time the subscription
-no longer names the shared group it came from. The queue is recovered from the
-claim's group durable instead - the durable is `$MQTT_SHARED_<qkey>_<inc>`, and
-`mqttSharedQueueFromGroupDurable` parses the `<qkey>_<inc>` tail and derives the
-LOGICAL queue `$mqttshare.<qkey>` from `<qkey>` alone, since every incarnation of a
-group serves one queue. If it cannot be derived, the delivery is refused **without**
-acknowledging: an unknown is not a denial, and consuming the copy would destroy it.
+| QoS 1/2 and shared | before `trackPublish` | the subscription's |
 
 Plain QoS 0 on a user topic keeps no broker-side guard. It rides the client's
 own connection, NATS filters it, and leaving it unguarded is what keeps it a
 control that can tell the two mechanisms apart.
 
-**Queue provenance is proven end to end on the two routes where it can matter,
-and moot on the third.** `$SYS.REQ.USER.INFO` serialises a queue-scoped deny as
-`"<subject> <queue>"`, so a guard that passes an empty queue downgrades it to a
-subject-only check - which matches nothing and therefore *admits* the message.
-The affine route's queue comes from the claim's group durable and is pinned by
-its own fixture; ordinary shared QoS 1/2 delivery is pinned by
+**Queue provenance is proven end to end on the route where it can matter, and moot on the
+other.** `$SYS.REQ.USER.INFO` serialises a queue-scoped deny as `"<subject> <queue>"`, so
+a guard that passes an empty queue downgrades it to a subject-only check - which matches
+nothing and therefore *admits* the message. Shared delivery is pinned by
 `TestQueueScopedDenyOnOrdinarySharedDelivery`, and passing `_EMPTY_` there
 delivers a denied message. The retained-replay guard reads a queue too, but a
 shared subscription never receives retained messages at all (Spec5 [4.8.2],
@@ -18433,12 +16970,12 @@ become a bypass the day retained replay reached a shared subscription.
 predicate is not "shared" - it is whether the copy is still the group's to offer.** On a
 plain subscription the deny is a permanent fact about the *only* consumer that will ever
 be offered the message, so it is acknowledged; handing it back would redeliver against
-`MaxDeliver` of -1 for the life of the session. On the ordinary shared group consumer the
+`MaxDeliver` of -1 for the life of the session. On a shared group consumer the
 selection was made **without consulting the member's ACL**, so the deny is a fact about
 one member and not about the message: acknowledging it would consume the group's message
 on behalf of the members who *are* allowed it. It is handed back instead, **paced by the
-same `mqttPacedRefusalNak` backoff the affine refusals use**. That sharing is
-load-bearing: permanence is the case the cap is *for*. With the denied member the ONLY one
+`mqttPacedRefusalNak` backoff**, 100 ms doubling to 30 seconds. The cap is
+load-bearing: permanence is the case it is *for*. With the denied member the ONLY one
 there is nobody to hand it to and no event that resolves it, so a fixed delay would not be
 a retry but an unbounded loop against `MaxDeliver` of -1. The delay comes from JetStream's
 own delivery count, so no per-message state is kept. Upstream NATS reaches the same
@@ -18449,16 +16986,6 @@ a denied one refuses it again at the next, longer delay, and the offers until an
 member is picked are geometric in number with no finite deadline while a denied member
 stays in the group - the 30s cap bounds each gap, not the wait. Nothing is lost; the cost
 is stated as residual 11 in `docs/CONFORMANCE.md`.
-
-The affine shared QoS 2 route is shared too and is nevertheless **terminal**, which
-is why the rule cannot be stated as "shared hands back". By the time that copy
-exists the group has already chosen: the assignment moved the exchange to one
-session, the copy carries that session's claim, and no other member can take it.
-Handing it back would redeliver it to the same denied session forever. So a proven
-deny there records `AffineDone` and acks the copy, exactly as a completed delivery
-does - the exchange is discharged, not transferred. Only an **indeterminate**
-affine verdict is returned, and that one keeps the exponential backoff, because
-what it is waiting out really is transient.
 
 An **indeterminate** verdict - no usable snapshot - is disposed of as neither. It
 is a fact about us, not about the message, so the copy is withheld without being
@@ -18527,17 +17054,6 @@ than reading the live one at discharge. Reading it later answers a different
 question - where the broker is pointing *now* - so a Will authorized against one
 account could be published into another, which is exactly what the fence exists to
 stop.
-
-**The affine indeterminate arm needs a test seam, and the seam is load-bearing.**
-`mqttTestAffineGateV` runs immediately before that guard reads its verdict and
-lets a test make the verdict indeterminate for the delivering client. Nothing
-external can: a client resuming an owed copy holds a snapshot established
-moments earlier, and every way of revoking it from outside also closes the
-connection the copy would have arrived on. Without the seam, replacing the
-paced refusal with the deny arm's terminal disposal passes the whole suite -
-and that mutation records `AffineDone` and acks a session-owned QoS 2 exchange
-on a transient identity blip, losing a message an entitled resume should have
-received. The seam is nil in production.
 
 ## TLS material reload
 

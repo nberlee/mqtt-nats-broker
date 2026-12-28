@@ -16,22 +16,13 @@
 package mqtt
 
 import (
-	"fmt"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// issue #115: a clean start over a session that delivers ordinary QoS 2 — one that owns a PUBREL
-// consumer and no affine QoS 2 consumer — is ACCEPTED, and the predecessor generation is
-// discarded and retired.
-//
-// The refusal was a producer naming the PUBREL consumer as an affine target on its own; the PUBREL
-// durable is the affine target's proof source, and a descriptor naming it alone is half a
-// descriptor, which the strict validator refuses by design. The validator stays strict; the
-// producers name the affine target whole or not at all (mqttAffineRetireDescriptor).
+// issue #115: a clean start over a session that delivers QoS 2, one that owns a PUBREL consumer, is
+// ACCEPTED, and the predecessor generation is discarded and retired.
 
 // testPredecessor is one ordinary QoS 2 obligation past PUBREC on a persistent session whose
 // connection has gone: the state a clean start then discards.
@@ -63,9 +54,6 @@ func testCapture(t *testing.T, sess *mqttSession, pi uint16) *testPredecessor {
 	if p.src == _EMPTY_ || p.pubRel == _EMPTY_ {
 		t.Fatalf("fixture: the session holds no source (%q) or PUBREL (%q) consumer", p.src, p.pubRel)
 	}
-	if sess.q2AffConsumer != nil {
-		t.Fatalf("fixture: an ordinary QoS 2 session holds an affine consumer %q", sess.q2AffConsumer.Durable)
-	}
 	reg, _, err := sess.jsa.loadInflightRecord(mqttInflightSubject(p.idHash, p.gen, pi))
 	if err != nil || reg == nil || !mqttInflightPastPubRec(reg.State) {
 		t.Fatalf("fixture: the register is not past PUBREC: %+v (%v)", reg, err)
@@ -96,7 +84,7 @@ func (p *testPredecessor) discardedAndRetired(t *testing.T, s *Server, cid strin
 }
 
 // T1: the bullet's reproduction (v5, Session Expiry 60, one ordinary QoS 2 delivery past PUBREC,
-// then a Clean Start) on one broker. Mutation M1 (the request names the PUBREL durable alone).
+// then a Clean Start) on one broker.
 func TestCleanStartOverAnOrdinaryQoS2SessionIsAccepted(t *testing.T) {
 	const cid = "f113-t1"
 	o := testMQTTDefaultOptions()
@@ -150,7 +138,6 @@ func TestCleanStartOverAnOrdinaryQoS2SessionIsAccepted(t *testing.T) {
 // T2: the same refusal on a PEER broker, the route issue #107 WP-F W2's discarded-generation witness
 // found it on: a persistent 3.1.1 QoS 2 session past PUBREC on broker A, then a clean-session
 // CONNECT on broker B sharing A's JetStream. B's finalize must close A's generation with Discard.
-// Mutation M1.
 func TestCleanStartOnAPeerOverAnOrdinaryQoS2SessionIsAccepted(t *testing.T) {
 	const cid = "f113-t2"
 	oA := testMQTTDefaultOptions()
@@ -207,88 +194,5 @@ func TestCleanStartOnAPeerOverAnOrdinaryQoS2SessionIsAccepted(t *testing.T) {
 	}
 	if pt, _, ok := testMQTTReadPacketReady(rB, 3*time.Second); ok {
 		t.Fatalf("the clean-started session on B received packet 0x%x from the discarded generation", pt&mqttPacketMask)
-	}
-}
-
-// T4: the retirement a clean start carries over an ordinary QoS 2 session names no affine target
-// and no PUBREL consumer. Mutation M1.
-func TestTheCleanStartRetirementNamesNoAffineTarget(t *testing.T) {
-	const cid = "f113-t4"
-	o := testMQTTDefaultOptions()
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, subr, sess, pi, _ := testQoS2Delivered(t, o, s, cid)
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	p := testCapture(t, sess, pi)
-
-	var retire atomic.Pointer[mqttRetirementRequest]
-	pre := func(tr *mqttAuthorityTransition) {
-		if tr.Retire != nil && tr.Retire.Gen == p.gen {
-			r := *tr.Retire
-			retire.Store(&r)
-		}
-	}
-	p.asm.jsa.testTransitionPresend.Store(&pre)
-	t.Cleanup(func() { p.asm.jsa.testTransitionPresend.Store(nil) })
-	sub.Close()
-
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, false)
-	r := retire.Load()
-	if r == nil {
-		t.Fatal("the clean start's handoff carried no retirement of the predecessor")
-	}
-	if got := fmt.Sprintf("%q/%q/%q", r.AffineDurable, r.AffineGen, r.PubRelDurable); got != `""/""/""` {
-		t.Fatalf("the retirement of an ordinary QoS 2 session named an affine target %s", got)
-	}
-}
-
-// T3: the producers' projection names an affine target whole or not at all, and the validator it
-// feeds stays strict: a PUBREL durable named alone — the shape every ordinary QoS 2 session
-// produced before issue #115 — is still REFUSED when it reaches the validator unprojected. Mutations M2,
-// M3 (the projection drops a whole or partial affine target) and M4 (the validator accepts an empty
-// affine pair whatever the PUBREL name says).
-func TestAnAffineDescriptorIsNamedWholeOrNotAtAll(t *testing.T) {
-	const id = "f113-t3"
-	idHash := getHash(id)
-	_, _, pubRelDur := mqttPubRelNames(idHash, testGen)
-	_, _, affDur := mqttQ2AffineNames(idHash, testGen2)
-
-	for _, tc := range []struct {
-		name                string
-		affDur, affGen, rel string
-		want                [3]string
-	}{
-		{"nothing named", "", "", "", [3]string{}},
-		{"an ordinary QoS 2 session's PUBREL consumer alone", "", "", pubRelDur, [3]string{}},
-		{"a whole affine target", affDur, testGen2, pubRelDur, [3]string{affDur, testGen2, pubRelDur}},
-		{"an affine durable without its generation", affDur, "", pubRelDur, [3]string{affDur, "", pubRelDur}},
-	} {
-		d, g, r := mqttAffineRetireDescriptor(tc.affDur, tc.affGen, tc.rel)
-		if got := [3]string{d, g, r}; got != tc.want {
-			t.Fatalf("%s: projected to %q, want %q", tc.name, got, tc.want)
-		}
-	}
-	if err := mqttValidateAffineDescriptor(idHash, testGen, testGen2, affDur, pubRelDur); err != nil {
-		t.Fatalf("a whole affine target was refused: %v", err)
-	}
-	if err := mqttValidateAffineDescriptor(idHash, testGen, "", affDur, pubRelDur); err == nil ||
-		!strings.Contains(err.Error(), "malformed affine generation") {
-		t.Fatalf("an affine durable without its generation was not refused as malformed: %v", err)
-	}
-
-	// THE STRICT VALIDATOR, fed the unprojected PUBREL-only shape directly and through the intent
-	// gate that persists it.
-	if err := mqttValidateAffineDescriptor(idHash, testGen, "", "", pubRelDur); err == nil {
-		t.Fatal("a PUBREL consumer named alone was accepted as an affine descriptor")
-	}
-	if err := mqttValidateRetireTargets(idHash, testGen, mqttClosingTargets{PubRelDurable: pubRelDur}); err == nil {
-		t.Fatal("a Clean Start whose retirement names a PUBREL consumer alone was accepted")
-	}
-	if err := mqttValidateRetireTargets(idHash, testGen, mqttClosingTargets{}); err != nil {
-		t.Fatalf("a Clean Start whose retirement names no affine target was refused: %v", err)
 	}
 }

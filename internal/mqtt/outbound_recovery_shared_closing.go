@@ -18,7 +18,7 @@ import "sync/atomic"
 // A discarded generation's SHARED CLOSING belongs to its recovery owner (issue #107 7e).
 //
 // The two teardown routes close a generation's acquisition ledger inline, but the clean-start
-// HANDOFF never did: its finalization writes the discarding closure and enrols the affine target,
+// HANDOFF never did: its finalization writes the discarding closure,
 // shared groups are deliberately not enrolled (outbound_close_enrol.go), and nothing else ever
 // sealed or released the displaced generation's acquisitions — they stayed listed, their
 // incarnations held, for ever. The root the discarding closure planted is the durable owner that

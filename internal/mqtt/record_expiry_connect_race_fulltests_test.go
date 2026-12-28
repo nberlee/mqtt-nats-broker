@@ -70,7 +70,7 @@ func TestRecordExpiryRacingALocalConnectLosesItsClaim(t *testing.T) {
 	al := asm.jsa.loadOutboundAuthority(cid, asm.sessStreamEpoch)
 	if al.status == mqttOutboundAbsent {
 		testAcceptAndBindAs(t, &asm.jsa, asm.domainTk, cid, asm.sessStreamEpoch, mqttNewInflightNonce(),
-			_EMPTY_, mqttNewInflightNonce(), false, mqttClosingTargets{}, false)
+			_EMPTY_, mqttNewInflightNonce(), false, false)
 		al = asm.jsa.loadOutboundAuthority(cid, asm.sessStreamEpoch)
 	}
 	if al.rec == nil {

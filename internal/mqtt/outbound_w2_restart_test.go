@@ -84,15 +84,10 @@ func TestARestartedBrokerRetiresADiscardedGenerationsConsumers(t *testing.T) {
 	if !facts.RootEnrolled || facts.Cert != nil {
 		t.Fatalf("fact 3: want an enrolled reachable root and no certificate yet: enrolled=%v cert=%+v", facts.RootEnrolled, facts.Cert)
 	}
-	// (4) the affine target is enrolled - VACUOUS: this generation has no affine consumer at all.
+	// The generation's resources are all readable.
 	res, unreadable, rerr := f.asm.enumerateGenerationResources(f.id, f.epoch(), f.gen)
 	if rerr != nil || unreadable != 0 || len(res) == 0 {
 		t.Fatalf("enumerating the generation's resources: %d resources, %d unreadable (%v)", len(res), unreadable, rerr)
-	}
-	for _, r := range res {
-		if r.Kind == mqttResourceAffineConsumer {
-			t.Fatalf("fact 4 is not vacuous here: the generation carries affine resource %q", r.Inc)
-		}
 	}
 	if blocks := mqttAdoptedReleaseBlockedBy(f.id, f.gen, facts); len(blocks) != 0 {
 		t.Fatalf("the release gate blocks on the persisted state: %v", blocks)

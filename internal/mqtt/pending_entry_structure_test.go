@@ -612,7 +612,7 @@ func pendingStructureProductionConfig() pendingStructureConfig {
 		expectAny:   "mqttExpectAny",
 		identity:    set("kind", "ev", "regNonce", "slot", "slot.name", "slot.nonce", "allocFence", "demotedKind"),
 		substate: set("regPending", "regCancelled", "regForeign", "markerOpaque", "regRecoveryOpaque",
-			"regRecoveryDemoted", "regRecoveryPlaceholder", "terminalReconcile", "awaitingPubCompOwner"),
+			"regRecoveryDemoted", "regRecoveryPlaceholder", "awaitingPubCompOwner"),
 	}
 }
 
@@ -633,7 +633,7 @@ var pendingStructureActs = map[string]int{
 	"resendPendingRedelivery":    2, // and the replay hint's validation, which a fast allocation's hint does not take
 	"mqttProcessPublishReceived": 7, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
 	"drainClaimEligibleLocked":   1,
-	"pubRelWriteKindLocked":      3, // the PUBREL callback's exact-kind check at write entry
+	"pubRelWriteKindLocked":      2, // the PUBREL callback's exact-kind check at write entry
 }
 
 func TestPendingEntryStructureIsClosed(t *testing.T) {
@@ -808,8 +808,8 @@ func TestPendingEntryStructureEngineReportsEveryBypass(t *testing.T) {
 // is its kind": a send section opening or closing (sendNonce, res, sendSettle), a send outcome
 // (transmitted, markerSeq, intentUnresolved), a slot PHASE on the same slot (slot.seq, .state,
 // .acq, .actionLive, .actionToken, .claim, .claimSeq, .abandonedAck, regSeq), a delivery refresh
-// of a resident acting entry (trackPublish), affine and PUBREL record facts, the ledger charge
-// (custody, set only), a settled store (regPending cleared) and the terminal reconcile marker.
+// of a resident acting entry (trackPublish), PUBREL record facts, the ledger charge (custody, set
+// only) and a settled store (regPending cleared).
 // No RESIDENT row names kind, ev, regNonce, slot, slot.name or slot.nonce: the identity rule
 // refuses those outright.
 //
@@ -821,8 +821,6 @@ var pendingStructureFieldWrites = map[string]int{
 	"beginDeniedFastSettlementLocked|fast.denied|RESIDENT":          1, // a denied restored allocation stays resident, never sent again here, until its source ACK is confirmed
 	"adoptAcquiredPublishAction|slot.acq|RESIDENT":                  1,
 	"adoptAcquiredPublishAction|slot.seq|RESIDENT":                  1,
-	"advancePublishTerminal|slot.seq|RESIDENT":                      1,
-	"advancePublishTerminal|slot.state|RESIDENT":                    1,
 	"advanceResidentAfterClearanceLocked|regSeq|RESIDENT":           1,
 	"advanceResidentAfterClearanceLocked|slot.actionLive|RESIDENT":  1,
 	"advanceResidentAfterClearanceLocked|slot.actionToken|RESIDENT": 1,
@@ -837,7 +835,6 @@ var pendingStructureFieldWrites = map[string]int{
 	"beginSendLocked|sendNonce|RESIDENT":                            1,
 	"bindAbandonedAckOrigin|slot.abandonedAck|RESIDENT":             1,
 	"bindAbandonedAckOrigin|slot.acq|RESIDENT":                      1,
-	"bindActionToPubRelLocked|pubRelAffRef|DETACHED":                1,
 	"condemnSendLocked|sendSettle|RESIDENT":                         1,
 	"confirmInflightRegister|regPending|RESIDENT":                   1,
 	"drainPublishAction|slot.acq|RESIDENT":                          1,
@@ -850,15 +847,10 @@ var pendingStructureFieldWrites = map[string]int{
 	"endPublishSend|transmittedOn|RESIDENT":                         1,
 	"endSendCore|sendNonce|RESIDENT":                                1,
 	"endSendCore|sendSettle|RESIDENT":                               1,
-	"intendPubRelSlotOnly|slot.acq|RESIDENT":                        1,
-	"intendPubRelSlotOnly|slot.seq|RESIDENT":                        1,
-	"intendPubRelSlotOnly|slot.state|RESIDENT":                      1,
 	"intendPubRelSlot|slot.acq|RESIDENT":                            1,
 	"intendPubRelSlot|slot.seq|RESIDENT":                            1,
 	"intendPubRelSlot|slot.state|RESIDENT":                          2,
 	"markRecoveredCustodyLocked|custody|RESIDENT":                   2,
-	"mqttDeliverQ2AffineCb|q2AffClaim|RESIDENT":                     1,
-	"mqttDeliverQ2AffineCb|q2AffCopy|RESIDENT":                      1,
 	"mqttNewBoundOpaque|ev|CONSTRUCTOR":                             1,
 	"mqttNewBoundOpaque|jsDur|CONSTRUCTOR":                          1,
 	"mqttNewBoundOpaque|kind|CONSTRUCTOR":                           1,
@@ -890,9 +882,8 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttNewReleasedDelivery|kind|CONSTRUCTOR":                      1,
 	"mqttNewTerminalReservation|custody|CONSTRUCTOR":                1,
 	"mqttNewTerminalReservation|ev|CONSTRUCTOR":                     1,
-	"mqttNewTerminalReservation|terminalReconcile|CONSTRUCTOR":      1,
 	"mqttPromoteLanded|ev|CONSTRUCTOR":                              1,
-	"mqttPromoteLanded|kind|CONSTRUCTOR":                            2,
+	"mqttPromoteLanded|kind|CONSTRUCTOR":                            1,
 	"mqttPromoteLanded|markerSeq|CONSTRUCTOR":                       1,
 	"mqttPromoteLanded|qos|CONSTRUCTOR":                             1,
 	"mqttPromoteLanded|regNonce|CONSTRUCTOR":                        1,
@@ -900,10 +891,6 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttPromoteLanded|regSeq|CONSTRUCTOR":                          1,
 	"mqttPromoteLanded|slot|CONSTRUCTOR":                            1,
 	"mqttPromoteLanded|transmitted|CONSTRUCTOR":                     1,
-	"mqttPromotePubRelAction|custody|CONSTRUCTOR":                   2,
-	"mqttPromotePubRelAction|ev|CONSTRUCTOR":                        1,
-	"mqttPromotePubRelAction|kind|CONSTRUCTOR":                      2,
-	"mqttPromotePubRelAction|pubRelAffRef|CONSTRUCTOR":              1,
 	"mqttPromoteRetainedLanded|ev|CONSTRUCTOR":                      1,
 	"mqttPromoteRetainedLanded|kind|CONSTRUCTOR":                    1,
 	"mqttPromoteRetainedLanded|markerSeq|CONSTRUCTOR":               1,
@@ -923,7 +910,7 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttReactivate|kind|CONSTRUCTOR":                               1,
 	"mqttReactivate|regForeign|CONSTRUCTOR":                         1,
 	"mqttReactivate|regRecoveryDemoted|CONSTRUCTOR":                 1,
-	"mqttRecoveredPending|kind|CONSTRUCTOR":                         2,
+	"mqttRecoveredPending|kind|CONSTRUCTOR":                         1,
 	"mqttRecoveredPending|markerOpaque|CONSTRUCTOR":                 2,
 	"mqttRecoveredPending|markerSeq|CONSTRUCTOR":                    2,
 	"mqttRecoveredPending|regRecoveryPlaceholder|CONSTRUCTOR":       1,
@@ -940,18 +927,12 @@ var pendingStructureFieldWrites = map[string]int{
 	"phaseSlotToPubRelReady|regSeq|RESIDENT":                        1,
 	"phaseSlotToPubRelReady|slot.seq|RESIDENT":                      1,
 	"phaseSlotToPubRelReady|slot.state|RESIDENT":                    1,
-	"recoverInflightRegistersOnce|regSeq|RESIDENT":                  1,
-	"recoverInflightRegistersOnce|slot.claimSeq|RESIDENT":           1,
-	"recoverInflightRegistersOnce|slot.claim|RESIDENT":              1,
-	"recoverInflightRegistersOnce|slot.seq|RESIDENT":                1,
-	"recoverInflightRegistersOnce|slot.state|RESIDENT":              1,
 	"recoverInflightRegistersOnce|transmitted|RESIDENT":             1, // issue #90 Site 4 (ii): a send outcome — same-allocation resident (recoveredResidentEligibleLocked), monotone false->true, under sess.mu; marker debt untouched
 	"resolvePubRelIntent|slot.acq|RESIDENT":                         1,
 	"resolvePubRelIntent|slot.seq|RESIDENT":                         1,
 	"resolvePubRelIntent|slot.state|RESIDENT":                       1,
 	"resolveUnacquiredPublishAction|slot.acq|RESIDENT":              1,
 	"resolveUnacquiredPublishAction|slot.seq|RESIDENT":              1,
-	"retainAndReconcileTerminal|terminalReconcile|RESIDENT":         3,
 	"retrackPublishLocked|transmitted|RESIDENT":                     1,
 	"retrackPublishLocked|transmittedOn|RESIDENT":                   1,
 	"retrackPublishLocked|sendNonce|RESIDENT":                       1, // a reinstalled entry drops a token its section's ended hold no longer names, under sess.mu
@@ -990,13 +971,11 @@ var pendingStructureEscapes = map[string]int{
 	"advanceResidentAfterClearanceLocked|INLIT":                     2,
 	"applyDisposalRecoveryLocked|STORE h.entry":                     1,
 	"attemptOwedMaterialization|ARG phaseSlotToPubRelReady":         1,
-	"attemptTerminalRegisterReleaseOnce|ARG advancePublishTerminal": 1,
 	"attempt|ARG continueAbandonedRetainedPubRel":                   1,
 	"attempt|ARG delete":                                            1,
 	"attempt|ARG intendPubRelSlot":                                  1,
 	"attempt|ARG resolvePubRelIntent":                               2,
 	"attempt|ARG retrackPublishLocked":                              1,
-	"bindActionToPubRelLocked|ARG mqttPromotePubRelAction":          1,
 	"bindActionToPubRelLocked|ARG setPendingLocked":                 1,
 	"bindRecoveryOpaqueLocked|ARG mqttExpectExactly":                1,
 	"bindRecoveryOpaqueLocked|ARG mqttNewBoundOpaque":               1,
@@ -1022,7 +1001,6 @@ var pendingStructureEscapes = map[string]int{
 	"continueAbandonedRetainedPubRel|INLIT":                              1,
 	"drainClaimDispositionLocked|ARG provenUnsentReleasableLocked":       1,
 	"drainClaimEligibleLocked|RETURN":                                    1,
-	"dropProvenUnsentEntry|RETURN":                                       1, // the wrapper of dropProvenUnsentEntryFor
 	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterFor":             1,
 	"durableRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"endSendCore|ARG handOffAcknowledgedPublish":                         2,
@@ -1058,15 +1036,12 @@ var pendingStructureEscapes = map[string]int{
 	"installTerminalReservationLocked|ARG mqttExpectExactly":            1,
 	"installTerminalReservationLocked|ARG mqttNewTerminalReservation":   1,
 	"installTerminalReservationLocked|ARG setPendingLocked":             2,
-	"intendPubRelSlotOnly|ARG resolvePubRelIntent":                      1,
 	"intendPubRelSlot|ARG bindAbandonedAckOrigin":                       1,
 	"intendPubRelSlot|ARG finishAbandonedAckResolution":                 1,
-	"intendPubRelSlot|ARG intendPubRelSlotOnly":                         1,
 	"intendPubRelSlot|ARG resolvePubRelIntent":                          4,
 	"mqttAckSnapshot|RETURN":                                            1,
 	"mqttDeliverQoS12Offer|ARG provenUnsentReleasableLocked":            1,
 	"discardUnsentDelivery|ARG finalizeDrainSource":                     1, // a proven-unsent delivery's discard (expiry, at delivery or flush; oversize)
-	"mqttDeliverQ2AffineCb|ARG provenUnsentReleasableLocked":            1,
 	"mqttExpectCaptured|ARG mqttExpectExactly":                          1,
 	"mqttExpectExactly|INLIT":                                           1,
 	"mqttNewAbandonedRetainedPubRel|RETURN":                             1,
@@ -1100,7 +1075,7 @@ var pendingStructureEscapes = map[string]int{
 	"mqttProcessPublishReceived|ARG retrackPublishLocked":               3,
 	"mqttProcessPublishReceived|ARG scheduleIntentResolution":           2,
 	"mqttProcessPublishReceived|DEREFCOPY":                              1,
-	"mqttProcessPublishReceived|FUNCVALUE releaseRegister":              6,
+	"mqttProcessPublishReceived|FUNCVALUE releaseRegister":              4,
 	"mqttPromoteLanded|DEREFCOPY":                                       1,
 	"mqttPromoteLanded|RETURN":                                          1,
 	"mqttPromotePubRelAction|RETURN":                                    1,
@@ -1174,9 +1149,6 @@ var pendingStructureEscapes = map[string]int{
 	"resolvePubRelIntent|ARG finishAbandonedAckResolution":              1,
 	"resolveUnacquiredPublishAction|ARG handOffAcknowledgedPublish":     3,
 	"releaseUnacquiredPublishAction|ARG handOffAcknowledgedPublish":     1, // a batched acquisition known not to have landed
-	"retainAndReconcileTerminal|ARG mqttExpectExactly":                  1,
-	"retainAndReconcileTerminal|ARG mqttNewTerminalReservation":         1,
-	"retainAndReconcileTerminal|ARG setPendingLocked":                   1,
 	"retireReleasedDeliveryLocked|ARG mqttExpectExactly":                1,
 	"retireReleasedDeliveryLocked|ARG mqttNewTerminalReservation":       1,
 	"retireReleasedDeliveryLocked|ARG setPendingLocked":                 1,

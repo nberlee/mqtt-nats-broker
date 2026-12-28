@@ -68,93 +68,58 @@ func testColdResume(t *testing.T, e *testInflightEnv) *mqttSession {
 
 // T33. The REAL producer writes `pending-create`; a cold resume routes the fence to the drop list
 // under its own disposition, deletes exactly that fence (confirmed), installs no acting entry, and
-// does not withhold allocation. Subtest `affine`: the slot-only class persists its fence through
-// the validated create-only entry, and the recovery partition diverts it BEFORE the affine claim
-// pass ever receives it.
-//
-// Deliberately NOT parallel: the claim-pass witness is a package-level seam.
+// does not withhold allocation.
 func TestPendingFenceFromTheProducerIsDroppedOnColdResume(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		affine bool
-	}{
-		{"ordinary", false},
-		{"affine", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := testNewInflightEnv(t, "f088-t33-"+tc.name)
-			dur := e.sess.idHash + "_" + nuid.Next()
-			if tc.affine {
-				dur = mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_fence"
-			} else {
-				e.acceptUnderServingAuthority(t)
-			}
-			e.sess.mu.Lock()
-			pi := e.sess.bumpPI()
-			e.sess.mu.Unlock()
-			fence, fseq := testWriteFence(t, e, pi, dur, 4, mqttNewInflightNonce())
-			if mqttDurIsSlotOnlyClass(fence.Dur) != tc.affine {
-				t.Fatalf("fixture: the fence's class is wrong: %q", fence.Dur)
-			}
-			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
+	e := testNewInflightEnv(t, "f088-t33-ordinary")
+	dur := e.sess.idHash + "_" + nuid.Next()
+	e.acceptUnderServingAuthority(t)
+	e.sess.mu.Lock()
+	pi := e.sess.bumpPI()
+	e.sess.mu.Unlock()
+	_, fseq := testWriteFence(t, e, pi, dur, 4, mqttNewInflightNonce())
+	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 
-			var mu sync.Mutex
-			var claimed bool
-			mqttTestClaimRecoveredHook.Set(func(in []mqttRecoveredInflightReg) {
-				for _, r := range in {
-					if r.rec != nil && r.rec.Nonce == fence.Nonce {
-						mu.Lock()
-						claimed = true
-						mu.Unlock()
-					}
-				}
-			})
-			t.Cleanup(func() { mqttTestClaimRecoveredHook.Set(nil) })
-			var deleted []uint64
-			e.asm.mu.Lock()
-			e.asm.testInflightDelete = func(seq uint64) error {
-				mu.Lock()
-				deleted = append(deleted, seq)
-				mu.Unlock()
-				return e.asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
-			}
-			e.asm.mu.Unlock()
+	var mu sync.Mutex
+	var deleted []uint64
+	e.asm.mu.Lock()
+	e.asm.testInflightDelete = func(seq uint64) error {
+		mu.Lock()
+		deleted = append(deleted, seq)
+		mu.Unlock()
+		return e.asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
+	}
+	e.asm.mu.Unlock()
 
-			restored := testColdResume(t, e)
-			mu.Lock()
-			gotDeleted, gotClaimed := append([]uint64(nil), deleted...), claimed
-			mu.Unlock()
-			if gotClaimed {
-				t.Fatal("the affine claim pass received a pending fence: recovery must divert fences before it")
-			}
-			found := false
-			for _, s := range gotDeleted {
-				if s == fseq {
-					found = true
-				}
-			}
-			if !found {
-				t.Fatalf("recovery must delete exactly the observed fence at %d, deleted %v", fseq, gotDeleted)
-			}
-			if rec, smsg, _ := e.asm.loadInflightRecord(subject); smsg != nil {
-				t.Fatalf("the fence must be gone (confirmed), found %+v", rec)
-			}
-			restored.mu.Lock()
-			_, acting := restored.pendingPublish[pi]
-			incomplete := restored.piSpaceIncomplete
-			withholds := restored.custody.withholdsAllocation()
-			restored.mu.Unlock()
-			if acting {
-				t.Fatal("recovery installed an entry for a pending fence")
-			}
-			if incomplete || withholds {
-				t.Fatalf("a dropped fence must not withhold allocation: incomplete=%v withholds=%v", incomplete, withholds)
-			}
-		})
+	restored := testColdResume(t, e)
+	mu.Lock()
+	gotDeleted := append([]uint64(nil), deleted...)
+	mu.Unlock()
+	found := false
+	for _, s := range gotDeleted {
+		if s == fseq {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("recovery must delete exactly the observed fence at %d, deleted %v", fseq, gotDeleted)
+	}
+	if rec, smsg, _ := e.asm.loadInflightRecord(subject); smsg != nil {
+		t.Fatalf("the fence must be gone (confirmed), found %+v", rec)
+	}
+	restored.mu.Lock()
+	_, acting := restored.pendingPublish[pi]
+	incomplete := restored.piSpaceIncomplete
+	withholds := restored.custody.withholdsAllocation()
+	restored.mu.Unlock()
+	if acting {
+		t.Fatal("recovery installed an entry for a pending fence")
+	}
+	if incomplete || withholds {
+		t.Fatalf("a dropped fence must not withhold allocation: incomplete=%v withholds=%v", incomplete, withholds)
 	}
 }
 
-// T34. The provenance is enforced at the boundary, for every class.
+// T34. The provenance is enforced at the boundary.
 func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "f088-t34")
@@ -270,15 +235,11 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 		}
 	})
 	t.Run("(e)+(h) the generic sinks refuse to mint or carry pending-create", func(t *testing.T) {
-		affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_t34"
-		sparse := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 77, Dur: affDur, Seq: 5, QoS: 1,
+		sparse := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 77, Dur: dur, Seq: 5, QoS: 1,
 			Nonce: mqttNewInflightNonce(), Cancelled: true, CancelOrigin: mqttCancelOriginPendingCreate})
 		s77 := mqttInflightSubject(e.sess.idHash, e.sess.gen, 77)
 		if _, err := e.asm.storeInflightCAS(s77, 0, sparse); err == nil {
 			t.Error("storeInflightCAS must refuse a pending-create body")
-		}
-		if _, err := e.asm.storeInflightPair(s77, 0, 0, sparse); err == nil {
-			t.Error("storeInflightPair must refuse a pending-create body")
 		}
 		ref := mqttSlotRefFromRecord(subject, amsg.Sequence, admitted)
 		if _, ok := e.sess.casInflightSlot(e.c, *ref, _EMPTY_, mqttSlotMarkRetired, func(r *mqttInflightRecord) {
@@ -288,58 +249,6 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 		}
 		if rec, smsg := e.loadRegister(t, pi); rec == nil || smsg.Sequence != amsg.Sequence {
 			t.Fatalf("the refused rewrite must leave the occupant untouched, got %+v", rec)
-		}
-	})
-	t.Run("(f) storePendingFenceCAS lands a valid slot-only fence at expectation 0", func(t *testing.T) {
-		affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_t34f"
-		sparse := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 78, Dur: affDur, Seq: 5, QoS: 1,
-			Nonce: mqttNewInflightNonce(), Cancelled: true, CancelOrigin: mqttCancelOriginPendingCreate})
-		s78 := mqttInflightSubject(e.sess.idHash, e.sess.gen, 78)
-		if _, err := e.asm.storePendingFenceCAS(s78, 0, sparse); err != nil {
-			t.Fatalf("a valid slot-only fence must land: %v", err)
-		}
-		if rec, _, _ := e.asm.loadInflightRecord(s78); rec == nil || rec.CancelOrigin != mqttCancelOriginPendingCreate {
-			t.Fatalf("the landed fence must carry its provenance, got %+v", rec)
-		}
-	})
-	t.Run("(g) storePendingFenceCAS refuses a nonzero expectation, an ordinary body and a malformed body", func(t *testing.T) {
-		affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_t34g"
-		mk := func(d string) *mqttInflightRecord {
-			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 79, Dur: d, Seq: 5, QoS: 1,
-				Nonce: mqttNewInflightNonce(), Cancelled: true, CancelOrigin: mqttCancelOriginPendingCreate})
-		}
-		s79 := mqttInflightSubject(e.sess.idHash, e.sess.gen, 79)
-		if _, err := e.asm.storePendingFenceCAS(s79, 3, mk(affDur)); err == nil {
-			t.Error("a nonzero expectation must be refused")
-		}
-		if _, err := e.asm.storePendingFenceCAS(s79, 0, mk(dur)); err == nil {
-			t.Error("an ordinary-class body must be refused")
-		}
-		bad := mk(affDur)
-		bad.QoS = 2
-		if _, err := e.asm.storePendingFenceCAS(s79, 0, bad); err == nil {
-			t.Error("a malformed fence body must be refused")
-		}
-		if _, smsg, _ := e.asm.loadInflightRecord(s79); smsg != nil {
-			t.Fatal("no refused write may land")
-		}
-	})
-	t.Run("(i) the affine claim rewriting cannot write or change the provenance", func(t *testing.T) {
-		affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_t34i"
-		sparse := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 80, Dur: affDur, Seq: 5, QoS: 1,
-			Nonce: mqttNewInflightNonce(), Claim: "another-object", Cancelled: true, CancelOrigin: mqttCancelOriginPendingCreate})
-		s80 := mqttInflightSubject(e.sess.idHash, e.sess.gen, 80)
-		seq, err := e.asm.storePendingFenceCAS(s80, 0, sparse)
-		if err != nil {
-			t.Fatalf("fixture: %v", err)
-		}
-		e.sess.claimRecoveredInflight(e.c, []mqttRecoveredInflightReg{{rec: sparse, seq: seq}}, mqttInflightClaimTransferable)
-		rec, smsg, _ := e.asm.loadInflightRecord(s80)
-		if rec != nil && smsg != nil && smsg.Sequence != seq && rec.CancelOrigin == mqttCancelOriginPendingCreate {
-			t.Fatalf("the claim pass rewrote a pending fence and kept its provenance: %+v", rec)
-		}
-		if rec != nil && rec.CancelOrigin != mqttCancelOriginPendingCreate && rec.Cancelled {
-			t.Fatalf("the claim pass changed a fence's provenance: %+v", rec)
 		}
 	})
 }
@@ -727,7 +636,7 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+			if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil) {
 				t.Fatal("a cancelled allocation must not be admitted")
 			}
 			if tc.afterOpening && !reached {

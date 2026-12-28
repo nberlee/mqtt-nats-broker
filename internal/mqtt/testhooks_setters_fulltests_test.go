@@ -6,42 +6,6 @@ import (
 	"time"
 )
 
-// ---- from outbound_duty_exec.go ----
-
-func setMQTTTestRecoveryReadinessHook(h func()) func() {
-	prev := mqttTestRecoveryReadinessHookV.Load()
-	if h == nil {
-		mqttTestRecoveryReadinessHookV.Store(nil)
-	} else {
-		mqttTestRecoveryReadinessHookV.Store(&h)
-	}
-	return func() { mqttTestRecoveryReadinessHookV.Store(prev) }
-}
-
-// ---- from outbound_recovery_pass.go ----
-
-func setMQTTTestRecoveryRootVisitHook(h func()) func() {
-	prev := mqttTestRecoveryRootVisitHookV.Load()
-	if h == nil {
-		mqttTestRecoveryRootVisitHookV.Store(nil)
-	} else {
-		mqttTestRecoveryRootVisitHookV.Store(&h)
-	}
-	return func() { mqttTestRecoveryRootVisitHookV.Store(prev) }
-}
-
-// ---- from qos2_shared_affine.go ----
-
-func setMQTTTestAssignTailHook(h func()) func() {
-	prev := mqttTestAssignTailHookV.Load()
-	if h == nil {
-		mqttTestAssignTailHookV.Store(nil)
-	} else {
-		mqttTestAssignTailHookV.Store(&h)
-	}
-	return func() { mqttTestAssignTailHookV.Store(prev) }
-}
-
 // ---- from testhooks.go ----
 
 // setMQTTTestConnAckAttemptHook installs (or, with nil, clears) the CONNACK attempt counter and

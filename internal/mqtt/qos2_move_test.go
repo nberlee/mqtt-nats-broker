@@ -1457,10 +1457,9 @@ func TestQoS2FormsRespectMaxPayload(t *testing.T) {
 		testMQTTFlush(t, c, nil, r)
 	})
 
-	// Which form dominates is header-size dependent, and the forms whose size does
-	// NOT scale with the payload (the terminal tombstone, whose body is empty, and
-	// the affine copy, whose identity headers are fixed-width) are the ones an
-	// implementation forgets. Assert directly that the admission budget covers each
+	// Which form dominates is header-size dependent, and the form whose size does
+	// NOT scale with the payload (the terminal tombstone, whose body is empty) is
+	// the one an implementation forgets. Assert directly that the admission budget covers each
 	// of them for a tiny publish, where they dominate — the server rows above
 	// cannot isolate a single form once more than one exceeds the budget.
 	t.Run("every form is budgeted for a tiny publish", func(t *testing.T) {
@@ -1475,14 +1474,6 @@ func TestQoS2FormsRespectMaxPayload(t *testing.T) {
 			{"hold", mqttComputeNatsMsgSize(tiny, true, 0, _EMPTY_, false, _EMPTY_, _EMPTY_) +
 				mqttQoS2GenHeaderMax + mqttQoS2HoldCASHeaderMax},
 			{"terminal", mqttQoS2TerminalRecordMax()},
-			{"affine", mqttQ2AffineFormMax(tiny, false)},
-			// The ASSIGNMENT CLAIM form, added by issue #69. It is payload-independent, so
-			// for a tiny payload it can dominate — and an admission budget that omits it
-			// admits a PUBLISH whose claim can never be stored, so no election can ever
-			// be won and the group delivery is re-offered forever. This row is what makes
-			// the WIRING observable: the bound existing is not the same as
-			// mqttMaxQoS2FormSize taking it into account.
-			{"assignment claim", mqttQ2AffClaimRecordMax()},
 		} {
 			if f.size > budget {
 				t.Fatalf("the %s form is %d bytes but the admission budget is only %d", f.name, f.size, budget)

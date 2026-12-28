@@ -165,7 +165,7 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 			break
 		}
 		if f.shared {
-			continue // shared QoS 2 is already session-affine; shared QoS 1 may redistribute
+			continue // shared QoS 1 may redistribute
 		}
 		for _, sid := range mqttUnsubSids(f.sessionKey()) {
 			cc, ok := sess.cons[sid]

@@ -15,7 +15,7 @@ package mqtt
 
 // Classifying what a fresh allocation meets on its identifier's subject (issue #107, row 1).
 //
-// storeInflightRegister's retry loop interleaves three things: reading the subject, DECIDING
+// The admission ladder (runInflightAdmission) interleaves three things: reading the subject, DECIDING
 // what the occupant is, and CARRYING OUT the side effects that decision implies — a source
 // suppression, a confirmed reap, an abandonment. The conversion needs the middle one
 // on its own, because the admitting batch has to know which disposition it is implementing
@@ -284,7 +284,7 @@ func mqttClassifyInflightSlot(obs mqttSlotObservation, want mqttAllocationIntent
 // The equivalence harness, and why it is gone
 // ---------------------------------------------------------------------------
 //
-// While storeInflightRegister still carried its own predicates, an audit hook reported from
+// While the ladder still carried its own predicates, an audit hook reported from
 // every arm which arm the ladder TOOK beside which disposition this classifier PREDICTED, and a
 // test drove the real store through planted occupants and failed on any disagreement. That is
 // what earned the replacement: a unit table proves this file self-consistent, never faithful.

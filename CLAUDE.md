@@ -2,7 +2,7 @@
 
 An MQTT 3.1.1 / 5.0 broker over NATS JetStream. The protocols that carry
 session, QoS 2, Will and in-flight state across brokers live in per-feature
-files under `internal/mqtt/` (`qos2_move.go`, `qos2_shared_affine.go`,
+files under `internal/mqtt/` (`qos2_move.go`,
 `sess_incarnation.go`, `sess_teardown.go`, `unsub_drain.go`,
 `inflight_register.go`, `orphan_qos2_sweep.go`).
 
@@ -92,15 +92,6 @@ leaves updates `docs/CONFORMANCE.md`. Both in the same change, not later.
   of any other comment stays the owner's call.
 - The history up to v0.1.0-alpha.2 is the former
   [`docs/ROADMAP.md`](https://github.com/nberlee/mqtt-nats-broker/blob/v0.1.0-alpha.2/docs/ROADMAP.md).
-
-### Experimental shared QoS 2
-
-The supported boundary and the reset rule are in `docs/ARCHITECTURE.md` and
-`docs/CONFORMANCE.md`. The experimental affine code is not a regression gate: a sound
-supported-path fix is never rejected or enlarged because an affine test fails. An
-affine-only regression is recorded on
-[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) with the change and
-the failing test, not repaired in passing.
 
 ## An upstream bug belongs upstream
 

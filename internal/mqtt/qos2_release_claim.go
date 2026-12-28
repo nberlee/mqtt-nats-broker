@@ -61,8 +61,7 @@
 //     sufficient for a CLAIM either, which is why every claim delete is sequenced.
 //  3. A DISCARD NEVER REAPS ITS OWN `discarded` CLAIM. It is the only durable
 //     proof that a late releaser must lose, so reaping it at teardown time re-opens
-//     exactly the window this file closes — the same rule as discardQ2AffClaimsFor,
-//     where claims are marked and never released. Nothing can license reaping it
+//     exactly the window this file closes. Nothing can license reaping it
 //     THERE, because "no releaser is still in flight" is not provable.
 //     The aged orphan sweep (orphan_qos2_sweep.go) may retire one, and only under
 //     an ordering teardown cannot offer: it destroys the HOLD RECORD FIRST and

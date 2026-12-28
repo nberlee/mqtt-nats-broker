@@ -70,7 +70,7 @@ func (sess *mqttSession) installDisposalLocked(c *client, ev mqttDenyEvidence) *
 	if !ok || ent.Gen != ev.Gen || ent.Tenure != ev.Tenure || srv == nil || cur == nil ||
 		cur.regPending || cur.regForeign || cur.markerOpaque ||
 		cur.regNonce != ev.Nonce || cur.ev.lin != ev.Lin || cur.jsDur != ev.Dur ||
-		cur.sseq != ev.Seq || !sess.cpending.records(ev.Dur, ev.Seq, ev.PI) || cur.qos == 0 || mqttDurIsSlotOnlyClass(ev.Dur) ||
+		cur.sseq != ev.Seq || !sess.cpending.records(ev.Dur, ev.Seq, ev.PI) || cur.qos == 0 ||
 		ev.Subject != sess.inflightSubjectLocked(ev.PI) || sess.pendingPubRel[ev.PI] != nil {
 		return nil
 	}
@@ -282,7 +282,7 @@ func (sess *mqttSession) offerDisposalLocked(dur, reply string, seq uint64) bool
 		if !sess.disposalCurrentLocked(w) {
 			continue
 		}
-		if mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(dur), dur, seq) {
+		if mqttSourceAckReplyBinds(reply, mqttStreamName, dur, seq) {
 			w.reply = reply
 		}
 		sess.armDisposalLocked(w)
@@ -590,7 +590,7 @@ func (w *mqttDisposal) endIfDisplacedAndSourceSettled() bool {
 func (w *mqttDisposal) sourceSettled() bool {
 	sess := w.sess
 	dur, seq := w.key.dur, w.key.seq
-	stream := mqttInflightSourceStream(dur)
+	stream := mqttStreamName
 	infos, ok, err := sess.jsa.lookupConsumersMulti(stream, []string{dur})
 	if err != nil || len(ok) != 1 || !ok[0] {
 		return false // the consumer could not be read: nothing is proven
@@ -755,7 +755,7 @@ func (sess *mqttSession) disposalBlocksReply(reply string) bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	for key := range sess.disposalsBySource {
-		if mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(key.jsDur), key.jsDur, key.sseq) &&
+		if mqttSourceAckReplyBinds(reply, mqttStreamName, key.jsDur, key.sseq) &&
 			sess.disposalBlocksSettlementLocked(key.jsDur, key.sseq) {
 			return true
 		}

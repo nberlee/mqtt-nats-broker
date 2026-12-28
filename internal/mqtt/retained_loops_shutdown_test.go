@@ -115,7 +115,7 @@ func TestRetainedLoopsEndAtShutdown(t *testing.T) {
 		if mqttSlotRefFromRecord(subject, 5, rec) == nil {
 			t.Fatal("the fixture record yields no slot reference, so the loop would skip it")
 		}
-		e.sess.continueRecoveredRetainedTerminals(e.c, []mqttRecoveredRetained{
+		e.sess.continueRecoveredRetainedTerminals([]mqttRecoveredRetained{
 			{kind: mqttRecoveredRetainedTerminal, subject: subject, seq: 5, rec: rec},
 		})
 		time.Sleep(300 * time.Millisecond)

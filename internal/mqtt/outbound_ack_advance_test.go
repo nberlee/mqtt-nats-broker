@@ -516,11 +516,11 @@ func TestAckAdvanceCrossGenerationEndsAClosedObligation(t *testing.T) {
 //
 // Production admits an ordinary obligation beside its exchange in one batch, so an ordinary slot
 // with no exchange is a shape this broker does not write. It is refused rather than completed
-// slot-only: the slot-only arrow would leave the durable record of the obligation saying nothing
+// on the slot alone, which would leave the durable record of the obligation saying nothing
 // about the answer. Both callers share one gate, so both are asserted, and neither may write.
 //
-// Mutation M3: restore "explicit absence means a legacy register" (slot-only), and both arms move
-// the slot. Mutation M5: map the terminal arm's refusal to the slot-only path, and arm (b) does.
+// Mutation M3: restore "explicit absence means a legacy register", and both arms move
+// the slot.
 func TestAckRefusesAnOrdinarySlotWithoutItsExchange(t *testing.T) {
 	t.Parallel()
 	for _, arm := range []string{"successful PUBREC", "PUBACK"} {
@@ -540,7 +540,7 @@ func TestAckRefusesAnOrdinarySlotWithoutItsExchange(t *testing.T) {
 			pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, 41, 1), mqttOfferOrigin{})
 			e.sess.mu.Unlock()
 			testOpenStoreCustody(t, e.sess, pi)
-			if !e.sess.storeInflightRegister(e.c, pi, qos, dur, 41, e.nonceOf(pi), _EMPTY_, _EMPTY_) {
+			if !e.sess.testStoreRegister(e.c, pi, qos, dur, 41, e.nonceOf(pi)) {
 				t.Fatal("fixture: the exchange-less register must land")
 			}
 			subj := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)

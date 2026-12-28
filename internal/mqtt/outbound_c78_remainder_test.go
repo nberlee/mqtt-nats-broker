@@ -328,7 +328,7 @@ func TestConsult78Generation(t *testing.T) {
 		t.Fatal("retirement did not close the old generation's authority")
 	}
 	bt, _, _ := testAcceptAndBindAs(t, &e.asm.jsa, e.asm.domainTk, e.sess.id, e.asm.sessStreamEpoch,
-		mqttNewInflightNonce(), _EMPTY_, mqttNewInflightNonce(), true, mqttClosingTargets{}, false)
+		mqttNewInflightNonce(), _EMPTY_, mqttNewInflightNonce(), true, false)
 	recSeq := testStandingRecordSeq(t, e.asm, e.sess.id)
 	sess.mu.Lock()
 	sess.deriveGenerationLocked(bt.Auth.Gen)

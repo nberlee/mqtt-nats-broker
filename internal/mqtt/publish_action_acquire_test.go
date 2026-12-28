@@ -49,7 +49,7 @@ func testAcquireEnv(t *testing.T, clientID string) (*testInflightEnv, string, mq
 	if err != nil || cur == nil || smsg == nil {
 		t.Fatalf("loading the admitted slot: rec=%+v err=%v", cur, err)
 	}
-	if cur.State != mqttInflightPublish || cur.ActionToken != _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) {
+	if cur.State != mqttInflightPublish || cur.ActionToken != _EMPTY_ {
 		t.Fatalf("the fixture must be a quiescent ORDINARY publish slot, got %+v", cur)
 	}
 	if x, _, xerr := e.asm.jsa.loadOutboundExchange(e.sess.id, e.asm.sessStreamEpoch, testGenOf(e), cur.Lin); xerr != nil || x == nil {
@@ -191,67 +191,6 @@ func TestMQTTPublishActionRefusedAcquisitionLeavesAPeersToken(t *testing.T) {
 	e.sess.drainPublishAction(e.c, tok)
 	if after, _, _ := e.asm.loadInflightRecord(subject); after == nil || after.ActionToken != peer {
 		t.Fatalf("the peer's action must be untouched: %+v", after)
-	}
-}
-
-// AN ACQUISITION RECORDS THE COUNTER IT ACTUALLY WROTE (issue #100 C-I, holistic review round 4,
-// finding 2). casInflightSlot refreshes its CAS base on every internal attempt, and a peer that
-// acquired and DRAINED in between leaves custody unchanged and the token clear — so the token
-// and custody predicates both pass while the counter has moved. The caller derived its expected
-// counter and the entry's recorded one from its OUTER read, so a CAS landing at k+2 while the
-// entry says k+1 makes this exchange's own acknowledgement read as a successor's, and the
-// terminal cleanup it owes is dropped.
-//
-// The fixture moves the record from inside the CAS's own load, which is the only window the
-// caller's pre-read cannot see.
-//
-// Mutation M122: drop the acquire arm's counter predicate.
-func TestMQTTPublishActionRefusesACounterItDidNotRead(t *testing.T) {
-	t.Parallel()
-	const pi = uint16(11)
-	e, subject, tok := testAcquireSlotOnlyEnv(t, "acquire-counter", pi)
-	outerAcq := tok.slot.acq
-	var loads, moved atomic.Int64
-	e.asm.mu.Lock()
-	load := e.asm.testInflightLoad
-	store := e.asm.testInflightStore
-	e.asm.testInflightLoad = func(subj string) (*mqttInflightRecord, *StoredMsg, error) {
-		cur, smsg, err := load(subj)
-		if subj != subject || err != nil || cur == nil || smsg == nil {
-			return cur, smsg, err
-		}
-		// Load 1 is acquirePublishAction's own read; load 2 is the CAS's base.
-		if loads.Add(1) == 2 && moved.CompareAndSwap(0, 1) {
-			peer := *cur
-			peer.Acq++ // a peer acquired and drained: counter advanced, token clear
-			if _, werr := store(subj, smsg.Sequence, &peer); werr != nil {
-				t.Errorf("installing the peer's drained acquisition: %v", werr)
-				return cur, smsg, err
-			}
-			return load(subj)
-		}
-		return cur, smsg, err
-	}
-	e.asm.mu.Unlock()
-
-	acquired := e.sess.acquirePublishAction(e.c, pi, &tok)
-	if moved.Load() == 0 {
-		t.Fatal("the fixture never reached the CAS's own load, so nothing here is tested")
-	}
-	if acquired {
-		t.Fatal("an acquisition whose base moved under it must not report success: its counter " +
-			"would name a transmission the slot never carried")
-	}
-	cur, _, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil {
-		t.Fatalf("reading the slot after the refusal: %+v %v", cur, err)
-	}
-	if cur.ActionToken != _EMPTY_ {
-		t.Fatalf("a refused acquisition left a token on the record: %+v", cur)
-	}
-	if cur.Acq != outerAcq+1 {
-		t.Fatalf("the record's counter is %d, want the peer's %d — this call must not have "+
-			"advanced it", cur.Acq, outerAcq+1)
 	}
 }
 

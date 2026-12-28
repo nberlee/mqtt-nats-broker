@@ -314,7 +314,7 @@ func (x *testSharedReleaseEnv) seedJoin(t *testing.T, target mqttSharedGroupName
 	// free and whose nonce the void verdict may name (issue #103): the durable pair still holds
 	// its unsent marker, so nothing was ever put on the wire under this identifier. The
 	// marker sequence is what says so, exactly as a confirmed register store leaves it
-	// (storeInflightRegister's step-3 capture).
+	// (the ladder's marker capture).
 	//
 	// It used to be built as {regNonce, regSeq: 0} under a comment calling it "transmitted",
 	// which set neither transmitted nor a marker sequence — a shape no production path

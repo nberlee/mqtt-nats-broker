@@ -67,26 +67,12 @@ const (
 	// the $MQTT.shared. space, and a generation's ACQUISITIONS of it are released by the closing from the
 	// generation's acquisition ledger (shared_lifecycle.go). A record carrying the old kind is an
 	// unsupported persisted shape and is refused, never interpreted.
-	//
-	// mqttResourceAffineConsumer is a session's own affine QoS 2 consumer on $MQTT_out.
-	//
-	// ENROLLED rather than provisioned — the consumer already exists, so a provisioning duty
-	// would send an executor to create something that is not this enrolment's to create. Its
-	// cleanup is UNCONDITIONAL, because the consumer belongs to this generation alone and no
-	// other session can hold it.
-	//
-	// It carries the PUBREL durable of the generation it belongs to, as a FIELD rather than as a
-	// second enrolled resource. What the readiness work needs from the PUBREL consumer is its
-	// NAME, and a name is data: enrolling it as a resource would create provisioning and cleanup
-	// duties that nothing in this change performs, so a generation carrying one could never
-	// certify.
-	mqttResourceAffineConsumer mqttResourceKind = "affine"
+	// So is the "affine" kind of the removed shared QoS 2 experiment.
 )
 
 func mqttValidResourceKind(k mqttResourceKind) bool {
 	switch k {
-	case mqttResourceSourceConsumer, mqttResourcePubRelConsumer, mqttResourceRetainedPayload,
-		mqttResourceAffineConsumer:
+	case mqttResourceSourceConsumer, mqttResourcePubRelConsumer, mqttResourceRetainedPayload:
 		return true
 	}
 	return false
@@ -101,8 +87,8 @@ func mqttValidResourceKind(k mqttResourceKind) bool {
 // ownership record (outbound_name_ownership.go): readiness for USE is a live admission gate, and
 // abandonment of use is a RETIRED ownership plus discharged dependencies plus authorized
 // cleanup — a delayed create landing afterwards is a harmless orphan the sweep reaps, because a
-// RETIRED name can gain no dependency. The seal keeps its exact meaning for every OTHER kind
-// (affine, retained payload), whose materialization the broker does control.
+// RETIRED name can gain no dependency. The seal keeps its exact meaning for the retained
+// payload, whose materialization the broker does control.
 func mqttResourceLogicalUseKind(k mqttResourceKind) bool {
 	return k == mqttResourceSourceConsumer || k == mqttResourcePubRelConsumer
 }
@@ -219,7 +205,7 @@ func mqttValidResourceRole(r mqttResourceRole) bool {
 // ROUND I-2's THIRD FINDING, and it is the one that mattered most: adding Role and Ref
 // DISTINGUISHES edges but does not ENFORCE their different release evidence. The boundary still
 // checked only mqttExchangePhaseEnded — protocol completion with no outstanding output — which is
-// not a certificate that source settlement, a captured handler's duty or a shared/affine
+// not a certificate that source settlement, a captured handler's duty or a shared
 // disposition has finished. So an ended exchange could release its source-settlement edge, that
 // edge could be the last one, and a provisioning-sealed resource the unfinished duty still needs
 // became deletable. issue #107's own defect, reached through the mechanism built to prevent it.
@@ -338,8 +324,8 @@ type mqttOutboundResource struct {
 	// for its canonical record AND for the output that emits it — and with one edge for all of
 	// them the edge's release must stand for all of them. What the boundary actually checked
 	// was mqttExchangePhaseEnded, and Terminal is PROTOCOL completion with no outstanding
-	// output: it is not a certificate that source settlement, captured-handler duties and
-	// shared/affine dispositions have finished. So a bare edge released on protocol terminality
+	// output: it is not a certificate that source settlement and captured-handler duties
+	// have finished. So a bare edge released on protocol terminality
 	// frees a resource a settlement duty still needs — issue #107's own defect, one level down.
 	//
 	// Kept as a list rather than a record class of its own: the properties that matter — an
@@ -354,17 +340,6 @@ type mqttOutboundResource struct {
 	AuthTxn string `json:"auth_txn,omitempty"`
 	// Outcome is the classified cleanup result, present at CLEANUP_COMPLETE.
 	Outcome mqttCleanupOutcome `json:"outcome,omitempty"`
-	// AffGen and PubRelDur belong to the AFFINE kind and to nothing else.
-	//
-	// An affine consumer is keyed by an AFFINE generation that outlives session incarnations, so
-	// the resource has to carry it: the session generation on the subject does not identify the
-	// consumer. PubRelDur names the PUBREL consumer whose records the PUBREC proofs are secured
-	// from, and it is a FIELD rather than a second enrolled resource — what the readiness work
-	// needs from it is a name, and enrolling it would create provisioning and cleanup duties
-	// that nothing in this change performs, leaving a generation that could never certify.
-	AffGen    string `json:"aff_gen,omitempty"`
-	PubRelDur string `json:"pubrel_dur,omitempty"`
-
 	// Disposal is the positive decision that a logical-use consumer (source, PUBREL) is no longer
 	// serving anything and may be retired once nothing depends on it (issue #107 7c-lc). Zero edges is
 	// NOT that decision: an idle subscription between two messages has zero edges too, and
@@ -459,8 +434,7 @@ func mqttValidateResourceDisposal(d *mqttResourceDisposal) error {
 
 var mqttResourceMembers = map[string]struct{}{
 	"id": {}, "epoch": {}, "gen": {}, "inc": {}, "kind": {}, "name": {}, "state": {},
-	"prov": {}, "deps": {}, "auth_txn": {}, "outcome": {}, "aff_gen": {}, "pubrel_dur": {},
-	"disposal": {}, "prov_tenure": {},
+	"prov": {}, "deps": {}, "auth_txn": {}, "outcome": {}, "disposal": {}, "prov_tenure": {},
 }
 
 var mqttResourceRequired = map[string]struct{}{
@@ -469,7 +443,7 @@ var mqttResourceRequired = map[string]struct{}{
 }
 
 var mqttResourceOptional = map[string]struct{}{
-	"auth_txn": {}, "outcome": {}, "aff_gen": {}, "pubrel_dur": {}, "disposal": {}, "prov_tenure": {},
+	"auth_txn": {}, "outcome": {}, "disposal": {}, "prov_tenure": {},
 }
 
 // mqttDecodeOutboundResource decodes and fully validates one resource body.
@@ -534,35 +508,8 @@ func mqttValidateOutboundResource(r *mqttOutboundResource, wantID, wantEpoch, wa
 	if !mqttValidResourceState(r.State) {
 		return fmt.Errorf("outbound resource carries an unsupported state %d", r.State)
 	}
-	// THE AFFINE MEMBERS BELONG TO THE AFFINE KIND, in both directions. A resource of another
-	// kind carrying them would be describing a consumer it is not, and an affine one without
-	// them names no consumer at all: the durable is derived from the affine generation, so a
-	// record with one and not the other cannot be acted on.
-	if r.Kind == mqttResourceAffineConsumer {
-		if r.AffGen == _EMPTY_ || r.PubRelDur == _EMPTY_ {
-			return fmt.Errorf("affine consumer %q names no affine generation or no PUBREL "+
-				"consumer, so the readiness work it owes could not find its own targets", r.Inc)
-		}
-		// AND THE DESCRIPTOR IS THE ONE DEFINITION, not a second copy of it.
-		//
-		// The executor DELETES this name, so a resource whose `Name` were any string would let a
-		// wrongly composed enrolment point that deletion at another live consumer on $MQTT_out.
-		// Trusting the CALLER for the completeness of a target SET never licensed trusting it for
-		// the identity of one target. The same derivation is asked of the retirement request that
-		// selects the target and of the readiness assertion that licenses the seal — one function,
-		// because six holistic rounds found this class one record at a time, and a descriptor
-		// accepted at one record and refused at the next is an UNFINISHABLE enrolment rather than
-		// merely an unchecked one.
-		if derr := mqttValidateAffineDescriptor(getHash(r.ID), r.Gen, r.AffGen, r.Name,
-			r.PubRelDur); derr != nil {
-			return fmt.Errorf("affine consumer %q: %w", r.Inc, derr)
-		}
-	} else if r.AffGen != _EMPTY_ || r.PubRelDur != _EMPTY_ {
-		return fmt.Errorf("outbound resource %q is of kind %q and carries affine members, which "+
-			"describe a consumer it is not", r.Inc, r.Kind)
-	}
 	// THE DISPOSAL FACT BELONGS TO THE LOGICAL-USE KINDS. Every other kind is retired by its own
-	// protocol (a seal, an affine readiness, a payload's reclamation), and a disposal on one would
+	// protocol (a seal, a payload's reclamation), and a disposal on one would
 	// be a decision nothing reads.
 	if r.Disposal != nil {
 		if !mqttResourceLogicalUseKind(r.Kind) {

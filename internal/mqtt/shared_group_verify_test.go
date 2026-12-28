@@ -10,8 +10,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // Every ConsumerConfig field carries exactly one disposition, derived by REFLECTION rather
@@ -382,111 +380,6 @@ func TestSharedConsInRecordIsRefusedAtEveryIngress(t *testing.T) {
 		}
 		if before.Sequence != after.Sequence || !bytes.Equal(before.Data, after.Data) {
 			t.Fatalf("the expiry sweep rewrote the record (seq %d -> %d)", before.Sequence, after.Sequence)
-		}
-	})
-
-	// INGRESS 4 - the QoS 2 sweep's record reread, driven through the reader that makes it
-	// DESTRUCTIVE.
-	//
-	// discardAbsentWinnerClaim's reread of the winner's record is exactly what authorizes
-	// advanceQ2AffClaim(Discarded=true), so the oracle is the claim surviving:
-	// still present, still claimed, not discarded. An earlier version of this case called
-	// the validator directly on an in-memory struct and asserted an error — which a
-	// holistic review correctly rejected, because a regression that removed the validator
-	// call, or moved it AFTER the transition, would leave that green while an unsupported
-	// record discarded a live assignment.
-	//
-	// The control arm matters as much: the same fixture with a plain Cons entry MUST reach
-	// the discard, or "deferred" proves nothing about the shared entry.
-	t.Run("the winner reread, via discardAbsentWinnerClaim", func(t *testing.T) {
-		t.Parallel()
-
-		for _, tc := range []struct {
-			name        string
-			cons        map[string]*ConsumerConfig
-			wantOutcome mqttQoS2SweepOutcome
-			wantDiscard bool
-		}{
-			{
-				name:        "a shared group consumer in Cons defers the discard",
-				cons:        map[string]*ConsumerConfig{"$share/g/t": {Durable: "d", DeliverGroup: "q"}},
-				wantOutcome: mqttQoS2SweepDeferred,
-				wantDiscard: false,
-			},
-			{
-				name:        "control: an interpretable record reaches the discard",
-				cons:        map[string]*ConsumerConfig{"plain": {Durable: "d"}},
-				wantOutcome: mqttQoS2SweepClaimed,
-				wantDiscard: true,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				e := testNewInflightEnv(t, "ingress-discard-"+tc.name[:6])
-				// The record's ID must HASH BACK to the claim's winner, or
-				// mqttValidateSessionRecord refuses on the identity check and both arms
-				// defer for a reason that has nothing to do with the shared entry. The
-				// control arm below is what caught exactly that.
-				winnerID := "discard-winner-" + tc.name
-				idHash := getHash(winnerID)
-				gen := nuid.Next()
-				const groupDur, sseq = "$MQTT_SHARED_ingressabc", uint64(7)
-
-				subject := mqttQ2AffClaimSubject(groupDur, sseq)
-				claim := testValidQ2AffClaim(idHash, gen, groupDur, sseq)
-				if _, err := e.asm.storeQ2AffClaimCAS(subject, 0, claim); err != nil {
-					t.Fatalf("store claim: %v", err)
-				}
-
-				// The winner's record, STORED, so the reread passes through the record decode:
-				// interpretable except (in the first arm) for the one unsupported entry, and at
-				// a DIFFERENT affine generation, which is the state that would otherwise
-				// authorize the discard.
-				body, err := json.Marshal(&mqttPersistedSession{
-					ID:       winnerID,
-					Gen:      mqttNewSessGen(),
-					Q2AffGen: nuid.Next(),
-					Cons:     tc.cons,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := e.asm.jsa.storeSessionMsg(e.asm.domainTk, idHash, 0, body); err != nil {
-					t.Fatalf("store the winner's record: %v", err)
-				}
-
-				got := e.asm.discardAbsentWinnerClaim(e.s, &mqttQ2AffInvEntry{
-					subject: subject, claim: claim, stored: time.Now(),
-				})
-				if got != tc.wantOutcome {
-					t.Fatalf("outcome = %v, want %v", got, tc.wantOutcome)
-				}
-
-				cur, _, err := e.asm.loadQ2AffClaim(subject)
-				if err != nil {
-					t.Fatalf("load claim: %v", err)
-				}
-				if tc.wantDiscard {
-					// Reaching the transition shows up EITHER as a discarded claim or as no
-					// claim at all: advanceQ2AffClaim is followed by reapQ2AffClaim, which
-					// removes the record outright when the source can no longer be
-					// re-offered — which is the case for a synthetic source. What must not
-					// happen is the claim surviving as a live, undiscarded one.
-					if cur != nil && !cur.Discarded {
-						t.Fatalf("the control arm did not reach the discard (%+v): if an interpretable "+
-							"record cannot get there, the deferral in the other arm proves nothing", cur)
-					}
-					return
-				}
-				if cur == nil {
-					t.Fatal("the claim is gone: an unsupported record authorized a reap")
-				}
-				if cur.Discarded {
-					t.Fatal("an unsupported record authorized Discarded=true on a live assignment")
-				}
-				if cur.Phase != mqttQ2AffClaimed {
-					t.Fatalf("the claim moved out of claimed: %+v", cur)
-				}
-			})
 		}
 	})
 }

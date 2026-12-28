@@ -253,11 +253,9 @@ var frozenJSASendCallers = map[jsaSendCaller]struct {
 	{"sendMsg", "mqttSession.fastCkLanded"}:                {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.judgeFastSource"}:             {1, jsaSendBackendAck},
 	{"sendMsg", "mqttDeliverPubRelCb"}:                     {1, jsaSendBackendAck},
-	{"sendMsg", "mqttDeliverQ2AffineCb"}:                   {1, jsaSendBackendAck},
 	{"sendMsg", "mqttDeliverQoS12Offer"}:                   {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.handBackLocked"}:              {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.publishLateNAKs"}:             {1, jsaSendBackendAck},
-	{"sendMsg", "mqttSession.refuseQ2AffCopy"}:             {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseDeferredAfterCustody"}: {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseFastFence"}:            {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseFastWithheld"}:         {1, jsaSendBackendAck},
@@ -658,10 +656,10 @@ func TestEnvelopeHeadersAreTheDocumentedOnes(t *testing.T) {
 	}
 }
 
-// The names two brokers must derive identically for one shared group, one affine
-// session generation, one PUBREL generation and one topic. Literal values, never built
-// from the constants: a change to any is a broker-to-broker protocol change (and, for
-// the persisted ones, a persisted-format change) and bumps the format under its rules.
+// The names two brokers must derive identically for one shared group, one PUBREL generation and one
+// topic. Literal values, never built from the constants: a change to any is a broker-to-broker
+// protocol change (and, for the persisted ones, a persisted-format change) and bumps the format
+// under its rules.
 func TestCrossBrokerNamesAreThePinnedOnes(t *testing.T) {
 	const why = " — peers of one format version must derive this identically; changing it is a protocol change (docs/ARCHITECTURE.md, \"The broker-to-broker protocol\")"
 	check := func(what, got, want string) {
@@ -676,11 +674,6 @@ func TestCrossBrokerNamesAreThePinnedOnes(t *testing.T) {
 	check("shared deliver subject", d, "$MQTT.qsub.JPih1A17gkOWPh2j_7")
 	check("shared durable", dur, "$MQTT_SHARED_JPih1A17gkOWPh2j_7")
 	check("shared raw QoS 0 queue group", mqttSharedQueueName("grp", "sensors.temp"), "$mqttshare.JPih1A17gkOWPh2j")
-
-	f, d, dur := mqttQ2AffineNames("aBcD1234", "g5")
-	check("affine copy filter", f, "$MQTT.out.q2.aBcD1234.g5.>")
-	check("affine deliver subject", d, "$MQTT.deliver.q2.aBcD1234.g5")
-	check("affine durable", dur, "$MQTT_Q2AFF_aBcD1234_g5")
 
 	s, d, dur := mqttPubRelNames("aBcD1234", "g5")
 	check("PUBREL subject", s, "$MQTT.out.pubrel.aBcD1234.g5")

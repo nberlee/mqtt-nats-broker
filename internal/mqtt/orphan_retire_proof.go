@@ -41,11 +41,6 @@
 //     refs.hasInbound.
 //   - (deleteOrphanPubRelConsumers is no longer an arm of this premise: since issue #107 7c-lc its
 //     licence is the name's RETIRED ownership alone, consult 14 finding 2.)
-//   - discardAbsentWinnerClaim: commits Discarded for an affine winner. DELIBERATELY
-//     UNGATED and out of scope: it is affine assignment mutation, and issue #40's
-//     supported-scope ruling of 2026-09-02 says a closure need not preserve the
-//     experimental session-affine shared-QoS-2 branch, with affine-only regressions
-//     accumulating under issue #300.
 //
 // A structural inventory guard over these was designed, reviewed three times and DELETED.
 // A primitive-only AST inventory cannot catch a new unsafe CALLER of an

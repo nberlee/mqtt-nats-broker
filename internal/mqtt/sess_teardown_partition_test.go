@@ -23,7 +23,7 @@ import (
 // Who owns a retiring generation's cleanup, decided BEFORE the first deletion.
 //
 // The release gate asks its own question after `deleteTeardownTargets` has run, which is right for
-// a RELEASE decision and useless for a DELETION one: by then the affine consumer would be gone
+// a RELEASE decision and useless for a DELETION one: by then the consumers would be gone
 // whatever the answer. These are about the decision that runs first.
 
 // TestAVacuousGenerationOwnsItsOwnCleanup: with neither closure nor ledger, nothing was
@@ -36,13 +36,11 @@ func TestAVacuousGenerationOwnsItsOwnCleanup(t *testing.T) {
 	// that its records can still stand, never an absence nothing explains.
 	auth, _ := e.bootstrap(t, "txn-1")
 	gen := auth.Gen
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
 	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), gen)
 
 	target := &mqttTeardownTarget{
 		id: e.id, idHash: getHash(e.id), gen: gen,
-		q2AffDur: durable, q2AffGen: affGen, pubRelDur: pubRelDur,
+		durs: []string{"src-vacuous"}, pubRelDur: pubRelDur,
 	}
 	own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, gen, target)
 	if err != nil {
@@ -51,24 +49,20 @@ func TestAVacuousGenerationOwnsItsOwnCleanup(t *testing.T) {
 	if own.Class != mqttTeardownOwnerVacuous {
 		t.Fatalf("a generation with neither closure nor ledger classified as %v", own.Class)
 	}
-	if own.Affine != nil {
-		t.Fatalf("a vacuous generation reported an enrolled affine target: %+v", own.Affine)
+	own.transfers(target)
+	if target.transferLogical {
+		t.Fatal("a vacuous generation transferred a cleanup no recovery root carries")
 	}
 }
 
-// TestADiscardingClosureTransfersItsAffineConsumer: the enrolled target is recovery's, and the
-// classification names the resource the duty is about.
-func TestADiscardingClosureTransfersItsAffineConsumer(t *testing.T) {
+// TestADiscardingClosureTransfersItsEnrolledConsumer: a consumer the closed generation enrolled is
+// recovery's to delete, and the classification reports none of the target's names as unenrolled.
+func TestADiscardingClosureTransfersItsEnrolledConsumer(t *testing.T) {
 	e, cleanup := testNewEnv(t, "client-f105-part-discarding")
 	defer cleanup()
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
-	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), testGen)
-
-	gen, r := testDiscardingCloseWithAffine(t, e, affGen, durable)
+	gen, enrolled := testDiscardingClose(t, e, "src-enrolled")
 	target := &mqttTeardownTarget{
-		id: e.id, idHash: getHash(e.id), gen: gen,
-		q2AffDur: durable, q2AffGen: affGen, pubRelDur: pubRelDur,
+		id: e.id, idHash: getHash(e.id), gen: gen, durs: []string{enrolled[0].Name},
 	}
 	own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, gen, target)
 	if err != nil {
@@ -77,35 +71,12 @@ func TestADiscardingClosureTransfersItsAffineConsumer(t *testing.T) {
 	if own.Class != mqttTeardownOwnerDiscarding {
 		t.Fatalf("a discarding closure with an enrolled target classified as %v", own.Class)
 	}
-	if own.Affine == nil || own.Affine.Inc != r.Inc {
-		t.Fatalf("the classification named %+v, and the enrolment is %q", own.Affine, r.Inc)
+	if len(own.Unenrolled) != 0 {
+		t.Fatalf("the enrolled consumer was reported unenrolled: %v", own.Unenrolled)
 	}
-}
-
-// TestADiscardingClosureRequiresItsEnrolment is the "required enrolment missing" case, and it
-// refuses AT CLASSIFICATION — before any downstream work, because a later refusal at the release
-// gate would leave the deletions already done.
-func TestADiscardingClosureRequiresItsEnrolment(t *testing.T) {
-	e, cleanup := testNewEnv(t, "client-f105-part-missing")
-	defer cleanup()
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
-	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), testGen)
-
-	gen, _ := testDiscardingCloseWithAffine(t, e, affGen, durable)
-	// The teardown holds a DIFFERENT affine consumer from the one the closure enrolled, which is
-	// the shape of an incomplete enrolment: a durable this teardown still holds that no resource
-	// record names.
-	target := &mqttTeardownTarget{
-		id: e.id, idHash: getHash(e.id), gen: gen,
-		q2AffDur: "$MQTT_Q2AFF_unenrolled", q2AffGen: affGen, pubRelDur: pubRelDur,
-	}
-	_, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, gen, target)
-	if err == nil {
-		t.Fatal("a discarding teardown holding an unenrolled affine consumer was classified")
-	}
-	if !strings.Contains(err.Error(), "no resource record names") {
-		t.Fatalf("refused for the wrong reason: %v", err)
+	own.transfers(target)
+	if !target.transferLogical {
+		t.Fatal("the enrolled consumer was not transferred to recovery")
 	}
 }
 
@@ -115,8 +86,6 @@ func TestADiscardingClosureRequiresItsEnrolment(t *testing.T) {
 func TestIndeterminateEvidenceRefusesTheTeardown(t *testing.T) {
 	e, cleanup := testNewEnv(t, "client-f105-part-indeterminate")
 	defer cleanup()
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
 	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), testGen)
 	e.bootstrap(t, "txn-boot")
 
@@ -134,7 +103,7 @@ func TestIndeterminateEvidenceRefusesTheTeardown(t *testing.T) {
 
 	target := &mqttTeardownTarget{
 		id: e.id, idHash: getHash(e.id), gen: testGen,
-		q2AffDur: durable, q2AffGen: affGen, pubRelDur: pubRelDur,
+		durs: []string{"src-a"}, pubRelDur: pubRelDur,
 	}
 	own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, testGen, target)
 	if err == nil {
@@ -151,56 +120,54 @@ func TestIndeterminateEvidenceRefusesTheTeardown(t *testing.T) {
 	}
 }
 
-// TestAnEnrolledTeardownMakesNoAffineDeleteAttempt is the oracle that distinguishes a deferred
+// TestAnEnrolledTeardownMakesNoDeleteAttempt is the oracle that distinguishes a transferred
 // deletion from one that happened anyway.
 //
 // A consumer that is simply GONE afterwards proves nothing: a synchronous delete that ran would
-// leave the same state. So this creates the affine consumer for real and asserts it is STILL THERE
-// when the teardown's deletions have run — the transfer is observable only as an absence of the
-// act.
-func TestAnEnrolledTeardownMakesNoAffineDeleteAttempt(t *testing.T) {
+// leave the same state. So this creates the consumer for real and asserts it is STILL THERE when the
+// teardown's deletions have run: the transfer is observable only as an absence of the act.
+func TestAnEnrolledTeardownMakesNoDeleteAttempt(t *testing.T) {
 	e, cleanup := testNewEnv(t, "client-f105-part-noattempt")
 	defer cleanup()
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
-	_ = affGen
-
-	gen, _ := testDiscardingCloseWithAffine(t, e, affGen, durable)
-
-	// A REAL consumer on $MQTT_out, at the name this generation's affine consumer DERIVES, so
-	// "still there" is a fact about the store and about the right consumer.
-	if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{
-		Stream: mqttOutStreamName,
-		Config: ConsumerConfig{
-			Durable: durable, FilterSubject: mqttOutSubjectPrefix + "partnoattempt",
-			AckPolicy: AckExplicit, DeliverSubject: mqttSubPrefix + durable, MaxAckPending: 1024,
-		},
-	}); err != nil {
-		t.Fatalf("creating the affine consumer on %s: %v", mqttOutStreamName, err)
-	}
+	gen, enrolled := testDiscardingClose(t, e, "src-noattempt")
+	durable := enrolled[0].Name
+	testCreateSourceConsumer(t, e, durable)
 
 	sess := mqttSessionCreate(&e.asm.jsa, e.id, getHash(e.id), gen, 0, _EMPTY_, _EMPTY_,
 		e.asm.server().getOpts())
 	sess.asm = e.asm
 	target := &mqttTeardownTarget{
-		id: e.id, idHash: getHash(e.id), gen: gen,
-		q2AffDur: durable, q2AffGen: "aff-1",
-		deferAffineDelete: true,
+		id: e.id, idHash: getHash(e.id), gen: gen, durs: []string{durable}, transferLogical: true,
 	}
 	if err := sess.deleteTeardownTargets(target, false); err != nil {
 		t.Fatalf("running the teardown's deletions: %v", err)
 	}
-	if _, err := e.asm.jsa.lookupConsumer(mqttOutStreamName, durable); err != nil {
-		t.Fatalf("a deferred affine consumer was deleted by the teardown anyway: %v", err)
+	if _, err := e.asm.jsa.lookupConsumer(mqttStreamName, durable); err != nil {
+		t.Fatalf("a transferred consumer was deleted by the teardown anyway: %v", err)
 	}
 
-	// AND WITHOUT THE DEFERRAL IT GOES, which is what says the assertion above can see the
+	// AND WITHOUT THE TRANSFER IT GOES, which is what says the assertion above can see the
 	// difference at all.
-	target.deferAffineDelete = false
+	target.transferLogical = false
 	if err := sess.deleteTeardownTargets(target, false); err != nil {
-		t.Fatalf("running the teardown's deletions without the deferral: %v", err)
+		t.Fatalf("running the teardown's deletions without the transfer: %v", err)
 	}
-	if _, err := e.asm.jsa.lookupConsumer(mqttOutStreamName, durable); err == nil {
-		t.Fatal("the teardown left the affine consumer standing with no deferral in force")
+	if _, err := e.asm.jsa.lookupConsumer(mqttStreamName, durable); err == nil {
+		t.Fatal("the teardown left the consumer standing with no transfer in force")
+	}
+}
+
+// testCreateSourceConsumer creates the physical source consumer an enrolment names, so that whether
+// it was deleted is a fact about the store.
+func testCreateSourceConsumer(t *testing.T, e *testOutboundEnv, durable string) {
+	t.Helper()
+	if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{
+		Stream: mqttStreamName,
+		Config: ConsumerConfig{
+			Durable: durable, FilterSubject: mqttStreamSubjectPrefix + "enrolled.source",
+			AckPolicy: AckExplicit, DeliverSubject: mqttSubPrefix + durable, MaxAckPending: 1024,
+		},
+	}); err != nil {
+		t.Fatalf("creating consumer %q on %s: %v", durable, mqttStreamName, err)
 	}
 }

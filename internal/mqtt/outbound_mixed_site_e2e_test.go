@@ -26,8 +26,8 @@ import (
 
 // The runtime half of the restated output boundary (issue #107 WP-F step 1).
 //
-// Two raw writers stay outside both boundaries because they are MIXED: they carry supported QoS 0
-// and actionless acknowledgements beside issue #300's slot-only QoS 1/2. The structural check can
+// Two raw writers stay outside both boundaries because they carry QoS 0 and actionless
+// acknowledgements, which need neither. The structural check can
 // pin how many raw writes each site makes; it cannot say which traffic passes through them. This
 // test watches the frames themselves, on real clients, across every supported route a QoS 1/2
 // PUBLISH or a PUBREL takes - live delivery, retransmission, retained replay, shared delivery, and
@@ -325,7 +325,7 @@ func TestSupportedObligationsNeverLeaveThroughAMixedSite(t *testing.T) {
 		sub.pump(t, true, true, testMixedAll(sub.got("mxr/1", 1), sub.got("mxr/2", 2),
 			func() bool { return sub.gotRel(sub.piOf(t, "mxr/2"))() }))
 
-		// A non-affine shared-group QoS 1 delivery.
+		// A shared-group QoS 1 delivery.
 		sh := testMixedConnect(t, o, "mx-sh", false)
 		testMQTTSubV5(t, sh.conn, sh.r, 1, []mqttV5SubFilter{{topic: "$share/g/mxs", opts: 1}})
 		testMixedPublish(t, o, "mx-pub-s", "mxs", 1, false)

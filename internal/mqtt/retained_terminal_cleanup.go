@@ -41,7 +41,6 @@ func (sess *mqttSession) retainedCleanupDelayLocked(attempt int) time.Duration {
 type mqttRetainedCleanup struct {
 	ref     mqttInflightSlotRef
 	epoch   string
-	c       *client
 	srv     *Server
 	attempt int
 	timer   *time.Timer
@@ -61,8 +60,8 @@ func (sess *mqttSession) enrollRetainedTerminalCleanupLocked(c *client, ref mqtt
 		ref.name.gen != sess.gen || sess.asm == nil {
 		return nil
 	}
-	// The finalizer's record disposal needs the client, exactly as the bounded poll this
-	// replaces did; a caller without one has no route to finish the slot here.
+	// Only a caller with a connection enrolls an owner; any other leaves the slot durable for the
+	// next resume.
 	srv := sess.serverFor(c)
 	if c == nil || srv == nil {
 		return nil
@@ -74,7 +73,7 @@ func (sess *mqttSession) enrollRetainedTerminalCleanupLocked(c *client, ref mqtt
 	if sess.retainedCleanups == nil {
 		sess.retainedCleanups = make(map[mqttTerminalSourceKey]*mqttRetainedCleanup)
 	}
-	w := &mqttRetainedCleanup{ref: ref, epoch: sess.asm.sessStreamEpoch, c: c, srv: srv}
+	w := &mqttRetainedCleanup{ref: ref, epoch: sess.asm.sessStreamEpoch, srv: srv}
 	sess.retainedCleanups[key] = w
 	return w
 }
@@ -149,11 +148,10 @@ func (sess *mqttSession) runRetainedCleanup(w *mqttRetainedCleanup) {
 		return
 	}
 	w.running, w.woken = true, false
-	c := w.c
 	sess.mu.Unlock()
 	defer w.srv.willWorkerWG.Done()
 
-	done := sess.attemptRetainedCleanup(c, w.ref)
+	done := sess.attemptRetainedCleanup(w.ref)
 
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -183,7 +181,7 @@ func (sess *mqttSession) runRetainedCleanup(w *mqttRetainedCleanup) {
 // an acquisition of it.
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) attemptRetainedCleanup(c *client, ref mqttInflightSlotRef) bool {
+func (sess *mqttSession) attemptRetainedCleanup(ref mqttInflightSlotRef) bool {
 	cur, smsg, err := sess.asm.loadInflightRecord(ref.name.subject)
 	switch {
 	case err != nil, smsg != nil && cur == nil:
@@ -196,7 +194,7 @@ func (sess *mqttSession) attemptRetainedCleanup(c *client, ref mqttInflightSlotR
 		// holder's acquisition of the exchange may have advanced the counter since.
 		ref.adoptObservation(smsg.Sequence, cur)
 	}
-	out, _ := sess.finalizeTerminalSlotObserved(c, ref)
+	out, _ := sess.finalizeTerminalSlotObserved(ref)
 	return out == mqttTerminalDone
 }
 
@@ -220,7 +218,7 @@ func (s *Server) finishOwedRetainedCleanups() {
 		if !current {
 			continue
 		}
-		done := sess.attemptRetainedCleanup(w.c, w.ref)
+		done := sess.attemptRetainedCleanup(w.ref)
 		sess.mu.Lock()
 		w.running = false
 		if done && sess.retainedCleanups[key] == w {

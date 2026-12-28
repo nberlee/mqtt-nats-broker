@@ -130,3 +130,15 @@ func testRealSlot(t *testing.T, e *testInflightEnv, s testRealPubRelSeed) *mqttI
 	}
 	return rec
 }
+
+// testAddRecordHeader appends one header line to a built record, for a header the builder does not
+// write. It returns the record and its new header length.
+func testAddRecordHeader(t *testing.T, msg []byte, hdrLen int, name, value string) ([]byte, int) {
+	t.Helper()
+	if hdrLen < 2 || string(msg[hdrLen-2:hdrLen]) != _CRLF_ {
+		t.Fatalf("the record's header does not end in a blank line: %q", msg[:hdrLen])
+	}
+	line := name + ":" + value + _CRLF_
+	out := append(append([]byte(nil), msg[:hdrLen-2]...), line...)
+	return append(out, msg[hdrLen-2:]...), hdrLen + len(line)
+}

@@ -85,7 +85,7 @@ func (e *testRefusedConnectEnv) plant(t *testing.T, disconnectedAt int64, interv
 	al := e.asm.jsa.loadOutboundAuthority(e.cid, e.asm.sessStreamEpoch)
 	if al.status == mqttOutboundAbsent {
 		testAcceptAndBindAs(t, &e.asm.jsa, e.asm.domainTk, e.cid, e.asm.sessStreamEpoch, mqttNewInflightNonce(),
-			_EMPTY_, mqttNewInflightNonce(), false, mqttClosingTargets{}, false)
+			_EMPTY_, mqttNewInflightNonce(), false, false)
 		al = e.asm.jsa.loadOutboundAuthority(e.cid, e.asm.sessStreamEpoch)
 	}
 	if al.rec == nil {
@@ -1027,7 +1027,7 @@ func TestRefusedConnectThatDisposedAStaleResidentHandsTheRecordToAFreshRead(t *t
 	// A peer's clean start serves a newer generation, and the peer disconnects with a short
 	// finite interval.
 	testAcceptAndBindAs(t, &e.asm.jsa, e.asm.domainTk, e.cid, e.asm.sessStreamEpoch, mqttNewInflightNonce(),
-		_EMPTY_, mqttNewInflightNonce(), true, mqttClosingTargets{}, false)
+		_EMPTY_, mqttNewInflightNonce(), true, false)
 	stamp := time.Now().Unix()
 	seq := e.plant(t, stamp, 5)
 	if al := e.asm.jsa.loadOutboundAuthority(e.cid, e.asm.sessStreamEpoch); al.rec == nil || al.rec.Gen == stale.gen {

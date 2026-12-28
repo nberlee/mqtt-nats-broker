@@ -124,7 +124,8 @@ func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 					rel := sess.mintSlotRelease(f.subject, r, seq)
 					d := mqttSlotDeletePublishTerminal
 					if mqttValidateInflightShape(r) != nil || ref.seq != seq || !ref.matchesRecord(r) ||
-						!mqttSlotGuardsAdmitted(r, ref, d) || !rel.permits(f.subject, r, seq, d) {
+						!mqttInflightTransitionAllowed(d, r.State) || ref.acq != r.Acq || r.ActionToken != _EMPTY_ ||
+						!rel.permits(f.subject, r, seq, d) {
 						t.Fatal("another deletion premise masks the source contract")
 					}
 					want := state == mqttInflightSourceComplete || state == mqttInflightSourceLost

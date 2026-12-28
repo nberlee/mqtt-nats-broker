@@ -89,7 +89,7 @@ func TestMQTTInheritingReplacementCarriesTheLineage(t *testing.T) {
 	}
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.storeInflightRegister(e.c, pi, 2, dur, sseq, ourNonce, _EMPTY_, _EMPTY_) {
+	if !e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, ourNonce) {
 		t.Fatal("the replacement store refused")
 	}
 
@@ -133,7 +133,7 @@ func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 	// The occupant is written as a PAIR, so its marker names it: proven-unsent.
 	predecessorNonce := mqttNewInflightNonce()
 	predecessorLin := mqttNewInflightNonce()
-	if _, err := e.asm.jsa.storeInflightPair(subject, 0, 0, &mqttInflightRecord{
+	if _, err := e.asm.jsa.testStoreInflightPair(subject, 0, 0, &mqttInflightRecord{
 		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 2,
 		SourceAckReply: testInflightAckSubject(dur, sseq, 1),
 		Nonce:          predecessorNonce, Lin: predecessorLin, Claim: mqttNewInflightNonce(),
@@ -149,7 +149,7 @@ func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 	}
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.storeInflightRegister(e.c, pi, 2, dur, sseq, ourNonce, _EMPTY_, _EMPTY_) {
+	if !e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, ourNonce) {
 		t.Fatal("the replacement store refused")
 	}
 
@@ -214,15 +214,15 @@ func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 	// first version of this test failed its own route witness.
 	var replacementSeen, fallbackSeen bool
 	var inheritedProposed bool
-	e.asm.mu.Lock()
-	// A pair hook that simply delegates keeps attempt 1 on the real store, where it fails
-	// against the occupied subject as production would.
-	e.asm.testInflightStorePair = func(subj string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
+	// A pair writer that goes to the real store keeps attempt 1 there, where it fails against
+	// the occupied subject as production would.
+	pair := func(subj string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
 		if regExpect == 0 && replacementSeen {
 			fallbackSeen = true
 		}
-		return e.asm.jsa.storeInflightPair(subj, regExpect, markerExpect, r)
+		return e.asm.jsa.testStoreInflightPair(subj, regExpect, markerExpect, r)
 	}
+	e.asm.mu.Lock()
 	e.asm.testInflightStore = func(subj string, expectSeq uint64, r *mqttInflightRecord) (uint64, error) {
 		if expectSeq == occSeq && !replacementSeen {
 			replacementSeen = true
@@ -238,7 +238,7 @@ func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 	e.asm.mu.Unlock()
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.storeInflightRegister(e.c, pi, 2, dur, sseq, ourNonce, _EMPTY_, _EMPTY_) {
+	if !e.sess.testStoreRegisterWith(e.c, pi, 2, dur, sseq, ourNonce, pair) {
 		t.Fatal("the store refused after its fallback")
 	}
 	if !replacementSeen || !inheritedProposed {
@@ -403,10 +403,9 @@ func TestMQTTAmbiguousLandedRegisterInstallsThePersistedLineage(t *testing.T) {
 	// caller cannot classify, so the store rereads, finds its own nonce, and settles through
 	// the AMBIGUOUS-SUCCESS arm -- which is the caller whose argument this test is about.
 	var landed bool
-	e.asm.mu.Lock()
-	e.asm.testInflightStorePair = func(subj string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
+	pair := func(subj string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
 		if landed {
-			return e.asm.jsa.storeInflightPair(subj, regExpect, markerExpect, r)
+			return e.asm.jsa.testStoreInflightPair(subj, regExpect, markerExpect, r)
 		}
 		landed = true
 		// The PAIR is landed for real -- register and marker together. Landing the register
@@ -415,15 +414,14 @@ func TestMQTTAmbiguousLandedRegisterInstallsThePersistedLineage(t *testing.T) {
 		// reach the ambiguous-success arm it exists to exercise.
 		stored := *r
 		stored.Lin = landedLin
-		if _, err := e.asm.jsa.storeInflightPair(subj, regExpect, markerExpect, &stored); err != nil {
+		if _, err := e.asm.jsa.testStoreInflightPair(subj, regExpect, markerExpect, &stored); err != nil {
 			return 0, err
 		}
 		return 0, fmt.Errorf("response lost")
 	}
-	e.asm.mu.Unlock()
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.storeInflightRegister(e.c, pi, 2, dur, sseq, ourNonce, _EMPTY_, _EMPTY_) {
+	if !e.sess.testStoreRegisterWith(e.c, pi, 2, dur, sseq, ourNonce, pair) {
 		t.Fatal("the ambiguous store did not settle")
 	}
 	if !landed {
@@ -478,10 +476,9 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 	//
 	// It counts messages on the stream rather than hooking a wrapper, and that choice is the
 	// point: an earlier version installed the manager's testInflightStore hook, which the
-	// JSA boundaries never call — storeInflightCAS goes to storeMsg and storeInflightPair to
-	// newAtomicBatchRequest — so the counter read zero even for the SUCCESSFUL controls and
-	// asserted nothing at all. A stream count is path-independent and covers the batch write
-	// as well as the single one.
+	// JSA boundary never calls — storeInflightCAS goes to storeMsg — so the counter read zero
+	// even for the SUCCESSFUL controls and asserted nothing at all. A stream count is
+	// path-independent.
 	onStream := func() int {
 		n := 0
 		for seq := uint64(1); ; {
@@ -504,9 +501,6 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 		{"lineage of the wrong length", "short"},
 	}
 
-	// BOTH REAL WRITE BOUNDARIES, not just the CAS one. The pair boundary validates
-	// independently, so a defaulting or bypass introduced there would survive a CAS-only
-	// test — and the create-only PAIR is the mode a fresh allocation actually uses.
 	for _, tc := range bodies {
 		for _, boundary := range []struct {
 			name  string
@@ -514,9 +508,6 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 		}{
 			{"CAS", func(subject string, r *mqttInflightRecord) (uint64, error) {
 				return e.asm.jsa.storeInflightCAS(subject, 0, r)
-			}},
-			{"pair", func(subject string, r *mqttInflightRecord) (uint64, error) {
-				return e.asm.jsa.storeInflightPair(subject, 0, 0, r)
 			}},
 		} {
 			t.Run(tc.name+" via "+boundary.name, func(t *testing.T) {
@@ -585,7 +576,7 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 		Nonce:          nonce, Lin: nonce, Claim: e.sess.regClaim,
 	}
 	beforePair := onStream()
-	if _, err := e.asm.jsa.storeInflightPair(subject, 0, 0, good); err != nil {
+	if _, err := e.asm.jsa.testStoreInflightPair(subject, 0, 0, good); err != nil {
 		t.Fatalf("the control body must be accepted by the pair boundary, refused with: %v", err)
 	}
 	// THE OBSERVER ITSELF IS CONTROLLED. If a successful write does not move it, every
@@ -618,24 +609,18 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 // mqttLineageWriteSinks is every call that PERSISTS a register body. A lineage decision is
 // made at each of them, so this set is what the census scans for.
 //
-// storeInflightPair is here and is deliberately called out: the existing protected-sink
-// families carry storeInflightCAS and casInflightSlot but NOT the pair write, so a census
-// built on that set alone would be blind to every create-only PAIR — which is the mode a
-// fresh allocation and every retry fallback use, i.e. the majority of lineage decisions.
+// An admission's register is not written through one of these: it is a member of an authority
+// transition's batch, whose sender has its own row below.
 var mqttLineageWriteSinks = map[string][]string{
 	"register-write": {
 		"storeInflightCAS",
-		"storeInflightPair",
 		"casInflightSlot",
-		// issue #90 (consult C4, plan rev 12): the ONE slot-only entry that may write a pending
-		// cancellation fence. A sink in its own right, so every caller of it is audited.
-		"storePendingFenceCAS",
 	},
 	// THE BOUNDED BYPASS FAMILY. The three wrappers above are the supported way to persist a
 	// register, but nothing stops a new function from framing a body itself and going
 	// straight to the stream -- which is exactly what the real boundaries do internally:
-	// storeInflightCAS calls buildInflightRecord then storeMsg, and storeInflightPair frames
-	// its two messages and calls newAtomicBatchRequest.
+	// storeInflightCAS calls buildInflightRecord then storeMsg, and sendTransitionBatch calls
+	// newAtomicBatchRequest.
 	//
 	// THE REACH OF THIS GUARD, stated rather than implied: it is SYNTACTIC and NAME-BASED. It
 	// catches a bypass that uses the register body builder or the atomic-batch request, which
@@ -691,39 +676,17 @@ var mqttLineageSiteCounts = map[mqttLineageSite]int{
 	// register lineage. One call site, in commitSharedLifecycleBatch.
 	{fn: "commitSharedLifecycleBatch", sink: "newAtomicBatchRequest"}: 1,
 
-	// THE DECIDING WRITER, both of its modes.
-	{fn: "storeInflightRegister", sink: "storeInflightPair"}: 1,
-	{fn: "storeInflightRegister", sink: "storeInflightCAS"}:  1,
-
-	// The cancellation tombstone store both cancellation writers route through (issue #107 7b): the
-	// slot-only plain CAS. The ordinary arm commits through opTombstoneRegister's authority
-	// transition, which carries the same body.
-	{fn: "storeCancellationTombstone", sink: "storeInflightCAS"}: 1,
-	// ...and, for a slot-only PENDING FENCE, the validated create-only entry (issue #90).
-	{fn: "storeCancellationTombstone", sink: "storePendingFenceCAS"}: 1,
-	// The validated entry itself writes through the raw boundary once.
-	{fn: "storePendingFenceCAS", sink: "storeInflightCAS"}: 1,
-
 	// Whole-record rebuilds.
 	{fn: "casInflightSlot", sink: "storeInflightCAS"}:              1,
-	{fn: "claimRecoveredInflight", sink: "storeInflightCAS"}:       1,
 	{fn: "markInflightRegisterRetired", sink: "casInflightSlot"}:   1,
-	{fn: "acquireActionFromPublish", sink: "casInflightSlot"}:      1,
-	{fn: "mqttAcquirePubRelAction", sink: "casInflightSlot"}:       1,
 	{fn: "startActionDrain", sink: "casInflightSlot"}:              1,
-	{fn: "acquirePublishAction", sink: "casInflightSlot"}:          1,
-	{fn: "advancePublishTerminal", sink: "casInflightSlot"}:        1,
-	{fn: "intendPubRelSlotOnly", sink: "casInflightSlot"}:          1,
 	{fn: "drainPublishAction", sink: "casInflightSlot"}:            1,
 	{fn: "advanceFinishedSlotToTerminal", sink: "casInflightSlot"}: 1,
-	{fn: "mqttTerminalizeOnPubComp", sink: "casInflightSlot"}:      1,
 	{fn: "phaseSlotToPubRelReady", sink: "casInflightSlot"}:        1,
-	// TWO: the slot-only class's publish -> pubrel_ready CAS, and the ordinary class's
-	// canonical rebind from pubrel_intended after recordRecoveredPubRec has recorded the
-	// PUBREC through the one arrow (issue #107 PUBCOMP arm, consult 25). Both carry the loaded
-	// record forward through casInflightSlot, so both preserve its lineage.
-	{fn: "phaseRecoveredPublishSlotToReady", sink: "casInflightSlot"}: 2,
-	{fn: "transferCustodyForAdmission", sink: "casInflightSlot"}:      1,
+	// The canonical rebind from pubrel_intended after recordRecoveredPubRec has recorded the
+	// PUBREC through the one arrow (issue #107 PUBCOMP arm, consult 25). It carries the loaded
+	// record forward through casInflightSlot, so it preserves its lineage.
+	{fn: "phaseRecoveredPublishSlotToReady", sink: "casInflightSlot"}: 1,
 	// issue #107 8c's certified clearance: ONE exact-sequence CAS of the register as read with its
 	// live custody fields cleared (mqttCertifiedClearanceOf), deliberately NOT through
 	// casInflightSlot, whose reload loop would rebase the licence onto a later state. The
@@ -736,10 +699,8 @@ var mqttLineageSiteCounts = map[mqttLineageSite]int{
 	{fn: "clearConsumedHolderToken", sink: "storeInflightCAS"}: 1,
 
 	// THE BOUNDARIES, and the BYPASS family they are the only legitimate users of.
-	{fn: "storeInflightCAS", sink: "storeInflightCAS"}:       1,
-	{fn: "storeInflightPair", sink: "storeInflightPair"}:     1,
-	{fn: "storeInflightCAS", sink: "buildInflightRecord"}:    1,
-	{fn: "storeInflightPair", sink: "newAtomicBatchRequest"}: 1,
+	{fn: "storeInflightCAS", sink: "storeInflightCAS"}:    1,
+	{fn: "storeInflightCAS", sink: "buildInflightRecord"}: 1,
 
 	// NOT a register write either: the teardown claim batch writes the session MARKER (a
 	// record write, lineage decided by claimTeardown) and its create-only teardown receipt
@@ -772,18 +733,6 @@ var mqttLineageWriterManifest = map[string]string{
 	// assumed unreachable.
 	"commitSharedLifecycleBatch": "none: writes the shared group record and ledger, no register body",
 
-	// THE DECIDING WRITER. Its lineage follows the write mode of each attempt: create-only
-	// pair (fresh, its own nonce), replace-pair (fresh, occupant proven-unsent),
-	// replace-register-only (INHERITED, occupant possibly-attempted).
-	"storeInflightRegister": "decides: per-attempt write mode",
-
-	// The cancellation tombstone store (issue #107 7b). It builds no body: both cancellation writers
-	// hand it theirs. markInflightRegisterCancelledPending's create-only body starts its own
-	// lineage, because a create-only CAS proves the subject was empty, and its conflict arm
-	// rebuilds from the landed record and carries whatever it holds; markInflightRegisterCancelled
-	// is a whole-record rebuild that sets only Cancelled.
-	"storeCancellationTombstone": "carries: the caller's body — the pending form decides (create-only starts its own, the rebuild preserves the landed one), the fallback preserves",
-
 	// WHOLE-RECORD REBUILDS. Each starts from the record it READ and mutates selected
 	// fields, so the lineage rides along with no code of its own. casInflightSlot's copy of
 	// the loaded record is what makes that true for the whole family at once, and
@@ -793,33 +742,21 @@ var mqttLineageWriterManifest = map[string]string{
 	// this manifest listed five writers from memory and the census named seven more, which
 	// is the entire reason it is a scan and not a list.
 	"casInflightSlot":                  "preserves: copies the loaded record before mutating selected fields",
-	"claimRecoveredInflight":           "preserves: whole-record rebuild, mutates only custody",
-	"acquireActionFromPublish":         "preserves: action install through casInflightSlot",
-	"mqttAcquirePubRelAction":          "preserves: action install through casInflightSlot",
 	"advanceFinishedSlotToTerminal":    "preserves: terminal transition through casInflightSlot",
-	"mqttTerminalizeOnPubComp":         "preserves: terminal transition through casInflightSlot",
 	"phaseSlotToPubRelReady":           "preserves: phase CAS through casInflightSlot",
-	"phaseRecoveredPublishSlotToReady": "preserves: phase CAS (slot-only) and canonical rebind (ordinary) through casInflightSlot",
+	"phaseRecoveredPublishSlotToReady": "preserves: canonical rebind through casInflightSlot",
 	"markInflightRegisterRetired":      "preserves: whole-record rebuild, sets only Retired",
 	"startActionDrain":                 "preserves: action drain through casInflightSlot",
-	"acquirePublishAction":             "preserves: PUBLISH action acquisition through casInflightSlot",
-	"advancePublishTerminal":           "preserves: the publish_terminal phase arrow through casInflightSlot",
-	"intendPubRelSlotOnly":             "preserves: the pubrel_intended phase arrow through casInflightSlot (shared/affine)",
 	"drainPublishAction":               "preserves: PUBLISH action drain through casInflightSlot",
 	"clearCertifiedActionToken":        "preserves: the loaded record copied forward with only its live custody fields cleared, one exact-sequence CAS",
 	"clearConsumedHolderToken":         "preserves: the loaded record copied forward with only its live custody fields cleared, exact-sequence CAS on the same allocation, lineage, counter and token",
-	"transferCustodyForAdmission":      "preserves: whole-record rebuild, mutates only custody",
 
 	// THE WRITE BOUNDARIES themselves. They decide no lineage -- they VALIDATE the body
 	// handed to them, which is where an absent or malformed lineage is refused rather than
 	// defaulted. Listed because the scan sees the manager methods delegating to their jsa
 	// namesakes, and a boundary silently missing from the manifest would be indistinguishable
 	// from a writer nobody audited.
-	"storeInflightCAS":  "boundary: validates, decides nothing",
-	"storeInflightPair": "boundary: validates, decides nothing",
-	// issue #90: the slot-only pending-fence entry. It builds no body; it validates the sparse
-	// fence form, whose lineage is its own allocation's (Lin == Nonce, written create-only).
-	"storePendingFenceCAS": "boundary: validates the create-only fence form (its own lineage), decides nothing",
+	"storeInflightCAS": "boundary: validates, decides nothing",
 }
 
 // itoaLineage keeps the count messages readable without pulling strconv into a file whose
@@ -857,7 +794,7 @@ func TestMQTTLineageWriterCensus(t *testing.T) {
 		t.Fatal("the scan found no register-write sites at all, so this census proves nothing")
 	}
 	// Every sink in the family must actually appear, or a renamed one hides behind the
-	// others. storeInflightPair is the one this census exists to stop losing.
+	// others.
 	seenSink := map[string]bool{}
 	for site := range sites {
 		seenSink[site.sink] = true
@@ -881,7 +818,7 @@ func TestMQTTLineageWriterCensus(t *testing.T) {
 	//
 	// The count is the part a holistic round caught missing. Keying only on the function
 	// lets a SECOND write appear inside an already-listed function with no new disposition —
-	// so adding another pair write to storeInflightRegister, writing a stale inherited
+	// so adding a second write to an audited writer, carrying a stale inherited
 	// lineage, would pass. The manifest below therefore carries a count per site, and a
 	// changed count is a failure that has to be re-audited rather than absorbed.
 	var missing, miscounted []string
@@ -912,7 +849,7 @@ func TestMQTTLineageWriterCensus(t *testing.T) {
 	// with ABSENCE READ AS ZERO.
 	//
 	// Keying this reverse check on the function alone was a hole a holistic round found:
-	// removing the pair write from storeInflightRegister left its audited count of 1
+	// removing one of a writer's two sinks left its audited count of 1
 	// unchecked, because the function was still discovered through its CAS write and pair
 	// calls elsewhere satisfied a sink-presence test. The row then survived as an obsolete
 	// audit that a later write could quietly occupy. "Fails in both directions" is only true

@@ -438,7 +438,7 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 	}
 }
 
-// T33. The controls: an indeterminate deny, a shared (slot-only) source, and a consult-32 door
+// T33. The controls: an indeterminate deny and a consult-32 door
 // destruction write no abandonment.
 //
 // Mutation M33: abandonment invoked from deleteInflightRegisterFor.
@@ -479,9 +479,8 @@ func TestAbandonmentOnlyForTheOrdinaryTerminalDeny(t *testing.T) {
 	if x := g.exchange(t); x.Phase == mqttExchangeDeliveryAbandoned {
 		t.Fatal("the generic register delete wrote an abandonment")
 	}
-	// The former "a shared source takes the slot-only path" leg is REPLACED BY NAME by
-	// TestSharedDenyNeverAcksTheGroupSource: since 7a a shared deny is abandoned durably through
-	// this same disposal, and its source is handed back to the group rather than acknowledged.
+	// A shared deny is abandoned durably through this same disposal, and its source is handed back
+	// to the group rather than acknowledged: TestSharedDenyNeverAcksTheGroupSource.
 }
 
 // T34a. A send section open at the deny: pending, entry intact, nothing written.
@@ -563,7 +562,7 @@ func TestDutyPredicateStaysOutOfIdentifierRules(t *testing.T) {
 	}
 }
 
-// T36. The gate admits from delivery_abandoned EXACTLY the two acknowledgement dispositions (unit
+// T36. The gate admits from delivery_abandoned EXACTLY the phase arrow (unit
 // C2, plan-unitC rev 3 §4.3: abandonment is absorbing for PUBLISH delivery, not for a client's
 // acknowledgement) and refuses every other one, and the classifier holds it first.
 //
@@ -571,8 +570,8 @@ func TestDutyPredicateStaysOutOfIdentifierRules(t *testing.T) {
 // the own-nonce arm. Mutation M-C11: any non-acknowledgement disposition admitted.
 func TestAbandonedRegisterIsClosedToEveryDisposition(t *testing.T) {
 	t.Parallel()
-	for d := mqttSlotDeleteComplete; d <= mqttSlotAdvanceAcknowledgedTerminal; d++ {
-		ack := d == mqttSlotAdvancePhase || d == mqttSlotAdvanceAcknowledgedTerminal
+	for d := mqttSlotDeleteComplete; d <= mqttSlotDeletePendingFence; d++ {
+		ack := d == mqttSlotAdvancePhase
 		if got := mqttInflightTransitionAllowed(d, mqttInflightDeliveryAbandoned); got != ack {
 			t.Errorf("disposition %d from delivery_abandoned: admitted %v, want %v", d, got, ack)
 		}

@@ -47,7 +47,7 @@ var errMQTTWithdrawNoEvidence = errors.New("no whole-exchange evidence that the 
 var errMQTTWithdrawNoMarker = fmt.Errorf("%w: no unsent marker naming the allocation stands", errMQTTWithdrawNoEvidence)
 
 // errMQTTNoDestroyLicence reports a withdrawal attempted with no licence at all: a caller that never
-// decides to end an unsent obligation (a terminal, retired or affine cleanup) met one. Nothing is
+// decides to end an unsent obligation (a terminal or retired cleanup) met one. Nothing is
 // written, and the door refuses the destruction rather than end an obligation nobody decided to end.
 var errMQTTNoDestroyLicence = errors.New("no licence to end an unsent obligation")
 
@@ -56,8 +56,8 @@ var errMQTTNoDestroyLicence = errors.New("no licence to end an unsent obligation
 // decision for the session — so the licence is the ENTITLEMENT of the connection whose decision
 // this is, compared with the serving authority inside the committing batch: a displaced
 // connection's withdrawal fails there, and never falls back to a destruction. The zero value
-// licenses nothing: a caller that never decides to end an unsent obligation (a terminal, retired
-// or affine cleanup) carries it, and meeting one refuses the destruction. No route withdraws an
+// licenses nothing: a caller that never decides to end an unsent obligation (a terminal or
+// retired cleanup) carries it, and meeting one refuses the destruction. No route withdraws an
 // obligation of a generation that is no longer served, so there is no other kind.
 type mqttDestroyLicence struct {
 	ent   mqttOutboundEntitlement
@@ -352,7 +352,7 @@ func (sess *mqttSession) withdrawUnsentAttempt(gen, subject, nonce, lin string, 
 // register sequence and record the delete must now act on, or false when the door must refuse.
 //
 // It applies to an ORDINARY register still at publish that names its obligation, destroyed as
-// never transmitted (NeverTransmitted, or Complete as dropProvenUnsentPublishEntry uses it). Its
+// never transmitted (NeverTransmitted, or Complete as dropProvenUnsentEntryFor uses it). Its
 // outcomes:
 //
 //   - the exchange already ended (a re-run after a crash or a lost response): proceed;
@@ -389,8 +389,7 @@ func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur 
 	// is NOT exempt here: its exchange may still stand at Publish with its marker, and is then
 	// withdrawn like any other (T14); where no withdrawal applies the destruction is refused.
 	if cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ || cur.Retired ||
-		(d != mqttSlotDeleteNeverTransmitted && d != mqttSlotDeleteComplete) ||
-		mqttDurIsSlotOnlyClass(cur.Dur) {
+		(d != mqttSlotDeleteNeverTransmitted && d != mqttSlotDeleteComplete) {
 		sink.note(mqttDiscardConclusive) // no unsent obligation of this allocation to end
 		return seq, cur, true
 	}
@@ -513,7 +512,7 @@ func (sess *mqttSession) withdrawIfEvidenced(gen, subject string, cur *mqttInfli
 	lic mqttDestroyLicence) (r mqttWithdrawResult, handled bool) {
 	as := sess.asm
 	if as == nil || sess.jsa == nil || cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ ||
-		cur.ActionToken != _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) {
+		cur.ActionToken != _EMPTY_ {
 		return 0, false
 	}
 	x, _, xerr := sess.jsa.loadOutboundExchange(sess.id, as.sessStreamEpoch, gen, cur.Lin)
@@ -535,8 +534,7 @@ func (sess *mqttSession) withdrawIfEvidenced(gen, subject string, cur *mqttInfli
 // serving connection's choice for the session — so the tombstone is an authority transition under
 // that connection's entitlement: a connection a successor has displaced cannot tombstone a
 // register the successor serves, and loses nothing by trying, because the refusal is terminal and
-// never falls back to a plain write. The experimental slot-only class keeps its own plain CAS:
-// its ownership is its claim's, which issue #300 owns.
+// never falls back to a plain write.
 
 // mqttTombstoneRegisterRequest names the register to tombstone and the licence the decision
 // carries. Expect is the occupant's exact sequence, or 0 for the pending form: the allocation's own
@@ -586,11 +584,11 @@ func (jsa *mqttJSA) opTombstoneRegister(r *mqttTombstoneRegisterRequest) (mqttOp
 
 // storeCancellationTombstone writes a cancellation tombstone at expect (0: create-only). An
 // ordinary register goes through opTombstoneRegister under lic's entitlement, settled with the
-// resolve-abort-resolve every issue #107 attempt uses; a slot-only register keeps its plain CAS. An
+// resolve-abort-resolve every issue #107 attempt uses. An
 // entitlement that is not the serving one, or no entitlement at all, is returned wrapping
 // errMQTTEntitlementEnded / errMQTTNoDestroyLicence: TERMINAL for the caller, never a fallback.
 // handled reports whether an ordinary tombstone's batch carried a HANDLE (withdrawUnsentHandled's
-// sense); the slot-only class and the register-store seam write no authority batch and never do.
+// sense); the register-store seam writes no authority batch and never does.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) storeCancellationTombstone(subject string, expect uint64, rec *mqttInflightRecord,
@@ -599,17 +597,6 @@ func (sess *mqttSession) storeCancellationTombstone(subject string, expect uint6
 	as := sess.asm
 	if lic.admit != nil && !lic.admit() {
 		return false, fmt.Errorf("the cancellation tombstone on %q was not attempted: the server is shutting down", subject)
-	}
-	if mqttDurIsSlotOnlyClass(rec.Dur) {
-		// The slot-only class has no authority transition, so its pending fence goes through
-		// the one validated create-only entry; every other slot-only cancellation is an
-		// occupant CAS through the generic sink, which refuses the fence provenance.
-		if rec.CancelOrigin == mqttCancelOriginPendingCreate {
-			_, err := as.storePendingFenceCAS(subject, expect, rec)
-			return false, err
-		}
-		_, err := as.storeInflightCAS(subject, expect, rec)
-		return false, err
 	}
 	if !lic.entOK {
 		return false, fmt.Errorf("tombstoning %q: %w", subject, errMQTTNoDestroyLicence)

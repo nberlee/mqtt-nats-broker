@@ -87,7 +87,7 @@ const (
 	// completion certificate, which certifies a retirement already under way.
 	mqttGenRecordWhileOpen mqttGenRecordWindow = iota + 1
 	// mqttGenRecordWhileLive: the generation is current under any tenure, or outstanding at
-	// phase open — affine readiness. (A connection-close certificate is NOT fenced: it is written
+	// phase open. (A connection-close certificate is NOT fenced: it is written
 	// at every close, publishDurableCloseCert.)
 	mqttGenRecordWhileLive
 )

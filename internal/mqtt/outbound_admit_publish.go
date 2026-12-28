@@ -144,10 +144,8 @@ func mqttAdmitPublishTransition(a *mqttPublishAdmission) (*mqttAuthorityTransiti
 // entry's exchange duty, in entry order. a supplies the authority, the attempt identity and the
 // ledger; its own Exchange, Register, RegSubj and Deps are not read.
 //
-// The register and marker are carried as ordinary members, so they land under exactly the
-// expectations storeInflightPair would have used: the register create-only, the marker
-// create-only. What changes is that they can no longer land without the authority and the
-// exchange landing too.
+// The register and marker are carried as ordinary members, both create-only, so
+// neither lands without the authority and the exchange landing too.
 func mqttAdmitPublishesTransition(a *mqttPublishAdmission, entries []mqttPublishAdmissionEntry) (*mqttAuthorityTransition, error) {
 	if a == nil || a.Auth == nil {
 		return nil, fmt.Errorf("admitting a publish requires the authority it is admitted under")
