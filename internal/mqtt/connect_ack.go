@@ -18,6 +18,7 @@ package mqtt
 
 import (
 	"errors"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -89,6 +90,17 @@ func (c *client) mqttEnqueueConnAck(rc byte, sessionPresent bool, reasonStr stri
 	return true, c.mqttWriteConnAckFrame(rc, proto[:])
 }
 
+// The values of client.connAckTurn.
+const (
+	mqttConnAckUndecided uint32 = iota
+	// mqttConnAckBegun: a success CONNACK is being or has been written, so the shutdown drain
+	// waits for its outcome.
+	mqttConnAckBegun
+	// mqttConnAckForgone: the shutdown drain is closing the connection, so no success CONNACK
+	// is written: its client would see it followed by a bare close.
+	mqttConnAckForgone
+)
+
 // mqttWriteConnAckFrame writes a built CONNACK through the actionless boundary and records it,
 // both in ONE c.mu section: the record gates every later takeover notification, and the lock
 // held across write-then-store is what orders it against those readers.
@@ -96,10 +108,16 @@ func (c *client) mqttEnqueueConnAck(rc byte, sessionPresent bool, reasonStr stri
 // A refusal is impossible by construction (a locally built type-0x20 frame), but it is handled
 // as the write failure it would be: nothing is recorded as written, and the socket is closed so
 // "a failed CONNACK write closed the socket" stays true for every abort discipline that reads
-// this error.
+// this error. A success CONNACK that lost its turn to the shutdown drain is the same case.
 func (c *client) mqttWriteConnAckFrame(rc byte, frame []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if rc == mqttConnAckRCConnectionAccepted &&
+		!c.connAckTurn.CompareAndSwap(mqttConnAckUndecided, mqttConnAckBegun) &&
+		c.connAckTurn.Load() == mqttConnAckForgone {
+		c.closeTransport()
+		return net.ErrClosed
+	}
 	err := c.writeActionlessFrameBy(frame, time.Time{})
 	var refusal mqttActionlessRefusal
 	if errors.As(err, &refusal) {

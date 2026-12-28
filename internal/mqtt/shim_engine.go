@@ -871,9 +871,14 @@ type client struct {
 	// only a socket close), and mqttNotifyTakenOver gates the takeover
 	// notification on it — a client must see its CONNACK before any other packet
 	// [MQTT-3.2.0-1], and a displaced connection can still be bound before its
-	// CONNACK (mqttAbortAcceptedConnect). That second reader loads it under c.mu,
-	// which is why the store lives inside the CONNACK write's critical section.
+	// CONNACK (mqttAbortAcceptedConnect). Both load it under c.mu, which is why
+	// the store lives inside the CONNACK write's critical section.
 	connAckWritten atomic.Bool
+	// connAckTurn decides, once, between a success CONNACK and the shutdown drain's close:
+	// mqttConnAckUndecided until one of them moves it. The drain decides WITHOUT c.mu, because
+	// connection setup holds c.mu across the TLS handshake and only the drain's close ends a
+	// handshake with a silent peer.
+	connAckTurn atomic.Uint32
 
 	// origin says on whose authority this client's publications act. Set at
 	// construction and never changed; the zero value is the strictest
@@ -1644,7 +1649,13 @@ func (c *client) abortSetup(reason ClosedState) {
 // budget and is separate work.
 func (c *client) shutdownDisconnect(deadline time.Time) {
 	var pkt []byte
-	if c.connAckWritten.Load() {
+	// Either the drain gets the turn, and no success CONNACK follows, or the CONNACK's writer
+	// had it. A client can read that CONNACK before connAckWritten is stored, but the writer
+	// holds c.mu from its turn until after the store, so the read under c.mu sees the write's
+	// outcome. A CONNACK still being written holds the drain for at most its own
+	// mqttWriteDeadline.
+	if !c.connAckTurn.CompareAndSwap(mqttConnAckUndecided, mqttConnAckForgone) &&
+		c.connAckTurn.Load() == mqttConnAckBegun {
 		c.mu.Lock()
 		// Build before claiming: a nil build (3.1.1, or a client Maximum Packet
 		// Size too small for even the short form) sends nothing, so it must not
@@ -1654,9 +1665,11 @@ func (c *client) shutdownDisconnect(deadline time.Time) {
 		// after the unlock, so a competing 0x8E can be suppressed by a 0x8B that
 		// is then never written. Stated as a residual rather than fixed — closing
 		// it would mean holding c.mu across a deadline-bounded socket write.
-		if built := c.mqttBuildDisconnect(mqttReasonServerShuttingDown, mqttReasonStrServerShuttingDown); built != nil &&
-			c.mqttClaimDisconnectLocked() {
-			pkt = built
+		if c.connAckWritten.Load() {
+			if built := c.mqttBuildDisconnect(mqttReasonServerShuttingDown, mqttReasonStrServerShuttingDown); built != nil &&
+				c.mqttClaimDisconnectLocked() {
+				pkt = built
+			}
 		}
 		c.mu.Unlock()
 	}

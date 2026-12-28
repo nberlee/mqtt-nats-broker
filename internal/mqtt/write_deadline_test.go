@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"os"
@@ -511,8 +512,115 @@ func testDrainableClient(t *testing.T, s *Server) (*client, *testStallConn) {
 	c := &client{srv: s, nc: sc, rawConn: sc, mpay: 1024 * 1024}
 	c.mqtt = &mqtt{proto: mqttProtoLevel5, pp: &mqttPublish{}, cp: &mqttConnectProto{}}
 	c.initClient()
+	c.connAckTurn.Store(mqttConnAckBegun)
 	c.connAckWritten.Store(true)
 	return c, sc
+}
+
+// A client can read its CONNACK before the broker has recorded it as written. A shutdown that
+// starts in between still owes that client its DISCONNECT, so the drain waits for the CONNACK's
+// writer instead of reading the record behind its back. Spec5 [3.14].
+func TestShutdownDisconnectFollowsAConnAckStillBeingWritten(t *testing.T) {
+	c, sc := testDrainableClient(t, &Server{opts: &Options{MQTT: MQTTOpts{StreamReplicas: 1}}})
+	c.connAckTurn.Store(mqttConnAckUndecided)
+	c.connAckWritten.Store(false)
+
+	// The writer is parked in the socket: the CONNACK has begun and is not recorded.
+	acked := make(chan error, 1)
+	go func() {
+		_, err := c.mqttEnqueueConnAck(mqttConnAckRCConnectionAccepted, false, _EMPTY_)
+		acked <- err
+	}()
+	connAckLen := sc.awaitEntry(t, "the CONNACK")
+
+	drained := make(chan struct{})
+	go func() { c.shutdownDisconnect(time.Now().Add(10 * time.Second)); close(drained) }()
+	select {
+	case <-drained:
+		t.Fatal("the drain closed the connection while its CONNACK was being written")
+	case <-time.After(200 * time.Millisecond):
+	}
+	sc.setWritable(true)
+	if err := <-acked; err != nil {
+		t.Fatalf("the CONNACK write: %v", err)
+	}
+	<-drained
+
+	got := sc.bytesWritten()
+	if len(got) <= connAckLen {
+		t.Fatalf("the client got its CONNACK and no DISCONNECT: % x", got)
+	}
+	want := c.mqttBuildDisconnect(mqttReasonServerShuttingDown, mqttReasonStrServerShuttingDown)
+	if after := got[connAckLen:]; !bytes.Equal(after, want) {
+		t.Fatalf("after the CONNACK the client got % x, want DISCONNECT % x", after, want)
+	}
+	if !sc.isClosed() {
+		t.Fatal("the drain left the connection open")
+	}
+}
+
+// A drain that found no CONNACK begun is about to close the connection. A success CONNACK that
+// comes in between is not written: the client would see it followed by a bare close.
+func TestNoSuccessConnAckOnceTheDrainIsClosing(t *testing.T) {
+	c, sc := testDrainableClient(t, &Server{opts: &Options{MQTT: MQTTOpts{StreamReplicas: 1}}})
+	c.connAckTurn.Store(mqttConnAckUndecided)
+	c.connAckWritten.Store(false)
+	sc.setWritable(true)
+
+	// "written" is after the drain's decision, with the transport still open.
+	attempted := false
+	hook := func(hc *client, phase string) {
+		if hc != c || phase != "written" {
+			return
+		}
+		attempted = true
+		if sc.isClosed() {
+			t.Error("the connection is already closed: the CONNACK attempt proves nothing")
+		}
+		if _, err := c.mqttEnqueueConnAck(mqttConnAckRCConnectionAccepted, false, _EMPTY_); err == nil {
+			t.Error("the CONNACK write reported success")
+		}
+	}
+	mqttTestShutdownDisconnectV.Store(&hook)
+	t.Cleanup(func() { mqttTestShutdownDisconnectV.Store(nil) })
+	c.shutdownDisconnect(time.Now().Add(10 * time.Second))
+
+	if !attempted {
+		t.Fatal("the hook did not run: no CONNACK was attempted")
+	}
+	if got := sc.bytesWritten(); len(got) != 0 {
+		t.Fatalf("the client got % x before a bare close", got)
+	}
+	if c.connAckWritten.Load() {
+		t.Fatal("a CONNACK that was not written is recorded as written")
+	}
+	if !sc.isClosed() {
+		t.Fatal("the drain left the connection open")
+	}
+}
+
+// Connection setup holds c.mu across the TLS handshake, and a silent peer ends it only when the
+// drain closes the socket. So the drain must not wait for c.mu before a CONNACK has begun.
+func TestShutdownDisconnectDoesNotWaitForConnectionSetup(t *testing.T) {
+	c, sc := testDrainableClient(t, &Server{opts: &Options{MQTT: MQTTOpts{StreamReplicas: 1}}})
+	c.connAckTurn.Store(mqttConnAckUndecided)
+	c.connAckWritten.Store(false)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	drained := make(chan struct{})
+	go func() { c.shutdownDisconnect(time.Now().Add(10 * time.Second)); close(drained) }()
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain waits for a connection still in setup")
+	}
+	if !sc.isClosed() {
+		t.Fatal("the drain left the connection open")
+	}
+	if got := sc.bytesWritten(); len(got) != 0 {
+		t.Fatalf("a connection without a CONNACK was sent % x", got)
+	}
 }
 
 // T8. The shutdown drain, in its two separable halves — round 3 faulted an earlier
@@ -702,6 +810,7 @@ func TestSlowConsumerIsDisconnected(t *testing.T) {
 	c.mu.Lock()
 	c.flags.set(connectReceived)
 	c.mu.Unlock()
+	c.connAckTurn.Store(mqttConnAckBegun)
 	c.connAckWritten.Store(true)
 
 	e.s.clientWG.Add(1) // readLoop's defer releases the lifecycle token
@@ -768,6 +877,7 @@ func testWillClient(t *testing.T, e *testRejectionEnv, delaySecs uint32) (*clien
 	c.mu.Lock()
 	c.flags.set(connectReceived)
 	c.mu.Unlock()
+	c.connAckTurn.Store(mqttConnAckBegun)
 	c.connAckWritten.Store(true)
 	e.sess.mu.Lock()
 	e.sess.c = c

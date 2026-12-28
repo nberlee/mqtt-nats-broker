@@ -23,6 +23,11 @@ removed or given a new default, its replacement if any, and what an operator mus
   an upgrade; a mounted configuration of your own keeps what it sets
   ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
 
+### Fixed
+
+- **Shutdown:** an MQTT 5.0 client whose CONNACK had only just been sent could lose its
+  connection without the DISCONNECT 0x8B (server shutting down) it is owed.
+
 ### Documentation
 
 - What a power loss can do to a session on a single server is now stated case by case: in
