@@ -17,11 +17,18 @@ timeline with you.
 
 NATS cluster hardening itself is out of scope — see the NATS security docs.
 
+## Scans of the code
+
+CI scans the broker's Go code and the workflow files with CodeQL on every change and weekly
+on `main` (`CONTRIBUTING.md`, "Code scanning"). It does not scan tests, shell scripts or
+Python.
+
 ## Known vulnerabilities in dependencies
 
 CI scans the broker's Go code, its dependencies and the Go standard library with
 `govulncheck` on every change and weekly on `main` (`CONTRIBUTING.md`, "Known
-vulnerabilities"). The scan does not cover:
+vulnerabilities"). A pull request that adds a Go module or npm package with a published
+vulnerability fails as well. Neither covers:
 
 - an already published release: compare it with `main` when an advisory appears;
 - the MQTT core in `internal/mqtt`, which derives from nats-server's
@@ -30,7 +37,8 @@ vulnerabilities"). The scan does not cover:
   checked against `internal/mqtt` by hand;
 - the container base images and the tools CI installs. They are pinned (`CONTRIBUTING.md`,
   "Pinned CI dependencies"), which keeps them from changing unseen, not from having a
-  known vulnerability.
+  known vulnerability. The npm packages of the Markdown linter are checked when a pull
+  request changes them, and not again after that.
 
 ## Supported versions
 

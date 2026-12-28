@@ -31,7 +31,7 @@ func TestCIRunsOnlyPinnedThirdPartyCode(t *testing.T) {
 	if err != nil || len(workflows) == 0 {
 		t.Fatalf("no workflows found: %v", err)
 	}
-	commits := map[string]string{} // action -> the commit and version every use must name
+	commits := map[string]string{} // action repository -> the commit and version every use must name
 	images := map[string]string{}  // workflow env name -> the image every workflow must give it
 	for _, path := range workflows {
 		name := filepath.Base(path)
@@ -62,16 +62,26 @@ func TestCIRunsOnlyPinnedThirdPartyCode(t *testing.T) {
 						t.Errorf("%s: %q %s: want a full commit and its version, @<commit> # vX.Y.Z", at, s.Uses.Value, s.Uses.LineComment)
 					}
 					pin := commit + " " + s.Uses.LineComment
-					if first, seen := commits[action]; seen && first != pin {
-						t.Errorf("%s: %s is at %s here and at %s elsewhere", at, action, pin, first)
+					// One repository can hold several actions, which are released together.
+					repo := action
+					if parts := strings.SplitN(action, "/", 3); len(parts) == 3 {
+						repo = parts[0] + "/" + parts[1]
 					}
-					commits[action] = pin
+					if first, seen := commits[repo]; seen && first != pin {
+						t.Errorf("%s: %s is at %s here and at %s elsewhere", at, repo, pin, first)
+					}
+					commits[repo] = pin
 					switch action {
 					case "docker/setup-buildx-action":
 						// Without an image it pulls moby/buildkit:buildx-stable-1.
 						opts := resolveEnv(s.With["driver-opts"], wf.Env, j.Env, s.Env)
 						if image, ok := strings.CutPrefix(opts, "image="); !ok || !pinnedImage.MatchString(image) {
 							t.Errorf("%s: setup-buildx with driver-opts %q: want image=<the pinned BuildKit>", at, opts)
+						}
+					case "github/codeql-action/init":
+						// Any other value, or none, can run a CodeQL the commit does not name.
+						if s.With["tools"] != "linked" {
+							t.Errorf("%s: codeql-action/init with tools %q: want linked", at, s.With["tools"])
 						}
 					case "docker/setup-qemu-action":
 						t.Errorf("%s: setup-qemu runs tonistiigi/binfmt:latest privileged, and no build here needs emulation", at)

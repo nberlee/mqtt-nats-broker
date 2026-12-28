@@ -30,3 +30,17 @@ jobs:
           cache: true
       - name: scan every released platform
         run: make vulncheck
+
+  # What a pull request adds, whether or not the broker's code reaches it, which is what
+  # govulncheck asks. It needs the repository's dependency graph switched on.
+  dependency-review:
+    name: new dependencies (dependency review)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          # The default is runtime alone, and every npm package here is a development one.
+          fail-on-scopes: runtime, development, unknown
+          license-check: false
