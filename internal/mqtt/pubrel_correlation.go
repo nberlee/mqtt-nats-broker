@@ -42,18 +42,11 @@ const (
 	mqttPubRelSrcDurHeader = "Nmqtt-Q2SrcDur"
 	mqttPubRelSrcSeqHeader = "Nmqtt-Q2SrcSeq"
 
-	// mqttPubRelAffClaimHeader / mqttPubRelAffCopyHeader name the session-affine
-	// shared QoS 2 assignment this PUBREL proves the client answered PUBREC for:
-	// the claim record's subject on $MQTT_qos2assign, and the copy subject the
-	// delivery actually carried.
-	//
-	// The PAIR is the reference, never the claim subject alone. A claim subject is
-	// reused by a later incarnation of the same assignment, so a bare subject would
-	// credit a SUCCESSOR claim with a delivery it never made and let its own copy be
-	// acknowledged away unpublished — the loss issue #69 exists to prevent. The copy
-	// subject carries the incarnation nonce, which is what distinguishes them.
-	mqttPubRelAffClaimHeader = "Nmqtt-Q2AffClaim"
-	mqttPubRelAffCopyHeader  = "Nmqtt-Q2AffCopy"
+	// mqttPubRelRetiredAffClaimHeader / mqttPubRelRetiredAffCopyHeader named an assignment of
+	// the removed shared QoS 2 experiment. Nothing writes them; a record carrying either is
+	// REFUSED (mqttDecodeStoredPubRel), because the assignment it names has no reader.
+	mqttPubRelRetiredAffClaimHeader = "Nmqtt-Q2AffClaim"
+	mqttPubRelRetiredAffCopyHeader  = "Nmqtt-Q2AffCopy"
 
 	// mqttPubRelOwnerHeader names the OUTBOUND QoS 2 EXCHANGE this record belongs to:
 	// the exchange nonce its durable owner slot in the $MQTT.inflight. space carries.
@@ -64,20 +57,18 @@ const (
 	// never acknowledged away.
 	//
 	// The header is evidence, not authorization. For a slot-backed PUBREL, admission loads
-	// the PI-scoped owner slot, matches this nonce together with the source and affine
-	// identity, proves current session custody, and atomically acquires a non-revocable
-	// action before transmitting.
+	// the PI-scoped owner slot, matches this nonce together with the source identity, and
+	// atomically acquires a non-revocable action before transmitting.
 	//
 	// A record no slot answers for is refused, whatever this header says: the syntactic
 	// identity is never treated as durable authority.
 	mqttPubRelOwnerHeader = "Nmqtt-Q2Owner"
 )
 
-// mqttPubRelOwnerState classifies a stored PUBREL's owner identity, as a TRI-STATE for
-// the same reason mqttPubRelAffineRefState is one: absent and malformed are DIFFERENT
-// facts. Neither is admissible here — the header is mandatory — and the distinction exists
-// so a refusal can say which it was, and so the shape tests assert each separately rather
-// than sharing one outcome and hiding a fold between them.
+// mqttPubRelOwnerState classifies a stored PUBREL's owner identity, as a TRI-STATE:
+// absent and malformed are DIFFERENT facts. Neither is admissible here — the header is mandatory —
+// and the distinction exists so a refusal can say which it was, and so the shape tests assert each
+// separately rather than sharing one outcome and hiding a fold between them.
 type mqttPubRelOwnerState int
 
 const (
@@ -124,40 +115,6 @@ func mqttParsePubRelOwner(headerBytes []byte) mqttPubRelOwner {
 	return o
 }
 
-// mqttPubRelAffineRefState classifies what a stored PUBREL's affine reference is.
-// Absent and malformed are DIFFERENT facts and must not be collapsed: absent is the
-// current, permanent shape of every non-affine PUBREL (ordinary QoS 2, retained,
-// drained, uncorrelated), while malformed is a persisted shape this broker does not
-// write and therefore REFUSES — it is never read as "no reference".
-type mqttPubRelAffineRefState int
-
-const (
-	// mqttPubRelAffineRefAbsent: neither header is present. No affine reference, and
-	// nothing is owed.
-	mqttPubRelAffineRefAbsent mqttPubRelAffineRefState = iota
-	// mqttPubRelAffineRefValid: both headers present and both structurally exact.
-	mqttPubRelAffineRefValid
-	// mqttPubRelAffineRefMalformed: one header without the other, or either value is
-	// not one this broker's generators produce. Refused: no claim is advanced from it,
-	// and the PUBREL it rides is not acknowledged away, because the record it names
-	// cannot be resolved and a loss verdict must not be inferred around it.
-	mqttPubRelAffineRefMalformed
-)
-
-// mqttPubRelAffineRef is the assignment a stored PUBREL proves PUBREC for.
-type mqttPubRelAffineRef struct {
-	Claim string
-	Copy  string
-	State mqttPubRelAffineRefState
-}
-
-// valid reports whether this reference may be resolved against a claim record.
-func (r mqttPubRelAffineRef) valid() bool { return r.State == mqttPubRelAffineRefValid }
-
-// refused reports whether this reference is a shape the broker does not write, which
-// blocks both the loss inference and the PUBREL's acknowledgement.
-func (r mqttPubRelAffineRef) refused() bool { return r.State == mqttPubRelAffineRefMalformed }
-
 // mqttPubRelCorrelation is the source delivery a PUBREL completes. Ok is false for
 // an uncorrelated record — an unbacked QoS 2 send names no source durable, and a
 // missing or malformed header parses the same way — which
@@ -201,17 +158,12 @@ func mqttPubRelMsgId(idHash, srcDur string, srcSeq, attempt uint64) string {
 // callback ask the durable owner slot whether this record may act under its identifier at
 // all. A caller with no owner nonce has nothing legitimate to store — that is a bug rather
 // than a legacy shape — so this refuses instead of writing an unattributable record.
-//
-// The affine reference is emitted INDEPENDENTLY of srcDur. It is not a detail of the
-// source correlation and must survive on a PUBREL that carries no source at all, so
-// the two are not nested.
-func mqttNewCorrelatedPubRel(pi uint16, owner, srcDur string, srcSeq uint64, msgId string,
-	affClaim, affCopy string) (natsMsg []byte, headerLen int) {
+func mqttNewCorrelatedPubRel(pi uint16, owner, srcDur string, srcSeq uint64,
+	msgId string) (natsMsg []byte, headerLen int) {
 
 	if !mqttValidInflightNonce(owner) {
 		return nil, 0
 	}
-	affine := affClaim != _EMPTY_ && affCopy != _EMPTY_
 	seqStr := strconv.FormatUint(srcSeq, 10)
 	size := len(hdrLine) +
 		len(mqttNatsPubRelHeader) + 6 + 2 +
@@ -219,8 +171,6 @@ func mqttNewCorrelatedPubRel(pi uint16, owner, srcDur string, srcSeq uint64, msg
 		len(mqttPubRelSrcDurHeader) + 1 + len(srcDur) + 2 +
 		len(mqttPubRelSrcSeqHeader) + 1 + len(seqStr) + 2 +
 		len(JSMsgId) + 1 + len(msgId) + 2 +
-		len(mqttPubRelAffClaimHeader) + 1 + len(affClaim) + 2 +
-		len(mqttPubRelAffCopyHeader) + 1 + len(affCopy) + 2 +
 		2
 	buf := bytes.NewBuffer(make([]byte, 0, size))
 	buf.WriteString(hdrLine)
@@ -246,16 +196,6 @@ func mqttNewCorrelatedPubRel(pi uint16, owner, srcDur string, srcSeq uint64, msg
 		buf.WriteString(JSMsgId)
 		buf.WriteByte(':')
 		buf.WriteString(msgId)
-		buf.WriteString(_CRLF_)
-	}
-	if affine {
-		buf.WriteString(mqttPubRelAffClaimHeader)
-		buf.WriteByte(':')
-		buf.WriteString(affClaim)
-		buf.WriteString(_CRLF_)
-		buf.WriteString(mqttPubRelAffCopyHeader)
-		buf.WriteByte(':')
-		buf.WriteString(affCopy)
 		buf.WriteString(_CRLF_)
 	}
 	buf.WriteString(_CRLF_)
@@ -301,20 +241,12 @@ func mqttExactUint16Header(hdr []byte, key string) bool {
 //   - the source correlation may be ABSENT — an exchange with no source durable has none
 //     to name — but a PARTIAL one is refused rather than silently read as uncorrelated,
 //     because admitting it under that reading would give it an uncorrelated record's
-//     licence.
-//
-// The affine reference is deliberately NOT a clause here, and the boundary matters. A
-// MALFORMED reference does not stop the record being transmitted: the client is owed the
-// PUBREL and answering it is harmless. What it stops is the record being ACKNOWLEDGED
-// AWAY, because a half-written reference names an assignment nothing can resolve and
-// reading it as "no reference" would let a loss be inferred around the record that holds
-// the proof. So it is carried here as the tri-state it is and decided by the caller that
-// needs it. TestMQTTInflightWithheldPubCompStillConsumesItsDebt is the fixture that
-// distinguishes the two, and it went red when this decode refused the shape outright.
+//     licence;
+//   - nothing may name the removed shared QoS 2 experiment, by either of its headers or by a
+//     source durable of its class: no code can continue such an exchange.
 type mqttStoredPubRelShape struct {
 	pi     uint16
 	owner  mqttPubRelOwner
-	affRef mqttPubRelAffineRef
 	srcDur string
 	srcSeq uint64
 }
@@ -324,14 +256,12 @@ type mqttStoredPubRelShape struct {
 // EVERY field is filled before the verdict is returned, and a first version that returned
 // early on the first bad clause was wrong in a way a red test caught. A refused record is
 // still handed to the walks that must account for what a teardown is about to destroy, and
-// an early return left those walks looking at a zeroed affine reference — reading "no
-// affine proof here" off a record that carried one. A verdict describes a record; it does
+// an early return left those walks looking at a zeroed shape. A verdict describes a record; it does
 // not license leaving the record undescribed.
 func mqttDecodeStoredPubRel(hdr []byte) (mqttStoredPubRelShape, error) {
 	var out mqttStoredPubRelShape
 	out.pi = mqttParsePubRelNATSHeader(hdr)
 	out.owner = mqttParsePubRelOwner(hdr)
-	out.affRef = mqttParsePubRelAffineRef(hdr)
 	corr := mqttParsePubRelCorrelation(hdr)
 	if corr.Ok {
 		out.srcDur, out.srcSeq = corr.SrcDur, corr.SrcSeq
@@ -384,6 +314,13 @@ func mqttDecodeStoredPubRel(hdr []byte) (mqttStoredPubRelShape, error) {
 		// record's licence.
 		return out, fmt.Errorf("stored PUBREL for packet identifier %d carries a partial source correlation",
 			out.pi)
+	case mqttCountHeader(mqttPubRelRetiredAffClaimHeader, hdr) > 0 ||
+		mqttCountHeader(mqttPubRelRetiredAffCopyHeader, hdr) > 0:
+		return out, fmt.Errorf("stored PUBREL for packet identifier %d names an assignment of the removed "+
+			"shared-subscription QoS 2 experiment", out.pi)
+	case mqttDurIsRetiredAffine(out.srcDur):
+		return out, fmt.Errorf("stored PUBREL for packet identifier %d names source consumer %q of the removed "+
+			"shared-subscription QoS 2 experiment", out.pi, out.srcDur)
 	}
 	return out, nil
 }
@@ -409,50 +346,4 @@ func mqttParsePubRelCorrelation(headerBytes []byte) mqttPubRelCorrelation {
 		return mqttPubRelCorrelation{}
 	}
 	return mqttPubRelCorrelation{SrcDur: string(dur), SrcSeq: seq, Ok: true}
-}
-
-// mqttParsePubRelAffineRef reads the affine assignment reference off a stored PUBREL,
-// as a TRI-STATE.
-//
-// Neither header present is `absent`, and that is the current, permanent shape of every
-// PUBREL that does not complete a session-affine shared QoS 2 copy — not a legacy form.
-// Both present and both structurally exact is `valid`. Anything else is `malformed`, and
-// it is deliberately NOT folded into `absent`: a half-written or unrecognised reference
-// names an assignment this broker cannot resolve, so reading it as "no reference" would
-// let a loss be inferred around a record that may hold the proof, and would let the
-// PUBREL carrying it be acknowledged away.
-//
-// The validation here is STRUCTURAL, against the same generators that produce the two
-// subjects, because "it starts with the right prefix" is not enough to earn the
-// distinction: a loose value would parse valid, resolve to an absent claim, and take the
-// acknowledging arm. The AUTHORITATIVE binding is still q2AffClaimUsableForDecision,
-// which re-derives both subjects from the claim record's own fields.
-func mqttParsePubRelAffineRef(headerBytes []byte) mqttPubRelAffineRef {
-	if len(headerBytes) == 0 {
-		return mqttPubRelAffineRef{}
-	}
-	nClaim := mqttCountHeader(mqttPubRelAffClaimHeader, headerBytes)
-	nCopy := mqttCountHeader(mqttPubRelAffCopyHeader, headerBytes)
-	if nClaim == 0 && nCopy == 0 {
-		return mqttPubRelAffineRef{}
-	}
-	claim := getHeader(mqttPubRelAffClaimHeader, headerBytes)
-	copySubj := getHeader(mqttPubRelAffCopyHeader, headerBytes)
-	ref := mqttPubRelAffineRef{
-		Claim: string(claim),
-		Copy:  string(copySubj),
-		State: mqttPubRelAffineRefMalformed,
-	}
-	// EXACTLY one of each. getHeader returns the first occurrence, so a record carrying
-	// two claim headers would be read as naming only the first — silently choosing one
-	// of two assignments a resolution might then act on. The builder emits each header
-	// once, so more than one is a shape this broker does not write.
-	if nClaim != 1 || nCopy != 1 || len(claim) == 0 || len(copySubj) == 0 {
-		return ref
-	}
-	if !mqttValidQ2AffClaimSubject(ref.Claim) || !mqttValidQ2AffCopySubject(ref.Copy) {
-		return ref
-	}
-	ref.State = mqttPubRelAffineRefValid
-	return ref
 }

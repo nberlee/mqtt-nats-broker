@@ -981,11 +981,8 @@ func (as *mqttAccountSessionManager) expireSessionFromRecord(s *Server, idHash s
 	}
 	ps.Gen = recGen
 	// Same rule again, and for the sharper reason: this path CLAIMS the record and
-	// deletes it. A shared QoS 2 membership with no affine generation is a record
-	// the broker cannot interpret, and expiring it would destroy the state an
-	// assignment owed to a started delivery is arbitrated from.
-	// See mqttValidateRecordAffinePair.
-	if aerr := mqttValidateRecordAffinePair(ps, idHash); aerr != nil {
+	// deletes it. See mqttValidateRecordSharedMemberships.
+	if aerr := mqttValidateRecordSharedMemberships(ps); aerr != nil {
 		s.Warnf("MQTT session expiry: refusing to act on %q: %v", ps.ID, aerr)
 		return
 	}
@@ -1021,8 +1018,6 @@ func (as *mqttAccountSessionManager) expireSessionFromRecord(s *Server, idHash s
 	sess.voidedRegsRev, sess.voidedRegsSavedRev, sess.voidedRegsHandoffRev = 0, 0, 0
 	sess.restoreDrainsFromRecord(ps)
 	sess.pubRelConsumer = ps.PubRel
-	sess.q2AffConsumer = ps.Q2Aff
-	sess.q2AffGen = ps.Q2AffGen
 	// clear()'s late-uncertainty refusal is UNREACHABLE here, so no recovery is written
 	// for it: seqUncertain is armed only by a failed save on this very object
 	// (saveWithDetail), and this object is transient — mqttSessionCreate starts no
@@ -1079,8 +1074,8 @@ func (as *mqttAccountSessionManager) sweepSessionExpiries(s *Server) {
 		// schedules a claim and a delete of the same record — issue #62's rule is that a
 		// refused record is never claimed, published, cancelled or deleted. Skip it
 		// whole: nothing reclaims it until the streams are recreated.
-		// See mqttValidateRecordAffinePair.
-		if aerr := mqttValidateRecordAffinePair(ps, idHash); aerr != nil {
+		// See mqttValidateRecordSharedMemberships.
+		if aerr := mqttValidateRecordSharedMemberships(ps); aerr != nil {
 			s.Warnf("MQTT session expiry sweep: refusing to act on the record of %q: %v", ps.ID, aerr)
 			return nil
 		}

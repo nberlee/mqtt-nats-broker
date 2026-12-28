@@ -98,7 +98,7 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 		if mqttIsSharedDurable(it.jsDur) {
 			it.stored = sess.admitSharedInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
 		} else {
-			it.stored = sess.admitInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, life)
+			it.stored = sess.admitInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, life)
 		}
 		it.done = true
 		return
@@ -214,7 +214,7 @@ func (sess *mqttSession) admissionBatchPreamble(c *client, items []*mqttBatchAdm
 		ack := sess.pendingPublish[it.pi]
 		ours[i] = ack != nil && ack.regPending && !ack.regCancelled &&
 			ack.jsDur == it.jsDur && ack.sseq == it.sseq && ack.regNonce == it.nonce
-		if ours[i] && !mqttDurIsSlotOnlyClass(it.jsDur) {
+		if ours[i] {
 			replies[i] = ack.registerSourceAckReply()
 		}
 	}
@@ -410,7 +410,7 @@ func (sess *mqttSession) admitBatchDeliverySingly(c *client, gen string, it *mqt
 	if h := mqttTestAdmissionBatchSingleHook.Get(); h != nil {
 		h(sess, it.nonce)
 	}
-	it.stored = sess.admitUnderReservation(c, gen, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, _EMPTY_, _EMPTY_, it.shared, life)
+	it.stored = sess.admitUnderReservation(c, gen, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
 	it.done = true
 }
 

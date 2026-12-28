@@ -280,15 +280,18 @@ func TestPubRecRollbackHoldsThePublishOnItsConnection(t *testing.T) {
 	pubrec, other := testResendClient(11, mqttProtoLevel5), testResendClient(12, mqttProtoLevel5)
 	legacy := testResendClient(11, mqttProtoLevel) // the same connection identity, at 3.1.1
 	const pi = uint16(7)
-	// An Affine entry: an acting kind whose reinstatement needs no custody lineage, which this
-	// bare session has none of. Unstamped, as a PUBREC that overtook its write's end leaves it.
-	removed := &mqttPending{kind: mqttPendingAffine, jsDur: "DUR", sseq: 42, jsAckSubject: "$JS.ACK.x", qos: 2}
+	// Unstamped, as a PUBREC that overtook its write's end leaves it.
+	removed := &mqttPending{kind: mqttPendingOrdinary, ev: mqttPendingEvidence{gen: "g1", lin: "n1", nonce: "n1"},
+		regNonce: "n1", jsDur: "DUR", sseq: 42, jsAckSubject: "$JS.ACK.x", qos: 2}
 	sess := &mqttSession{
 		id:             "rollback-holds",
 		pendingPublish: map[uint16]*mqttPending{},
 		pendingPubRel:  map[uint16]*mqttPending{},
 		cpending:       map[string]map[uint64]uint16{},
+		gen:            "g1",
+		custody:        newMQTTCustodyLedger("g1"),
 	}
+	testCustodyEnsureExchange(sess.custody, "g1", "n1", pi)
 	sess.mu.Lock()
 	sess.retrackPublishLocked(pubrec, pi, removed)
 	got := sess.pendingPublish[pi]

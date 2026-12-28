@@ -483,8 +483,7 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 	defer e.sess.mu.Unlock()
 	check := func(kind string, m map[uint16]*mqttPending) {
 		for pi, p := range m {
-			if p == nil || p.regRecoveryPlaceholder || p.regRecoveryOpaque || p.regForeign || p.markerOpaque ||
-				mqttDurIsSlotOnlyClass(p.jsDur) {
+			if p == nil || p.regRecoveryPlaceholder || p.regRecoveryOpaque || p.regForeign || p.markerOpaque {
 				continue
 			}
 			if p.ev.lin == _EMPTY_ || !e.sess.custody.hasExchange(gen, p.ev.lin) {

@@ -42,9 +42,8 @@ func mqttOptions(cfg *config.Config, tlsSrc *tlsreload.Source) *mqtt.Options {
 		// The accept path's bound is the top-level field; MQTTOpts has none.
 		MaxConn: cfg.MaxConns,
 		MQTT: mqtt.MQTTOpts{
-			Host:                   cfg.MQTTHost,
-			Port:                   cfg.MQTTPort,
-			ExperimentalSharedQoS2: false, // Parked; intentionally not configurable in production.
+			Host: cfg.MQTTHost,
+			Port: cfg.MQTTPort,
 			// The option field carries upstream's name; the mechanism it feeds is
 			// the CONNECT deadline (internal/mqtt/connect_deadline.go).
 			AuthTimeout:         cfg.ConnectTimeout.Seconds(),

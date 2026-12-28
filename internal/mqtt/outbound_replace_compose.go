@@ -343,9 +343,8 @@ func (m mqttReplacementMode) lineageWrite() mqttLineageWriteMode {
 // never submitted. Two definitions of this mapping agreed only by coincidence of code, which is
 // how custody came to charge a lineage the durable register did not carry.
 //
-// The ladder applies the Lin only. Its Acq is not read on the ladder or settlement path, and the
-// affine writer stores the ladder's record verbatim, so applying it there would change bytes this
-// derivation does not own; the composer applies both.
+// The ladder applies the Lin only: its Acq is not read on the ladder or settlement path. The
+// composer applies both.
 //
 // An empty lineage means no derivation exists (an unknown mode, or a continued obligation with no
 // occupant), and every caller refuses it.

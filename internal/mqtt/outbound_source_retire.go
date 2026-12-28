@@ -361,7 +361,7 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 }
 
 // deleteRetiredConsumer performs the physical delete of a RETIRED consumer name and classifies its
-// own result, exactly as the affine executor does: removed, already gone, or unresolved (ok false,
+// own result: removed, already gone, or unresolved (ok false,
 // which records nothing). A test seam may supply the observed outcome.
 func (sess *mqttSession) deleteRetiredConsumer(stream, name string) (_ mqttCleanupOutcome, ok, paced bool) {
 	var err error

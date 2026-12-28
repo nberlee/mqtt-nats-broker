@@ -132,7 +132,7 @@ func testRunSingleUnread(t *testing.T, clientID string, o testSingleUnreadOpts) 
 		e.asm.testWithdrawUnsent = nil
 		e.asm.mu.Unlock()
 	})
-	f.stored = e.sess.admitInflightPublish(e.c, pi, 2, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil)
+	f.stored = e.sess.admitInflightPublish(e.c, pi, 2, f.dur, f.sseq, f.nonce, nil)
 	if msg, _ := fixtureErr.Load().(string); msg != "" {
 		t.Fatalf("fixture: %s", msg)
 	}
@@ -383,24 +383,22 @@ func TestAnUnsettledAttemptIsSettledBeforeItsWithdrawal(t *testing.T) {
 // TestOnlyAFreshLineageAttemptOwesAWithdrawal pins the helper's evidence: a cancelled allocation
 // queues a withdrawal only for a committed or unsettled attempt of its own fresh lineage. An
 // attempt that continued an occupant's lineage (a register-only replacement) owes none and leaves
-// a record already queued for that lineage untouched, and an allocation with no custody admission
-// (the experimental affine route) queues nothing.
+// a record already queued for that lineage untouched, and an allocation whose custody was never
+// opened queues nothing.
 //
 // Mutation m17: the helper queues for every attempt's lineage -> a record for the inherited one.
 func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 	e := testNewInflightEnv(t, "owed-fresh-lineage")
 	testHoldCustodyDispatcher(t, e.sess)
 	lic := mqttLicenceOf(e.c)
-	const slotOnlyDur = mqttQ2AffineConsumerDurablePrefix + "owed"
+	sseq := uint64(100)
 	cancelled := func(t *testing.T, open bool, attempts ...mqttCustodyAttempt) (pi uint16, nonce, subject, gen string) {
 		t.Helper()
+		sseq++ // each allocation is of its own message: the mapping of an earlier one still stands
 		e.sess.mu.Lock()
 		defer e.sess.mu.Unlock()
 		dur := testRealPubRelSrcDur
-		if !open {
-			dur = slotOnlyDur
-		}
-		pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, uint64(100+len(e.sess.pendingPublish)), 1), mqttOfferOrigin{})
+		pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
 		if pi == 0 || !isNew {
 			t.Fatalf("trackPublish: pi=%d new=%v", pi, isNew)
 		}
@@ -444,7 +442,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 	t.Run("no custody admission owes none", func(t *testing.T) {
 		pi, nonce, subject, gen := cancelled(t, false)
 		before := owed()
-		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, slotOnlyDur, 0, nonce)
+		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testRealPubRelSrcDur, 0, nonce)
 		if got := owed(); got != before {
 			t.Errorf("an allocation with no custody admission queued %d withdrawal(s)", got-before)
 		}

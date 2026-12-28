@@ -104,19 +104,6 @@ func (jsa *mqttJSA) checkRecoveryEnrolment(a *mqttTransitionAttempt, t *mqttAuth
 			return fmt.Errorf("transition %q carries a directory member and writes no closure: a "+
 				"generation is enrolled for recovery by the act that closes it", a.Txn)
 		}
-		// AND NO AFFINE RESOURCE EITHER, which the rules below cannot say because they are keyed
-		// on the closure and this batch has none.
-		//
-		// Without this, an arbitrary `provision-resource` batch creates a LIVE, SEALED affine
-		// resource with an open ledger and a cleanup duty, skipping the born-PENDING rule and the
-		// closing-enrolment binding together; a later close then roots that inventory, and the pass
-		// authorizes and deletes the consumer with no readiness and no retirement binding behind it. An affine resource is created by the act that CLOSES its
-		// generation and abandons it, and by nothing else.
-		if inc, found := mqttCreatedAffineResource(a, t, idHash); found {
-			return fmt.Errorf("transition %q creates affine consumer resource %q and writes no "+
-				"closure: an affine consumer is enrolled only by the closing transition that "+
-				"discards its generation", a.Txn, inc)
-		}
 		// AND NO SEALED LEDGER, for the same reason and with a worse consequence.
 		//
 		// Sealing is the closing act: the rules below derive the root's bound from the seal THIS
@@ -283,53 +270,7 @@ func (jsa *mqttJSA) checkRecoveryEnrolment(a *mqttTransitionAttempt, t *mqttAuth
 			rootMember.shard, rootMember.ord)
 	}
 
-	// RULE 7a: AN AFFINE RESOURCE IS BORN PENDING. Its cleanup becomes authorizable only once
-	// the provisioning seal records that nothing further can materialize it, and that seal
-	// requires the readiness assertion. A create-only member carrying SEALED would skip both.
-	for _, e := range t.Extra {
-		r := mqttCreatedResourceMember(a, e, idHash)
-		if r == nil {
-			continue
-		}
-		if r.Kind == mqttResourceAffineConsumer && r.Prov != mqttProvisioningPending {
-			return fmt.Errorf("transition %q enrols affine consumer %q with provisioning status "+
-				"%d: an affine consumer is enrolled PENDING, because a delayed create may still "+
-				"land under its name, and only the readiness assertion licenses the seal",
-				a.Txn, r.Inc, r.Prov)
-		}
-	}
 	return nil
-}
-
-// mqttCreatedResourceMember decodes a CREATE-ONLY resource member of this client, or nil.
-func mqttCreatedResourceMember(a *mqttTransitionAttempt, e mqttTransitionMember,
-	idHash string) *mqttOutboundResource {
-
-	if !strings.HasPrefix(e.subj, mqttOutboundRecordSubjectPrefix()+mqttResourceClassTk+".") || e.expect != 0 {
-		return nil
-	}
-	toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], ".")
-	if len(toks) != 4 || toks[1] != idHash {
-		return nil
-	}
-	r, rerr := mqttDecodeOutboundResource(e.body, a.ID, a.Epoch, toks[2], toks[3])
-	if rerr != nil {
-		return nil // mqttCheckTransitionMember reports it in its own words
-	}
-	return r
-}
-
-// mqttCreatedAffineResource reports whether this batch CREATES an affine consumer resource.
-func mqttCreatedAffineResource(a *mqttTransitionAttempt, t *mqttAuthorityTransition,
-	idHash string) (inc string, found bool) {
-
-	for _, e := range t.Extra {
-		if r := mqttCreatedResourceMember(a, e, idHash); r != nil &&
-			r.Kind == mqttResourceAffineConsumer {
-			return r.Inc, true
-		}
-	}
-	return _EMPTY_, false
 }
 
 // mqttParseRootSubject splits a recovery root subject back into its shard and ordinal.

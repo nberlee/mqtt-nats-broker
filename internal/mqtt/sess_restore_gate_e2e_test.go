@@ -20,6 +20,7 @@ package mqtt
 
 import (
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -114,21 +115,37 @@ func testPauseRestoreAt(t *testing.T, at string, body func()) *atomic.Int32 {
 // T1-T3: a failed exit refuses the CONNECT, and a retry restores completely
 // ---------------------------------------------------------------------------
 
-// The three exits a saved SHARED QoS 2 filter reaches, each proved to refuse. The
-// assertion set is the same for all three because the disposition is: the reason
+// The exits a saved filter with an outbound consumer reaches, each proved to refuse: the PUBREL
+// consumer's through a plain QoS 2 filter, the source consumer's through a shared one. The
+// assertion set is the same for both because the disposition is: the reason
 // is told to the client, the record still names the membership, and a retry with
 // the injection cleared both restores and DELIVERS — which is the property the old
 // behavior violated while reporting Session Present = 1.
 func TestRestoreRefusesConnectWhenAnExitFails(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	for _, exit := range []string{"affine", "pubrel", "consumer"} {
+	for _, tc := range []struct {
+		exit   string
+		shared bool
+	}{
+		{"pubrel", false},
+		{"consumer", true},
+	} {
+		exit := tc.exit
 		t.Run(exit, func(t *testing.T) {
-			b := testQ2AffSetup(t, "f050"+exit)
+			b := testSharedSetup(t, "f050"+exit)
 			id := "f050-" + exit
 
-			// Establish the saved shared membership on a first, healthy connection.
-			c, _ := b.member(t, id, 300)
+			// Establish the saved subscription on a first, healthy connection.
+			var c net.Conn
+			if tc.shared {
+				c, _ = b.member(t, id, 300)
+			} else {
+				var r *mqttReader
+				c, r = b.reconnect(t, id, 300)
+				if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: b.topic, opts: 2}}); len(codes) != 1 || codes[0] != 2 {
+					t.Fatalf("SUBACK = %v, want [2]", codes)
+				}
+				testMQTTFlush(t, c, nil, r)
+			}
 			b.bind(t, id)
 			c.Close()
 
@@ -165,7 +182,11 @@ func TestRestoreRefusesConnectWhenAnExitFails(t *testing.T) {
 			// membership and no delivery path at all.
 			b.publish(t, 1, "after-refusal")
 			pi := testRestoreAwaitPublish(t, r2, "after-refusal")
-			b.completeExchange(t, c2, r2, pi)
+			if tc.shared {
+				testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
+			} else {
+				b.completeExchange(t, c2, r2, pi)
+			}
 		})
 	}
 }
@@ -180,7 +201,7 @@ func TestRestoreRefusesConnectWhenAnExitFails(t *testing.T) {
 // POSITIVELY through the counter: "the client got nothing yet" would also pass if
 // the message had simply not been routed.
 func TestNoQoS0PublishPrecedesTheConnAck(t *testing.T) {
-	b := testQ2AffSetup(t, "f050q0")
+	b := testSharedSetup(t, "f050q0")
 	id := "f050-qos0"
 	plainTopic, plainSid := "f050q0/plain", "f050q0.plain"
 
@@ -257,10 +278,10 @@ func TestNoQoS0PublishPrecedesTheConnAck(t *testing.T) {
 
 // Restoration now runs BEFORE the CONNACK while the forced leave still runs after
 // it, so the exclusion of shared filters for a non-v5 connection had to become
-// explicit. Without it the CONNECT would provision an affine consumer, a PUBREL
-// consumer and a group join for memberships the forced leave then removes.
+// explicit. Without it the CONNECT would join a group for a membership the forced leave then
+// removes.
 func TestThreeOneOneResumeRestoresNoSharedFilter(t *testing.T) {
-	b := testQ2AffSetup(t, "f050v3")
+	b := testSharedSetup(t, "f050v3")
 	id := "f050-v311"
 
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
@@ -354,9 +375,7 @@ func testRestoreAwaitPublish(t *testing.T, r *mqttReader, want string) uint16 {
 // retry then finds Session Present 0 with its state gone. Both are asserted here
 // because both are the reason the reorder exists rather than a smaller patch.
 func TestRefusedRestorePublishesNoWillAndKeepsTheSession(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	b := testQ2AffSetup(t, "f050keep")
+	b := testSharedSetup(t, "f050keep")
 	id := "f050-keep"
 	willTopic := "f050keep/will"
 
@@ -374,7 +393,7 @@ func TestRefusedRestorePublishesNoWillAndKeepsTheSession(t *testing.T) {
 	b.bind(t, id)
 	c.Close()
 
-	hits := testRestoreFailExit(t, b.asm, "affine", errRestoreExitInjected)
+	hits := testRestoreFailExit(t, b.asm, "consumer", errRestoreExitInjected)
 
 	// The refused resume asks for expiry 0 AND carries a Will. Neither may take
 	// effect: the session must survive and the Will must not be published.
@@ -388,7 +407,7 @@ func TestRefusedRestorePublishesNoWillAndKeepsTheSession(t *testing.T) {
 		t.Fatalf("CONNACK reason = 0x%x, want 0x%x", reason, mqttReasonImplementationSpecificError)
 	}
 	if hits.Load() == 0 {
-		t.Fatal("the affine exit was never reached, so this fixture proves nothing")
+		t.Fatal("the consumer exit was never reached, so this fixture proves nothing")
 	}
 	cc.Close()
 
@@ -424,12 +443,10 @@ func TestRefusedRestorePublishesNoWillAndKeepsTheSession(t *testing.T) {
 // The regression guard for the reorder itself. Restoration now runs before the
 // CONNACK with every delivery withheld behind the connection's verdict, so the
 // ordinary resume — the one every client does — has to still restore its shared
-// QoS 2 filter and deliver through it, with the backlog arriving after the CONNACK
+// filter and deliver through it, with the backlog arriving after the CONNACK
 // rather than being dropped or stalled to AckWait.
-func TestSharedQoS2ResumeStillDeliversAfterTheReorder(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	b := testQ2AffSetup(t, "f050happy")
+func TestSharedResumeStillDeliversAfterTheReorder(t *testing.T) {
+	b := testSharedSetup(t, "f050happy")
 	id := "f050-happy"
 
 	c, _ := b.member(t, id, 300)
@@ -442,13 +459,13 @@ func TestSharedQoS2ResumeStillDeliversAfterTheReorder(t *testing.T) {
 	c2, r2 := b.reconnect(t, id, 300)
 	defer c2.Close()
 	pi := testRestoreAwaitPublish(t, r2, "offline-backlog")
-	b.completeExchange(t, c2, r2, pi)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
 
 	// And a message published after the resume is delivered too, which proves the
 	// verdict was opened rather than merely never consulted.
 	b.publish(t, 2, "after-resume")
 	pi2 := testRestoreAwaitPublish(t, r2, "after-resume")
-	b.completeExchange(t, c2, r2, pi2)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi2)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +484,7 @@ func TestSharedQoS2ResumeStillDeliversAfterTheReorder(t *testing.T) {
 // disconnects without answering the PUBREL, so the PUBREL is stored and redelivered
 // on the resume — into the pre-CONNACK window.
 func TestNoStoredPubRelPrecedesTheConnAck(t *testing.T) {
-	b := testQ2AffSetup(t, "f050rel")
+	b := testSharedSetup(t, "f050rel")
 	id := "f050-pubrel"
 
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
@@ -572,7 +589,7 @@ func testRestoreAwaitPubRel(t *testing.T, r *mqttReader, want uint16) {
 // invariant: docs/CONFORMANCE.md states the no-transmission window as ending at the
 // OPEN rather than at the CONNACK for exactly this reason.
 func TestTheRestoreVerdictOpensAfterTheConnAck(t *testing.T) {
-	b := testQ2AffSetup(t, "f050order")
+	b := testSharedSetup(t, "f050order")
 	id := "f050-order"
 	plainTopic := "f050order/plain"
 
@@ -660,7 +677,7 @@ func TestTheRestoreVerdictOpensAfterTheConnAck(t *testing.T) {
 // and the held message below is gone, because its durable was deleted with the
 // interest that retained it.
 func TestRefusedRestoreKeepsADurableTheRecordNames(t *testing.T) {
-	b := testQ2AffSetup(t, "f050keepdur")
+	b := testSharedSetup(t, "f050keepdur")
 	id := "f050-keepdur"
 	// A multi-level filter, so restoration builds a level-up companion beside it.
 	const filter = "f050keepdur/a/#"
@@ -750,7 +767,7 @@ func TestRefusedRestoreKeepsADurableTheRecordNames(t *testing.T) {
 // refused half of that arm; TestMQTTReconcileTimedOutRestoreVerdictRecordsItsDelivery is the
 // timed-out half.
 func TestRefusedRestoreRecordsItsWithheldDelivery(t *testing.T) {
-	b := testQ2AffSetup(t, "f050drain")
+	b := testSharedSetup(t, "f050drain")
 	id := "f050-drain"
 	// The session keys its consumer entries by the NATS-converted subject, not by
 	// the MQTT filter, so the two spellings are both needed.
@@ -947,7 +964,7 @@ func testRestoreAwaitPublishDUP(t *testing.T, r *mqttReader, want string, wantDU
 // following CONNECT always has some, and the no-filter case is unreachable. The
 // unconditional arm is defence in depth.
 func TestRefusedRestoreDoesNotStrandTheNextConnection(t *testing.T) {
-	b := testQ2AffSetup(t, "f050zero")
+	b := testSharedSetup(t, "f050zero")
 	id := "f050-zero"
 	const topic = "f050zero/late"
 
@@ -1031,41 +1048,18 @@ func TestRefusedRestoreDoesNotStrandTheNextConnection(t *testing.T) {
 //
 // Mutation check: drop the refund call and tmaxack is higher after the refusal.
 func TestRefusedRestoreRefundsTheSharedChargeItAdded(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	b := testQ2AffSetup(t, "f050charge")
+	b := testSharedSetup(t, "f050charge")
 	id := "f050-charge"
 
-	c, _ := b.member(t, id, 300)
-	b.bind(t, id)
-	sess := testMQTTResidentSession(t, b.s, id)
-	c.Close()
-
-	// The session object survives the disconnect, so this is the baseline the
-	// refusal must return to.
-	sess.mu.Lock()
-	before := sess.tmaxack
-	sess.mu.Unlock()
-
-	// Fail the filter AFTER its group join has charged: the raw-subscription exit
-	// runs later than the consumer join, which is what makes the charge outstanding
-	// at the moment of failure.
-	hits := testRestoreFailExit(t, b.asm, "consumer-fwc", errRestoreExitInjected)
-	_ = hits
-
 	// A multi-level shared filter, so the companion exit exists to fail.
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id + "-ml",
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, b.o.MQTT.Host, b.o.MQTT.Port)
-	testMQTTReadConnAckV5(t, r2)
-	if codes := testMQTTSubV5(t, c2, r2, 1, []mqttV5SubFilter{{topic: "$share/" + b.group + "/f050charge/a/#", opts: 2}}); len(codes) != 1 || codes[0] != 2 {
-		t.Fatalf("SUBACK = %v, want [2]", codes)
-	}
-	testMQTTFlush(t, c2, nil, r2)
-	sessML := testMQTTResidentSession(t, b.s, id+"-ml")
+	c2, _ := b.memberFilter(t, id, 300, "f050charge/a/#")
+	b.bind(t, id)
+	sessML := testMQTTResidentSession(t, b.s, id)
 	c2.Close()
+
+	// Fail the filter AFTER its group join has charged: the companion's exit runs later than the
+	// main half's join, which is what makes the charge outstanding at the moment of failure.
+	hits := testRestoreFailExit(t, b.asm, "consumer-fwc", errRestoreExitInjected)
 
 	// Shared consumer configurations are deliberately NOT persisted, so a
 	// record-sourced resume finds no entry and its group join CHARGES. A resident
@@ -1087,7 +1081,7 @@ func TestRefusedRestoreRefundsTheSharedChargeItAdded(t *testing.T) {
 
 	// Refuse the resume at the companion exit, after the main half charged.
 	c3, r3 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id + "-ml",
+		clientID:   id,
 		cleanStart: false,
 		props:      mqttV5ConnPropsSessionExpiry(300),
 	}, b.o.MQTT.Host, b.o.MQTT.Port)
@@ -1095,6 +1089,9 @@ func TestRefusedRestoreRefundsTheSharedChargeItAdded(t *testing.T) {
 		t.Fatalf("CONNACK reason = 0x%x, want 0x%x (the refusal)", reason, mqttReasonImplementationSpecificError)
 	}
 	c3.Close()
+	if hits.Load() == 0 {
+		t.Fatal("the companion exit was never reached, so this fixture proves nothing")
+	}
 
 	// The refusal must leave the accounting exactly where it found it. A charge the
 	// refused restore added and did not give back would show here.
@@ -1107,80 +1104,6 @@ func TestRefusedRestoreRefundsTheSharedChargeItAdded(t *testing.T) {
 		}
 		return nil
 	})
-	_ = before
-	_ = sess
-}
-
-// ---------------------------------------------------------------------------
-// No affine QoS 2 copy precedes the CONNACK
-// ---------------------------------------------------------------------------
-
-// The fourth delivery callback. It already honoured `closed`, so without the
-// verdict a pre-CONNACK affine copy is not transmitted — it is REFUSED, returns
-// unacknowledged, and only reappears on an AckWait redelivery. That is why this
-// fixture asserts two things rather than one: that the copy is withheld by the
-// VERDICT (positively, through the block counter) and that it then arrives promptly
-// after the open rather than after an AckWait stall.
-//
-// The DUP flag on the post-open delivery is not asserted here: since issue #76 it is the
-// entry's transmitted bit on the affine path too, and a copy refused before trackPublish is
-// covered by issue #76's acceptance tests
-// (TestMQTTAffineRefusalBeforeTrackingSendsFirstPublishWithoutDup).
-//
-// Mutation check: remove the gate consultation from mqttDeliverQ2AffineCb and the
-// block counter stays at zero.
-func TestNoAffineCopyPrecedesTheConnAck(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	b := testQ2AffSetup(t, "f050aff")
-	id := "f050-affine"
-
-	c, r := b.member(t, id, 300)
-	b.bind(t, id)
-
-	// Start a QoS 2 exchange and leave it unanswered, so the copy is owed to this
-	// session and is re-offered on the resume — into the pre-CONNACK window.
-	b.publish(t, 1, "affine-owed")
-	if pi := testRestoreAwaitPublish(t, r, "affine-owed"); pi == 0 {
-		t.Fatal("the affine delivery carried no packet identifier")
-	}
-	c.Close()
-
-	ctr := testWatchRestoreGateBlocks(t)
-	fired := testPauseRestoreAt(t, "before-connack", func() {
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) && ctr.count("affine") == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-	})
-
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id,
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, b.o.MQTT.Host, b.o.MQTT.Port)
-	defer c2.Close()
-	// CONNACK first: an affine PUBLISH ahead of it would be read here and fail the
-	// packet-type check inside the helper.
-	if _, reason, _ := testMQTTReadConnAckV5(t, r2); reason != 0 {
-		t.Fatalf("resume CONNACK reason = 0x%x, want 0", reason)
-	}
-	if fired.Load() == 0 {
-		t.Fatal("the restore never paused before the CONNACK")
-	}
-	if got := ctr.count("affine"); got == 0 {
-		t.Fatal("no affine copy was withheld by the verdict; this fixture never reached the affine gate")
-	}
-
-	// It arrives after the open. AckWait in this fixture is 400ms, so a bound well
-	// under a second would be indistinguishable from a redelivery; the assertion
-	// that matters here is that it arrives at all and that the counter above proves
-	// the verdict, not the `closed` check, is what held it.
-	pi := testRestoreAwaitPublish(t, r2, "affine-owed")
-	if pi == 0 {
-		t.Fatal("the affine copy never arrived after the open")
-	}
-	b.completeExchange(t, c2, r2, pi)
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,7 +1126,7 @@ func TestNoAffineCopyPrecedesTheConnAck(t *testing.T) {
 // Mutation check: skip a malformed key instead of failing it, and the resume is
 // accepted with Session Present.
 func TestMalformedSharedKeyRefusesTheResume(t *testing.T) {
-	b := testQ2AffSetup(t, "f050bad")
+	b := testSharedSetup(t, "f050bad")
 	id := "f050-badkey"
 
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
@@ -1268,7 +1191,7 @@ func TestMalformedSharedKeyRefusesTheResume(t *testing.T) {
 // leaving them unexercised was the weakest part of the evidence.
 //
 // Both are asserted on a PLAIN filter, which also closes the other half of that
-// finding: every other refusal fixture here uses a shared QoS 2 filter, so the
+// finding: the other refusal fixtures used a shared filter then, so the
 // non-shared path — which issue #54 covers by the same mechanism — had no refusal test
 // at all.
 //
@@ -1281,7 +1204,7 @@ func TestRestoreRefusesConnectWhenARawSubscriptionFails(t *testing.T) {
 		{"level-up companion", "raw-fwc", "f050raw/ml/#", "f050raw.ml"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := testQ2AffSetup(t, "f050raw"+tc.exit)
+			b := testSharedSetup(t, "f050raw"+tc.exit)
 			id := "f050-raw-" + tc.exit
 
 			c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
@@ -1345,9 +1268,9 @@ func TestRestoreRefusesConnectWhenARawSubscriptionFails(t *testing.T) {
 // one. The wait's bound is min(AckWait, mqttPhaseGateWaitMax), and the code used to
 // treat expiry as harmless "because JetStream re-pushes at exactly that point" —
 // which holds only while AckWait is inside the cap. With AckWait ABOVE it, the wait
-// ends long before any redelivery, and the two classes that carry no withheld
-// marker — a stored PUBREL and an affine copy — returned unacknowledged with nothing
-// to re-drive them. So a resume that then SUCCEEDED left an owed packet unsent for
+// ends long before any redelivery, and the class that carries no withheld
+// marker — a stored PUBREL — returned unacknowledged with nothing
+// to re-drive it. So a resume that then SUCCEEDED left an owed packet unsent for
 // the rest of that AckWait, with the client holding Session Present.
 //
 // The fixture makes the cap small and AckWait large, and holds the restore past the
@@ -1427,22 +1350,16 @@ func TestGateTimeoutOnASucceedingResumeDoesNotStall(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// The two timeout NAKs, each reached and each pinned separately
+// The PUBREL's timeout NAK
 // ---------------------------------------------------------------------------
 
 // Holistic round 7 caught the preceding fixture claiming more than it reached: it
 // uses a plain QoS 1 subscription, so it only ever runs mqttDeliverMsgCbQoS12 —
 // which records any non-Open verdict in sess.deferred and is re-driven by the resume
-// independently of any NAK. Reverting either timeout NAK would reintroduce the
-// AckWait-length stall while that test still passed.
+// independently of any NAK. Reverting the stored PUBREL's timeout NAK would reintroduce the
+// AckWait-length stall while that test still passed. This one reaches that branch (M27).
 //
-// These reach the NAK branches. Each NAK is mutated on its own: M27 for the stored
-// PUBREL against the fixture below, and M28 for the affine copy against
-// TestGateTimeoutNaksAnUndeliveredAffineCopy — the affine NAK's population needs a
-// copy that was materialized and never delivered, which the redelivery-based fixture
-// below cannot construct.
-//
-// The shape both share: shorten the wait cap, leave AckWait far above it, and hold
+// The shape: shorten the wait cap, leave AckWait far above it, and hold
 // restoration past the cap but well below AckWait. A packet that arrives promptly
 // after the CONNACK can only have been re-driven by the NAK, because a redelivery
 // would not be due for another 90 seconds.
@@ -1452,7 +1369,7 @@ func TestGateTimeoutNaksAStoredPubRel(t *testing.T) {
 	o.MQTT.AckWait = 90 * time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	b := &testQ2AffBroker{s: s, o: o, topic: "f050relto/topic", group: "f050reltogrp"}
+	b := &testSharedBroker{s: s, o: o, topic: "f050relto/topic", group: "f050reltogrp"}
 
 	prevMax := mqttPhaseGateWaitMax.Get()
 	mqttPhaseGateWaitMax.Set(300 * time.Millisecond)
@@ -1547,218 +1464,9 @@ func TestGateTimeoutNaksAStoredPubRel(t *testing.T) {
 	t.Fatal("the stored PUBREL was not re-driven after the gate timed out; it is waiting out AckWait")
 }
 
-func TestGateTimeoutNaksAnAffineCopy(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	// AckWait ABOVE the cap is the whole condition, and it has to be short enough
-	// that a REDELIVERY lands inside the held window: an affine copy cannot be
-	// materialized during that window at all, because the group delivery that would
-	// move it meets the verdict first. So the copy is delivered once on the first
-	// connection, and its redelivery is what the timeout arm sees.
-	o := testMQTTDefaultOptionsV5()
-	o.MQTT.AckWait = 2 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-	b := &testQ2AffBroker{s: s, o: o, topic: "f050affto/topic", group: "f050afftogrp"}
-
-	prevMax := mqttPhaseGateWaitMax.Get()
-	mqttPhaseGateWaitMax.Set(100 * time.Millisecond)
-	defer func() { mqttPhaseGateWaitMax.Set(prevMax) }()
-
-	id := "f050-affto"
-	c, r := b.member(t, id, 300)
-	b.bind(t, id)
-
-	// Delivered once and left unanswered, so it is pending and redelivered at
-	// AckWait — which the pause below is held long enough to cover.
-	b.publish(t, 1, "affto")
-	if pi := testRestoreAwaitPublish(t, r, "affto"); pi == 0 {
-		t.Fatal("the affine delivery carried no packet identifier")
-	}
-	c.Close()
-
-	ctr := testWatchRestoreGateBlocks(t)
-	fired := testPauseRestoreAt(t, "before-connack", func() {
-		// Held past AckWait, so the redelivery arrives while the verdict is still
-		// closed, and far past the 100ms cap, so its wait provably expires.
-		deadline := time.Now().Add(12 * time.Second)
-		for time.Now().Before(deadline) && ctr.count("affine") == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(300 * time.Millisecond)
-	})
-
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id,
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	if _, reason, _ := testMQTTReadConnAckV5(t, r2); reason != 0 {
-		t.Fatalf("resume CONNACK reason = 0x%x, want 0", reason)
-	}
-	if fired.Load() == 0 {
-		t.Fatal("the restore never paused, so the wait never had a chance to expire")
-	}
-	if got := ctr.count("affine"); got == 0 {
-		t.Fatal("no affine copy met the verdict; this fixture never reached the affine timeout arm")
-	}
-
-	// **What this test does not pin, and where that is pinned instead.** The copy
-	// here was delivered once on the first connection, so it is in the session's
-	// pending state and `resendPendingRedelivery` replays it on resume whether or not
-	// the NAK fired — which is why removing the affine NAK leaves this fixture
-	// passing. The population the NAK actually covers is a copy materialized and
-	// NEVER delivered, absent from that snapshot; it is pinned by
-	// TestGateTimeoutNaksAnUndeliveredAffineCopy, which mutation M28 kills. What THIS
-	// fixture establishes is that the affine timeout arm is reached at all (the
-	// blocked counter above) and that an already-tracked copy owed across a gate
-	// timeout still arrives.
-	//
-	// The DUP flag is not asserted: since issue #76 it is the entry's transmitted bit,
-	// which issue #76's acceptance tests cover; this fixture is about the gate.
-	deadline := time.Now().Add(1200 * time.Millisecond)
-	pi := testRestoreAwaitPublish(t, r2, "affto")
-	if pi == 0 {
-		t.Fatal("the affine copy was never re-driven after the gate timed out")
-	}
-	if time.Now().After(deadline) {
-		t.Fatal("the affine copy took longer than a NAK-driven re-push: it waited out AckWait")
-	}
-	b.completeExchange(t, c2, r2, pi)
-}
-
 // ---------------------------------------------------------------------------
-// The affine timeout NAK, on the population it actually covers
+// A withheld re-offer of a started exchange
 // ---------------------------------------------------------------------------
-
-// Holistic round 8 was right that stating this gap was not proportionate: the
-// population IS constructible with the helpers this suite already has, and it is a
-// real QoS 2 liveness stall rather than redundancy with `resendPendingRedelivery`.
-//
-// The distinction is what the preceding fixture could not reach. A copy that was
-// already DELIVERED once sits in the session's pending state, so a resume replays it
-// whether or not anything NAKed. A copy that was MATERIALIZED and never delivered is
-// absent from that snapshot: it is pushed when affine interest is restored, meets the
-// closed verdict before `trackPublish` ever sees it, and — without the NAK — stays
-// unacknowledged until AckWait even though the resume SUCCEEDED.
-//
-// So this fixture seeds exactly that: a materialized claim and a retained copy on the
-// disconnected session's own live affine generation, with the copy asserted absent
-// from `pendingPublish` before the resume begins.
-//
-// Mutation check: M28 removes the affine timeout NAK and this fixture fails.
-func TestGateTimeoutNaksAnUndeliveredAffineCopy(t *testing.T) {
-	testRequireExperimentalSharedQoS2(t)
-
-	// AckWait above the cap is the condition; short enough that the "without the
-	// NAK" arm is observably slower rather than hanging the suite.
-	o := testMQTTDefaultOptionsV5()
-	o.MQTT.AckWait = 8 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-	b := &testQ2AffBroker{s: s, o: o, topic: "f050undel/topic", group: "f050undelgrp"}
-
-	prevMax := mqttPhaseGateWaitMax.Get()
-	mqttPhaseGateWaitMax.Set(100 * time.Millisecond)
-	defer func() { mqttPhaseGateWaitMax.Set(prevMax) }()
-
-	id := "f050-undel"
-	c, _ := b.member(t, id, 300)
-	b.bind(t, id)
-	sess := testMQTTResidentSession(t, b.s, id)
-
-	// The session's own live affine generation and consumer, as provisioned by its
-	// shared QoS 2 subscription — not a synthetic one, so the restore path reads
-	// exactly what it would in production.
-	sess.mu.Lock()
-	idHash, gen := sess.idHash, sess.q2AffGen
-	affDur := ""
-	if sess.q2AffConsumer != nil {
-		affDur = sess.q2AffConsumer.Durable
-	}
-	sess.mu.Unlock()
-	if gen == _EMPTY_ || affDur == _EMPTY_ {
-		t.Fatalf("the member has no affine generation/consumer (gen=%q dur=%q)", gen, affDur)
-	}
-	c.Close()
-	testReconcileClientGone(t, b.s, id)
-
-	// A materialized claim on that generation, and its copy stored where only that
-	// generation can read it. Never delivered, because nothing is subscribed to the
-	// affine deliver subject while the member is away.
-	groupDurable := b.groupDurable(t)
-	const sourceSeq = uint64(4242)
-	claimHash := mqttQ2AffClaimHash(groupDurable, sourceSeq)
-	claim := &mqttQ2AffClaim{
-		Winner:       idHash,
-		Gen:          gen,
-		GroupDurable: groupDurable,
-		SourceSeq:    sourceSeq,
-		ClaimHash:    claimHash,
-		Nonce:        testQ2AffFixtureNonce,
-		CopySubject:  mqttQ2AffCopySubject(idHash, gen, claimHash, testQ2AffFixtureNonce),
-		AffDurable:   affDur,
-	}
-	claimSubject := mqttQ2AffClaimSubject(groupDurable, sourceSeq)
-	// The CLAIM record as well as the copy. The delivery gate fails closed on a copy
-	// whose claim it cannot read — deliberately, since an absence is not a fact — so
-	// seeding the copy alone reaches the timeout arm and then has the copy disposed
-	// instead of delivered, which is how this fixture failed on its first run.
-	claim.Phase = mqttQ2AffMaterialized
-	if _, err := b.asm.jsa.storeQ2AffClaimCAS(claimSubject, 0, claim); err != nil {
-		t.Fatalf("seeding the materialized claim on %q: %v", claimSubject, err)
-	}
-	testQ2AffStoreCopyFor(t, b, claimSubject, claim, "undelivered-copy")
-
-	// The premise, asserted rather than assumed: this copy is NOT in the pending
-	// snapshot, so the resume's own replay cannot be what delivers it. Without this
-	// the fixture would pass for the same wrong reason its predecessor did.
-	sess.mu.Lock()
-	pending := len(sess.pendingPublish)
-	sess.mu.Unlock()
-	if pending != 0 {
-		t.Fatalf("the session already has %d pending publish entries; the copy would be replayed rather than re-driven", pending)
-	}
-
-	ctr := testWatchRestoreGateBlocks(t)
-	fired := testPauseRestoreAt(t, "before-connack", func() {
-		// Long enough for the restored affine interest to be pushed the copy and for
-		// its wait to expire against the 100ms cap; far short of the 8s AckWait.
-		deadline := time.Now().Add(6 * time.Second)
-		for time.Now().Before(deadline) && ctr.count("affine") == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-		time.Sleep(300 * time.Millisecond)
-	})
-
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id,
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	if _, reason, _ := testMQTTReadConnAckV5(t, r2); reason != 0 {
-		t.Fatalf("resume CONNACK reason = 0x%x, want 0", reason)
-	}
-	if fired.Load() == 0 {
-		t.Fatal("the restore never paused, so the wait never had a chance to expire")
-	}
-	if got := ctr.count("affine"); got == 0 {
-		t.Fatal("the undelivered copy never met the verdict; this fixture did not reach the affine timeout arm")
-	}
-
-	// Promptly after the open. Only the NAK can achieve that: the copy is not in the
-	// pending snapshot, so nothing replays it, and its own redelivery is 8s away.
-	deadline := time.Now().Add(3 * time.Second)
-	pi := testRestoreAwaitPublish(t, r2, "undelivered-copy")
-	if pi == 0 {
-		t.Fatal("the undelivered affine copy never arrived after a successful resume")
-	}
-	if time.Now().After(deadline) {
-		t.Fatal("the undelivered affine copy waited out AckWait instead of being re-driven")
-	}
-}
 
 // A re-offer of an exchange the client has ALREADY been sent, withheld by the restore gate,
 // records no withheld marker (issue #162): the sequence is mapped, and the exchange owns its
@@ -1770,7 +1478,7 @@ func TestGateTimeoutNaksAnUndeliveredAffineCopy(t *testing.T) {
 // failure refuses the restore. The decision hook fires under sess.mu after the writer has
 // decided, so the absence asserted below is a fact and not a race against the recording.
 func TestRestoreGateWithheldReofferOfAStartedExchangeRecordsNoMarker(t *testing.T) {
-	b := testQ2AffSetup(t, "f162start")
+	b := testSharedSetup(t, "f162start")
 	id := "f162-start"
 	const topic, sid = "f162start/plain", "f162start.plain"
 

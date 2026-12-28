@@ -31,9 +31,8 @@ func TestSlotAuthorityPermitsReleaseIsTotal(t *testing.T) {
 	disps := []mqttInflightDisposition{
 		mqttSlotDeleteComplete, mqttSlotDeleteTerminal, mqttSlotDeleteNeverTransmitted,
 		mqttSlotMarkRetired, mqttSlotMarkCancelled, mqttSlotDrainAction,
-		mqttSlotAcquireAction, mqttSlotTransferCustody, mqttSlotReplacePublish,
+		mqttSlotReplacePublish,
 		mqttSlotAdvancePhase, mqttSlotDeletePublishTerminal, mqttSlotRebindCanonical,
-		mqttSlotAdvanceAcknowledgedTerminal,
 	}
 	want := map[mqttSlotAuthority]map[mqttInflightDisposition]bool{
 		mqttSlotTerminalAuthority: {
@@ -1073,13 +1072,12 @@ func TestReassertingAnExclusionInvalidatesAStaleAbsenceProof(t *testing.T) {
 // RECOVERED never-transmitted entry, restored as a live source and expired on a later
 // delivery. At recovery time nothing was being removed, so no exclusion was owed then.
 //
-// Driven through `dropProvenUnsentPublishEntry`, the function all FOUR sites of this class
-// call — Message Expiry and a Maximum Packet Size refusal, on the plain delivery path and on
-// the affine one — rather than a re-implementation of its steps. Asserted through the
-// ALLOCATOR, because the property is about the identifier and not about a map.
+// Driven through `dropProvenUnsentEntryFor`, the function every site of this class calls
+// (Message Expiry and a Maximum Packet Size refusal), rather than a re-implementation of its steps.
+// Asserted through the ALLOCATOR, because the property is about the identifier and not about a map.
 //
-// Mutation: drop the excludeIdentifierLocked call from dropProvenUnsentPublishEntry. The
-// refused arm then reports the identifier allocatable, for all four sites at once.
+// Mutation: drop the excludeIdentifierLocked call from dropProvenUnsentEntryFor. The
+// refused arm then reports the identifier allocatable.
 func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -1123,7 +1121,7 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 				e.asm.mu.Unlock()
 			}
 
-			if removed, _ := e.sess.dropProvenUnsentPublishEntry(pi, mqttTestLicence(e.sess, nil)); removed == nil {
+			if e.sess.dropProvenUnsentEntryFor(pi, nil, mqttTestLicence(e.sess, nil), false, nil).removed == nil {
 				t.Fatal("the expired entry must be removed: expiry drops a PUBLISH proven " +
 					"never transmitted")
 			}

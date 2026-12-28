@@ -196,14 +196,6 @@ func TestSubscribeAdmissionDenySide(t *testing.T) {
 	})
 }
 
-// TestSharedQueueFromGroupDurable pins the affine guard's queue provenance.
-//
-// The affine subscription is created with a NIL queue, so by delivery time
-// sub.queue no longer names the shared group the copy came from; the guard
-// recovers it from the claim's group durable instead. That recovery is only sound
-// because mqttSharedNames derives queue, deliver subject and durable from ONE
-// hash, so it is a prefix swap rather than a re-derivation -- and if that ever
-// stops being true, this is what says so.
 // TestADeliveryAllowIsTheSubjectInsideSomeAllowEntry: the ALLOW side of a delivery is the
 // subject inside some allow entry, whatever queue the entry names; which queue may hold the
 // subscription is SUB admission, which the delivery routes do not repeat. A subject outside

@@ -108,11 +108,11 @@ var mqttOutputBoundarySites = map[string]mqttOutputSite{
 // transport without passing a boundary.
 //
 // Since WP-F step 1 only the two MIXED emitters remain (mqttAlphaMixedSites): every
-// actionless-only emitter writes through writeActionlessFrameBy. What keeps the two here is
-// issue #300's slot-only QoS 1/2, and the value says what each site carries.
+// actionless-only emitter writes through writeActionlessFrameBy. The value says what each site
+// carries: neither writes a QoS 1/2 PUBLISH or a PUBREL.
 var mqttOutputBypassesOwed = map[string]mqttOutputSite{
-	"protocol_output.go|mqttEnqueueProtoLocked|enqueueProto":           {1, "the generic locked emitter — MIXED: actionless acknowledgements, PINGRESP, SUBACK v5 and UNSUBACK, plus the slot-only PUBREL (experimental affine, issue #300); an ordinary or retained PUBREL goes through writeAuthorizedFrame"},
-	"publish_deliver.go|mqttEnqueuePreparedPublishMsgTo|queueOutbound": {2, "PUBLISH delivery's raw branch — MIXED: QoS 0, plus slot-only QoS 1/2 (experimental affine, issue #300); every other QoS 1/2 frame requires its acquisition and goes through writeAuthorizedFrame (bindSection)"},
+	"protocol_output.go|mqttEnqueueProtoLocked|enqueueProto":           {1, "the generic locked emitter — MIXED: actionless acknowledgements, PINGRESP, SUBACK v5 and UNSUBACK; a PUBREL goes through writeAuthorizedFrame"},
+	"publish_deliver.go|mqttEnqueuePreparedPublishMsgTo|queueOutbound": {2, "PUBLISH delivery's raw branch: QoS 0; every QoS 1/2 frame requires its acquisition and goes through writeAuthorizedFrame (bindSection)"},
 }
 
 // mqttSocketPlumbingSites are the places the socket is named for something other than emitting
@@ -193,7 +193,7 @@ func TestEveryTransportWriteIsAccountedFor(t *testing.T) {
 // does the most damage, because it already carries traffic nobody re-validates.
 //
 // The cutover plan's EMPTY set is not met and is not claimed: what is left on these two sites is
-// supported QoS 0 and actionless acknowledgements beside issue #300's slot-only QoS 1/2.
+// QoS 0 and actionless acknowledgements.
 // TestSupportedObligationsNeverLeaveThroughAMixedSite is the runtime half that a count cannot
 // supply: it shows supported QoS 1/2 traffic does not pass through them.
 var mqttAlphaMixedSites = map[string]int{

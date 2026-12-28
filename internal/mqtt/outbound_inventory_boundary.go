@@ -275,36 +275,14 @@ func mqttCheckInventoryCoverage(a *mqttTransitionAttempt, extra []mqttTransition
 				continue
 			}
 			gen, inc := toks[2], toks[3]
-			// THE KIND DECIDES WHICH DUTIES ARE OWED, so the body is read rather than assumed.
-			//
-			// Every kind this generation PROVISIONS owes both entries. (A shared group durable
+			// The body must be one this broker can interpret, and every kind this generation
+			// PROVISIONS owes both entries. (A shared group durable
 			// is not a resource of this authority at all: it is held by acquisitions counted in
 			// its group record and released by the shared closing, shared_lifecycle_ops.go.)
-			r, derr := mqttDecodeOutboundResource(e.body, a.ID, a.Epoch, gen, inc)
-			if derr != nil {
+			if _, derr := mqttDecodeOutboundResource(e.body, a.ID, a.Epoch, gen, inc); derr != nil {
 				return fmt.Errorf("transition %q creates resource %q whose body this broker "+
 					"cannot interpret, so the duties it owes cannot be decided: %w",
 					a.Txn, inc, derr)
-			}
-			// AN AFFINE CONSUMER OWES ONLY ITS CLEANUP, for the same reason a group durable
-			// does: it already exists, so it is enrolled rather than provisioned, and a
-			// provisioning duty would send an executor to create something that is not this
-			// enrolment's to create. It differs in the other direction — its cleanup is
-			// unconditional, because no other session can hold it — and that difference lives in
-			// the executor, not here.
-			if r.Kind == mqttResourceAffineConsumer {
-				if has(gen, mqttDutyProvision, inc) {
-					return fmt.Errorf("transition %q enrols affine consumer %q with a provisioning "+
-						"duty: the consumer already exists, and an entry naming work nobody may "+
-						"do is worse than no entry at all", a.Txn, inc)
-				}
-				if !has(gen, mqttDutyCleanup, inc) {
-					return fmt.Errorf("transition %q enrols affine consumer %q with no cleanup "+
-						"duty entry: the enrolment exists so that a duty comes back for it after "+
-						"the session record is gone, and without the entry it names nothing",
-						a.Txn, inc)
-				}
-				continue
 			}
 			if !has(gen, mqttDutyProvision, inc) {
 				return fmt.Errorf("transition %q provisions resource %q with no provisioning "+

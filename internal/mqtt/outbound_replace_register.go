@@ -23,7 +23,7 @@ import (
 //
 // Until the ordinary PUBLISH path was converted, this mechanism CREATED a register and never
 // replaced one, and the write boundary refused a nonzero register expectation outright. That
-// refusal was right for as long as replacement lived in storeInflightRegister, because
+// refusal was right for as long as replacement was a standalone write of its own, because
 // validating an expectation here as well would have been a SECOND definition of a legal
 // register step.
 //
@@ -59,7 +59,7 @@ import (
 //     CONTINUES — same exchange, same charge, same actions, same dependencies — so the new
 //     register inherits the occupant's lineage and the batch admits no exchange at all.
 //
-// In BOTH modes the occupant's QoS is preserved, for the reason storeInflightRegister states
+// In BOTH modes the occupant's QoS is preserved, for the reason runInflightAdmission states
 // where it assigns it: this writer cannot prove the occupant was never transmitted, and its
 // QoS is the only durable trace of what the client may be holding.
 
@@ -357,7 +357,7 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 		// its own three-way table here and that was a second definition of the same decision
 		// — the thing this whole conversion exists to remove. The boundary loads the marker,
 		// types it as an OBSERVATION of the occupant, and asks the same machinery
-		// storeInflightRegister asks, under the same operation.
+		// the ladder asks, under the same operation.
 		mkLoad := jsa.loadOccupantMarkerLoad(e.subj)
 		m, paired := markers[mqttSlotKey(name)]
 		// A CARRIED MARKER MEMBER IS COMPARED WITH WHERE THE MARKER STANDS BEFORE THE DISPOSITION
@@ -822,9 +822,7 @@ func (jsa *mqttJSA) checkAckPhaseAdvanceMembers(a *mqttTransitionAttempt, extra 
 		}
 		switch wantSlot {
 		case mqttInflightPublishTerminal:
-			// THE PUBLISH TERMINAL ARROW REFUSES A LIVE ACTION TOKEN, the store guard
-			// casInflightSlot(mqttSlotAdvanceAcknowledgedTerminal) applies, reconstructed here
-			// because the batch bypasses that path. The binding to the ANSWERED transmission is the
+			// THE PUBLISH TERMINAL ARROW REFUSES A LIVE ACTION TOKEN. The binding to the ANSWERED transmission is the
 			// builder's (Acq == the packet's), fenced by the exact-sequence CAS; rec.Acq == cur.Acq
 			// already, since an acknowledgement arrow moves only the state.
 			if cur.ActionToken != _EMPTY_ {

@@ -158,7 +158,7 @@ func testRow2IntendedSlot(t *testing.T, e *testInflightEnv) (pi uint16, subject,
 	subject = mqttInflightSubject(idHash, gen, pi)
 	_, _, pubRelDur = mqttPubRelNames(idHash, gen)
 	nonce := e.nonceOf(pi)
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_, _EMPTY_, _EMPTY_)
+	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_)
 	stored, serr := e.asm.jsa.storeMsg(e.sess.pubRelSubject, hdrLen, msg)
 	if serr != nil || stored == nil || stored.Sequence == 0 {
 		t.Fatalf("storing the canonical PUBREL: %+v (%v)", stored, serr)
@@ -303,7 +303,7 @@ func TestRow2LostDirectArrowAcquisitionIsAdoptedNeverEmitted(t *testing.T) {
 	lost := testLoseNextAcquisitionResponse(t, e)
 
 	ref, cur, _ := testRow2Ref(t, e, subject)
-	act, ended := e.sess.acquireActionFromPublish(e.c, ref, cur.Lin, pubRelDur, canon)
+	act, ended := e.sess.acquireActionFromIntent(e.c, ref, cur.Lin, pubRelDur, canon)
 	if !lost.Load() {
 		t.Fatal("the direct arrow's batch never landed-and-lost, so nothing here is tested")
 	}
@@ -787,85 +787,6 @@ func TestRow2AnAcquisitionIsKeyedByItsLineageNotItsAllocation(t *testing.T) {
 		t.Fatalf("the executed acquisition is %v (present=%v) under its lineage, want FINISHED", st, ok)
 	}
 	e.sess.startActionDrain(e.c, act2)
-}
-
-// testRow2SlotOnlyReady seeds a slot-only (shared or affine) PUBREL-ready slot in the map fixture
-// store: a class with no exchange, which keeps the slot machine's own CAS until 7a.
-func testRow2SlotOnlyReady(t *testing.T, e *testInflightEnv, pi uint16, dur string) mqttInflightSlotRef {
-	t.Helper()
-	e.sess.mu.Lock()
-	idHash, gen, claim := e.sess.idHash, e.sess.gen, e.sess.regClaim
-	e.sess.mu.Unlock()
-	subject := mqttInflightSubject(idHash, gen, pi)
-	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: dur, Seq: 41, QoS: 2, Nonce: mqttNewInflightNonce(), State: mqttInflightPubRelReady,
-		Claim: claim, ClaimSeq: 1, PubRelDurable: "PUBREL_F089", PubRelStreamSeq: testCanonicalPubRelSeq,
-	})
-	if !mqttDurIsSlotOnlyClass(rec.Dur) {
-		t.Fatalf("the fixture must be slot-only: %q", rec.Dur)
-	}
-	seq, err := e.asm.testInflightStore(subject, 0, rec)
-	if err != nil {
-		t.Fatalf("seeding the slot-only slot: %v", err)
-	}
-	ref := mqttSlotRefFromRecord(subject, seq, rec)
-	if ref == nil {
-		t.Fatal("the seeded slot yields no reference")
-	}
-	return *ref
-}
-
-// T7c. A slot-only PUBREL takes the same conditional entry without an authority record: a released
-// holder does not enter (so its raw emitter is never reached), a live one does and its ticket
-// carries no action — the raw branch. And no action record is written for the class. Kills M4.
-func TestRow2SlotOnlyPubRelTakesTheSameConditionalEntry(t *testing.T) {
-	// The slot-only class is the experimental affine one since 7a: a shared delivery is ordinary
-	// and QoS 1 (it has no PUBREL at all), so the former "shared" case describes a shape that can no
-	// longer exist.
-	for name, prefix := range map[string]string{
-		"affine": mqttQ2AffineConsumerDurablePrefix,
-	} {
-		t.Run(name, func(t *testing.T) {
-			e := testNewInflightEnv(t, "row2-t7c-"+name)
-			testReadyForPubRelDelivery(t, e) // no authority: a slot-only class acquires without one
-			gen := testRow2Gen(e)
-			dur := prefix + e.sess.idHash + "_" + mqttNewInflightNonce()
-
-			released := testRow2SlotOnlyReady(t, e, 21, dur)
-			act, _ := e.sess.mqttAcquirePubRelAction(e.c, released, released.nonce, 0)
-			if act == nil {
-				t.Fatalf("the %s holder was not acquired by the slot machine's CAS", name)
-			}
-			if act.outAction != nil {
-				t.Fatalf("a %s acquisition carries an authority record", name)
-			}
-			e.sess.startActionDrain(e.c, act)
-			if _, ok := testRow2Enter(e, act, e.c); ok {
-				t.Fatalf("a released %s holder entered its write", name)
-			}
-
-			live := testRow2SlotOnlyReady(t, e, 22, dur)
-			act2, _ := e.sess.mqttAcquirePubRelAction(e.c, live, live.nonce, 0)
-			if act2 == nil {
-				t.Fatalf("the live %s holder was not acquired", name)
-			}
-			ticket, ok := testRow2Enter(e, act2, e.c)
-			if !ok {
-				t.Fatalf("the live %s holder did not enter its write", name)
-			}
-			if ticket.action != nil {
-				t.Fatalf("a %s holder's ticket carries an authority action: its frame would take the "+
-					"authorized branch", name)
-			}
-			ticket.relinquish()
-			e.sess.startActionDrain(e.c, act2)
-			for _, r := range []mqttInflightSlotRef{released, live} {
-				if a := testRow2Action(t, e, gen, r.nonce, 1); a != nil {
-					t.Fatalf("a %s acquisition wrote an action record: %+v", name, a)
-				}
-			}
-		})
-	}
 }
 
 // T9. A seal between write entry and the writer: nothing is written, the acquisition is

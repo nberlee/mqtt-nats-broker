@@ -5,20 +5,11 @@
 //
 //   - an inbound QoS 2 hold record on $MQTT_qos2in whose session record is gone,
 //     together with the sibling release claim that arbitrates it;
-//   - an assignment claim on $MQTT_qos2assign whose winner generation no longer
-//     exists and which no contender happens to revisit; and
+//   - an outbound in-flight register whose session incarnation is gone; and
 //   - an orphaned $MQTT_PUBREL_* consumer on $MQTT_out.
 //
-// A session-affine $MQTT_Q2AFF_* consumer is deliberately NOT in that list. It
-// accumulates too, and this file used to collect it, but no positive fact can
-// authorize the delete: the authority classifies the SESSION generation while the
-// consumer is keyed by an AFFINE generation that outlives incarnations, and
-// $MQTT_out is interest-retained, so a wrong delete destroys acknowledged QoS 2
-// payloads. issue #40 course E removed that route rather than patching it; the leak is a
-// stated residual in docs/CONFORMANCE.md.
-//
-// None of them loses a message BY ACCUMULATING — a stalled claim is honored, never
-// released. A stale `discarded` marker among them no longer fences a LATER exchange's
+// None of them loses a message BY ACCUMULATING. A stale `discarded` marker among them
+// no longer fences a LATER exchange's
 // hold either: the marker records the fence its writer was entitled to destroy, so a
 // PUBREL whose hold sits above it reaps the marker and proceeds (issue #66). This file's own
 // retirement of a marker (hold first, then the marker) is likewise bounded to the exact
@@ -52,12 +43,7 @@
 // issue #36's audit (https://github.com/nberlee/mqtt-nats-broker/issues/131). It is not restated at each site below:
 // the word "authoritative" throughout this file carries exactly the bound stated here, and
 // the consequences per resource class belong to the findings that own those classes —
-// issue #38 and issue #40 — not to this comment. ($MQTT_qos2assign's class was issue #37, whose audit
-// closed on 2026-08-18. What it found in THIS file is issue #68, named at its site below
-// because it is a defect of ours rather than issue #40's premise restated. issue #37's other
-// addition — that the affine consumer delete's instance fingerprint does not discriminate
-// a session that ADOPTS the consumer — is HISTORICAL: that delete no longer exists, so the
-// bound stated here no longer has an affine-consumer consumer at all.)
+// issue #38 and issue #40 — not to this comment.
 //
 // # What makes a deletion legal here
 //
@@ -122,22 +108,8 @@
 // re-read returns mqttQoS2VerifyHeld and the message is fanned out a second time
 // from a session that no longer exists.
 //
-// The affine side has NO mirror-image rule, and that is the point. Invariant 5 used to
-// be "an assignment is committed Discarded BEFORE its consumer is deleted", ordering two
-// steps of a delete this pass no longer performs: issue #40 course E removed the affine
-// consumer delete outright, so the invariant it needed is GONE rather than reordered.
-// $MQTT_out is interest-retained, which is why: deleting a consumer drops the copies it
-// holds, and no positive fact available here can authorize that — the retirement
-// watermark records the SESSION generation while the consumer is keyed by an AFFINE one
-// that outlives incarnations. What survives is the claim side alone, where
-// discardAbsentWinnerClaim may commit Discarded with NO delete following it, and the
-// retained consumer plus its copies are the accepted leak in docs/CONFORMANCE.md.
-//
 // # What this file deliberately does not do
 //
-// It never manufactures affine completion, never releases an assignment back to its
-// shared group, and never deletes an assignment through anything but
-// reapQ2AffClaim, whose reapable() predicate already refuses a claim marked Lost.
 // It adds no MaxAge to any stream: JetStream age eviction cannot perform the
 // ordering or the cross-stream proofs above, so protocol state stays explicitly
 // reconciled.
@@ -188,10 +160,10 @@ var (
 	mqttQoS2SweepRecordBudget = 512
 	mqttQoS2SweepByteBudget   = int64(64 << 20)
 
-	// mqttQ2AffSweepMutationBudget bounds assignment CAS transitions per tick. It
-	// bounds MUTATIONS only: the inventory and session-reference scans that authorize
-	// a claim transition are never capped (invariant 13).
-	mqttQ2AffSweepMutationBudget = 256
+	// mqttInflightSweepMutationBudget bounds the in-flight registers and unsent markers one
+	// tick deletes. It bounds MUTATIONS only: the session-reference scan that authorizes a
+	// deletion is never capped (invariant 13).
+	mqttInflightSweepMutationBudget = 256
 
 	// mqttPubRelSweepAllowance bounds how many RETIRED PUBREL names ONE pass hands to the
 	// PUBREL arm. Each costs a session-record read and a consumer lookup (and a delete when
@@ -232,11 +204,10 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 	// would classify a resource created after the walk.
 	inbound, ierr := as.collectInboundQoS2Candidates(s)
 	inflight, markers, pubRels, flerr := as.collectInflightCandidates(s)
-	inventory, cerr := as.collectQ2AffInventory()
 
 	// (3) One authoritative, COMPLETE reference set. Anything indeterminate here
 	// aborts every destructive phase below, because all of them act on absence.
-	refs, affRefsBad, rerr := as.buildSessionRefs()
+	refs, refused, rerr := as.buildSessionRefs()
 	if rerr != nil {
 		// A record-shaped failure is PERMANENT — nothing rewrites such a record and
 		// expiry refuses it too, so every later pass aborts here — and it has an
@@ -259,11 +230,8 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 		as.reconcileInboundQoS2(s, inbound, refs)
 	}
 
-	// Outbound in-flight registers. Ordered here rather than with the affine claim
-	// pass because it shares nothing with it: it needs no inventory and no second
-	// barrier. It does share the mutation budget, so one class cannot starve the
-	// others.
-	inflightBudget := mqttQ2AffSweepMutationBudget
+	// Outbound in-flight registers and their unsent markers, under one mutation budget.
+	inflightBudget := mqttInflightSweepMutationBudget
 	if flerr != nil {
 		s.Debugf("MQTT orphaned QoS 2 sweep: in-flight register scan ended: %v", flerr)
 	} else {
@@ -271,33 +239,13 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 		as.reconcileOrphanMarkers(s, markers, &inflightBudget)
 	}
 
-	// affineUsable suppresses exactly ONE pass, reconcileOrphanQ2AffClaims, on either
-	// of two causes: a malformed claim that aborted the assignment INVENTORY, or a
-	// session record whose affine pair cannot be interpreted. It is a conservative
-	// suppression rather than a positive authorization — since issue #40 course E removed
-	// the affine consumer delete, no complete inventory is needed to license anything,
-	// and what the gate buys is that a per-claim transition is never written from a
-	// partial view. Note the scope precisely: the retired affine REGISTER arm in
-	// reconcileOrphanInflight can still mutate claims and is not behind this gate.
-	// It is deliberately not an early return: the phases that share nothing with the
-	// inventory keep running, or one persistent corrupt claim would disable them
-	// account-wide, forever, on evidence about a different resource class.
-	// Unlike an incomplete inventory an uninterpretable affine pair is PERMANENT
-	// (expiry refuses such a record too), so the warning names the operator action.
-	affineUsable := cerr == nil && affRefsBad == nil
-	if cerr != nil {
-		s.Warnf("MQTT orphaned QoS 2 sweep: assignment inventory incomplete, skipping affine reconciliation: %v", cerr)
-	}
-	if affRefsBad != nil {
-		s.Warnf("MQTT orphaned QoS 2 sweep: skipping affine reconciliation because a session record's "+
-			"affine pair cannot be interpreted, so nothing proves which affine generations are still "+
-			"referenced: %v; this will not clear on its own — stop this account's brokers and recreate "+
-			"the broker-owned JetStream state (the $MQTT_* streams). Every other class is unaffected "+
-			"and keeps being reclaimed", affRefsBad)
-	}
-	budget := mqttQ2AffSweepMutationBudget
-	if affineUsable {
-		as.reconcileOrphanQ2AffClaims(s, inventory, refs, &budget)
+	// A refused record is PERMANENT (every path that would remove it refuses it too), so the
+	// warning names the operator action. The references it names stay protected.
+	if refused != nil {
+		s.Warnf("MQTT orphaned QoS 2 sweep: a session record is not one this broker serves, and only "+
+			"what it references is honored: %v; this will not clear on its own — stop this account's "+
+			"brokers and recreate the broker-owned JetStream state (the $MQTT_* streams). Every "+
+			"other session's state is unaffected and keeps being reclaimed", refused)
 	}
 
 	// PUBREL durables under a RETIRED name, discovered by the in-flight walk above from
@@ -305,9 +253,8 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 	// every consumer on the stream. A delayed CREATE can resurrect a consumer under a spent
 	// name, and nothing else revisits one; it holds its interest-retained PUBRELs forever.
 	//
-	// It reads neither the reference set nor the assignment inventory: the RETIRED record
-	// is its licence. It runs after the reference walk only because a failed walk ends the
-	// pass, which is the conservative direction.
+	// It does not read the reference set: the RETIRED record is its licence. It runs after the
+	// reference walk only because a failed walk ends the pass, which is the conservative direction.
 	if flerr == nil {
 		as.deleteOrphanPubRelConsumers(s, pubRels)
 	}
@@ -495,20 +442,9 @@ func (as *mqttAccountSessionManager) quarantine() *mqttSweepQuarantine {
 func mqttQuarantineHoldKey(subject string) string     { return "hold|" + subject }
 func mqttQuarantineClaimKey(subject string) string    { return "claim|" + subject }
 func mqttQuarantineTeardownKey(idHash string) string  { return "teardown|" + idHash }
-func mqttQuarantineAssignKey(subject string) string   { return "assign|" + subject }
 func mqttQuarantineInflightKey(subject string) string { return "inflight|" + subject }
 
 func mqttQuarantineSeqFP(seq uint64) string { return strconv.FormatUint(seq, 10) }
-
-// forgetIfQ2AffClaimGone releases a claim's quarantine slot once the record is
-// authoritatively absent. Only absence frees it: a claim that is merely retained
-// (its source can still redeliver) must keep the wait it has accumulated.
-func (as *mqttAccountSessionManager) forgetIfQ2AffClaimGone(subject string) {
-	cur, _, err := as.loadQ2AffClaim(subject)
-	if err == nil && cur == nil {
-		as.quarantine().forget(mqttQuarantineAssignKey(subject))
-	}
-}
 
 // ---------------------------------------------------------------------------
 // Teardown marker adoption
@@ -553,7 +489,7 @@ func (as *mqttAccountSessionManager) adoptAbandonedTeardowns(s *Server) {
 		}
 		// Every deletion target is validated for the SAME reason the generation is, and it is
 		// easy to miss because the generation check looks like it covers the record.
-		// mqttTeardownTargetFromRecord copies ps.Q2Aff.Durable VERBATIM and the adoption
+		// mqttTeardownTargetFromRecord copies ps.PubRel.Durable VERBATIM and the adoption
 		// deletes that consumer — so a record naming a durable that is not this
 		// session's would delete another session's $MQTT_out consumer, taking its
 		// interest-retained copies with it. A record is not a trusted input here any
@@ -615,18 +551,12 @@ func (as *mqttAccountSessionManager) adoptAbandonedTeardowns(s *Server) {
 // is built completely or not at all.
 type mqttSessRefs struct {
 	inbound map[string]struct{} // (idHash, incarnation generation)
-	affine  map[string]struct{} // (idHash, Q2Aff generation)
 }
 
 func mqttSessRefKey(idHash, gen string) string { return idHash + "\x00" + gen }
 
 func (r *mqttSessRefs) hasInbound(idHash, gen string) bool {
 	_, ok := r.inbound[mqttSessRefKey(idHash, gen)]
-	return ok
-}
-
-func (r *mqttSessRefs) hasAffine(idHash, gen string) bool {
-	_, ok := r.affine[mqttSessRefKey(idHash, gen)]
 	return ok
 }
 
@@ -649,26 +579,20 @@ func (r *mqttSessRefs) hasAffine(idHash, gen string) bool {
 // hide a live reference in any class, and a hidden reference is a deleted live
 // resource.
 //
-// AFFINE-INDETERMINATE, returned as the non-fatal second value (nil when every
-// record validated): a record whose
-// affine PAIR does not validate. Its `Gen` and id hash are sound, so the inbound,
-// in-flight and PUBREL references it contributes are complete; only the affine ones
-// are not, because such a record either names an affine generation that cannot be
-// interpreted or (the G7 shape) carries qos-2 memberships while naming none at all,
-// so a session that owns an affine consumer and outstanding claims would contribute
-// no reference to them. The caller therefore skips the affine CLAIM pass and runs the
-// rest — the same rule the affine claim INVENTORY already follows below, and for
-// the reason stated there: otherwise one persistent bad record disables every other
-// class account-wide, forever, on evidence about a different resource class. That
-// matters here more than for the inventory, because a record refused this way is
-// also refused by expiry, so nothing ever removes it.
+// REFUSED, returned as the non-fatal second value (the first such record, nil when every
+// record is one this broker serves): a record carrying state of the removed shared QoS 2
+// experiment (errMQTTSessRecordRetiredSharedQoS2), or shared memberships whose acquisition
+// references do not validate. Its `Gen` and id hash are sound, so the references it
+// contributes are complete, and they are honored: that only protects resources from
+// deletion and authorizes nothing. Failing the walk instead would disable every class
+// account-wide, forever, on one record that nothing ever removes, because expiry refuses
+// it too.
 //
 // A record carrying a teardown marker still counts: its preserved content exists so
 // recovery and orphan reconciliation do not race ahead of the teardown.
-func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, affineIndeterminate, err error) {
+func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, refused, err error) {
 	refs = &mqttSessRefs{
 		inbound: make(map[string]struct{}),
-		affine:  make(map[string]struct{}),
 	}
 
 	as.mu.RLock()
@@ -679,16 +603,13 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, aff
 	as.mu.RUnlock()
 	for _, sess := range sesss {
 		sess.mu.Lock()
-		idHash, gen, affGen := sess.idHash, sess.gen, sess.q2AffGen
+		idHash, gen := sess.idHash, sess.gen
 		sess.mu.Unlock()
 		if idHash == _EMPTY_ {
 			continue
 		}
 		if gen != _EMPTY_ {
 			refs.inbound[mqttSessRefKey(idHash, gen)] = struct{}{}
-		}
-		if affGen != _EMPTY_ {
-			refs.affine[mqttSessRefKey(idHash, affGen)] = struct{}{}
 		}
 	}
 
@@ -699,11 +620,16 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, aff
 				errMQTTSessRecordUninterpretable, smsg.Subject, perr)
 		}
 		ps := &mqttPersistedSession{}
-		if uerr := json.Unmarshal(smsg.Data, ps); uerr != nil {
+		uerr := json.Unmarshal(smsg.Data, ps)
+		var notServed error
+		if errors.Is(uerr, errMQTTSessRecordRetiredSharedQoS2) {
+			notServed = uerr
+			ps, uerr = mqttRetiredSessionReferences(smsg.Data)
+		}
+		if uerr != nil {
 			return fmt.Errorf("%w: session record on %q at sequence %d is undecodable: %w",
 				errMQTTSessRecordUninterpretable, smsg.Subject, smsg.Sequence, uerr)
 		}
-		// The identity half is fatal; the affine half only disables the affine claim pass.
 		if getHash(ps.ID) != idHash {
 			return fmt.Errorf("%w: session record on %q names a client ID that does not hash back to it",
 				errMQTTSessRecordUninterpretable, smsg.Subject)
@@ -712,18 +638,12 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, aff
 			return fmt.Errorf("%w: session record on %q: %w",
 				errMQTTSessRecordUninterpretable, smsg.Subject, gerr)
 		}
-		if averr := mqttValidateRecordAffinePair(ps, idHash); averr != nil {
-			// Its inbound references below are still sound, so they are collected; only
-			// the affine ones cannot be trusted.
-			if affineIndeterminate == nil {
-				affineIndeterminate = fmt.Errorf("session record on %q: %w", smsg.Subject, averr)
-			}
-			refs.inbound[mqttSessRefKey(idHash, ps.Gen)] = struct{}{}
-			return nil
-		}
 		refs.inbound[mqttSessRefKey(idHash, ps.Gen)] = struct{}{}
-		if ps.Q2AffGen != _EMPTY_ {
-			refs.affine[mqttSessRefKey(idHash, ps.Q2AffGen)] = struct{}{}
+		if notServed == nil {
+			notServed = mqttValidateRecordSharedMemberships(ps)
+		}
+		if notServed != nil && refused == nil {
+			refused = fmt.Errorf("session record on %q: %w", smsg.Subject, notServed)
 		}
 		return nil
 	})
@@ -735,65 +655,16 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, aff
 		}
 		return nil, nil, fmt.Errorf("session record walk failed before reaching the end: %w", werr)
 	}
-	return refs, affineIndeterminate, nil
+	return refs, refused, nil
 }
 
-// mqttValidateRecordAffinePair checks a persisted record's affine generation and
-// consumer config against each other and against the session they claim to belong
-// to. Shared deliberately: the reference walk needs it so a malformed pair cannot
-// hide a live reference, and teardown adoption needs the SAME check because it
-// deletes the durable the record names. Splitting them once let adoption delete a
-// consumer the reference walk would have refused to interpret.
-func mqttValidateRecordAffinePair(ps *mqttPersistedSession, idHash string) error {
-	// A persisted shared QoS byte outside 0..2 is malformed — every writer here
-	// stores the value AFTER processSubs has bounded it — and it is not harmlessly
-	// malformed. processSubs CLAMPS a filter above QoS 2 down to 2 while restoring,
-	// and the resume feeds these values in verbatim, so a record carrying 3 becomes a
-	// live shared QoS 2 membership and provisions an affine path. A rule that matched
-	// only the literal 2 would let exactly that record through the check below and
-	// straight into the destructive readers it exists to stop. Refused, not clamped:
-	// this broker did not write it.
+// mqttValidateRecordSharedMemberships checks the acquisition references of a record's shared
+// memberships. The CONNECT restore and the expiry paths apply the same rule, so no path serves
+// or removes a record another one refuses.
+func mqttValidateRecordSharedMemberships(ps *mqttPersistedSession) error {
 	for key, m := range ps.SharedSubs {
-		if m.QoS > 2 {
-			return fmt.Errorf("record carries a shared subscription %q with an invalid QoS %d", key, m.QoS)
-		}
-		// AND ITS ACQUISITION REFERENCES: a membership with none, or with a level-up
-		// acquisition its key does not call for, is a shape this broker never writes. The
-		// pre-transfer shape (a bare QoS byte) does not even decode; this refuses what does.
-		if verr := mqttValidateSharedMembership(key, m); verr != nil {
-			return fmt.Errorf("record carries an unsupported shared membership: %w", verr)
-		}
-	}
-	if ps.Q2AffGen == _EMPTY_ {
-		if ps.Q2Aff != nil {
-			// A consumer config with no generation to scope it: the pair is malformed,
-			// and neither half can be trusted to say which durable is referenced.
-			return fmt.Errorf("record carries an affine consumer config with no affine generation")
-		}
-		// A qos-2 shared membership IMPLIES an affine generation. No writer in this
-		// tree can separate them: the affine path is provisioned in the SUBSCRIBE's
-		// first filter loop, before the membership is persisted, and
-		// buildPersistedSessionLocked writes SharedSubs, Q2Aff and Q2AffGen in one
-		// record. A record that does separate them predates the affine path, and
-		// under the compatibility boundary an unsupported persisted shape is REFUSED
-		// rather than accommodated.
-		//
-		// Refusing it is not bookkeeping. Q2AffGen is what materializeQ2AffOnBehalf
-		// compares a claim against to conclude the winner is gone, so an empty one
-		// mismatches EVERY claim: a record read instead of refused turns a malformed
-		// shape into proof of absence and discards an assignment owed to a delivery
-		// already started — the redistribution [MQTT-4.8.2-5] forbids.
-		if mqttRecordHasSharedQoS2(ps) {
-			return fmt.Errorf("record carries a shared QoS 2 subscription with no affine generation")
-		}
-		return nil
-	}
-	if !mqttValidQ2AffGen(ps.Q2AffGen) {
-		return fmt.Errorf("record carries a malformed affine generation %q", ps.Q2AffGen)
-	}
-	if ps.Q2Aff != nil {
-		if verr := mqttValidateQ2AffineNames(ps.Q2Aff, idHash, ps.Q2AffGen); verr != nil {
-			return fmt.Errorf("record carries an affine consumer config that does not match its generation: %w", verr)
+		if err := mqttValidateSharedMembership(key, m); err != nil {
+			return fmt.Errorf("record carries an unsupported shared membership: %w", err)
 		}
 	}
 	return nil
@@ -806,11 +677,8 @@ func mqttValidateRecordAffinePair(ps *mqttPersistedSession, idHash string) error
 // interpret, but the post-snapshot RE-READS are what actually authorize a mutation —
 // and each had grown its own hand-rolled subset of the checks, so the authoritative
 // step was weaker than the snapshot it was re-verifying. A record whose ID does not
-// hash back to its subject, or whose affine pair is inconsistent, would then take
-// the "valid record for a different generation" path and be read as PROOF OF
-// ABSENCE, and a live assignment would be discarded on it. (It could once also delete a
-// referenced consumer with its interest-retained copies; issue #40 course E removed that
-// route.) Uninterpretable must mean indeterminate everywhere.
+// hash back to its subject would then take the "valid record for a different generation"
+// path and be read as PROOF OF ABSENCE. Uninterpretable must mean indeterminate everywhere.
 func mqttValidateSessionRecord(ps *mqttPersistedSession, idHash string) error {
 	if getHash(ps.ID) != idHash {
 		return fmt.Errorf("record names a client ID that does not hash back to %q", idHash)
@@ -818,22 +686,20 @@ func mqttValidateSessionRecord(ps *mqttPersistedSession, idHash string) error {
 	if _, gerr := mqttSessGenFromRecord(ps.Gen); gerr != nil {
 		return gerr
 	}
-	return mqttValidateRecordAffinePair(ps, idHash)
+	return mqttValidateRecordSharedMemberships(ps)
 }
 
 // mqttValidateTeardownTargets checks that every durable a teardown adoption would
 // DELETE actually belongs to the session whose record names it.
 //
 // mqttTeardownTargetFromRecord copies `Cons`, `Drains` and `PubRel` durable names
-// verbatim, exactly as it does the affine one, and deleteTeardownTargets deletes all
-// of them. A record naming another live session's durable — malformed, tampered, or
-// written by a future broker — would therefore have that consumer deleted, and on
-// the interest-retained streams its undelivered messages go with it. Validating only
-// the affine pair closed one field of four.
+// verbatim, and deleteTeardownTargets deletes all of them. A record naming another live session's
+// durable — malformed, tampered, or written by a future broker — would therefore have that consumer
+// deleted, and on the interest-retained streams its undelivered messages go with it.
 //
 // Every name here is bound to its session: a plain session durable is
-// "<idHash>_<nuid>", the PUBREL durable is fully derived from (idHash, generation),
-// and the affine one likewise. The shared group durables are NOT checked here and do
+// "<idHash>_<nuid>", and the PUBREL durable is fully derived from (idHash, generation).
+// The shared group durables are NOT checked here and do
 // not need to be — a teardown deletes none of them by name: the generation's ACQUISITIONS
 // are released from its sealed acquisition ledger, and the group record's arbitrated
 // count decides whether an incarnation's consumer goes.
@@ -1367,20 +1233,10 @@ func (as *mqttAccountSessionManager) reconcileOneInboundQoS2(s *Server, n *mqttQ
 type mqttInflightCandidate struct {
 	name *mqttInflightName
 	seq  uint64
-	// rec is the DECODED register, carried because the discovery walk already read
-	// these bytes to attribute the subject, so decoding here costs nothing and saves
-	// a per-candidate load in the live-generation arm below. Nil when the body could
-	// not be decoded, which is not fatal: such a candidate reaches only the arms that
-	// need no body (the header comment on this walk explains why an unattributable
-	// SUBJECT is retained rather than swept, and an unreadable BODY is the same
-	// judgement one level down).
-	rec *mqttInflightRecord
-	// decodeErr is WHY rec is nil, carried for the same reason a stored PUBREL's verdict
-	// travels with the record: an unreadable body still has to be REPORTED. Without it the
-	// affine arm below — which needs a body — skipped an unsupported shape in silence, and
-	// its own comment is the argument against that: nothing else revisits such a register
-	// while its generation is referenced, so silence hides continuing accumulation from the
-	// operator who has to act on it. Nil when the body decoded.
+	// decodeErr is why the register's body is not a shape this broker writes, nil when it is.
+	// It stops nothing here — an orphan is judged by its SUBJECT — but it still has to be
+	// REPORTED: nothing else revisits such a register while its generation is referenced, so
+	// silence would hide it from the operator who has to act on it.
 	decodeErr error
 }
 
@@ -1391,49 +1247,6 @@ type mqttInflightMarkerCandidate struct {
 	name *mqttInflightName
 	seq  uint64
 	load mqttMarkerLoad
-}
-
-// mqttQ2AffSettleableRegister reports whether a register is one the live-generation
-// affine arm may act on at all. Every clause refuses a shape no supported writer emits,
-// and under the compatibility boundary meeting one means the state is not interpretable
-// rather than that it needs handling.
-//
-// Retired is the clause the whole arm's licence rests on: a NORMAL pre-PUBREC affine
-// register is non-retired and already carries Q2AffClaim and Q2AffCopy, so without it
-// the arm would record AffineDone and delete a copy the client has not completed.
-func mqttQ2AffSettleableRegister(rec *mqttInflightRecord, name *mqttInflightName) error {
-	if rec == nil || name == nil {
-		return fmt.Errorf("no register to settle")
-	}
-	if !mqttInflightRecordIdentityOK(rec) {
-		return fmt.Errorf("register carries no usable identity")
-	}
-	if rec.PI != name.pi {
-		// The body names an identifier other than its own subject's. Recovery already
-		// refuses this; the arm would otherwise act on a register it cannot attribute.
-		return fmt.Errorf("register body names packet identifier %d on the subject of %d", rec.PI, name.pi)
-	}
-	if !rec.Retired {
-		return fmt.Errorf("register is not retired, so it is a live PUBLISH-phase delivery")
-	}
-	if rec.Q2AffClaim == _EMPTY_ || rec.Q2AffCopy == _EMPTY_ {
-		return fmt.Errorf("register carries no affine assignment reference")
-	}
-	if rec.QoS != 2 {
-		// A retired exchange is past PUBREC, which QoS 1 has no phase for.
-		return fmt.Errorf("retired affine register carries QoS %d", rec.QoS)
-	}
-	// Cancelled ALONGSIDE Retired is a supported shape, not a contradiction, and the
-	// precedence rule decides it: Retired dominates (issue #89 WP3). A cancellation racing a
-	// retirement leaves both bits durably, and refusing here would retain such a register
-	// unsettled for the life of a long-lived generation. The retirement is backed by the
-	// register's own PUBREC evidence — which is exactly what this settle consumes — while
-	// the cancellation over a transmitted delivery is issue #90's known-false write.
-	if mqttInflightSourceStream(rec.Dur) != mqttOutStreamName {
-		// An affine pair on a non-affine durable names a source on the wrong stream.
-		return fmt.Errorf("affine register names non-affine durable %q", rec.Dur)
-	}
-	return nil
 }
 
 // collectInflightCandidates walks $MQTT.inflight.> once and returns every register it
@@ -1555,22 +1368,13 @@ func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mq
 				s.Debugf("MQTT orphaned QoS 2 sweep: retaining an unattributable in-flight register on %q at sequence %d: %v",
 					smsg.Subject, smsg.Sequence, perr)
 			} else {
-				// Decoded here because these bytes are already in hand. A decode failure
-				// leaves rec nil rather than dropping the candidate: the orphan arm judges
-				// by the SUBJECT and says so ("readability is irrelevant here: an
-				// unreadable orphan is still an orphan"), while the live-generation affine
-				// arm needs a body and simply never matches a nil one.
-				rec, derr := mqttDecodeInflightRecord(smsg.Data)
-				if derr != nil {
-					// An ILLEGAL SHAPE is unreadable for the same reason malformed JSON is,
-					// and it lands in the same place: nil, with the REASON kept. The orphan
-					// arm is unaffected, and nothing acts on the body — which is the
-					// conservative direction, since acting on a half-written affine
-					// reference is exactly what one decoder exists to prevent.
-					rec = nil
-				}
+				// Decoded here, where the bytes are already in hand, for the verdict alone: a
+				// failure is carried on the candidate rather than dropping it, because the orphan
+				// arm judges by the SUBJECT ("readability is irrelevant here: an unreadable orphan
+				// is still an orphan").
+				_, derr := mqttDecodeInflightRecord(smsg.Data)
 				out = append(out, &mqttInflightCandidate{
-					name: name, seq: smsg.Sequence, rec: rec, decodeErr: derr,
+					name: name, seq: smsg.Sequence, decodeErr: derr,
 				})
 			}
 
@@ -1701,9 +1505,7 @@ func (as *mqttAccountSessionManager) inflightSweepStart(firstSeq, lastSeq uint64
 // and no marker, so there is no local fence to keep in place.
 //
 // That is not the same as "a register has no second party", which this comment used to
-// say and which the code contradicts: recovery reads registers as durable authority, and the
-// slot-only custody contest (claimRecoveredInflight) REWRITES one to make the recovery-versus-
-// close decision durable, invalidating every sequence an older session object held (an ordinary
+// say and which the code contradicts: recovery reads registers as durable authority (a
 // register's ownership is its exchange's entitlement since issue #107 7b, and nothing rewrites it to
 // claim it). A register is a takeover fence for whoever is resuming. The actor doing that is exactly what the header
 // says this sweep cannot observe when its record is absent.
@@ -1738,60 +1540,18 @@ func (as *mqttAccountSessionManager) inflightSweepStart(firstSeq, lastSeq uint64
 func (as *mqttAccountSessionManager) reconcileOrphanInflight(s *Server, grace time.Duration, q *mqttSweepQuarantine,
 	candidates []*mqttInflightCandidate, refs *mqttSessRefs, budget *int) {
 	var deleted int
-	// Sources for every settleable retired affine candidate, classified in ONE batch
-	// through the same cache the resume path uses — so the source state and the
-	// pair-proven-by-source predicate come from one definition, and the pass costs a
-	// handful of round trips rather than two per record.
-	var affine []*mqttInflightCandidate
-	for _, cand := range candidates {
-		if refs.hasInbound(cand.name.idHash, cand.name.gen) &&
-			mqttQ2AffSettleableRegister(cand.rec, cand.name) == nil {
-			affine = append(affine, cand)
-		}
-	}
-	var srcCache *mqttInflightSourceCache
-	if len(affine) > 0 {
-		srcCache = as.newInflightSourceCache()
-		recs := make([]*mqttInflightRecord, 0, len(affine))
-		for _, cand := range affine {
-			recs = append(recs, cand.rec)
-		}
-		srcCache.resolve(recs)
-	}
 	for _, cand := range candidates {
 		n := cand.name
 		if refs.hasInbound(n.idHash, n.gen) {
 			// A live incarnation owns this identifier. Drop any wait accumulated while
 			// it looked absent: a session that came back must not inherit it.
 			q.forget(mqttQuarantineInflightKey(n.subject))
-			// A live record protects a register through the INBOUND key, which is a
-			// different key from the claim's affine one — so a remedy written for claims
-			// alone leaves retired affine registers accumulating here forever for a
-			// session that never resumes. That is issue #68's accumulation half, and this is
-			// the arm that collects them together with the copy and the claim they name.
-			serr := mqttQ2AffSettleableRegister(cand.rec, n)
-			switch {
-			case serr == nil && srcCache != nil:
-				as.settleRetiredAffineRegister(s, cand, srcCache, budget)
-			case cand.rec == nil && cand.decodeErr != nil:
-				// UNREADABLE, which since the schema was closed is where a half-written
-				// affine reference lands: the decoder refuses it, so no arm can inspect the
-				// state it names. Retained and SAID SO, for exactly the reason the arm
-				// below is said out loud — this register accumulates, nothing else will
-				// revisit it, and the operator is the only one who can act.
+			if cand.decodeErr != nil {
+				// Retained and SAID SO: nothing else will revisit this register while its
+				// generation is referenced, and the operator is the only one who can act.
 				s.Warnf("MQTT orphaned QoS 2 sweep: retaining the in-flight register on %q at sequence %d: "+
 					"its body is not a shape this broker writes, so nothing may act on it: %v",
 					n.subject, cand.seq, cand.decodeErr)
-			case serr != nil && cand.rec != nil && (cand.rec.Q2AffClaim != _EMPTY_ || cand.rec.Q2AffCopy != _EMPTY_):
-				// A register that CARRIES an affine reference and is nonetheless not
-				// settleable is retained — and SAID SO. The state is permanent and does
-				// not self-heal: nothing else revisits such a register while its session
-				// generation is referenced, so silence would hide continuing accumulation
-				// and an unsupported persisted shape from the operator who has to act on
-				// it. Registers carrying no affine reference at all are the ordinary case
-				// and are skipped without a word.
-				s.Warnf("MQTT orphaned QoS 2 sweep: retaining the in-flight register on %q at sequence %d: "+
-					"it names affine QoS 2 state but is not settleable: %v", n.subject, cand.seq, serr)
 			}
 			continue
 		}
@@ -1830,319 +1590,6 @@ func (as *mqttAccountSessionManager) reconcileOrphanInflight(s *Server, grace ti
 	}
 }
 
-// settleRetiredAffineRegister collects a RETIRED affine in-flight register of a LIVE
-// session generation, together with the copy and the assignment claim it names.
-//
-// This is issue #68's accumulation half for the register class. On the successful-PUBREC
-// path, if the incarnation-fenced AffineDone write fails, the copy stays unacknowledged
-// and the register is durably rewritten retired; the immediate source probe sees the
-// copy still live and removes neither. A live record then preserves the claim through
-// its affine reference and the register through its INBOUND one, so for a session that
-// never resumes all three accumulate, one triple per failed exchange.
-//
-// Two arms, on what the register's own source proves. For an affine delivery the source
-// IS the copy, so the source classification is the copy's state.
-//
-// Nothing here takes a quarantine observation: a grace exists to keep a
-// mid-construction resource from being acted on, and both arms act on positive,
-// freshly revalidated evidence under a matching live record.
-func (as *mqttAccountSessionManager) settleRetiredAffineRegister(s *Server, cand *mqttInflightCandidate,
-	srcCache *mqttInflightSourceCache, budget *int) {
-
-	rec, shape := cand.rec, q2AffShapePrecheck(cand.rec.Q2AffClaim)
-
-	switch srcCache.state(rec) {
-	case mqttInflightSourceComplete:
-		// The copy was acknowledged, or is authoritatively absent while its consumer
-		// still holds interest, so the exchange is over. This mirrors
-		// resolveRetiredSource minus its in-memory half.
-		//
-		// It does NOT rely on the record-before-ack invariant to conclude the claim is
-		// terminal. A Complete copy under a nonterminal claim of this assignment is a
-		// state no supported path produces, so it is treated as a CONTRADICTION and
-		// everything is retained.
-		claim, cerr := as.q2AffClaimForCarriedCopy(rec.Q2AffClaim, rec.Q2AffCopy)
-		switch {
-		case errors.Is(cerr, errQ2AffCarriedCopySuperseded):
-			// A POSITIVE fact about a record just read: the claim subject now holds a
-			// LATER incarnation, so this register's carried copy can never be authorized
-			// by anybody. The successor made no delivery and nothing is written to it.
-			// Without this arm the old register accumulates for as long as that successor
-			// stays nonterminal, which is the very accumulation this item closes.
-			if *budget <= 0 {
-				return
-			}
-			if as.disposeSettledAffineRegister(cand.name, rec, cand.seq) {
-				*budget--
-			}
-		case cerr != nil:
-			s.Warnf("MQTT orphaned QoS 2 sweep: retaining retired affine register on %q: %v", rec.Q2AffClaim, cerr)
-		case claim == nil:
-			// The claim is already reaped, which IS the fact this register's deletion
-			// waits on.
-			if *budget <= 0 {
-				return
-			}
-			if as.disposeSettledAffineRegister(cand.name, rec, cand.seq) {
-				*budget--
-			}
-		case shape(claim) != nil:
-			s.Warnf("MQTT orphaned QoS 2 sweep: retaining retired affine register on %q: its claim's shape is not one this broker writes", rec.Q2AffClaim)
-		case claim.terminal():
-			if *budget <= 0 {
-				return
-			}
-			*budget--
-			// Only a PROVEN reap licenses deleting the register: it is the record that
-			// carries this exchange's only remaining reference to the claim, so an
-			// indeterminate outcome must retain it for a later pass.
-			if as.reapQ2AffClaimChecked(s, rec.Q2AffClaim, shape) == mqttQ2AffReapIndeterminate {
-				s.Warnf("MQTT orphaned QoS 2 sweep: retaining retired affine register on %q: its claim's reap was indeterminate", rec.Q2AffClaim)
-				return
-			}
-			as.disposeSettledAffineRegister(cand.name, rec, cand.seq)
-		default:
-			s.Errorf("MQTT orphaned QoS 2 sweep: retaining retired affine register on %q: its copy is complete while the claim is NONTERMINAL, "+
-				"which no supported path produces", rec.Q2AffClaim)
-		}
-
-	case mqttInflightSourceLive:
-		// The register is durable evidence that this exchange passed a SUCCESSFUL
-		// PUBREC — markInflightRegisterRetired is only reached from secureRetiredSource,
-		// itself gated on one — and the live message at rec.Seq sitting on rec.Q2AffCopy
-		// binds that evidence to THIS copy. That is a positive fact in hand, which is
-		// what separates this write from the refuted designs that inferred an outcome
-		// from an absence.
-		observed, proven := srcCache.affinePairProvenBySource(rec)
-		if !proven {
-			s.Warnf("MQTT orphaned QoS 2 sweep: retaining retired affine register on %q: its own source is %q rather than the copy it names",
-				rec.Q2AffClaim, observed)
-			return
-		}
-		if *budget <= 0 {
-			return
-		}
-		// Charged on ENTRY to the write, after every refusal that precedes it. A no-op
-		// or a precheck refusal inside is therefore over-charged, which defers work to
-		// the next pass; under-charging would remove the bound.
-		*budget--
-
-		// (1) The snapshot is older than the record, so re-read at the EXACT sequence and
-		// re-establish the shape against what the arm will act on.
-		cur, smsg, lerr := as.loadInflightRecord(cand.name.subject)
-		if lerr != nil || smsg == nil || smsg.Sequence != cand.seq ||
-			mqttQ2AffSettleableRegister(cur, cand.name) != nil ||
-			cur.Q2AffClaim != rec.Q2AffClaim || cur.Q2AffCopy != rec.Q2AffCopy {
-			return
-		}
-		// (2) proven above. (3) Record AffineDone, through the ONE definition of that
-		// transition, with a retry-time veto that refuses an unsupported shape and
-		// requires the phase a retired register implies. A retired register is evidence
-		// of a PUBREC, and the copy cannot have reached the client before its claim
-		// became materialized — a cross-record fact neither record proves alone.
-		//
-		// pubRecProven FALSE: a retired register proves the SOURCE is past PUBREC, not
-		// that a PUBREL bound to THIS claim incarnation is durable. Only a resolved
-		// carrier read off such a PUBREL licenses that fact.
-		if as.proveQ2AffCopyDelivered(rec.Q2AffClaim, rec.Q2AffCopy,
-			func(c *mqttQ2AffClaim) error {
-				if verr := shape(c); verr != nil {
-					return verr
-				}
-				if c.Phase != mqttQ2AffMaterialized {
-					return fmt.Errorf("%w: a retired register implies a materialized claim, and this one is %q",
-						errQ2AffPrecheckRefused, c.Phase)
-				}
-				return nil
-			}, s.Warnf, false) == nil {
-			return
-		}
-		// (4) Delete the copy at its EXACT sequence and CONFIRM it gone. Not
-		// fire-and-forget: the steps after this depend on it, and a delete whose failure
-		// is only logged would let them proceed on an unproven premise.
-		if derr := as.jsa.deleteMsg(mqttOutStreamName, rec.Seq, true); derr != nil &&
-			isErrorOtherThan(derr, JSSequenceNotFoundErrF) &&
-			!isJSErrCausedBy(derr, JSStreamMsgDeleteFailedF, ErrStoreMsgNotFound) {
-			// Indeterminate: re-read, because a response is not a verdict in either
-			// direction ("did not land" is not something a failed response establishes).
-			if st, _ := as.loadQ2AffCopy(rec.Q2AffCopy); st != mqttQ2AffCopyAbsent {
-				s.Warnf("MQTT orphaned QoS 2 sweep: recorded the completion of %q but could not prove its copy gone, retaining the register: %v",
-					rec.Q2AffClaim, derr)
-				return
-			}
-		}
-		// (5) Reap, and (6) delete the register LAST, because it is the only proof of
-		// step 3's licence.
-		//
-		// Step 6 requires `reaped` SPECIFICALLY, and that is stricter than arm (a) on
-		// purpose. Arm (a) reaches its delete on a legitimate `retained` too, because
-		// there the exchange is already over and the claim is retained for a reason that
-		// has nothing to do with this register. Here the register is the only remaining
-		// carrier of a claim this pass has just written to, so anything short of a proven
-		// deletion leaves it for the next pass.
-		if as.reapQ2AffClaimChecked(s, rec.Q2AffClaim, shape) != mqttQ2AffReaped {
-			return
-		}
-		as.disposeSettledAffineRegister(cand.name, rec, cand.seq)
-
-	default:
-		// Unknown, or Lost. Neither settles anything: an unreadable source is not an
-		// absent one, and a consumer that is knowably GONE means the delivery was lost
-		// rather than finished — which this arm must never launder into a completion.
-	}
-}
-
-// disposeSettledAffineRegister removes a settled affine register and the in-memory
-// retirement behind it, and reports whether it MUTATED anything.
-//
-// One route for all four of the arm's delete branches, so the two rules below hold at
-// every one of them rather than at whichever was last reviewed.
-//
-// The verdict rule: a register carrying a cancellation is deleted through the session's
-// own verdict property, which releases the verdict against the PROOF of the deletion.
-// The Retired-dominates precedence is what makes such a register reachable here at all
-// (issue #89 WP3), and deleting it fire-and-forget would leave the verdict naming a register
-// that no longer exists — an unmatchable entry for the life of the session.
-//
-// The retention rule: when NO resident, identity-fenced session can durably forget that
-// verdict, the register is RETAINED rather than deleted. The register is the verdict's
-// rightful carrier: once it is gone a resume has nothing left by which to identify the
-// verdict, so the only remover would be generation retirement, over an arbitrarily
-// long-lived generation, accumulating one nonce per race. Retaining is also the safe
-// direction — a retained retirement suppresses and frees nothing — and its convergence
-// edge is real: the session's next resume recovers it as a retirement and the
-// session-path reaper runs the delete-first discipline, or the generation retires and
-// reaps record and registers together.
-//
-// Reporting the mutation is what keeps a stable prefix of retained candidates from
-// consuming the sweep's per-tick budget: the cursor advances past the scanned batch, so
-// a charged no-op would starve every actionable candidate behind it.
-//
-// No lock held on entry.
-func (as *mqttAccountSessionManager) disposeSettledAffineRegister(name *mqttInflightName, rec *mqttInflightRecord, seq uint64) bool {
-	if name == nil || rec == nil || seq == 0 {
-		return false
-	}
-	as.mu.RLock()
-	sess := as.sessByHash[name.idHash]
-	as.mu.RUnlock()
-	if sess != nil {
-		sess.mu.Lock()
-		fenced := sess.gen == name.gen
-		sess.mu.Unlock()
-		if !fenced {
-			sess = nil // a different incarnation's state; not ours to touch
-		}
-	}
-	if sess == nil {
-		if rec.Cancelled {
-			return false // retained: nothing here can forget the verdict this register carries
-		}
-		// A verdict that exists ONLY in a non-resident session's persisted VoidedRegs
-		// is invisible from here — this arm reads the register, not the record — so such
-		// a register is still deleted and its verdict stranded. Pre-existing (the sweep
-		// deleted unconditionally before) and filed as issue #92.
-		//
-		// NOT "bounded stale metadata", which this comment used to claim and which is
-		// false: the residue is one nonce per occurrence and CUMULATIVE over a generation,
-		// emptied only when the generation retires with its record. Bounded per occurrence
-		// is not a bound on the aggregate.
-		//
-		// PHASE-GATED even with no resident session (census C19), and the absence of a
-		// LOCAL session is exactly why. It does not prove the absence of an exchange: a
-		// legal retired slot in an active PUBREL state can be owned by a session live on
-		// ANOTHER BROKER, and deleting it here would vacate that exchange's only durable
-		// claimant from underneath it. issue #92's stranded verdict is a separate concern and
-		// does not license bypassing the fence.
-		//
-		// The gate is applied against the record this sweep has already read, so it costs
-		// no extra round trip. Retired is source-side suppression, not a second phase: a
-		// genuinely past-PUBREC owner is protected by its explicit slot state.
-		//
-		// THROUGH THE SHARED ADMISSION RULE, not a phase test of its own (holistic review
-		// round 4, finding 3). A phase test alone admitted a `publish` slot carrying a REMOTE
-		// holder's live action token — a shape that did not exist while PUBLISH actions lived
-		// in process memory, and one this sweep would have deleted out from under the broker
-		// still writing it. The shared rule is also what makes the documented claim true for
-		// every destructive edge, resident or not.
-		// THE ONE ENUMERATED EXCEPTION TO C-IV (issue #100, consult D-2's Option A). This arm
-		// keeps HEAD's behaviour deliberately: it applies the phase, counter and
-		// live-action guards, and it does NOT spend a release authority, so the affine
-		// disposer still decides its own release.
-		//
-		// The population makes that containable rather than a hole: this route is reached
-		// only for a RETIRED AFFINE register, the affine pair is written only with the
-		// experimental shared-QoS-2 gate on, and the production command fixes that gate
-		// off — so a supported broker cannot create the state this arm disposes of. Its
-		// consolidation belongs to issue #300, which owns that feature.
-		//
-		// Naming the exception does not make its release sound. It makes the
-		// supported-boundary claim auditable, which is the whole of what is claimed.
-		// NO RELEASE TOKEN IS MINTED HERE, and that is D8's requirement rather than an
-		// oversight: asserting proven-unsent for a RETIRED record would be false — the
-		// client answered PUBREC under that identifier — and a false assertion is not made
-		// acceptable by documenting it. The exception spends no authority and keeps every
-		// other guard.
-		if !mqttSlotGuardsAdmitted(rec, mqttSlotRefFromRecord(name.subject, seq, rec),
-			mqttSlotDeleteComplete) {
-			return false
-		}
-		as.deleteInflightRegister(seq)
-		return true
-	}
-	// Census C19: PHASE-GATED. Orphan processing may dispose of a settled affine register,
-	// but it may not vacate a slot that is mid-exchange on a resident session — the whole
-	// point of the durable owner slot is that only its own exchange retires it. The
-	// reference is built from the record this sweep just read, so the gate re-proves the
-	// state at the point of the delete rather than trusting the sweep's earlier read.
-	// No licence: an affine (slot-only) register never takes the unsent-obligation ending.
-	if !sess.reapRegisterWithVerdictGated(seq, false,
-		mqttSlotRefFromRecord(name.subject, seq, rec), mqttSlotDeleteComplete, mqttDestroyLicence{}) {
-		return false
-	}
-	as.forgetResidentRetirement(name, rec)
-	return true
-}
-
-// forgetResidentRetirement drops the IN-MEMORY retirement a settled register belonged
-// to, on this broker, identity-fenced to the exact exchange.
-//
-// It exists because settling the durable triple otherwise leaves the resident half
-// behind FOREVER, and this arm is what makes that permanent. The in-memory entry is
-// created by the same failed-AffineDone path this item targets; nothing re-examines it
-// afterwards — both resolveRetiredSource callers run at the moment a retirement is
-// CREATED, not periodically — so the only thing that used to clear it was a later
-// redelivery of the copy reaching settleRetiredAffineSource. Deleting that copy removes
-// exactly that route. Without this, a session that stays resident accumulates one map
-// entry per such exchange, which is the same growth law the durable cleanup just closed,
-// moved into the heap.
-//
-// Three fences, because clearing another exchange's retirement would resurrect a delivery
-// this broker still owes: the session must be the one the register's SUBJECT names, its
-// generation must match that subject's, and the entry's nonce must be the register's own.
-// A session that is not resident here has no in-memory half to clear, and a peer that
-// holds it will clear its own on the same evidence.
-func (as *mqttAccountSessionManager) forgetResidentRetirement(name *mqttInflightName, rec *mqttInflightRecord) {
-	if name == nil || rec == nil || rec.Dur == _EMPTY_ || rec.Seq == 0 {
-		return
-	}
-	as.mu.RLock()
-	sess := as.sessByHash[name.idHash]
-	as.mu.RUnlock()
-	if sess == nil {
-		return
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.gen != name.gen {
-		return // a different incarnation's map; not ours to touch
-	}
-	key := mqttDeferredKey{rec.Dur, rec.Seq}
-	if cur := sess.srcAckOwed[key]; cur != nil && cur.nonce == rec.Nonce {
-		delete(sess.srcAckOwed, key)
-	}
-}
-
 // mqttQoS2RelClaimLabel names a claim for a log line, including the one that could
 // not be decoded — a nil claim is a state this path handles, not an impossibility.
 func mqttQoS2RelClaimLabel(c *mqttQoS2RelClaim) string {
@@ -2168,271 +1615,6 @@ func (as *mqttAccountSessionManager) qos2ClaimUnchanged(claimSubject string, wan
 		return want == nil && cur == nil
 	}
 	return cur.State == want.State && cur.Gen == want.Gen
-}
-
-// ---------------------------------------------------------------------------
-// Affine assignments
-// ---------------------------------------------------------------------------
-
-// mqttQ2AffInvEntry is one assignment claim as the inventory saw it.
-type mqttQ2AffInvEntry struct {
-	subject string
-	claim   *mqttQ2AffClaim
-	seq     uint64
-	stored  time.Time
-}
-
-// validateOrphanQ2AffClaim is the SWEEP-ONLY validator: every identity a claim
-// carries must be derivable from the two things that key it, so the sweep can trust
-// a claim's copy subject.
-//
-// Deliberately not part of mqttQ2AffClaimIdentityOK. That predicate gates a session
-// resume and clear(), where an abort has account-wide consequences; these checks
-// are derivations from naming helpers, so a future change to mqttQ2AffineNames or
-// mqttQ2AffCopySubject would retroactively invalidate every stored claim. Inside the
-// sweep that costs one deferred pass and keeps a claim transition from being written
-// on an unverifiable identity; inside clear() it would be an account-wide teardown
-// outage. Any change
-// to those naming helpers must be coordinated with this validator.
-func validateOrphanQ2AffClaim(subject string, c *mqttQ2AffClaim) error {
-	if want := mqttQ2AffClaimSubject(c.GroupDurable, c.SourceSeq); subject != want {
-		return fmt.Errorf("claim on %q does not sit on its derived subject %q", subject, want)
-	}
-	if want := mqttQ2AffClaimHash(c.GroupDurable, c.SourceSeq); c.ClaimHash != want {
-		return fmt.Errorf("claim on %q carries claim hash %q (want %q)", subject, c.ClaimHash, want)
-	}
-	// Derived WITH the incarnation nonce, so a claim whose CopySubject is valid for
-	// some OTHER incarnation is refused rather than acted on: the reaper and the
-	// recovery arms read CopySubject to decide, and a subject that does not follow
-	// from this record's own fields makes them inspect a copy the record does not own
-	// (issue #69).
-	if want := mqttQ2AffCopySubject(c.Winner, c.Gen, c.ClaimHash, c.Nonce); c.CopySubject != want {
-		return fmt.Errorf("claim on %q names copy subject %q (want %q)", subject, c.CopySubject, want)
-	}
-	if _, _, want := mqttQ2AffineNames(c.Winner, c.Gen); c.AffDurable != want {
-		return fmt.Errorf("claim on %q names affine durable %q (want %q)", subject, c.AffDurable, want)
-	}
-	switch c.Phase {
-	case mqttQ2AffClaimed, mqttQ2AffMaterialized:
-	default:
-		return fmt.Errorf("claim on %q carries an unknown phase %q", subject, c.Phase)
-	}
-	if c.Lost && c.AffineDone {
-		// Mutually exclusive by construction (mergeProven). A record asserting both
-		// says the message was proven delivered AND could not be proven delivered.
-		return fmt.Errorf("claim on %q asserts both AffineDone and Lost", subject)
-	}
-	// The same construction argument for the PUBREC proof, which mergeProven resolves
-	// to exactly one shape: PubRecProven implies AffineDone and implies not Lost. A
-	// record asserting either contradiction is one this broker does not write, so it
-	// is REFUSED rather than normalised by the next merge that touches it.
-	if c.PubRecProven && c.Lost {
-		return fmt.Errorf("claim on %q asserts both a proven PUBREC and Lost", subject)
-	}
-	if c.PubRecProven && !c.AffineDone {
-		return fmt.Errorf("claim on %q asserts a proven PUBREC without AffineDone", subject)
-	}
-	if !mqttValidIDHashToken(c.Winner) {
-		return fmt.Errorf("claim on %q carries a malformed winner hash %q", subject, c.Winner)
-	}
-	return nil
-}
-
-// collectQ2AffInventory returns EVERY assignment claim in the account, or an error.
-// Never partial and never capped: absence taken from a capped view is not absence
-// (invariant 13). It no longer authorizes a consumer deletion — issue #40 course E removed
-// that route — but a per-claim transition must still not be written from a partial view.
-func (as *mqttAccountSessionManager) collectQ2AffInventory() ([]*mqttQ2AffInvEntry, error) {
-	var out []*mqttQ2AffInvEntry
-	err := as.scanQ2AffClaimRecords(func(claim *mqttQ2AffClaim, smsg *StoredMsg) error {
-		if verr := validateOrphanQ2AffClaim(smsg.Subject, claim); verr != nil {
-			return verr
-		}
-		out = append(out, &mqttQ2AffInvEntry{
-			subject: smsg.Subject, claim: claim, seq: smsg.Sequence, stored: smsg.Time,
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// reconcileOrphanQ2AffClaims marks the assignments of absent winners discarded, and
-// lets the existing two-sided predicate decide whether they may then be deleted.
-//
-// A discarded assignment is NEVER released back to its shared group: MQTT 5.0
-// [4.8.2] permits the delivery to die with the session that owned it and forbids
-// handing a started delivery to a second member. So the claim is retained whenever
-// the source may still be re-offered, and a later contender honors it, proves the
-// group ack, and reaps it then.
-func (as *mqttAccountSessionManager) reconcileOrphanQ2AffClaims(s *Server, inv []*mqttQ2AffInvEntry,
-	refs *mqttSessRefs, budget *int) {
-
-	grace, q := as.orphanGrace(), as.quarantine()
-	var discarded, lost, retained, deferred int
-	for _, e := range inv {
-		// A live generation reference makes this pass skip EVERY claim of that
-		// generation, and that is deliberate rather than a gap this sweep should
-		// close: it has no payload, so the only way it could resolve such a claim is
-		// by asserting a fact it cannot prove.
-		//
-		// The STALL that used to leave behind is closed elsewhere, and
-		// owner-independently: a group redelivery does carry the payload, so a
-		// contender restores the winner's destroyed consumer and materializes onto it
-		// (materializeQ2AffOnBehalf). The materialized-copy-gone population is still
-		// owner-dependent (issue #68's residual 8). See https://github.com/nberlee/mqtt-nats-broker/issues/131.
-		//
-		// What this pass DOES now do under a live reference is reap the claims that are
-		// already durably TERMINAL, which is the accumulation half of issue #68.
-		if refs.hasAffine(e.claim.Winner, e.claim.Gen) {
-			q.forget(mqttQuarantineAssignKey(e.subject))
-			switch {
-			case e.claim.Lost:
-				// UNTOUCHED, and not even attempted: reapable() refuses Lost
-				// unconditionally, so a call here would be a pure round trip. The
-				// absent-winner path below logs it once; this branch adds nothing.
-			case e.claim.Discarded || e.claim.AffineDone:
-				// Durably terminal with the reap unperformed — the shape a crash or a
-				// lost ack response leaves, and which nothing else revisits while the
-				// reference is live: recoverQ2AffClaims runs only on the owner's own
-				// resume. No quarantine observation, because the claim is already
-				// terminal rather than mid-construction, and NO budget charge, because
-				// the reap may write nothing and an inventory headed by
-				// retained-by-design claims would otherwise consume the whole budget on
-				// the same prefix every pass.
-				//
-				// The CHECKED reaper: between the inventory's validation and the
-				// reaper's own fresh load, a same-copy unsupported rewrite can appear,
-				// and the plain reaper would delete it or normalise it through its
-				// SourceAcked advance.
-				as.reapQ2AffClaimChecked(s, e.subject, q2AffShapePrecheck(e.subject))
-				retained++
-			}
-			// Everything else of a live generation is left exactly as it was, and the
-			// NONTERMINAL population is deliberate rather than an omission: no fact this
-			// pass could write is both true and terminal for it. See
-			// settleSourcelessQ2AffClaim's own comment for why the sweep does not call
-			// that rule, and issue #68's bullet for the population it leaves open.
-			continue
-		}
-		// Terminal and retained claims are resolved BEFORE any quarantine observation,
-		// and release whatever slot they hold. Neither needs a wait — a wait exists to
-		// keep a mid-construction resource from being acted on, and these are already
-		// durably terminal — while both are exactly the state that accumulates. `Lost`
-		// is permanent by design; a `Discarded` claim is retained until its source is
-		// proven closed. Letting them occupy quarantine slots would let a single
-		// account fill the shared table and permanently refuse every new hold, claim,
-		// consumer and teardown key: the sweep would switch itself off for good.
-		if e.claim.Lost {
-			// The only durable evidence that a QoS 2 message the broker accepted could
-			// not be proven delivered. Surface it; never reap it (reapable() refuses
-			// it unconditionally, so there is nothing to attempt either). The label is
-			// not proof of loss — see issue #68's residual 1 — but it is the only record
-			// that anything happened at all.
-			q.forget(mqttQuarantineAssignKey(e.subject))
-			lost++
-			s.Errorf("MQTT orphaned QoS 2 sweep: shared QoS 2 assignment %q is recorded LOST for session %q and is retained for inspection",
-				e.subject, e.claim.Winner)
-			continue
-		}
-		if e.claim.Discarded {
-			// Already terminal on the discard axis: no transition left to write, only
-			// the reap to retry until the source side is proven closed. reapQ2AffClaim
-			// re-reads authoritatively and applies the two-sided predicate itself, which
-			// is why it needs no quarantine gate — contenders call it with no grace at
-			// all. Charging the mutation budget here would be a no-op write's worth of
-			// starvation: an inventory headed by retained-by-design claims would consume
-			// the whole budget on the same prefix every pass.
-			q.forget(mqttQuarantineAssignKey(e.subject))
-			as.reapQ2AffClaim(s, e.subject)
-			retained++
-			continue
-		}
-		if !q.observedOrphanFor(mqttQuarantineAssignKey(e.subject), mqttQuarantineSeqFP(e.seq), grace) {
-			continue
-		}
-		if *budget <= 0 {
-			deferred++
-			continue
-		}
-		switch as.discardAbsentWinnerClaim(s, e) {
-		case mqttQoS2SweepClaimed:
-			// Charged only where a transition was actually written.
-			*budget--
-			discarded++
-		case mqttQoS2SweepDeferred:
-			deferred++
-		}
-	}
-	if discarded+lost+retained+deferred > 0 {
-		s.Debugf("MQTT orphaned QoS 2 sweep: assignment reconciliation discarded %d, retried %d already-discarded, retained %d lost, deferred %d",
-			discarded, retained, lost, deferred)
-	}
-}
-
-// discardAbsentWinnerClaim establishes the winner absent FROM THIS SWEEP'S EVIDENCE and
-// commits Discarded.
-//
-// "Absent" is a high bar and the verification order matters. Any backend error
-// defers. A record whose affine generation MATCHES this claim defers, whether or not
-// the rest of it validates: a matching generation means either a live winner or a
-// pair we cannot interpret, and neither authorizes discarding its assignment. Only
-// an authoritatively absent record, or a valid record for a DIFFERENT generation,
-// gets past this bar.
-//
-// That bar is the strongest one available here; it is NOT a proof that the winner is
-// gone, and neither of the two ways past it is. "Authoritatively absent" carries the
-// bound the file header states — persisted records and this broker's residents — so a
-// winner still serving on another broker with no record passes it. A valid record for a
-// DIFFERENT generation establishes that ownership MOVED, which is not the same fact: issue #40
-// is precisely a previous owner continuing to serve after that. issue #37's audit has since
-// answered what committing Discarded costs, and the two readings do NOT get the same
-// answer. Discarding on an ABSENT record rests on issue #40's own falsified premise and is
-// recorded as issue #40 population. The DIFFERENT-generation reading is settled on the
-// clean-start route and rests on no false premise: teardown marks every assignment of the
-// retiring generation Discarded before deleting its consumer, so the session really has
-// ended and [MQTT-4.8.2-5] permits the delivery to die with it. Only an obsolete previous
-// owner still serving after ownership moved belongs to issue #40. Either way this function is
-// not where it is fixed. Note what the audit did NOT find here — the transition itself is
-// CAS-conditioned at a base read in the same attempt and asserts the winner's identity, so
-// no lineage is owed. See issue #37, "What the audit established", in
-// https://github.com/nberlee/mqtt-nats-broker/issues/131; that section is authoritative.
-func (as *mqttAccountSessionManager) discardAbsentWinnerClaim(s *Server, e *mqttQ2AffInvEntry) mqttQoS2SweepOutcome {
-	ps, _, err := as.loadFenceSession(e.claim.Winner)
-	if err != nil {
-		return mqttQoS2SweepDeferred
-	}
-	if ps != nil {
-		if ps.Q2AffGen == e.claim.Gen {
-			return mqttQoS2SweepDeferred // live, or indeterminate: either way, not ours to discard
-		}
-		// A record written since the reference snapshot has not been through that
-		// walk's validation, and this re-read is what authorizes the discard. Only a
-		// fully interpretable record for a DIFFERENT generation clears this bar for the
-		// winner's incarnation; anything else is indeterminate. (Clearing the bar is not
-		// proof it is over — see this function's doc and the file header.)
-		if verr := mqttValidateSessionRecord(ps, e.claim.Winner); verr != nil {
-			return mqttQoS2SweepDeferred
-		}
-	}
-
-	// Discarded ONLY. Not AffineDone, which would assert a delivery that never
-	// happened, and not SourceAcked, which would let a source redelivery elect a
-	// fresh winner if the group ack never actually committed.
-	// No nonce: this rests on the WINNER's disposition, a session fact.
-	updated, _, aerr := as.advanceQ2AffClaim(e.subject, e.claim.Winner, e.claim.Gen, _EMPTY_, _EMPTY_,
-		func(c *mqttQ2AffClaim) { c.Discarded = true })
-	if aerr != nil || updated == nil {
-		return mqttQoS2SweepDeferred
-	}
-	// May prove SourceAcked from an absent source or group consumer, and completes
-	// nothing on the affine side. Retains the claim whenever the source may still be
-	// re-offered.
-	as.reapQ2AffClaim(s, e.subject)
-	as.forgetIfQ2AffClaimGone(e.subject)
-	return mqttQoS2SweepClaimed
 }
 
 // ---------------------------------------------------------------------------

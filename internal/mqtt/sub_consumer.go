@@ -126,7 +126,7 @@ func (sess *mqttSession) ensurePubRelConsumerSubscription(c *client) error {
 	// deleted out of band, or reaped by a stream-forced InactiveThreshold — and
 	// because $MQTT_out is interest-retained, a session in that state stores PUBRELs
 	// that are silently dropped and never delivers a PUBREL again. So the durable is
-	// VERIFIED once per connection, with the same semantics as q2AffReady: verify,
+	// VERIFIED once per connection: verify,
 	// create when absent (charging tmaxack only then), and fail closed when it
 	// cannot be verified. Every restore starts pubRelVerified false.
 	if pubRelConsumer != nil && pubRelVerified {
@@ -827,7 +827,7 @@ func (sess *mqttSession) execDeferredConsumerDeleteClassified(c *client, tok rec
 // with it and the resume path VALIDATES against it. Two derivations of "the configuration
 // this broker provisions" would drift, and a validator comparing against a drifted second
 // copy would either refuse healthy groups or accept shapes the join path would never
-// create. Same reasoning, and the same shape, as buildQ2AffineConsumerConfig.
+// create.
 //
 // The three parameters are exactly the fields a legitimate member may differ on, and they
 // are parameters rather than reads of this broker's options so the validator can substitute
@@ -1284,8 +1284,8 @@ func (sess *mqttSession) executeSharedReleases(c *client) {
 //
 // For broker-minted state the durable name IS the protocol fact "deliveries under this
 // consumer are group deliveries": mqttSharedNames is the single source of the prefix, and
-// no other class can collide (plain consumers are idHash_nuid, PUBREL and affine QoS 2
-// copies carry their own prefixes, and a drained consumer keeps its plain name). For
+// no other class can collide (plain consumers are idHash_nuid, PUBREL consumers
+// carry their own prefix, and a drained consumer keeps its plain name). For
 // state restored from a register the name is trusted, the same trust every other restored
 // identity gets.
 func (sess *mqttSession) purgeSharedPending(lic mqttDestroyLicence) {

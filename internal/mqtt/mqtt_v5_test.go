@@ -1492,7 +1492,6 @@ func TestMQTTv5SharedSubscriptionMixedQoS(t *testing.T) {
 func TestMQTTv5SharedSubscriptionQoS2ProductionCeiling(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptionsV5()
-	o.MQTT.ExperimentalSharedQoS2 = false
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
@@ -1527,9 +1526,6 @@ func TestMQTTv5SharedSubscriptionQoS2ProductionCeiling(t *testing.T) {
 	if got := ps.Subs["ordinary"]; got != 2 {
 		t.Fatalf("Persisted ordinary QoS = %v, want 2", got)
 	}
-	if ps.Q2AffGen != _EMPTY_ || ps.Q2Aff != nil {
-		t.Fatalf("Production ceiling persisted affine state: Q2AffGen=%q Q2Aff=%+v", ps.Q2AffGen, ps.Q2Aff)
-	}
 
 	// Leave the persistent member offline, then publish at QoS 2. The group
 	// consumer retains the message at the granted QoS 1 boundary.
@@ -1554,63 +1550,20 @@ func TestMQTTv5SharedSubscriptionQoS2ProductionCeiling(t *testing.T) {
 	asm := testMQTTGetClient(t, s, clientID).mqtt.asm
 	consumers, err := asm.jsa.consumerList(mqttOutStreamName)
 	if err != nil {
-		t.Fatalf("List affine-output consumers: %v", err)
+		t.Fatalf("Listing the outbound consumers: %v", err)
 	}
 	for _, consumer := range consumers {
-		if strings.HasPrefix(consumer.Name, mqttQ2AffineConsumerDurablePrefix) {
-			t.Fatalf("Production ceiling provisioned affine consumer %q", consumer.Name)
+		if mqttDurIsRetiredAffine(consumer.Name) {
+			t.Fatalf("The ceiling provisioned a shared QoS 2 consumer %q", consumer.Name)
 		}
 	}
-	var claims int
-	if err := asm.scanQ2AffClaims(func(string, *mqttQ2AffClaim, uint64) error {
-		claims++
-		return nil
-	}); err != nil {
-		t.Fatalf("Scan affine claims: %v", err)
+	si, err := asm.jsa.lookupStream(mqttQoS2AssignStreamName)
+	if err != nil {
+		t.Fatalf("Reading the assignment stream: %v", err)
 	}
-	if claims != 0 {
-		t.Fatalf("Production ceiling created %v affine assignment claim(s)", claims)
+	if si.State.Msgs != 0 {
+		t.Fatalf("The ceiling wrote %d assignment record(s)", si.State.Msgs)
 	}
-}
-
-// With the non-production option enabled, a QoS2 shared subscriber receives a
-// QoS2-published message through the group consumer and completes the full
-// PUBREC/PUBREL/PUBCOMP handshake. This preserves the parked implementation;
-// it is not part of the supported-alpha conformance claim. Spec5 [4.8.2].
-func TestMQTTv5SharedSubscriptionQoS2(t *testing.T) {
-	t.Parallel()
-	testRequireExperimentalSharedQoS2(t)
-	o := testMQTTDefaultOptionsV5()
-	if !o.MQTT.ExperimentalSharedQoS2 {
-		t.Fatal("shared QoS2 implementation test requires the experimental option")
-	}
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "q2share", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-	defer c.Close()
-	testMQTTReadConnAckV5(t, r)
-	codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "$share/g/foo", opts: 2}})
-	if len(codes) != 1 || codes[0] != 2 {
-		t.Fatalf("Expected SUBACK [2], got %v", codes)
-	}
-
-	// Publisher (3.1.1 framing) sends a QoS2 message; the server completes the
-	// inbound handshake with the publisher.
-	pubc, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "q2pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer pubc.Close()
-	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pubc, pubr, 2, false, false, "foo", 1, []byte("q2"))
-
-	// The shared member receives it at QoS2 and completes the outbound handshake.
-	qos, pi := testMQTTReadPublishV5(t, r, "foo", []byte("q2"))
-	if qos != 2 {
-		t.Fatalf("Expected QoS2 delivery, got %d", qos)
-	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
-	testMQTTExpectNothing(t, r)
 }
 
 // A shared subscription with a multi-level wildcard ("$share/g/foo/#") receives
@@ -1753,7 +1706,6 @@ func TestMQTTv5SharedSubscriptionMalformed(t *testing.T) {
 func TestMQTTSharedSubscription311Literal(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
-	o.MQTT.ExperimentalSharedQoS2 = false
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
@@ -5293,7 +5245,7 @@ func TestMQTTSessionTrackPublishStarted(t *testing.T) {
 	if pi, _ := sess.trackPublish(dur, "$JS.ACK.S.C.2.100.2.0.0", mqttOfferOrigin{}); pi != 0 {
 		t.Fatalf("redelivery of an unconfirmed allocation: pi=%d (want 0)", pi)
 	}
-	// Confirm the register, as storeInflightRegister does, and record the transmission,
+	// Confirm the register, as admission does, and record the transmission,
 	// as endPublishSend does after a write: DUP is the entry's bit, not a delivery count.
 	// Confirmation PROMOTES the allocation (mqttPromoteLanded), which is what makes it an entry a
 	// redelivery may be tracked onto; planted directly, as this map-only session has no ledger.
@@ -6045,7 +5997,7 @@ func TestMQTTv5MessageExpiryMaxPayload(t *testing.T) {
 	})
 
 	// max_payload set to the largest of the actual QoS2 forms (release, hold,
-	// terminal, affine). The message fits; only the old buggy sum (hold headers +
+	// terminal). The message fits; only the old buggy sum (hold headers +
 	// TTL header) would reject it.
 	t.Run("qos2 not over-rejected", func(t *testing.T) {
 		maxp := mqttMaxQoS2FormSize(pp, delivery, false, _EMPTY_)
@@ -7167,7 +7119,7 @@ func testMQTTPlantSessionRecord(t testing.TB, asm *mqttAccountSessionManager, id
 	if al.status == mqttOutboundAbsent {
 		txn := mqttNewInflightNonce()
 		testAcceptAndBindAs(t, &asm.jsa, asm.domainTk, id, asm.sessStreamEpoch, txn, _EMPTY_, mqttNewInflightNonce(),
-			false, mqttClosingTargets{}, false)
+			false, false)
 		al = asm.jsa.loadOutboundAuthority(id, asm.sessStreamEpoch)
 	}
 	if ps.Gen == _EMPTY_ && al.rec != nil {

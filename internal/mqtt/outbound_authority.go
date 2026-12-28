@@ -590,22 +590,6 @@ type mqttRetirementRequest struct {
 	// Reason is one of the supported retirement reasons; a free string would let a
 	// contradictory request describe itself into legitimacy.
 	Reason mqttRetirementReason `json:"reason"`
-	// The predecessor's AFFINE target, carried so the closure that ends its generation can
-	// enrol it AFTER the accepted batch has displaced the record that named it (issue #107).
-	//
-	// Retention, not proof. `$MQTT_sess` carries MaxMsgsPer 1, so the write that displaces a
-	// session record EVICTS its body: by the time the finalization writes the closure, the
-	// membership it would have read is gone. This request is written while that record still
-	// stands, which is what makes the name available at all — and it is the acceptance's
-	// assertion that it is the RIGHT name, audited rather than enforced.
-	//
-	// OPTIONAL, because a retirement that transfers nothing carries none. The shared group
-	// durables are deliberately NOT here: a generation's shared ACQUISITIONS are released by the
-	// closing from the generation's own acquisition ledger (shared_lifecycle_ops.go), so no
-	// retirement request names them and no closure enrols them.
-	AffineDurable string `json:"affine_durable,omitempty"`
-	AffineGen     string `json:"affine_gen,omitempty"`
-	PubRelDurable string `json:"pubrel_durable,omitempty"`
 }
 
 // mqttRetirementReason is the closed set of reasons a generation is retired. Every retirement
@@ -935,66 +919,6 @@ func mqttValidateOutboundAuthority(a *mqttOutboundAuthority, wantID, wantEpoch s
 		return fmt.Errorf("outbound authority carries an unsupported state %d", a.State)
 	}
 	return nil
-}
-
-// mqttValidateAffineDescriptor is the ONE definition of a well-formed affine target, used by every
-// record that carries one: the retirement request that selects it, the resource the closing batch
-// enrols, and the readiness assertion that licenses its seal.
-//
-// # Why it is one function
-//
-// Six holistic rounds found this same class one record at a time — a field checked for SHAPE but
-// not against the identity that determines it, or checked at one record and not at the next. The
-// failure mode of the spread-out version is not only a missed substitution: a descriptor accepted
-// HERE and refused at the resource is an ACCEPTED-BUT-UNFINISHABLE shape, and once the metadata
-// half of a handoff commits, cancellation needs an ABORTED verdict, so finalization keeps failing
-// on a descriptor that can no longer be changed. Every record therefore asks the same question of
-// the same derivation.
-//
-// gen is the generation the target belongs to — the RETIRING one, which owns the PUBREL consumer
-// holding the proofs; affGen is the affine incarnation, which owns the affine durable.
-func mqttValidateAffineDescriptor(idHash, gen, affGen, affDurable, pubRelDurable string) error {
-	if affGen == _EMPTY_ && affDurable == _EMPTY_ && pubRelDurable == _EMPTY_ {
-		return nil // no affine target named at all, which is a supported shape
-	}
-	// A PARTIALLY NAMED TARGET needs no rule of its own: the derivations below refuse every one of
-	// them, because an empty durable is not the name any generation derives and an empty affine
-	// generation derives no name that matches a non-empty durable. A separate both-or-none check
-	// was written first and DELETED — no input distinguished it, so it was two mechanisms stating
-	// one fact (`feedback_delete_redundant_mechanisms`), and a mutation removing it could never
-	// have killed.
-	if !mqttValidSessGen(affGen) {
-		return fmt.Errorf("an affine target carries a malformed affine generation %q, which no "+
-			"readiness assertion could name", affGen)
-	}
-	if _, _, want := mqttQ2AffineNames(idHash, affGen); affDurable != want {
-		return fmt.Errorf("an affine target names durable %q, and affine generation %q owns %q",
-			affDurable, affGen, want)
-	}
-	if _, _, want := mqttPubRelNames(idHash, gen); pubRelDurable != want {
-		return fmt.Errorf("an affine target names PUBREL consumer %q, and generation %q owns %q: "+
-			"the proofs it owes live in the consumer its own generation names",
-			pubRelDurable, gen, want)
-	}
-	return nil
-}
-
-// mqttAffineRetireDescriptor is the affine target a retirement names: the affine durable, its
-// affine generation and the PUBREL consumer that carries its proofs — all three when the retiring
-// generation holds an affine QoS 2 consumer, none when it holds none (issue #115).
-//
-// The PUBREL durable is the affine target's PROOF SOURCE, never a target of its own: an ordinary
-// QoS 2 session's PUBREL consumer is a provisioned resource, enrolled when it was created and
-// retired by the recovery executor from that record. Naming it alone produced a half-named
-// descriptor that mqttValidateAffineDescriptor refuses by design, and a clean start over any
-// ordinary QoS 2 session was refused before CONNACK. A descriptor that is half-named on the
-// affine side (a durable without its generation, or the reverse) is passed through unchanged, so
-// the validator still refuses it.
-func mqttAffineRetireDescriptor(affDur, affGen, pubRelDur string) (string, string, string) {
-	if affDur == _EMPTY_ && affGen == _EMPTY_ {
-		return _EMPTY_, _EMPTY_, _EMPTY_
-	}
-	return affDur, affGen, pubRelDur
 }
 
 // mqttValidateGenClosure refuses a closure body this broker does not support. A closure

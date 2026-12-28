@@ -286,7 +286,7 @@ func (sess *mqttSession) installRecoveredRetainedLocked(census *mqttCustodyCensu
 // not wait for cleanup. A cleanup that could not complete is RETRIED, with capped backoff and no
 // attempt bound, while this session object serves the generation (which a stopped server ends) —
 // never dropped on its first refusal.
-func (sess *mqttSession) continueRecoveredRetainedTerminals(c *client, rrs []mqttRecoveredRetained) {
+func (sess *mqttSession) continueRecoveredRetainedTerminals(rrs []mqttRecoveredRetained) {
 	var terms []mqttRecoveredRetained
 	for _, rr := range rrs {
 		if rr.kind == mqttRecoveredRetainedTerminal || rr.kind == mqttRecoveredRetainedAbandoned ||
@@ -312,7 +312,7 @@ func (sess *mqttSession) continueRecoveredRetainedTerminals(c *client, rrs []mqt
 				done := false
 				switch rr.rec.State {
 				case mqttInflightPubRelTerminal:
-					out, _ := sess.finalizeTerminalSlotObserved(c, *ref)
+					out, _ := sess.finalizeTerminalSlotObserved(*ref)
 					done = out != mqttTerminalIndeterminate
 				default:
 					d := mqttSlotDeletePublishTerminal

@@ -251,7 +251,7 @@ func classifySharedGroupConsumer(info *ConsumerInfo, settled bool, group, subjec
 // SharedSubs is the sole authority for shared membership and a config in Cons would be
 // redundant with it. So a record carrying one did not come from this code, and under the
 // compatibility boundary an unsupported persisted shape is REFUSED rather than
-// accommodated — the same rule the reserved-namespace and affine-pair refusals apply.
+// accommodated — the same rule the reserved-namespace refusal applies.
 //
 // Refusing it is not bookkeeping. Such a record would reach `exists == true` in the resume
 // arm with no resident join behind it, which falsifies the invariant the charge accounting

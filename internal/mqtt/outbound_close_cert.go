@@ -270,7 +270,7 @@ const (
 //
 // THE LICENCE, and every part of it is checked against durable state, never inferred:
 //
-//  1. the register is ordinary and carries a token (a slot-only register has no action record);
+//  1. the register carries a token;
 //  2. the action record at the register's own (lineage, transmission counter) decodes as THIS
 //     client, epoch and generation, carries the register's identifier, and is of a kind whose
 //     token can stand in the register's state;
@@ -289,7 +289,7 @@ func (sess *mqttSession) clearCertifiedActionToken(c *client, subject string, se
 	pre *mqttInflightRecord) (mqttCertifiedClearOutcome, uint64) {
 
 	as := sess.asm
-	if as == nil || sess.jsa == nil || pre == nil || pre.ActionToken == _EMPTY_ || mqttDurIsSlotOnlyClass(pre.Dur) ||
+	if as == nil || sess.jsa == nil || pre == nil || pre.ActionToken == _EMPTY_ ||
 		pre.CancelOrigin == mqttCancelOriginPendingCreate {
 		// (A pending fence carries no token, so the shape matrix already keeps one out of here;
 		// the provenance is named anyway so this sink states the generic refusal itself, issue #90.)
@@ -367,7 +367,7 @@ func (sess *mqttSession) clearCertifiedRegister(c *client, subject string) (bool
 	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
 		cur, smsg, lerr := as.loadInflightRecord(subject)
 		if lerr != nil || smsg == nil || cur == nil || !mqttInflightRecordMatchesSubject(cur, subject) ||
-			mqttValidateInflightShape(cur) != nil || cur.ActionToken == _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) {
+			mqttValidateInflightShape(cur) != nil || cur.ActionToken == _EMPTY_ {
 			return false, nil, 0, 0
 		}
 		out, landed := sess.clearCertifiedActionToken(c, subject, smsg.Sequence, cur)

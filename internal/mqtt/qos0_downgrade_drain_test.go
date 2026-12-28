@@ -792,7 +792,7 @@ func TestStagingCancelsAnAllocationWhoseStoreIsStillInFlight(t *testing.T) {
 	sess.cons[sid] = cfg
 	sess.subs[sid] = 1
 	// An allocation whose register store is STILL IN FLIGHT: regPending, with an ack
-	// subject, exactly as a callback waiting in storeInflightRegister leaves it.
+	// subject, exactly as a callback waiting in runInflightAdmission leaves it.
 	sess.cpending = map[string]map[uint64]uint16{dur: {sseq: pi}}
 	sess.pendingPublish = map[uint16]*mqttPending{
 		pi: {jsDur: dur, sseq: sseq, jsAckSubject: "ack.71", regPending: true, regNonce: "zzzzzzzzzzzzzzzzzzzzzz"},

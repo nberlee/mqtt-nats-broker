@@ -223,11 +223,10 @@ func TestPendingClosureDeliveredPubRelGoesWithItsLineage(t *testing.T) {
 // T1's constructor-level oracle (M2b, reported separately from T1's behavioural kill).
 func TestPendingClosurePromotionTakesTheActionsEvidence(t *testing.T) {
 	t.Parallel()
-	placeholder := mqttNewPubRelPlaceholder("SRC", 41, "nonce-1")
 	act := &mqttSendAction{lin: "lin-1", slot: mqttInflightSlotRef{
 		name: mqttInflightName{gen: "g1", pi: 3}, nonce: "nonce-1", dur: "SRC", sseq: 41, seq: 7,
 	}}
-	next := mqttPromotePubRelAction(placeholder, act, "PUBREL", 9, "reply")
+	next := mqttPromotePubRelAction(act, "PUBREL", 9, "reply")
 	if next.kind != mqttPendingOrdinary || next.ev != (mqttPendingEvidence{gen: "g1", lin: "lin-1", nonce: "nonce-1"}) {
 		t.Fatalf("the promotion must carry the action's evidence, got kind %d ev %+v", next.kind, next.ev)
 	}

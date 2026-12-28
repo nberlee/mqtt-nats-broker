@@ -125,7 +125,6 @@ func TestObservedExclusionAdmitsOnlyItsOwnAllocation(t *testing.T) {
 		{"an independent strict bind", hold(observedB, mqttSlotExclusionBind{subject: subj}), entry(mqttPendingOrdinary, "B", "B"), false},
 		{"a bind on another subject", hold(observedB, mqttSlotExclusionBind{subject: other, observed: "B"}), entry(mqttPendingOrdinary, "B", "B"), false},
 		{"slot nonce disagrees", hold(observedB), entry(mqttPendingOrdinary, "B", "C"), false},
-		{"affine kind (synthetic)", hold(observedB), entry(mqttPendingAffine, "B", "B"), false},
 		{"fast kind (synthetic)", hold(observedB), entry(mqttPendingFast, "B", "B"), false},
 		{"a hold kind", hold(observedB), entry(mqttPendingHold, "B", "B"), false},
 	} {

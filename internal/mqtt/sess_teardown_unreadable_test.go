@@ -24,39 +24,25 @@ import (
 // one of whose resource records cannot be interpreted is NOT classified. The classification
 // decides what the teardown transfers to recovery and what it deletes itself, and a record it
 // cannot read may be exactly the enrolment it is asking about: "I could not read it" is never "it
-// is not there". The refusal carries no class, no affine target and no transfer, and nothing is
+// is not there". The refusal carries no class and no transfer, and nothing is
 // deleted.
 func TestAnUnreadableResourceRefusesTheTeardownClassification(t *testing.T) {
 	e, cleanup := testNewEnv(t, "client-f105-part-unreadable")
 	defer cleanup()
-	const affGen = "0123456789abcdefghijkq"
-	_, _, durable := mqttQ2AffineNames(getHash(e.id), affGen)
-	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), testGen)
-
-	gen, aff := testDiscardingCloseWithAffine(t, e, affGen, durable)
-	// A REAL affine consumer at the enrolled name, so "nothing deleted" is a fact about the store.
-	if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{
-		Stream: mqttOutStreamName,
-		Config: ConsumerConfig{
-			Durable: durable, FilterSubject: mqttOutSubjectPrefix + "partunreadable",
-			AckPolicy: AckExplicit, DeliverSubject: mqttSubPrefix + durable, MaxAckPending: 1024,
-		},
-	}); err != nil {
-		t.Fatalf("creating the affine consumer on %s: %v", mqttOutStreamName, err)
-	}
+	gen, enrolled := testDiscardingClose(t, e, "src-unreadable")
+	src := enrolled[0]
+	// A REAL consumer at the enrolled name, so "nothing deleted" is a fact about the store.
+	testCreateSourceConsumer(t, e, src.Name)
 	newTarget := func() *mqttTeardownTarget {
-		return &mqttTeardownTarget{
-			id: e.id, idHash: getHash(e.id), gen: gen,
-			q2AffDur: durable, q2AffGen: affGen, pubRelDur: pubRelDur,
-		}
+		return &mqttTeardownTarget{id: e.id, idHash: getHash(e.id), gen: gen, durs: []string{src.Name}}
 	}
 
 	// THE POSITIVE CONTROL: the same generation, every record readable, classifies as discarding
-	// with its enrolled affine target - so the refusal below is caused by the unreadable record.
+	// with its consumer enrolled - so the refusal below is caused by the unreadable record.
 	if own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, gen, newTarget()); err != nil ||
-		own.Class != mqttTeardownOwnerDiscarding || own.Affine == nil || own.Affine.Inc != aff.Inc {
-		t.Fatalf("fixture: the readable generation did not classify as discarding with its affine "+
-			"target: %+v (%v)", own, err)
+		own.Class != mqttTeardownOwnerDiscarding || len(own.Unenrolled) != 0 {
+		t.Fatalf("fixture: the readable generation did not classify as discarding with its consumer "+
+			"enrolled: %+v (%v)", own, err)
 	}
 
 	// One resource record of the generation whose body this broker cannot interpret.
@@ -79,18 +65,18 @@ func TestAnUnreadableResourceRefusesTheTeardownClassification(t *testing.T) {
 	}
 	// NOTHING TRANSFERRED: the refusal is the zero classification, which a caller that ignored the
 	// error would still read as "no owner", never as a transfer.
-	if own.Class != mqttTeardownOwnerUnknown || own.Affine != nil || len(own.Unenrolled) != 0 {
+	if own.Class != mqttTeardownOwnerUnknown || len(own.Unenrolled) != 0 {
 		t.Fatalf("the refused classification still carried a decision: %+v", own)
 	}
-	if target.deferAffineDelete || target.transferLogical {
+	if target.transferLogical {
 		t.Fatalf("the refused classification transferred the target: %+v", target)
 	}
 	// AND NOTHING DELETED: the enrolled resource and its consumer stand.
-	if ci, lerr := e.asm.jsa.lookupConsumer(mqttOutStreamName, durable); lerr != nil || ci == nil {
-		t.Fatalf("the affine consumer was deleted across a refused classification: %v", lerr)
+	if ci, lerr := e.asm.jsa.lookupConsumer(mqttStreamName, src.Name); lerr != nil || ci == nil {
+		t.Fatalf("the consumer was deleted across a refused classification: %v", lerr)
 	}
-	if r, _, rerr := e.asm.jsa.loadOutboundResource(e.id, e.epoch, gen, aff.Inc); rerr != nil || r == nil ||
-		r.State != aff.State {
-		t.Fatalf("the enrolled affine resource moved across a refused classification: %+v (%v)", r, rerr)
+	if r, _, rerr := e.asm.jsa.loadOutboundResource(e.id, e.epoch, gen, src.Inc); rerr != nil || r == nil ||
+		r.State != src.State {
+		t.Fatalf("the enrolled resource moved across a refused classification: %+v (%v)", r, rerr)
 	}
 }

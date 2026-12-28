@@ -252,31 +252,6 @@ func (jsa *mqttJSA) completeCleanupAndResolve(root *mqttRecoveryRoot, r *mqttOut
 	return cerr
 }
 
-// opSealAffineProvisioning seals a ready affine resource's provisioning.
-//
-// The boundary admits PENDING -> SEALED for an affine resource ONLY against a standing readiness
-// record naming exactly this generation, affine generation and durable. What that establishes is
-// WHOM the assertion is about; that the prerequisites actually ran is the producer's assertion,
-// audited rather than enforced.
-func (jsa *mqttJSA) opSealAffineProvisioning(root *mqttRecoveryRoot, r *mqttOutboundResource,
-	resSeq uint64, txn string) error {
-
-	auth, authSeq, err := jsa.requireAuthority(root.ID, root.Epoch)
-	if err != nil {
-		return err
-	}
-	if auth == nil {
-		return fmt.Errorf("client %q has no outbound authority, so no resource of its may be sealed",
-			root.ID)
-	}
-	tr, terr := mqttSealProvisioningTransition(auth, authSeq, txn, "op-"+txn, r, resSeq)
-	if terr != nil {
-		return terr
-	}
-	_, cerr := jsa.commitOp(tr)
-	return cerr
-}
-
 // publishGenCompletionCert writes one generation's completion certificate, create-only.
 //
 // # An absent read after a timeout is NOT proof it never landed
@@ -319,26 +294,6 @@ func (jsa *mqttJSA) publishGenCompletionCert(c *mqttGenCompletionCertificate, ad
 		}
 	}
 	return nil
-}
-
-// cleanupDutyStandsFor reports whether a CLEANUP duty entry names this resource incarnation.
-//
-// Walked from the ledger's own bound rather than guessed at: an enrolment allocates its entry
-// inside the batch that seals, so every entry that can name this incarnation is at an ordinal at
-// or below the sealed high-water. An unreadable ledger or entry is an ERROR — this answer
-// authorizes a teardown to STOP deleting something, so "I could not read it" must not read as
-// "it is enrolled".
-func (jsa *mqttJSA) cleanupDutyStandsFor(id, epoch, gen, inc string) (bool, error) {
-	// THE INVENTORY [Lo, Hi] (issue #114): an enrolment allocates its entry inside the batch that
-	// seals, and a sealed floor never moves, so the entry is inside the range; a missing entry
-	// inside it is an inconsistency, and findDutyInInventory reports it as one.
-	_, found, err := jsa.findDutyInInventory(id, epoch, gen, func(d *mqttDutyEntry) bool {
-		return d.Kind == mqttDutyCleanup && d.Ref == inc
-	})
-	if err != nil {
-		return false, err
-	}
-	return found, nil
 }
 
 // mqttSweptExchanges collects the exchanges a sweep already read beside its duties.

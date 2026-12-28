@@ -100,7 +100,7 @@ func TestOrdinaryAdmissionRefusesQoS1BeforeAnyWrite(t *testing.T) {
 		return !walk || strings.Contains(filter, idHash)
 	}
 	m := o.mark()
-	if e.sess.admitInflightPublish(e.c, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 1, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil) {
 		t.Fatal("an ordinary QoS 1 delivery was admitted")
 	}
 	if n := writes.Load(); n != 0 {
@@ -121,7 +121,7 @@ func TestOrdinaryAdmissionRefusesQoS1BeforeAnyWrite(t *testing.T) {
 
 	// CONTROL: the next delivery of the same source, at QoS 2, is admitted on the same fixture.
 	pi2, nonce2 := testAllocateOrdinary(t, e, testRealPubRelSrcSeq+1)
-	if !e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq+1, nonce2, _EMPTY_, _EMPTY_, nil) {
+	if !e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq+1, nonce2, nil) {
 		t.Fatal("control: the QoS 2 admission on the same fixture was refused")
 	}
 	if writes.Load() == 0 {
@@ -255,7 +255,7 @@ func TestPairReplacementRefusesAnOrdinaryQoS1Occupant(t *testing.T) {
 				}
 			})
 
-			admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
+			admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil)
 
 			mu.Lock()
 			decided, wrote := pairDecided, pairWrites

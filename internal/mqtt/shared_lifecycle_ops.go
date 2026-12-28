@@ -527,7 +527,7 @@ func (jsa *mqttJSA) executeSharedRelease(epoch, id, gen string, acq mqttSharedAc
 	return false, lastErr
 }
 
-// mqttSharedRetireOutcome classifies one consumer deletion, as the affine executor does.
+// mqttSharedRetireOutcome classifies one consumer deletion.
 type mqttSharedRetireOutcome uint8
 
 const (

@@ -23,9 +23,9 @@ import (
 // A session that ends with no displacing successor makes its generation noncurrent in ONE batch:
 // the authority (closed, the generation added to Outstanding with its marker reference), the
 // generation's closing members (the discarding closure, the sealed ledger, the shard and the
-// recovery root, the affine enrolment), the outcome, and the marker on the session record, which commits. Claiming the record and discarding the
-// generation are one act, so no reader ever sees a marker whose discard has not been decided, or
-// a discard whose record is not marked.
+// recovery root), the outcome, and the marker on the session record, which commits. Claiming the
+// record and discarding the generation are one act, so no reader ever sees a marker whose discard
+// has not been decided, or a discard whose record is not marked.
 //
 // The generation keeps its name on the closed authority: "current" is State serving with Gen ==
 // G, never Gen alone (consult 10).
@@ -103,9 +103,6 @@ func (jsa *mqttJSA) composeTeardownClaim(r mqttTeardownClaimRequest) (*mqttAutho
 		return nil, err
 	}
 
-	targets := mqttClosingTargets{
-		AffineDurable: r.Retire.AffineDurable, AffineGen: r.Retire.AffineGen, PubRelDurable: r.Retire.PubRelDurable,
-	}
 	cur, curSeq, lerr := jsa.loadGenLedger(r.ID, r.Epoch, gen)
 	if lerr != nil {
 		return nil, lerr
@@ -114,7 +111,7 @@ func (jsa *mqttJSA) composeTeardownClaim(r mqttTeardownClaimRequest) (*mqttAutho
 	if herr != nil {
 		return nil, herr
 	}
-	enr, cerr := mqttComposeClosingEnrolment(r.ID, r.Epoch, gen, targets, cur, curSeq, hdr, hdrSeq)
+	enr, cerr := mqttComposeClosingEnrolment(r.ID, r.Epoch, gen, cur, curSeq, hdr, hdrSeq)
 	if cerr != nil {
 		return nil, cerr
 	}

@@ -245,8 +245,8 @@ func (s mqttDurableSet) has(durable string) bool {
 
 // recordReferencedDurablesLocked is every durable the session's record references: the
 // selected consumers and drains (recordSelectionLocked), every shared membership's group
-// durables — main and level-up, each at its group incarnation (mqttSharedGroupNamesFor) — the
-// affine QoS 2 durable and the PUBREL durable.
+// durables — main and level-up, each at its group incarnation (mqttSharedGroupNamesFor) — and
+// the PUBREL durable.
 //
 // THE OWNERSHIP PROPERTY OF A WITHHELD MARKER (issue #170): a marker is acted on only while
 // its durable is referenced here. A predecessor's offer can be decided after whatever ended the
@@ -260,7 +260,7 @@ func (s mqttDurableSet) has(durable string) bool {
 // Lock held on entry.
 func (sess *mqttSession) recordReferencedDurablesLocked() mqttDurableSet {
 	sel := sess.recordSelectionLocked()
-	set := make(mqttDurableSet, len(sel.cons)+len(sel.drains)+2*len(sess.sharedSubs)+2)
+	set := make(mqttDurableSet, len(sel.cons)+len(sel.drains)+2*len(sess.sharedSubs)+1)
 	for _, cc := range sel.cons {
 		if cc != nil && cc.Durable != _EMPTY_ {
 			set[cc.Durable] = struct{}{}
@@ -275,9 +275,6 @@ func (sess *mqttSession) recordReferencedDurablesLocked() mqttDurableSet {
 		for _, t := range mqttSharedGroupNamesFor(key, m) {
 			set[t.durable] = struct{}{}
 		}
-	}
-	if sess.q2AffConsumer != nil && sess.q2AffConsumer.Durable != _EMPTY_ {
-		set[sess.q2AffConsumer.Durable] = struct{}{}
 	}
 	if sess.pubRelConsumer != nil && sess.pubRelConsumer.Durable != _EMPTY_ {
 		set[sess.pubRelConsumer.Durable] = struct{}{}
@@ -294,9 +291,6 @@ func (sess *mqttSession) recordReferencedDurablesLocked() mqttDurableSet {
 //
 // Lock held on entry.
 func (sess *mqttSession) recordReferencesDurableLocked(durable string) bool {
-	if sess.q2AffConsumer != nil && sess.q2AffConsumer.Durable != _EMPTY_ && sess.q2AffConsumer.Durable == durable {
-		return true
-	}
 	if sess.pubRelConsumer != nil && sess.pubRelConsumer.Durable != _EMPTY_ && sess.pubRelConsumer.Durable == durable {
 		return true
 	}

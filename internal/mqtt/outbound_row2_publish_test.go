@@ -172,76 +172,12 @@ func TestRow2PublishAcquisitionEndsWithTheConnectionsEntitlement(t *testing.T) {
 	}
 }
 
-// T5. A shared (and, where built, an affine) delivery is slot-only until 7a: it completes end to
-// end through the slot machine's own CAS and writes NO action record.
-//
-// Mutation: M3b (the class gate answers ordinary for shared/affine — the delivery then never
-// arrives, since a slot without an exchange acquires nothing through the authority).
-func TestRow2SlotOnlyDeliveriesWriteNoActionRecord(t *testing.T) {
-	noActions := func(t *testing.T, sess *mqttSession, gen, lin string) {
-		t.Helper()
-		subs, whole, err := sess.jsa.streamSubjectsComplete(mqttSessStreamName,
-			mqttActionWalkFilter(getHash(sess.id), gen, lin))
-		if err != nil || !whole {
-			t.Fatalf("enumerating the action subjects: whole=%v err=%v", whole, err)
-		}
-		if len(subs) != 0 {
-			t.Fatalf("a slot-only delivery wrote action records: %v", subs)
-		}
-	}
-	register := func(t *testing.T, s *Server, clientID string, pi uint16) (*mqttSession, string, *mqttInflightRecord) {
-		t.Helper()
-		asm := testMQTTGetAccountSessionManager(t, s, clientID)
-		asm.mu.RLock()
-		sess := asm.sessions[clientID]
-		asm.mu.RUnlock()
-		if sess == nil {
-			t.Fatal("the subscriber's session must be resident")
-		}
-		sess.mu.Lock()
-		gen := sess.gen
-		sess.mu.Unlock()
-		reg, _, err := sess.jsa.loadInflightRecord(mqttInflightSubject(getHash(sess.id), gen, pi))
-		if err != nil || reg == nil || !mqttDurIsSlotOnlyClass(reg.Dur) {
-			t.Fatalf("the fixture must deliver through a slot-only durable: %+v (%v)", reg, err)
-		}
-		return sess, gen, reg
-	}
-
-	// The shared QoS 1 leg is REPLACED BY NAME by TestRow2SharedQoS1PublishIsAnAcquiredAction:
-	// since 7a a shared delivery is ordinary, so the slot-only class is the experimental affine one.
-	t.Run("affine QoS 2", func(t *testing.T) {
-		testRequireExperimentalSharedQoS2(t)
-		t.Parallel()
-		o := testMQTTDefaultOptionsV5()
-		o.MQTT.ExperimentalSharedQoS2 = true
-		s := testMQTTRunServer(t, o)
-		defer testMQTTShutdownServer(s)
-		const clientID = "row2-affine-q2"
-		sub, subr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID, cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-		defer sub.Close()
-		testMQTTReadConnAckV5(t, subr)
-		testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "$share/g/foo", opts: 2}})
-		pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID + "-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-		defer pub.Close()
-		testMQTTReadConnAckV5(t, pubr)
-		testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("payload"), nil)
-		_, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("payload"))
-		sess, gen, reg := register(t, s, clientID, pi)
-		testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-		testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-		testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-		testMQTTFlush(t, sub, nil, subr)
-		noActions(t, sess, gen, reg.Lin)
-	})
-}
-
-// A SHARED QoS 1 delivery is ordinary since 7a (it replaces the slot-only test's shared leg): it
+// A SHARED QoS 1 delivery is ordinary since 7a: it
 // is admitted beside an exchange naming its exact acquisition, its PUBLISH is an acquired action,
 // and its PUBACK ends the exchange Terminal — end to end through a real subscription.
 //
 // Mutations: M1 (the shared branch admits through the pre-issue #107 writer: no exchange), M9 (shared
-// stays slot-only: no action record, the exchange never reaches Terminal).
+// moves its slot alone: no action record, the exchange never reaches Terminal).
 func TestRow2SharedQoS1PublishIsAnAcquiredAction(t *testing.T) {
 	o := testMQTTDefaultOptionsV5()
 	s := testMQTTRunServer(t, o)
@@ -268,7 +204,7 @@ func TestRow2SharedQoS1PublishIsAnAcquiredAction(t *testing.T) {
 	gen := sess.gen
 	sess.mu.Unlock()
 	reg, _, err := sess.jsa.loadInflightRecord(mqttInflightSubject(getHash(sess.id), gen, pi))
-	if err != nil || reg == nil || !mqttIsSharedDurable(reg.Dur) || mqttDurIsSlotOnlyClass(reg.Dur) {
+	if err != nil || reg == nil || !mqttIsSharedDurable(reg.Dur) {
 		t.Fatalf("the fixture must deliver through an ORDINARY shared durable: %+v (%v)", reg, err)
 	}
 	x, _, xerr := sess.jsa.loadOutboundExchange(sess.id, asm.sessStreamEpoch, gen, reg.Lin)

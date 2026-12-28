@@ -434,7 +434,7 @@ func (p *mqttSubjectPermissions) allows(subject string) bool {
 // it names. The ALLOW side is the broker's: the subject must be inside some allow entry, of
 // either kind. nats-server applies the ALLOW side only when it admits a SUB, and a delivery
 // on these routes may have no SUB of this identity behind it (a resumed session's restored
-// drains and affine copies), or one the broker granted although NATS refused it, since the
+// drains), or one the broker granted although NATS refused it, since the
 // verdict is read back from one LastError slot that another error can overwrite
 // (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can misstate NATS's verdict"). Which
 // queue an allow entry names is not judged here: that is SUB admission, which these routes
@@ -776,11 +776,9 @@ func (c *client) mqttUnauthorizedPublishAnswer(pp *mqttPublish, qos byte) (mqttI
 // The durable is "$MQTT_SHARED_<qkey>_<inc>": the group key plus the PHYSICAL incarnation
 // the group record mounted. The queue is the LOGICAL identity and depends on the key alone,
 // so the recovery parses the tail and drops the incarnation — every incarnation of one group
-// answers to one queue, which is what an authorization decision is about. The affine
-// delivery path needs it because its own subscription carries no queue: it is created with
-// a nil queue, so by delivery time sub.queue no longer names the group the copy belongs to,
-// and a queue-scoped subscribe deny evaluated against it would silently degrade to a
-// subject-only check.
+// answers to one queue, which is what an authorization decision is about. A recovered
+// disposal needs it because it holds the durable and no subscription: a queue-scoped
+// subscribe deny evaluated without the queue would silently degrade to a subject-only check.
 //
 // The second result is false when the durable is not one this broker generated — the
 // pre-transfer shape with no incarnation included. That is not a denial and must not be
@@ -865,19 +863,6 @@ func (s *Server) serviceAccountForWill() (string, bool) {
 // and its durable write, so a test can revoke the snapshot in the one window the
 // final fence exists for. See mqttInitiateMsgDeliveryJSA. Nil in production.
 var mqttTestDurableWritePauseV atomic.Pointer[func()]
-
-// mqttTestAffineGateV runs immediately before the AFFINE delivery guard reads its
-// verdict, so a test can make that verdict INDETERMINATE for the delivering client.
-//
-// The affine route is the one guard whose indeterminate arm no end-to-end fixture
-// can otherwise reach: by the time a moved copy is redelivered, the resuming client
-// holds a freshly established snapshot, and every way of invalidating it from
-// outside also closes the connection the copy would have arrived on. Without this
-// seam a mutation replacing the indeterminate arm's paced refusal with the deny
-// arm's terminal disposal survives the whole suite -- and that mutation destroys a
-// session-owned QoS 2 exchange on a transient identity blip. See the affine guard
-// in qos2_shared_affine.go. Nil in production.
-var mqttTestAffineGateV atomic.Pointer[func(*client)]
 
 // mqttTestDerivedSendPauseV parks a Sparkplug birth between the authorization
 // gate and its DERIVED certificate publication, which is the only window that

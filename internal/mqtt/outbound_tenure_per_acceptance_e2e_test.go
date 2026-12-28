@@ -209,68 +209,19 @@ func test8bMarked(asm *mqttAccountSessionManager, cid string) (*mqttPersistedSes
 	return ps, smsg.Sequence, true
 }
 
-// test8bDivergeAffine makes the resident object's in-memory affine target differ from what
-// its record names, the divergence P2 exists for.
-func test8bDivergeAffine(t *testing.T, asm *mqttAccountSessionManager, cid string) (string, string) {
-	t.Helper()
-	sess := testResidentObject(asm, cid)
-	if sess == nil {
-		t.Fatalf("the session for %q must be resident", cid)
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	sess.q2AffGen = mqttNewSessGen()
-	sess.q2AffConsumer = &ConsumerConfig{Durable: mqttQ2AffineConsumerDurablePrefix + "memoryonly"}
-	return sess.q2AffGen, sess.q2AffConsumer.Durable
-}
-
-// T15: P2. A clean start over a resident object whose memory names an affine target its record
-// does not: the finalization's discarding closure enrols what the DISPLACED RECORD names, and the
-// CONNECT succeeds. Mutation P2 (the target taken from memory).
-func Test8bCleanStartRetiresWhatTheRecordNames(t *testing.T) {
-	const cid = "f105-8b-t15"
-	s, asm, epoch, oldGen, done := testCleanStartEnv(t, cid)
-	defer done()
-	o := s.getOpts()
-	testHoldResident(t, asm, cid)
-	memGen, memDur := test8bDivergeAffine(t, asm, cid)
-	var retire atomic.Pointer[mqttRetirementRequest]
-	pre := func(tr *mqttAuthorityTransition) {
-		if tr.Retire != nil && tr.Retire.Gen == oldGen {
-			r := *tr.Retire
-			retire.Store(&r)
-		}
-	}
-	asm.jsa.testTransitionPresend.Store(&pre)
-	t.Cleanup(func() { asm.jsa.testTransitionPresend.Store(nil) })
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: cid, cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTReadConnAckV5(t, r2)
-	if rec := testServingAt(t, asm, cid, epoch); rec.Gen == oldGen {
-		t.Fatalf("the clean start must hand off to a fresh generation")
-	}
-	r := retire.Load()
-	if r == nil {
-		t.Fatal("the clean start's handoff carried no retirement")
-	}
-	if r.AffineGen == memGen || r.AffineDurable == memDur {
-		t.Fatalf("the retirement named the in-memory affine target %q/%q, not the displaced record's", memGen, memDur)
-	}
-}
-
 // T16: a record that MOVED between the discard boundary and P2's read proposes no handoff from
 // the stale object: the clean start takes the discard arm, whose superseded claim re-drives
 // against the record that won, and the CONNECT is accepted (the re-drive machinery itself is
-// TestSessSupersededDiscardReDrivesTheCleanStart's). Here: the handoff that finally lands names
-// the winner's targets, never the stale object's.
+// TestSessSupersededDiscardReDrivesTheCleanStart's). Here: no handoff is ever proposed over the
+// record the stale object holds.
 func Test8bMovedDisplacedRecordProposesNoStaleHandoff(t *testing.T) {
 	const cid = "f105-8b-t16"
 	s, asm, epoch, oldGen, done := testCleanStartEnv(t, cid)
 	defer done()
 	o := s.getOpts()
 	testHoldResident(t, asm, cid)
-	memGen, memDur := test8bDivergeAffine(t, asm, cid)
 	var moved atomic.Bool
+	var staleSeq atomic.Uint64
 	settle := func(id string, _ int) {
 		if id != cid || !moved.CompareAndSwap(false, true) {
 			return
@@ -280,6 +231,7 @@ func Test8bMovedDisplacedRecordProposesNoStaleHandoff(t *testing.T) {
 			t.Errorf("reading the record to move it: %v", err)
 			return
 		}
+		staleSeq.Store(smsg.Sequence)
 		if _, err := mqttStoreSessionRecordCASBody(&asm.jsa, asm.domainTk, smsg.Data, getHash(cid), smsg.Sequence); err != nil {
 			t.Errorf("moving the record: %v", err)
 		}
@@ -287,8 +239,8 @@ func Test8bMovedDisplacedRecordProposesNoStaleHandoff(t *testing.T) {
 	testArmBoundarySettle(t, asm, settle)
 	var stale atomic.Bool
 	pre := func(tr *mqttAuthorityTransition) {
-		if tr.Retire != nil &&
-			(tr.Retire.AffineGen == memGen || tr.Retire.AffineDurable == memDur) {
+		if tr.Attempt != nil && tr.Attempt.Kind == mqttTransitionAcceptHandoff && tr.Record != nil &&
+			tr.Record.expect == staleSeq.Load() {
 			stale.Store(true)
 		}
 	}
@@ -301,26 +253,24 @@ func Test8bMovedDisplacedRecordProposesNoStaleHandoff(t *testing.T) {
 		t.Fatal("the record was never moved, so nothing here is tested")
 	}
 	if stale.Load() {
-		t.Fatal("a handoff was proposed carrying the stale object's in-memory targets")
+		t.Fatal("a handoff was proposed over the record the stale object held")
 	}
 	if rec := testServingAt(t, asm, cid, epoch); rec.Gen == oldGen {
 		t.Fatal("the clean start must end serving a fresh generation")
 	}
 }
 
-// T15b (H-1): an UNREADABLE displaced record is not confirmed displacement. With memory and
-// record diverging, P2's read fails once: the clean start refuses BEFORE the detach (the
-// incumbent is untouched and nothing is claimed or retired), and the client's retry hands off
-// naming the record's targets. Falling through to the discard instead would let its claim win at
-// the unmoved sequence and retire what memory names. Mutation P2-unreadable (a read error treated
-// as a moved record).
+// T15b (H-1): an UNREADABLE displaced record is not confirmed displacement. P2's read
+// fails once: the clean start refuses BEFORE the detach (the
+// incumbent is untouched and nothing is claimed or retired), and the client's retry hands off.
+// Falling through to the discard instead would let its claim win at the unmoved sequence. Mutation
+// P2-unreadable (a read error treated as a moved record).
 func Test8bUnreadableDisplacedRecordRefusesBeforeDetach(t *testing.T) {
 	const cid = "f105-8b-t15b"
 	s, asm, epoch, oldGen, done := testCleanStartEnv(t, cid)
 	defer done()
 	o := s.getOpts()
 	testHoldResident(t, asm, cid)
-	memGen, memDur := test8bDivergeAffine(t, asm, cid)
 	sessSubj := mqttSessSubject(asm.domainTk, getHash(cid))
 	var armed, dropped atomic.Bool
 	drop := func(_ string, body []byte) bool {
@@ -368,11 +318,7 @@ func Test8bUnreadableDisplacedRecordRefusesBeforeDetach(t *testing.T) {
 	c2, r2 := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	defer c2.Close()
 	testMQTTReadConnAckV5(t, r2)
-	r := retired.Load()
-	if r == nil {
+	if retired.Load() == nil {
 		t.Fatal("the retry's handoff carried no retirement")
-	}
-	if r.AffineGen == memGen || r.AffineDurable == memDur {
-		t.Fatalf("the retry retired the in-memory affine target %q/%q", memGen, memDur)
 	}
 }

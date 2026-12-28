@@ -546,7 +546,6 @@ var fgCensusAuthorityWriters = map[string]string{
 	"outbound_discard.go:(mqttJSA).opDiscardExchange":                        "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt",
 	"outbound_duty_ops.go:(mqttJSA).completeCleanupAndResolve":               "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt (also the reclamation's step)",
 	"outbound_duty_ops.go:(mqttJSA).opResolveDuty":                           "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt; its exchange arm is the authority-free hold release",
-	"outbound_duty_ops.go:(mqttJSA).opSealAffineProvisioning":                "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt",
 	"outbound_ops.go:(mqttJSA).opAuthorizeDeletion":                          "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt (also the reclamation's step)",
 	"outbound_ops.go:(mqttJSA).opSealProvisioning":                           "ADMITTED: the reclamation's seal, a duty step admitted by executeRecoveryDuty, one attempt",
 	"outbound_ops.go:(mqttJSA).commitResourceStep":                           "ADMITTED: the disposal and dependency release, a duty step admitted by executeRecoveryDuty, one attempt",
@@ -610,8 +609,6 @@ var fgCensusBackgroundAdmissions = map[string]fgCensusAdmissionSite{
 	"outbound_duty_exec.go:(mqttAccountSessionManager).concludeRecoveryRoot": {
 		admission: "admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }", registeredBy: "visitRecoveryRoot"},
 	"outbound_duty_exec.go:(mqttAccountSessionManager).retireRecoveryRoot": {
-		admission: "admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }", registeredBy: "visitRecoveryRoot"},
-	"outbound_duty_exec.go:(mqttAccountSessionManager).performAffineReadiness": {
 		admission: "admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }", registeredBy: "visitRecoveryRoot"},
 	"outbound_recovery_shared_closing.go:(mqttAccountSessionManager).stepSharedClosing": {
 		admission: "cw.admit = func() bool { return as.admitRecoveryAttempt(root.ID, b) }", registeredBy: "visitRecoveryRoot"},
@@ -682,7 +679,6 @@ var fgCensusAdmitParams = map[string]int{
 	"retireLifecycle":            2,
 	"createFencedGenRecord":      6,
 	"publishGenCompletionCert":   1,
-	"publishAffineReadiness":     1,
 	"deleteRetiredPositionsStep": 3,
 	"deleteRetiredPositionsUpTo": 4,
 	"sealSharedLedger":           3,
@@ -695,7 +691,6 @@ var fgCensusAdmitParams = map[string]int{
 // fgCensusAdmitForwarders are the functions that hand on an admission they were handed.
 var fgCensusAdmitForwarders = map[string]bool{
 	"publishGenCompletionCert":   true,
-	"publishAffineReadiness":     true,
 	"deleteRetiredPositionsStep": true,
 	"releaseSealedAcquisitions":  true,
 	"driveLifecycleRetirement":   true,
@@ -706,14 +701,13 @@ var fgCensusAdmitForwarders = map[string]bool{
 // SESSION WORKER (admitted before the call by the worker's admission) or EXCLUDED
 // (fgCensusExclusions).
 var fgCensusUnadmittedCalls = map[string]string{
-	"will_disposition.go:(Server).mqttHandleWill -> runAnchorTransition":                                         "FOREGROUND: the closing connection owes its own Will's anchor",
-	"sess_uncertain.go:(Server).dischargeDeferredWill -> runAnchorTransition":                                    "FOREGROUND: the deferred disconnect owes its own Will's anchor, on its session's resolution",
-	"sess_teardown.go:(mqttSession).releaseTeardown -> releaseTeardownEntry":                                     "FOREGROUND: the teardown's own release; the adopted teardown is the stated exclusion",
-	"sess_teardown_partition.go:(mqttAccountSessionManager).finishAffinePrerequisites -> publishAffineReadiness": "FOREGROUND: the teardown's own affine prerequisites; the adopted teardown is the stated exclusion",
-	"outbound_floor_unit.go:(mqttSession).runFloorUnit -> deleteRetiredPositionsUpTo":                            "SESSION WORKER: the floor unit, admitted by tryAdmitBackgroundAuthority immediately before",
-	"shared_lifecycle_ops.go:(mqttSession).executeOwnVerdicts -> executeSharedRelease":                           "FOREGROUND: a connection's own release verdicts, on its own path",
-	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> sealSharedLedger":                                "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",
-	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> releaseSealedAcquisitions":                       "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",
+	"will_disposition.go:(Server).mqttHandleWill -> runAnchorTransition":                   "FOREGROUND: the closing connection owes its own Will's anchor",
+	"sess_uncertain.go:(Server).dischargeDeferredWill -> runAnchorTransition":              "FOREGROUND: the deferred disconnect owes its own Will's anchor, on its session's resolution",
+	"sess_teardown.go:(mqttSession).releaseTeardown -> releaseTeardownEntry":               "FOREGROUND: the teardown's own release; the adopted teardown is the stated exclusion",
+	"outbound_floor_unit.go:(mqttSession).runFloorUnit -> deleteRetiredPositionsUpTo":      "SESSION WORKER: the floor unit, admitted by tryAdmitBackgroundAuthority immediately before",
+	"shared_lifecycle_ops.go:(mqttSession).executeOwnVerdicts -> executeSharedRelease":     "FOREGROUND: a connection's own release verdicts, on its own path",
+	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> sealSharedLedger":          "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",
+	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> releaseSealedAcquisitions": "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",
 }
 
 // fgCensusExclusions are the background authority writers that stand OUTSIDE the admission, each
@@ -1136,7 +1130,6 @@ func censusFuncKeyOf(s string) censusFuncKey {
 // reached an admission would admit against its client's coordinator without being in any
 // announcement's allowance.
 var fgCensusTransientRoots = []string{
-	"outbound_duty_exec.go:(mqttAccountSessionManager).performAffineReadiness",
 	"sess_expiry.go:(mqttAccountSessionManager).expireSessionFromRecord",
 	"sess_teardown.go:(mqttAccountSessionManager).finishAdoptedTeardown",
 }

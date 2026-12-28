@@ -60,18 +60,17 @@ const (
 
 // removalBacking names, per class, the behavioural tests that witness it. Each must exist.
 var removalBacking = map[removalClass][]string{
-	removalCancelledPlaceholder: {"TestMQTTInflightConsumerPurgeSecuresCancellations",
-		"TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority"},
-	removalProvenUnsent:        {"TestMarkerStandingRemovalInstallsNoBinding"},
-	removalAbandonmentHandBack: {"TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier", "TestUnitCAbandonedAckHandler"},
-	removalRecoveryOwner:       {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLateRefusedPubRecAfterColdPeerResume"},
-	removalRecoveryReservation: {"TestOpaqueAndRereadFailureStayConservative"},
-	removalAnsweredHandoff:     {"TestUnitCAbandonedAckDirectArrows"},
-	removalSink:                {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
-	removalUntrackAnswered:     {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
-	removalUntrackEnded:        {"TestAckRouteEndsByLineage", "TestEndedLineageIsNotReboundOnIdentifierReuse"},
-	removalUntrackUnanswered:   {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
-	removalUntrackBySettle:     {"TestEveryEntryRemovalHasAReason"},
+	removalCancelledPlaceholder: {"TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority"},
+	removalProvenUnsent:         {"TestMarkerStandingRemovalInstallsNoBinding"},
+	removalAbandonmentHandBack:  {"TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier", "TestUnitCAbandonedAckHandler"},
+	removalRecoveryOwner:        {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLateRefusedPubRecAfterColdPeerResume"},
+	removalRecoveryReservation:  {"TestOpaqueAndRereadFailureStayConservative"},
+	removalAnsweredHandoff:      {"TestUnitCAbandonedAckDirectArrows"},
+	removalSink:                 {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
+	removalUntrackAnswered:      {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
+	removalUntrackEnded:         {"TestAckRouteEndsByLineage", "TestEndedLineageIsNotReboundOnIdentifierReuse"},
+	removalUntrackUnanswered:    {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
+	removalUntrackBySettle:      {"TestEveryEntryRemovalHasAReason"},
 }
 
 // removalSite is one discovered removal: the enclosing function and what it does.

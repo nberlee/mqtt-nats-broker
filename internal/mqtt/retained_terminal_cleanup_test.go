@@ -185,11 +185,12 @@ func TestRetainedTerminalCleanupWokenByRetiredSourceClear(t *testing.T) {
 	if e.sess.srcAckOwed == nil {
 		e.sess.srcAckOwed = make(map[mqttDeferredKey]*mqttRetiredSource)
 	}
-	e.sess.srcAckOwed[key] = &mqttRetiredSource{pi: f.pi, regSeq: ref.seq, nonce: ref.nonce}
+	owed := &mqttRetiredSource{pi: f.pi, regSeq: ref.seq, nonce: ref.nonce}
+	e.sess.srcAckOwed[key] = owed
 	e.sess.mu.Unlock()
 
 	testRetainedSourceState(e, nil)
-	e.sess.clearRetiredSource(e.c, ref.dur, ref.sseq)
+	e.sess.clearRetiredSourceMatching(e.c, ref.dur, ref.sseq, owed)
 	testRetainedConverged(t, f, "the retirement's settlement finishes the retained slot")
 }
 

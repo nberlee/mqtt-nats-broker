@@ -14,7 +14,7 @@ func (p *mqttPending) registerSourceAckReply() string {
 
 // Ordinary register metadata is deliberately separate from the immutable denial fact.
 func mqttOrdinarySourceRegister(r *mqttInflightRecord) bool {
-	return r != nil && r.Dur != _EMPTY_ && r.Seq != 0 && !mqttDurIsSlotOnlyClass(r.Dur)
+	return r != nil && r.Dur != _EMPTY_ && r.Seq != 0
 }
 
 func mqttTerminalSourceCarrier(r *mqttInflightRecord) bool {
@@ -65,7 +65,7 @@ func (sess *mqttSession) completeSourceFor(subject string, seq uint64, r *mqttIn
 	}
 	reply := r.SourceAckReply
 	if len(offeredReply) != 0 && mqttSourceAckReplyBinds(offeredReply[0],
-		mqttInflightSourceStream(r.Dur), r.Dur, r.Seq) {
+		mqttStreamName, r.Dur, r.Seq) {
 		reply = offeredReply[0]
 	}
 	complete, absentOnly := false, false
@@ -145,7 +145,7 @@ func (sess *mqttSession) holdTerminalSourceLocked(ref mqttInflightSlotRef) *mqtt
 	if mqttRefuseSourcelessAtOrdinarySink(ref.dur, ref.sseq) {
 		return nil
 	}
-	if sess.asm == nil || !ref.slotOK() || mqttDurIsSlotOnlyClass(ref.dur) ||
+	if sess.asm == nil || !ref.slotOK() ||
 		ref.name.gen != sess.gen || ref.name.subject == _EMPTY_ || sess.serverFor(nil) == nil {
 		return nil
 	}
@@ -186,8 +186,8 @@ func (sess *mqttSession) terminalSourcePair(ref mqttInflightSlotRef, r *mqttInfl
 	if !mqttTerminalSourceCarrier(r) || mqttValidateInflightShape(r) != nil {
 		return false
 	}
-	class, x := sess.ackExchangeFor(r, ref.name.gen)
-	if class != mqttAckExchange || x.QoS != r.QoS ||
+	x, ok := sess.ackExchangeFor(r, ref.name.gen)
+	if !ok || x.QoS != r.QoS ||
 		x.ID != sess.id || x.Epoch != sess.asm.sessStreamEpoch || x.Gen != ref.name.gen {
 		return false
 	}
@@ -331,7 +331,7 @@ func (sess *mqttSession) finishAbsentTerminal(ref mqttInflightSlotRef, acknowled
 			reply = w.record.SourceAckReply
 		}
 	}
-	confirm := w != nil && mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(ref.dur), ref.dur, ref.sseq)
+	confirm := w != nil && mqttSourceAckReplyBinds(reply, mqttStreamName, ref.dur, ref.sseq)
 	if confirm {
 		w.busy = true
 	}

@@ -131,45 +131,6 @@ func TestEverySourceAckIsGated(t *testing.T) {
 	}
 }
 
-// TestNoSupportedRouteCallsStoreInflightRegister (T15): the pre-issue #107 writer's only production
-// caller is the experimental affine route (issue #300's to convert).
-func TestNoSupportedRouteCallsStoreInflightRegister(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	var callers []string
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, perr := parser.ParseFile(fset, name, nil, 0)
-		if perr != nil {
-			t.Fatal(perr)
-		}
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(fd, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "storeInflightRegister" {
-					callers = append(callers, name+"|"+fd.Name.Name)
-				}
-				return true
-			})
-		}
-	}
-	sort.Strings(callers)
-	if want := []string{"qos2_shared_affine.go|mqttDeliverQ2AffineCb"}; strings.Join(callers, ",") != strings.Join(want, ",") {
-		// The affine caller's enclosing function name is pinned too: a supported route that grew a
-		// call inside the affine file under another function would otherwise pass.
-		t.Fatalf("storeInflightRegister callers = %v, want only the experimental affine route %v", callers, want)
-	}
-}
-
 // T13: the selection is deterministic, excludes pending verdicts, and does not depend on order.
 func TestSharedDeliveryAcquisitionSelection(t *testing.T) {
 	a := mqttSharedAcqRef{Group: "G", Inc: 1, Acq: "aaa"}

@@ -46,13 +46,6 @@ func testServingAt(t *testing.T, asm *mqttAccountSessionManager, id, epoch strin
 	return al.rec
 }
 
-// testResidentObject is the session object the account holds for cid, bound or not.
-func testResidentObject(asm *mqttAccountSessionManager, cid string) *mqttSession {
-	asm.mu.RLock()
-	defer asm.mu.RUnlock()
-	return asm.sessions[cid]
-}
-
 // testHoldResident keeps a resident object resident while a fixture plants a foreign write
 // under it: this broker would otherwise evict it asynchronously when it observes the remote
 // persist (or its ownership backstop does), and the CONNECT under test would sometimes meet no
@@ -111,6 +104,6 @@ func testResumeHandoff(t *testing.T, jsa *mqttJSA, domainTk, id, epoch string,
 	_ = record
 	_ = recordSeq
 	bt, _ := testAcceptAndBind(t, jsa, domainTk, id, epoch, "txn-resume-"+mqttNewInflightNonce(),
-		serving.Gen, mqttNewInflightNonce(), false, mqttClosingTargets{})
+		serving.Gen, mqttNewInflightNonce(), false)
 	return bt.Auth.Gen, bt.Auth.Tenure
 }

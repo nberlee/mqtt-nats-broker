@@ -148,7 +148,7 @@ func TestACancelledSettlementNeverReapsAnotherAllocationsMarker(t *testing.T) {
 			other := *f.rec
 			other.Nonce = mqttNewInflightNonce()
 			other.Lin = other.Nonce
-			otherSeq, perr := e.asm.storeInflightPair(f.subject, f.regSeq, f.marker.seq, &other)
+			otherSeq, perr := e.asm.testStorePair(f.subject, f.regSeq, f.marker.seq, &other)
 			if perr != nil {
 				t.Fatalf("fixture: the other allocation's pair could not be written: %v", perr)
 			}
@@ -382,7 +382,7 @@ func TestAVoidedRegisterCleanupReapsOnlyItsOwnMarker(t *testing.T) {
 				other := *rec
 				other.Nonce = mqttNewInflightNonce()
 				other.Lin = other.Nonce
-				otherSeq, perr := e.asm.storeInflightPair(subject, rmsg.Sequence, mmsg.Sequence, &other)
+				otherSeq, perr := e.asm.testStorePair(subject, rmsg.Sequence, mmsg.Sequence, &other)
 				if perr != nil {
 					t.Fatalf("fixture: the other allocation's pair could not be written: %v", perr)
 				}

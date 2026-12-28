@@ -339,7 +339,7 @@ func (sess *mqttSession) acquirePremise(as *mqttAccountSessionManager, sec *mqtt
 	}
 	cur, smsg, lerr := as.loadInflightRecord(tok.slot.name.subject)
 	if lerr != nil || smsg == nil || cur == nil || cur.Nonce != tok.slot.nonce ||
-		cur.State != mqttInflightPublish || cur.ActionToken != _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) ||
+		cur.State != mqttInflightPublish || cur.ActionToken != _EMPTY_ ||
 		mqttSlotRefFromRecord(tok.slot.name.subject, smsg.Sequence, cur) == nil {
 		return nil, 0, false
 	}

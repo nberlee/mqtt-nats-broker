@@ -27,10 +27,9 @@ import "fmt"
 //	              through the authority, so there is no duty a release could strand and nothing
 //	              for these facts to be about. Today's behaviour exactly, byte for byte.
 //	ENROLLED      either present. Its cleanup is transferred only where the generation's own
-//	              closure says DISCARD and its affine target is enrolled with both a resource
-//	              record and a cleanup duty; the shared group durables are not this
-//	              partition's at all — the shared closing releases the generation's
-//	              acquisitions from its own ledger (shared_lifecycle_ops.go).
+//	              closure stands; the shared group durables are not this partition's at all —
+//	              the shared closing releases the generation's acquisitions from its own ledger
+//	              (shared_lifecycle_ops.go).
 //	INDETERMINATE anything unreadable, inconsistent or incomplete. REFUSED — never classified as
 //	              vacuous, because "I could not read it" is not "there is nothing there", and the
 //	              vacuous arm is the one that licenses deleting everything.
@@ -52,8 +51,8 @@ const (
 	mqttTeardownOwnerUnknown mqttTeardownClass = iota //nolint:unused // the zero value is a REFUSAL by name: an unclassified teardown stalls rather than deletes
 	// mqttTeardownOwnerVacuous: nothing was admitted through the authority.
 	mqttTeardownOwnerVacuous
-	// mqttTeardownOwnerDiscarding: an inventory exists, its closure discards, and the affine
-	// target is enrolled. Its physical deletion belongs to the recovery pass.
+	// mqttTeardownOwnerDiscarding: an inventory exists and its closure discards. The physical
+	// deletion of its consumers belongs to the recovery pass.
 	mqttTeardownOwnerDiscarding
 	// mqttTeardownOwnerObsolete: the generation is RETIRED (issue #133), its closure and ledger
 	// purged with it. Its work is done and its recovery deleted what it owned, so the teardown
@@ -76,8 +75,6 @@ func (c mqttTeardownClass) String() string {
 // mqttTeardownOwnership is the classification and what it found.
 type mqttTeardownOwnership struct {
 	Class mqttTeardownClass
-	// Affine is the enrolled affine resource, present only for the discarding class.
-	Affine *mqttOutboundResource
 	// Unenrolled names the source, drain or PUBREL durables of a DISCARDING generation that no
 	// resource of the generation names (issue #107 7d). Production claims every such name before its
 	// CREATE, so this is a shape it does not write: the durable is left standing and reported,
@@ -86,10 +83,8 @@ type mqttTeardownOwnership struct {
 }
 
 // transfers applies the classification to the target: a discarding generation's source, drain and
-// PUBREL consumers and its retained registers go to the recovery executor (issue #107 7d), and its
-// enrolled affine consumer as before.
+// PUBREL consumers and its retained registers go to the recovery executor (issue #107 7d).
 func (o mqttTeardownOwnership) transfers(t *mqttTeardownTarget) {
-	t.deferAffineDelete = (o.Class == mqttTeardownOwnerDiscarding && o.Affine != nil) || o.Class == mqttTeardownOwnerObsolete
 	t.transferLogical = o.Class == mqttTeardownOwnerDiscarding || o.Class == mqttTeardownOwnerObsolete
 }
 
@@ -97,7 +92,7 @@ func (o mqttTeardownOwnership) transfers(t *mqttTeardownTarget) {
 //
 // It runs BEFORE the first physical deletion. The existing release gate asks its question after
 // `deleteTeardownTargets` has already run, which is the right place for a release decision and the
-// wrong one for a deletion decision: by then the affine consumer would be gone whatever the
+// wrong one for a deletion decision: by then the consumers would be gone whatever the
 // answer.
 func (as *mqttAccountSessionManager) classifyTeardownGeneration(id, epoch, gen string,
 	t *mqttTeardownTarget) (mqttTeardownOwnership, error) {
@@ -185,68 +180,8 @@ func (as *mqttAccountSessionManager) classifyTeardownGeneration(id, epoch, gen s
 			}
 		}
 	}
-	if t == nil || t.q2AffDur == _EMPTY_ {
-		// Nothing affine to transfer. The discarding generation may legitimately have held no
-		// affine consumer at all.
-		out.Class = mqttTeardownOwnerDiscarding
-		return out, nil
-	}
-	for i := range res {
-		r := res[i]
-		if r.Kind != mqttResourceAffineConsumer || r.Name != t.q2AffDur {
-			continue
-		}
-		// AND ITS DUTY, because a resource with no duty entry is a durable nothing will come
-		// back for: the entry is what a sweep reaches.
-		has, derr := as.jsa.cleanupDutyStandsFor(id, epoch, gen, r.Inc)
-		if derr != nil {
-			return out, fmt.Errorf("the cleanup duty of affine consumer %q in generation %q "+
-				"could not be read: %w", r.Inc, gen, derr)
-		}
-		if !has {
-			return out, fmt.Errorf("affine consumer %q of generation %q is enrolled with no "+
-				"cleanup duty, so nothing will come back for it", r.Inc, gen)
-		}
-		out.Class, out.Affine = mqttTeardownOwnerDiscarding, r
-		return out, nil
-	}
-	return out, fmt.Errorf("generation %q of client %q discards its obligations and holds affine "+
-		"consumer %q, which no resource record names: its deletion would be transferred to a duty "+
-		"that does not exist", gen, id, t.q2AffDur)
-}
-
-// finishAffinePrerequisites writes the readiness assertion and seals the enrolled affine resource.
-//
-// Called by the teardown AFTER `deleteTeardownTargets` has secured the PUBREC proofs and
-// established the assignments' discard disposition, and BEFORE the metadata release. The pass can
-// do this too, and does when no teardown ever runs; both write the same create-only record, so
-// whichever arrives second reads it as done.
-//
-// A failure here is NOT fatal to the teardown. The assertion and the seal are what make the
-// cleanup ACTIONABLE, and the pass finishes them from the same durable evidence if this does not:
-// what the teardown must not do is delete the consumer, and it has already not done that.
-func (as *mqttAccountSessionManager) finishAffinePrerequisites(s *Server, id, epoch, gen string,
-	own mqttTeardownOwnership, t *mqttTeardownTarget) {
-
-	if own.Class != mqttTeardownOwnerDiscarding || own.Affine == nil {
-		return
-	}
-	if rerr := as.jsa.publishAffineReadiness(&mqttAffineReadiness{
-		ID: id, Epoch: epoch, Gen: gen,
-		AffGen: own.Affine.AffGen, Durable: own.Affine.Name, PubRelDur: own.Affine.PubRelDur,
-	}, nil); rerr != nil {
-		s.Debugf("MQTT teardown: asserting the affine readiness of %q/%q: %v", id, gen, rerr)
-		return
-	}
-	r, rseq, lerr := as.jsa.loadOutboundResource(id, epoch, gen, own.Affine.Inc)
-	if lerr != nil || r == nil || r.Prov == mqttProvisioningSealed {
-		return
-	}
-	txn := mqttNewInflightNonce()
-	root := &mqttRecoveryRoot{ID: id, Epoch: epoch, Gen: gen}
-	if serr := as.jsa.opSealAffineProvisioning(root, r, rseq, txn); serr != nil {
-		s.Debugf("MQTT teardown: sealing the provisioning of %q/%q/%q: %v", id, gen, r.Inc, serr)
-	}
+	out.Class = mqttTeardownOwnerDiscarding
+	return out, nil
 }
 
 // reportUnenrolledTargets names, once per teardown, the durables a discarding generation holds that

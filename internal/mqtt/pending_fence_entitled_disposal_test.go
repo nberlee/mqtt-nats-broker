@@ -270,7 +270,7 @@ func TestDisplacedLadderCannotDisposeOfAServingFence(t *testing.T) {
 	other := mqttNewInflightNonce()
 	_, fseq := testWriteFence(t, f.e, f.pi, f.dur, f.sseq+100, other)
 	stale := staleClient(t, f)
-	if f.e.sess.admitInflightPublish(stale, f.pi, f.qos, f.dur, f.sseq, f.nonce, _EMPTY_, _EMPTY_, nil) {
+	if f.e.sess.admitInflightPublish(stale, f.pi, f.qos, f.dur, f.sseq, f.nonce, nil) {
 		t.Fatal("a displaced connection's admission must not succeed")
 	}
 	if ok, seq := f.fenceStands(t); !ok || seq != fseq {

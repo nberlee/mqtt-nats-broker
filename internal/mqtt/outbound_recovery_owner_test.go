@@ -133,23 +133,26 @@ func TestConsult71DemotedOrdinaryResume(t *testing.T) {
 	}
 }
 
+// A slot whose exchange ended while this process still schedules it (a reservation or a demoted
+// entry) is finished by recovery, and the old scheduling owner goes with it.
 func TestConsult71TerminalRecoveryHandoff(t *testing.T) {
 	for _, marker := range []bool{false, true} {
-		e := testNewInflightEnv(t, "c71-terminal")
+		e, pi, subject, lin := testAdmittedPublishWorld(t, "c71-terminal", testRealPubRelSrcSeq)
 		e.s.closeWillDispatch()
-		// A SLOT-ONLY source (the experimental affine class; shared was slot-only until 7a): the
-		// terminal handoff asserted here is the slot-only route, which needs no exchange.
-		dur := mqttQ2AffineConsumerDurablePrefix + "c71"
-		seq := e.publishSource(t, dur)
-		pi := e.track(t, dur, seq, 1)
-		r, _ := e.loadRegister(t, pi)
-		r.State = mqttInflightPublishTerminal
-		body, err := json.Marshal(r)
-		if err != nil {
-			t.Fatal(err)
+		dur, seq := testRealPubRelSrcDur, uint64(testRealPubRelSrcSeq)
+		r, smsg, err := e.asm.loadInflightRecord(subject)
+		if err != nil || r == nil {
+			t.Fatalf("reading the admitted slot: %v", err)
 		}
-		if _, err := e.asm.jsa.storeMsg(mqttInflightSubject(e.sess.idHash, e.sess.gen, pi), 0, body); err != nil {
-			t.Fatal(err)
+		// The exchange ends the way a refusing PUBREC ends it: exchange and slot in one batch.
+		if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+			ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Txn: "c71-end", Op: "c71-end",
+			Gen: e.sess.gen, Nonce: lin, To: mqttExchangeRejected, Acq: r.Acq, Register: r, RegisterSeq: smsg.Sequence,
+		}); err != nil {
+			t.Fatalf("ending the exchange: %v", err)
+		}
+		if slot := testSlotAt(t, e, subject); slot == nil || slot.State != mqttInflightPublishTerminal {
+			t.Fatalf("fixture: the slot stands at %+v, want publish_terminal", slot)
 		}
 		e.sess.mu.Lock()
 		p := e.sess.pendingPublish[pi]

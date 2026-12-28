@@ -251,85 +251,82 @@ func isMarkerBatch(subjects []string) bool {
 }
 
 // ---------------------------------------------------------------------------
-// T6: the pair is one atomic batch (N-2.2, N-2.7). Mutation M20: store the two records
-// separately and the rejection subtests find one of them landed.
+// T6: the register and its unsent marker land in one atomic batch (N-2.2, N-2.7), inside the
+// admission. Mutation M20: drop either member's expected sequence and its rejection subtest finds
+// the other member landed.
 // ---------------------------------------------------------------------------
 
 func TestMQTTInflightBatchIsAtomic(t *testing.T) {
 	t.Parallel()
-	e := testNewInflightEnv(t, "client-pair-atomic")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	const pi = uint16(7)
-	subject := e.regSubject(pi)
-	rec := func(nonce string) *mqttInflightRecord {
-		return freshRegisterLineage(&mqttInflightRecord{PI: pi, Dur: dur, Seq: 100, QoS: 1, State: mqttInflightPublish,
-			Nonce: nonce, Claim: e.sess.regClaim, ClaimSeq: e.sess.seq})
-	}
-	n1, n2, n3 := mqttNewInflightNonce(), mqttNewInflightNonce(), mqttNewInflightNonce()
-
-	// Create-only pair: both land, the marker names the register's nonce, and the
-	// acknowledgement names the REGISTER.
-	regSeq, err := e.asm.jsa.storeInflightPair(subject, 0, 0, rec(n1))
-	if err != nil {
-		t.Fatalf("create-only pair: %v", err)
-	}
-	cur, smsg := e.loadRegister(t, pi)
-	if cur == nil || cur.Nonce != n1 || smsg.Sequence != regSeq {
-		t.Fatalf("the acknowledgement must name the register: got %+v at %d, ack %d", cur, smsg.Sequence, regSeq)
-	}
-	m, msmsg := e.loadMarker(t, pi)
-	if m == nil || m.Nonce != n1 {
-		t.Fatalf("the marker must be present and name the register's nonce, got %+v", m)
-	}
-	markerSeq := msmsg.Sequence
-
-	// Two NON-ZERO bases: the replacement CASes both at their observed sequences.
-	regSeq2, err := e.asm.jsa.storeInflightPair(subject, regSeq, markerSeq, rec(n2))
-	if err != nil {
-		t.Fatalf("replace the pair at its observed sequences: %v", err)
-	}
-	if cur, _ = e.loadRegister(t, pi); cur == nil || cur.Nonce != n2 {
-		t.Fatalf("the register must carry the replacement's nonce, got %+v", cur)
-	}
-	m, msmsg = e.loadMarker(t, pi)
-	if m == nil || m.Nonce != n2 || msmsg.Sequence == markerSeq {
-		t.Fatalf("the marker must be rewritten with the replacement's nonce at a new sequence, got %+v at %d", m, msmsg.Sequence)
-	}
-	markerSeq2 := msmsg.Sequence
-
-	// Whole-batch rejection, both directions. A stale MARKER base: the register CAS on
-	// its own would succeed, and only atomicity keeps it out.
-	if _, err := e.asm.jsa.storeInflightPair(subject, regSeq2, markerSeq, rec(n3)); err == nil {
-		t.Fatalf("a stale marker base must reject the whole batch")
-	}
-	if cur, _ = e.loadRegister(t, pi); cur == nil || cur.Nonce != n2 {
-		t.Fatalf("a REJECTED batch stored the register anyway: %+v", cur)
-	}
-	if m, _ = e.loadMarker(t, pi); m == nil || m.Nonce != n2 {
-		t.Fatalf("a rejected batch changed the marker: %+v", m)
-	}
-	// A stale REGISTER base with the correct marker base: the marker CAS on its own would
-	// succeed, and must not.
-	if _, err := e.asm.jsa.storeInflightPair(subject, regSeq, markerSeq2, rec(n3)); err == nil {
-		t.Fatalf("a stale register base must reject the whole batch")
-	}
-	if m, msmsg = e.loadMarker(t, pi); m == nil || m.Nonce != n2 || msmsg.Sequence != markerSeq2 {
-		t.Fatalf("a REJECTED batch stored the marker anyway: %+v at %d", m, msmsg.Sequence)
-	}
-	if cur, _ = e.loadRegister(t, pi); cur == nil || cur.Nonce != n2 {
-		t.Fatalf("a rejected batch changed the register: %+v", cur)
-	}
-
-	// The marker's own create-only CAS: a marker with no register (a stale leftover) makes
-	// the create of a fresh pair reject as a whole, which is what the store retry reaps.
-	if err := e.asm.jsa.deleteMsg(mqttSessStreamName, regSeq2, true); err != nil {
-		t.Fatalf("delete the register: %v", err)
-	}
-	if _, err := e.asm.jsa.storeInflightPair(subject, 0, 0, rec(n3)); err == nil {
-		t.Fatalf("a leftover marker must reject a create-only pair")
-	}
-	if cur, _ = e.loadRegister(t, pi); cur != nil {
-		t.Fatalf("a rejected create stored the register anyway: %+v", cur)
+	for _, tc := range []struct {
+		name string
+		// stale returns the subject and body whose appearance after the admission read the store
+		// makes one member's expected sequence stale.
+		stale func(t *testing.T, e *testInflightEnv, pi uint16, dur string, sseq uint64) (string, []byte)
+	}{
+		{"a stale marker expectation", func(t *testing.T, e *testInflightEnv, pi uint16, _ string, _ uint64) (string, []byte) {
+			body, err := mqttBuildInflightMarker(mqttNewInflightNonce())
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e.regSubject(pi) + "." + mqttInflightMarkerSuffix, body
+		}},
+		{"a stale register expectation", func(t *testing.T, e *testInflightEnv, pi uint16, dur string, sseq uint64) (string, []byte) {
+			body, err := json.Marshal(freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: dur,
+				Seq: sseq + 1, QoS: 2, Nonce: mqttNewInflightNonce()}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return e.regSubject(pi), body
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := testNewInflightEnv(t, "client-pair-atomic-"+nuid.Next())
+			dur := e.sess.idHash + "_" + nuid.Next()
+			const sseq = uint64(100)
+			e.admissionPrerequisites(t, dur, 2)
+			e.sess.mu.Lock()
+			pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
+			e.sess.mu.Unlock()
+			if pi == 0 || !isNew {
+				t.Fatalf("trackPublish: pi=%d isNew=%v", pi, isNew)
+			}
+			e.acceptUnderServingAuthority(t)
+			nonce := e.nonceOf(pi)
+			register, marker := e.regSubject(pi), e.regSubject(pi)+"."+mqttInflightMarkerSuffix
+			staleSubject, staleBody := tc.stale(t, e, pi, dur, sseq)
+			var attempts int
+			e.asm.mu.Lock()
+			e.asm.testAdmitWrite = func(_ *mqttSession, _ bool, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
+				attempts++
+				if attempts != 1 {
+					return write()
+				}
+				if _, err := e.asm.jsa.storeMsg(staleSubject, 0, staleBody); err != nil {
+					t.Errorf("planting the conflicting record: %v", err)
+				}
+				out, err := write()
+				if err == nil {
+					t.Error("a stale expectation must reject the admission")
+				}
+				for _, subject := range []string{register, marker} {
+					smsg, lerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subject)
+					if lerr != nil && isErrorOtherThan(lerr, JSNoMessageFoundErr) {
+						t.Errorf("reading %q after the rejection: %v", subject, lerr)
+					}
+					if lerr == nil && smsg != nil && strings.Contains(string(smsg.Data), nonce) {
+						t.Errorf("a REJECTED admission stored %q anyway: %s", subject, smsg.Data)
+					}
+				}
+				return out, err
+			}
+			e.asm.mu.Unlock()
+			e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil)
+			if attempts == 0 {
+				t.Fatal("fixture: the admission never wrote")
+			}
+		})
 	}
 }
 
@@ -356,8 +353,7 @@ func TestMQTTInflightMarkerSequenceIsLoadedNotDerived(t *testing.T) {
 
 	// The non-adjacent store: a pair seam writes the marker, a FILLER on an unrelated
 	// subject, then the register, so ack.Sequence-1 names the filler.
-	e.asm.mu.Lock()
-	e.asm.testInflightStorePair = func(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
+	nonAdjacent := func(subject string, regExpect, _ uint64, r *mqttInflightRecord) (uint64, error) {
 		body, err := mqttBuildInflightMarker(r.Nonce)
 		if err != nil {
 			return 0, err
@@ -371,11 +367,16 @@ func TestMQTTInflightMarkerSequenceIsLoadedNotDerived(t *testing.T) {
 		}
 		return e.asm.jsa.storeInflightCAS(subject, regExpect, r)
 	}
-	e.asm.mu.Unlock()
-	pi2 := e.track(t, dur, 301, 2)
-	e.asm.mu.Lock()
-	e.asm.testInflightStorePair = nil
-	e.asm.mu.Unlock()
+	e.sess.mu.Lock()
+	pi2, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, 301, 1), mqttOfferOrigin{})
+	e.sess.mu.Unlock()
+	if pi2 == 0 || !isNew {
+		t.Fatalf("trackPublish: pi=%d isNew=%v", pi2, isNew)
+	}
+	testOpenStoreCustody(t, e.sess, pi2)
+	if !e.sess.testStoreRegisterWith(e.c, pi2, 2, dur, 301, e.nonceOf(pi2), nonAdjacent) {
+		t.Fatal("the non-adjacent store refused")
+	}
 
 	_, msmsg2 := e.loadMarker(t, pi2)
 	_, rsmsg2 := e.loadRegister(t, pi2)
@@ -1450,7 +1451,7 @@ func TestMQTTInflightMarkerOpaqueReservation(t *testing.T) {
 	if pi == 0 || !isNew {
 		t.Fatalf("allocate: pi=%d isNew=%v", pi, isNew)
 	}
-	if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil) {
 		t.Fatalf("row 3: an unreadable marker must not release the identifier for sending")
 	}
 	e.asm.mu.Lock()
@@ -1639,7 +1640,7 @@ func TestMQTTInflightSameDeliveryOccupantIsReplacedAsAPair(t *testing.T) {
 				t.Fatalf("B must allocate freshly to reach the replacement arm")
 			}
 			testOpenStoreCustody(t, sessB, piB)
-			stored := sessB.storeInflightRegister(cB, piB, 2, dur, sseq, nonceB, _EMPTY_, _EMPTY_)
+			stored := sessB.testStoreRegister(cB, piB, 2, dur, sseq, nonceB)
 			tc.check(t, e, cB, sessB, pi, nonceB, stored)
 		})
 	}

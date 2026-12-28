@@ -53,7 +53,7 @@ type mqttReplayHint struct {
 // Session lock held on entry.
 func (sess *mqttSession) armRegisterHintLocked(pi uint16, ack *mqttPending, rec *mqttInflightRecord) {
 	if ack == nil || ack.kind != mqttPendingOrdinary || !mqttOrdinarySourceRegister(rec) ||
-		!mqttSourceAckReplyBinds(rec.SourceAckReply, mqttInflightSourceStream(rec.Dur), rec.Dur, rec.Seq) ||
+		!mqttSourceAckReplyBinds(rec.SourceAckReply, mqttStreamName, rec.Dur, rec.Seq) ||
 		ack.sourceAckReply != rec.SourceAckReply || ack.jsAckSubject != _EMPTY_ {
 		return
 	}

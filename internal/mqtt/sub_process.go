@@ -97,7 +97,7 @@ type mqttSub struct {
 	// every JetStream delivery subscription of the filter, including a restored one and a
 	// DRAIN's: a drain never decides No Local while it drains, but a re-SUBSCRIBE adopts its
 	// subscription as ordinary membership in place, so it must already carry the key.
-	// Empty only where No Local can never be decided: shared and affine installs. Set at
+	// Empty only where No Local can never be decided: shared installs. Set at
 	// install and immutable for the subscription's life (a same-sid re-SUBSCRIBE is the
 	// same filter). Spec5 [3.8.3.1].
 	filterKey string
@@ -118,7 +118,7 @@ type mqttSub struct {
 	// and carries its drain-at-detach state (mqttDetachDrain): at a detach its offers already
 	// routed to this broker are owed to the session, so the subscription is DRAINED rather
 	// than unsubscribed and every such offer reaches its callback, which records it withheld
-	// or NAKs it (recordWithheldAttemptLocked). Affine QoS 2, shared, PUBREL and
+	// or NAKs it (recordWithheldAttemptLocked). Shared, PUBREL and
 	// UNSUBSCRIBE-drain subscriptions have none and keep the unsubscribe. Set by
 	// processQOS12Sub's caller, the one that chose the callback, under sess.mu and before any
 	// detach can read it; the pointer is immutable afterwards, its fields guarded by sess.mu.
@@ -544,7 +544,7 @@ func (dd *mqttDeferredDel) revokeLocked(c *client, sess *mqttSession,
 // Runs from the client's readLoop.
 // Lock not held on entry, but session is in the locked map.
 // tok identifies the record transaction this whole packet runs in: membership
-// changes, the affine provisioning save, the per-filter rollbacks and the final
+// changes, the per-filter rollbacks and the final
 // update are one transaction, so no other writer can persist a half-applied
 // SUBSCRIBE. The CONNECT restore path passes its own transaction's token down.
 // See sess_recordtx.go.
@@ -606,11 +606,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	}
 
 	rmSubjects := map[string]uint64{}
-	// Whether this session already had a session-affine QoS 2 delivery path, taken
-	// BEFORE the loop below can provision one. It is captured here rather than
-	// alongside the subscription snapshot further down because the loop provisions
-	// it, and a rollback must be able to tell "this packet built it" from "it was
-	// already there". Spec5 [4.8.2].
 	// facts is this packet's own account of what it did, aggregated on THIS STACK and
 	// nowhere else: a fact parked on mqttSession would outlive the operation that raised it
 	// and govern the next one. interestRestored is committed per filter only at the
@@ -619,12 +614,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	// mqttSubPacketFacts for why recordCASRejected cannot be recovered from err.
 	var facts mqttSubPacketFacts
 
-	var q2AffPrePacket bool
-	if fromSubProto {
-		sess.mu.Lock()
-		q2AffPrePacket = sess.q2AffGen != _EMPTY_
-		sess.mu.Unlock()
-	}
 	// Preload retained messages for all requested subscriptions.  Also, since
 	// it's the first iteration over the filter list, do some cleanup.
 	for _, f := range filters {
@@ -672,8 +661,8 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				continue
 			}
 		}
-		if f.shared && f.qos == 2 && !c.mqtt.experimentalSharedQoS2 {
-			c.Warnf("Downgrading shared subscription QoS2 to QoS1 for %q; shared QoS2 is experimental", f.filter)
+		if f.shared && f.qos == 2 {
+			c.Warnf("Downgrading shared subscription QoS2 to QoS1 for %q: a shared subscription is granted at most QoS 1", f.filter)
 			f.qos = 1
 		}
 
@@ -723,43 +712,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				f.reasonStr = err.Error()
 				facts.noteRefusal(f, err, sess.jsa.unansweredSince(window))
 				continue
-			}
-			// A SHARED QoS 2 subscription additionally needs this session's affine
-			// delivery path, because a started delivery is moved off the group
-			// durable onto it. Provisioned only for shared filters: a plain QoS 2
-			// subscription never moves anything and must not be charged an extra
-			// consumer. Unlike the PUBREL consumer above, it participates in this
-			// packet's rollback (q2AffPrePacket): it costs a consumer, a
-			// MaxAckPending charge and a persisted generation, none of which a
-			// SUBSCRIBE that never took effect should leave behind. Spec5 [4.8.2];
-			// see qos2_shared_affine.go.
-			if f.shared {
-				affCAS, err := sess.ensureQ2AffineConsumerSubscription(c, tok)
-				if affCAS {
-					// Only the provisioning save's own CAS rejection, never the
-					// rest of this arm's error surface. See
-					// mqttSubPacketFacts.recordCASRejected.
-					facts.recordCASRejected = true
-				}
-				if err == nil {
-					err = as.filterExitFail(fromSubProto, "affine", f.sessionKey())
-				}
-				if err != nil {
-					// Deliberately NOT marked. This arm's error covers consumer
-					// creation, the delivery subscription, validation and the
-					// restore-exit seam as well as the provisioning record save, and
-					// none of those except the save touches the session record at all.
-					// Marking the whole arm converted an ordinary per-filter failure
-					// into a connection-level refusal, which is a contract owned by the
-					// affine items rather than by issue #80. The provisioning save's own CAS
-					// rejection HAS its own narrower signal: the helper returns it
-					// separately, and it is ORed into the fact above.
-					c.Errorf("failed to initialize session-affine QoS 2 delivery: %v", err)
-					f.qos = mqttSubAckFailure
-					f.reasonStr = err.Error()
-					facts.noteRefusal(f, err, sess.jsa.unansweredSince(window))
-					continue
-				}
 			}
 		}
 
@@ -1607,7 +1559,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			// rolled-back record and released by nobody.
 			sess.restoreDowngradedConsumersLocked(deferredDels)
 			sess.mu.Unlock()
-			sess.rollbackSubscribePacket(c, tok, subs, consSnap, snap, q2AffPrePacket)
+			sess.rollbackSubscribePacket(c, tok, subs, consSnap, snap)
 			sess.secureRegCancellations(c, tok, stagedCancels, mqttLicenceOf(c))
 		} else {
 			// Save confirmed: now run the irreversible teardown of the consumers that
@@ -1658,56 +1610,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			sess.mu.Lock()
 			sess.settleAdoptedRetentionsLocked()
 			sess.mu.Unlock()
-			// The affine path is provisioned in the first loop, before any filter is
-			// known to succeed, so a packet whose shared QoS 2 filters all failed
-			// per-filter (a failed membership persist, a failed group-consumer
-			// create, a failed subscription) would otherwise keep a consumer, a
-			// generation and a MaxAckPending charge for a subscription that does not
-			// exist. Only ever unwinds a path THIS packet built. Spec5 [4.8.2].
-			//
-			// Not while the session is UNRESOLVED. The confirming save below is
-			// refused at entry then, so the unwind would terminate the generation's
-			// assignments — which nothing undoes — and then restore a path it never
-			// managed to remove. The write that left the session unresolved is the
-			// provisioning save itself, and it registered a continuation that owns
-			// this reclaim and runs it under the resolver's token once the record is
-			// proven. See unwindProvisionedQ2AffineOnLanded.
-			if !q2AffPrePacket && !sess.isSeqUncertain() && !sess.hasSharedQoS2Sub() {
-				// Same commit order as the rollback path: detach, persist a record
-				// that no longer names it, and only then delete.
-				// disposeNow: this site's failure semantics are unchanged — a failed
-				// claim cleanup aborts the unwind and leaves the path usable. Moving it
-				// to dispose-after-confirm is issue #52's, because the rollback around it
-				// has distinct failure semantics of its own.
-				if u := sess.prepareQ2AffineUnwind(c, true); u.prepared {
-					outcome, udetail, serr := sess.saveClassifiedDetail(tok)
-					// serr never travels outward from here — every arm below logs it
-					// and returns normally — so the packet records the fact itself, and
-					// only for the failure that carries ownership evidence. See
-					// mqttSubPacketFacts.recordCASRejected.
-					if mqttIsRecordCASRejection(udetail.rawErr) {
-						facts.recordCASRejected = true
-					}
-					switch {
-					case serr == nil:
-						sess.finishQ2AffineUnwind(c, u)
-					case outcome == saveDefinitelyFailed:
-						// Nothing stored, so the session must go back to describing the
-						// resources that are still live.
-						sess.restoreQ2AffineUnwind(u)
-						c.Errorf("MQTT: unable to persist the removal of an unused affine QoS 2 path for %q: %v", sess.id, serr)
-					default:
-						// Ambiguous: the record may already omit the path. Keep the
-						// detached view (it matches what may have landed) but delete
-						// nothing — the resources stay live until the resolver proves the
-						// record no longer names them, which is what authorizes the
-						// delete.
-						sess.retainOnLanded(func(recordTx) { sess.finishQ2AffineUnwind(c, u) })
-						c.Errorf("MQTT: the removal of an unused affine QoS 2 path for %q is unresolved: %v", sess.id, serr)
-						sess.resolveUncertainNow(c)
-					}
-				}
-			}
 		}
 	}
 
@@ -1939,10 +1841,9 @@ func (c *client) mqttProcessSubs(filters []*mqttFilter) (subs []*subscription, a
 	defer asm.unlockSession(sess)
 
 	// The operation gate is armed BEFORE processSubs, and therefore before
-	// ensurePubRelConsumerSubscription and ensureQ2AffineConsumerSubscription install
-	// anything — which is what bounds the residual to deliveries whose interest predates
-	// this packet. Only for a packet that actually carries a shared filter: a purely plain
-	// SUBSCRIBE authorises nothing on a group's behalf and must not gate its own traffic.
+	// anything installs a delivery subscription — which is what bounds the residual to deliveries
+	// whose interest predates this packet. Only for a packet that actually carries a shared filter: a
+	// purely plain SUBSCRIBE authorises nothing on a group's behalf and must not gate its own traffic.
 	//
 	// The resolve is a DEFER on the exact instance armed here, so every error path and an
 	// abnormal unwind resolves it — a test hook calling t.Fatal unwinds with
@@ -2006,27 +1907,27 @@ func (c *client) mqttProcessSubs(filters []*mqttFilter) (subs []*subscription, a
 	// distinguish "the record did not move" from "a contender's proposal has not committed
 	// yet".
 	//
-	// It is the LAST record write of the packet — after sess.update's final save and after
-	// the optional affine unwind — so its CAS linearizes at the sequence the packet left.
+	// It is the LAST record write of the packet — after sess.update's final save — so its CAS
+	// linearizes at the sequence the packet left.
 	if !facts.ownershipQuestionRaised() {
 		// PROVENLY QUIET: no trigger committed AND no record write CAS-rejected, so this
 		// packet owes no proof and inherits the previous operation's landed ownership CAS.
 		// Both halves are required — see mqttSubPacketFacts.ownershipQuestionRaised.
 		//
 		// THIS PRECEDES THE isSeqUncertain CHECK BELOW, DELIBERATELY, and a review round
-		// read the ordering as a defect: a packet whose ancillary save went AMBIGUOUS
-		// opens the gate while the session carries an unresolved write, and an unresolved
-		// write is an outcome nobody read, so it includes "CAS-rejected, response lost".
-		// The ordering stands because a quiet packet installed NOTHING — no trigger means
+		// read the ordering as a defect: were an ancillary save of a quiet packet AMBIGUOUS (the
+		// cancellation save of a failed shared filter's cleanup is the one a quiet packet can
+		// make), the gate would open while the session carries an unresolved write, an outcome
+		// nobody read, so it includes "CAS-rejected, response lost". The ordering stands
+		// because a quiet packet installed NOTHING — no trigger means
 		// no shared interest was created or revived — so what this open releases is
 		// traffic backed by interest that PREDATES the packet, authorised by whatever
 		// operation installed it. Withholding it would give one packet type a stronger
 		// delivery guarantee than the broker provides for any other ambiguous record
-		// write, and it would convert an ambiguous affine provisioning failure into a
-		// connection-level refusal — which is the contract the affine items own, the same
-		// one the wider trigger predicate already broke once. That population is the
+		// write, and it would convert an ambiguous per-filter failure into a
+		// connection-level refusal. That population is the
 		// point-in-time-ownership convergence window in docs/CONFORMANCE.md, and issue #80
-		// makes no stronger guarantee for it. Mutating this order is M34.
+		// makes no stronger guarantee for it.
 		gateState = mqttSubGateOpen
 		return subs, arb, nil
 	}

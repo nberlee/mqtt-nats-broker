@@ -17,8 +17,6 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // Fixtures for the ORDINARY PUBLISH acquisition on the real store (issue #107 row 2, consult 29).
@@ -157,37 +155,4 @@ func testLoseNextAcquisitionResponse(t *testing.T, e *testInflightEnv) *atomic.B
 // connection; a test that builds its token by hand builds this beside it.
 func testPublishOutputFor(e *testInflightEnv, ref mqttInflightSlotRef, token string) *mqttPublishOutput {
 	return &mqttPublishOutput{exec: mqttNewExecCell(e.c), gen: ref.name.gen, pi: ref.name.pi, token: token}
-}
-
-// testAcquireSlotOnlyEnv is the pre-row-2 acquisition fixture on a SHARED-group slot: the map
-// store, a quiescent PUBLISH slot, no exchange. A slot-only class keeps the slot machine's own
-// CAS until 7a, so a property of that CAS — its internal base refresh — is still tested here, on
-// the class that still takes it (consult 29's rule; the ordinary route's equivalent is
-// TestMQTTPublishActionRecordsTheCounterItLandedOnAnOrdinarySlot).
-func testAcquireSlotOnlyEnv(t *testing.T, clientID string, pi uint16) (*testInflightEnv, string, mqttSendToken) {
-	t.Helper()
-	e := testNewInflightEnv(t, clientID)
-	testReadyForPubRelDelivery(t, e)
-	subject := testVetoSeedSlot(t, e, pi, mqttInflightPublish, mqttNewInflightNonce())
-	cur, smsg, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil || smsg == nil {
-		t.Fatalf("loading the seeded slot: rec=%+v err=%v", cur, err)
-	}
-	quiet := *cur
-	quiet.ActionToken, quiet.ActionClaim, quiet.ActionClaimSeq = _EMPTY_, _EMPTY_, 0
-	// The slot-only class is the experimental affine one since 7a.
-	quiet.Dur = mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + nuid.Next()
-	testRegisterSourceReply(&quiet)
-	seq, serr := e.asm.testInflightStore(subject, smsg.Sequence, &quiet)
-	if serr != nil {
-		t.Fatalf("quiescing the slot: %v", serr)
-	}
-	if !mqttDurIsSlotOnlyClass(quiet.Dur) {
-		t.Fatalf("the fixture must be slot-only, got %q", quiet.Dur)
-	}
-	ref := mqttSlotRefFromRecord(subject, seq, &quiet)
-	if ref == nil {
-		t.Fatal("the seeded slot must yield a reference")
-	}
-	return e, subject, mqttSendToken{token: mqttNewInflightNonce(), slot: *ref}
 }

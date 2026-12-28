@@ -60,7 +60,7 @@ import (
 func (jsa *mqttJSA) checkCanonicalRebindRegister(a *mqttTransitionAttempt, gen, subj string,
 	cur, rec *mqttInflightRecord) error {
 
-	if cur.State != mqttInflightPubRelReady || cur.ActionToken != _EMPTY_ || mqttDurIsSlotOnlyClass(cur.Dur) {
+	if cur.State != mqttInflightPubRelReady || cur.ActionToken != _EMPTY_ {
 		return fmt.Errorf("transition %q re-binds the register on %q in state %q: only an ordinary untokened "+
 			"pubrel_ready slot is re-bound", a.Txn, subj, string(cur.State))
 	}
@@ -209,7 +209,7 @@ func (sess *mqttSession) rematerializeOnce(c *client, rm *mqttRematerialization)
 	case lerr != nil:
 		return mqttRematerializeRetry
 	case smsg == nil || cur == nil || !rm.slot.matchesRecord(cur) || cur.State != mqttInflightPubRelReady ||
-		cur.PubRelStreamSeq != rm.oldSeq || mqttDurIsSlotOnlyClass(cur.Dur):
+		cur.PubRelStreamSeq != rm.oldSeq:
 		// The slot moved on: completed, re-bound by another attempt, or not this exchange.
 		return mqttRematerializeDone
 	case cur.ActionToken != _EMPTY_:
@@ -254,7 +254,7 @@ func (sess *mqttSession) rematerializeOnce(c *client, rm *mqttRematerialization)
 		return mqttRematerializeRetry
 	}
 	// 2. Publish, and prove the record by reading it back.
-	msg, hdrLen := mqttNewCorrelatedPubRel(cur.PI, cur.Nonce, cur.Dur, cur.Seq, _EMPTY_, cur.Q2AffClaim, cur.Q2AffCopy)
+	msg, hdrLen := mqttNewCorrelatedPubRel(cur.PI, cur.Nonce, cur.Dur, cur.Seq, _EMPTY_)
 	if msg == nil {
 		return mqttRematerializeDone
 	}

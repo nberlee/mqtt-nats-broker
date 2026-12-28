@@ -1029,9 +1029,7 @@ func (jsa *mqttJSA) opProvisionResource(id, epoch, txn, op, gen, tenure, inc, na
 	// cutover, consult 4). The physical CONSUMER.CREATE is a queued request the broker can
 	// neither fence nor retract, so the name — not the create — is what an obligation depends
 	// on, and this record is what makes "this name is owned by exactly one live resource"
-	// durable. The affine and payload kinds have no such name: the affine consumer's name
-	// carries its own generation and is the affine lifecycle's, and the payload is not a
-	// consumer.
+	// durable. The payload kind has no such name: it is not a consumer.
 	if stream, owned := mqttOwnedStreamForResourceKind(kind); owned {
 		prevOwn, prevOwnSeq, oerr := jsa.loadNameOwnership(id, epoch, stream, name)
 		if oerr != nil {

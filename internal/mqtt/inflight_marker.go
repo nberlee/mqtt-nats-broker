@@ -655,123 +655,6 @@ var mqttTestMarkerDispositionHookV atomic.Pointer[func(caller string, v mqttMark
 // The pair on the stream: store, load, delete
 // ---------------------------------------------------------------------------
 
-// mqttInflightPairBatchSize is how many messages the PUBLISH-phase pair commits: the
-// marker, staged first, and the register, whose commit the acknowledgement names.
-const mqttInflightPairBatchSize = 2
-
-// storeInflightPair writes the register and its unsent marker as ONE atomic batch and
-// returns the REGISTER's sequence. regExpect and markerExpect are each subject's own
-// Nats-Expected-Last-Subject-Sequence (0 = create-only); a failing CAS on either rejects
-// the whole batch and nothing is stored. The binding between the two is atomicity, never a
-// cross-subject CAS (the accept batch's reasoning, mqttFrameBatchWrite).
-//
-// The marker is member 1 and the register member 2 so the PubAck names the register and
-// every existing use of that acknowledgement is untouched. The marker's sequence is NOT
-// derived from it: the caller loads the marker authoritatively afterwards.
-//
-// The acknowledgement is validated as commitMetadataAttempt validates its own — non-nil PubAck,
-// this batch's id, both members, this stream — and an unusable one is an error, which the
-// caller's ladder treats as ambiguous and resolves by rereading both subjects.
-func (jsa *mqttJSA) storeInflightPair(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
-	// THE WRITE BOUNDARY VALIDATES, exactly as storeInflightCAS does and for the same
-	// reason: every writer funnels through here, so this is the only place the claim
-	// "no unsupported shape is ever written" can be true.
-	if verr := mqttValidateInflightShape(r); verr != nil {
-		return 0, fmt.Errorf("refusing to store an unsupported in-flight shape on %q: %w", subject, verr)
-	}
-	markerBody, merr := mqttBuildInflightMarker(r.Nonce)
-	if merr != nil {
-		return 0, fmt.Errorf("refusing to store an in-flight pair on %q: %w", subject, merr)
-	}
-	regBody, _ := json.Marshal(r)
-	jsa.mu.Lock()
-	batchID := jsa.nuid.Next()
-	jsa.mu.Unlock()
-	markerSubject := subject + "." + mqttInflightMarkerSuffix
-	mmsg, mhdr := mqttFrameBatchWrite(markerExpect, markerBody, batchID, 1, false)
-	rmsg, rhdr := mqttFrameBatchWrite(regExpect, regBody, batchID, 2, true)
-	bi, err := jsa.newAtomicBatchRequest(mqttJSAMsgStore, []mqttBatchMsg{
-		{subj: markerSubject, hdr: mhdr, msg: mmsg},
-		{subj: subject, hdr: rhdr, msg: rmsg},
-	})
-	if err != nil {
-		return 0, err
-	}
-	resp := bi.(*JSPubAckResponse)
-	if aerr := resp.ToError(); aerr != nil {
-		return 0, aerr
-	}
-	if cerr := mqttCheckInflightPairBatchAck(resp, batchID, subject); cerr != nil {
-		return 0, cerr
-	}
-	return resp.Sequence, nil
-}
-
-// mqttCheckInflightPairBatchAck binds a pair write's success to the batch this broker sent:
-// its id, both members, and the stream the register lives on. The caller adopts the
-// acknowledged sequence as the REGISTER's, which is true only of an acknowledgement naming
-// this batch.
-func mqttCheckInflightPairBatchAck(resp *JSPubAckResponse, batchID, subject string) error {
-	if resp.PubAck == nil {
-		return fmt.Errorf("the in-flight pair on %q was acknowledged with no publish acknowledgement", subject)
-	}
-	if resp.BatchId != batchID || resp.BatchSize != mqttInflightPairBatchSize {
-		return fmt.Errorf("the in-flight pair on %q was acknowledged as %d message(s) under batch %q, but this broker sent %d under %q",
-			subject, resp.BatchSize, resp.BatchId, mqttInflightPairBatchSize, batchID)
-	}
-	if resp.Stream != mqttSessStreamName {
-		return fmt.Errorf("the in-flight pair on %q was acknowledged on stream %q (want %q)", subject, resp.Stream, mqttSessStreamName)
-	}
-	return nil
-}
-
-// storeInflightPair honours the instance-scoped test seams. testInflightStorePair replaces
-// the pair store outright. testInflightStore — the seam ~90 fixtures already drive — models
-// "the register's write" and keeps that meaning here: it decides the pair's outcome, and a
-// success it reports leaves a GHOST marker behind (testMarkerGhosts) that loadInflightMarker
-// reads back as present and ours, so a fixture that never touched the stream still
-// observes the pair its hooked write claims to have landed. Cleared by the marker's delete,
-// which is what makes a hooked exchange read as transmitted afterwards.
-func (as *mqttAccountSessionManager) storeInflightPair(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error) {
-	// A PAIR IS AN ADMISSION, never a cancellation fence (issue #90): the generic refusal applies.
-	if err := mqttRefuseGenericFenceWrite(subject, r); err != nil {
-		return 0, err
-	}
-	as.mu.RLock()
-	pair, single := as.testInflightStorePair, as.testInflightStore
-	as.mu.RUnlock()
-	switch {
-	case pair != nil:
-		return pair(subject, regExpect, markerExpect, r)
-	case single != nil:
-		// Recorded on every hooked ATTEMPT with the hook's verdict: a fixture that models
-		// "landed, response lost" writes the register for real and returns an error, and
-		// the marker shares the register's fate in an atomic batch — so loadInflightMarker
-		// honours the ghost when the hook reported success, or when the real register on
-		// the subject carries the ghost's nonce (the hook's write landed); an attempt that
-		// neither succeeded nor landed left no marker.
-		seq, err := single(subject, regExpect, r)
-		as.mu.Lock()
-		if as.testMarkerGhosts == nil {
-			as.testMarkerGhosts = make(map[string]mqttTestMarkerGhost)
-		}
-		as.testMarkerGhosts[subject] = mqttTestMarkerGhost{nonce: r.Nonce, reported: err == nil}
-		as.mu.Unlock()
-		return seq, err
-	}
-	return as.jsa.storeInflightPair(subject, regExpect, markerExpect, r)
-}
-
-// mqttTestGhostMarkerSeq is the sequence a ghost marker reports. Far above any real stream
-// sequence a test reaches, so a fire-and-forget delete at it removes nothing real.
-const mqttTestGhostMarkerSeq = uint64(1) << 62
-
-// mqttTestMarkerGhost is the marker a hooked register store claims beside one subject.
-type mqttTestMarkerGhost struct {
-	nonce    string
-	reported bool // the hook reported success
-}
-
 // mqttMarkerLoad is one authoritative read of a marker subject, before it is interpreted
 // against any register. The three response kinds are kept apart here for the reason
 // mqttClassifyMsgGetResponse keeps them apart: an indeterminate read is never an absence.
@@ -795,26 +678,12 @@ func (as *mqttAccountSessionManager) loadInflightMarker(caller, regSubject strin
 	}
 	as.mu.RLock()
 	hook := as.testInflightMarkerLoad
-	ghost, ghosted := as.testMarkerGhosts[regSubject]
-	// The ghost is part of the store hook's model and lives only while one is installed;
-	// once the fixture hands the stream back, the stream is authoritative.
-	ghosted = ghosted && (as.testInflightStore != nil || as.testInflightStorePair != nil)
 	as.mu.RUnlock()
-	if ghosted && !ghost.reported {
-		// The hook reported failure: the ghost stands only if its write nonetheless
-		// landed, which the real register on the subject tells.
-		cur, _, lerr := as.loadInflightRecord(regSubject)
-		ghosted = lerr == nil && cur != nil && cur.Nonce == ghost.nonce
-	}
 	var smsg *StoredMsg
 	var err error
-	switch {
-	case hook != nil:
+	if hook != nil {
 		smsg, err = hook(subject)
-	case ghosted:
-		body, _ := mqttBuildInflightMarker(ghost.nonce)
-		smsg = &StoredMsg{Subject: subject, Sequence: mqttTestGhostMarkerSeq, Data: body}
-	default:
+	} else {
 		smsg, err = as.jsa.loadLastMsgFor(mqttSessStreamName, subject)
 	}
 	switch {
@@ -879,17 +748,6 @@ func (as *mqttAccountSessionManager) deleteInflightMarker(caller, regSubject str
 	}
 	subject := regSubject + "." + mqttInflightMarkerSuffix
 	hook := mqttTestMarkerDeleteHookV.Load()
-	if seq == mqttTestGhostMarkerSeq {
-		if hook != nil {
-			if err := (*hook)(caller, subject, seq); err != nil {
-				return err
-			}
-		}
-		as.mu.Lock()
-		delete(as.testMarkerGhosts, regSubject)
-		as.mu.Unlock()
-		return nil
-	}
 	if !confirm {
 		if hook != nil {
 			if err := (*hook)(caller, subject, seq); err != nil {
@@ -972,17 +830,6 @@ func (as *mqttAccountSessionManager) consumeInflightMarker(caller, regSubject st
 	}
 	subject := regSubject + "." + mqttInflightMarkerSuffix
 	hook := mqttTestMarkerDeleteHookV.Load()
-	if seq == mqttTestGhostMarkerSeq {
-		if hook != nil {
-			if err := (*hook)(caller, subject, seq); err != nil {
-				return mqttMarkerConsumptionOf(mqttClassifyDeleteError(err))
-			}
-		}
-		as.mu.Lock()
-		delete(as.testMarkerGhosts, regSubject)
-		as.mu.Unlock()
-		return mqttMarkerConsumePerformed
-	}
 	refusedOnly := true
 	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
 		var perf mqttDeletePerformance
@@ -1005,19 +852,6 @@ func (as *mqttAccountSessionManager) consumeInflightMarker(caller, regSubject st
 		}
 	}
 	if refusedOnly {
-		return mqttMarkerConsumeRefused
-	}
-	return mqttMarkerConsumeAmbiguous
-}
-
-// mqttMarkerConsumptionOf is one request's answer read as a whole consumption.
-func mqttMarkerConsumptionOf(p mqttDeletePerformance) mqttMarkerConsumption {
-	switch p {
-	case mqttDeletePerformed:
-		return mqttMarkerConsumePerformed
-	case mqttDeleteGone:
-		return mqttMarkerConsumeGone
-	case mqttDeleteRefused:
 		return mqttMarkerConsumeRefused
 	}
 	return mqttMarkerConsumeAmbiguous

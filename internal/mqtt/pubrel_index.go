@@ -35,10 +35,10 @@ import (
 // records it yields are those a fresh walk started now would yield, except that some may have
 // been removed since. Existence is the only stale fact, so presence is proven before anything acts
 // on a candidate: an ordinary record's confirmed delete proves it (a failed one is read to tell a
-// record gone from one standing), and an affine or refused record is point-read first. That holds under JetStream's contract; a store that answers a failed
-// read with "no message" (issue #110) can leave a record behind the cursor or prune a live
-// candidate until the index is rebuilt or the incarnation ends — stated in docs/CONFORMANCE.md,
-// not worked around.
+// record gone from one standing), and a refused record is point-read first. That holds under
+// JetStream's contract; a store that answers a failed read with "no message" (issue #110) can leave
+// a record behind the cursor or prune a live candidate until the index is rebuilt or the
+// incarnation ends — stated in docs/CONFORMANCE.md, not worked around.
 //
 // It closes no writer race: a record stored after a slot is gone is found by no later disposal
 // of that slot, with or without the index.
@@ -159,11 +159,11 @@ func (idx *mqttPubRelIndex) pruneLocked(seq uint64) {
 }
 
 // mqttStoredPubRelOf decodes one stored PUBREL record, its verdict travelling with it as
-// scanPubRelRecordsCharged's does.
+// scanPubRelRecords's does.
 func mqttStoredPubRelOf(smsg *StoredMsg) mqttStoredPubRel {
 	shape, derr := mqttDecodeStoredPubRel(smsg.Header)
 	return mqttStoredPubRel{
 		seq: smsg.Sequence, pi: shape.pi, srcDur: shape.srcDur, srcSeq: shape.srcSeq,
-		affRef: shape.affRef, owner: shape.owner, shapeErr: derr,
+		owner: shape.owner, shapeErr: derr,
 	}
 }

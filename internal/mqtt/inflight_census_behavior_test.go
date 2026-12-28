@@ -175,7 +175,7 @@ func TestMQTTDeleteInflightRegisterForCarriesItsEntrysReference(t *testing.T) {
 // record readback fails and leaves the slot temporarily in PUBLISH for recovery route B.
 // This is the release decision shared by every source-disposition arm in the real
 // acknowledgement handler; changing the successful-PUBREC row back to true recreates
-// the affine-completion stranding delete found during the final review.
+// a stranding delete found during the final review.
 func TestMQTTPublishAcknowledgementReleaseKeepsSuccessfulPubRecSlot(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -364,7 +364,7 @@ func testResolvedRetirementDoesNotReapTerminal(t *testing.T, resolve bool) {
 			t.Fatal("a provably complete source retirement was not resolved")
 		}
 	} else {
-		sess.clearRetiredSource(&client{}, key.jsDur, key.sseq)
+		sess.clearRetiredSourceMatching(&client{}, key.jsDur, key.sseq, sess.srcAckOwed[key])
 	}
 	if _, present := sess.srcAckOwed[key]; present {
 		t.Fatal("the source-retirement bookkeeping was not removed")
@@ -435,32 +435,13 @@ func TestMQTTMarkRetiredIsLegalFromEveryKnownState(t *testing.T) {
 				regClaim: rec.Claim, seq: rec.ClaimSeq,
 			}
 			if seq, ok := sess.markInflightRegisterRetired(&client{}, rec.PI, rec.Dur, rec.Seq, 91,
-				rec.Nonce, rec.Q2AffClaim, rec.Q2AffCopy); !ok || seq != 92 {
+				rec.Nonce); !ok || seq != 92 {
 				t.Fatalf("mark from %q = (%d, %v), want (92, true)", state, seq, ok)
 			}
 			if stored == nil || !stored.Retired || stored.State != state {
 				t.Fatalf("mark from %q stored %+v", state, stored)
 			}
 		})
-	}
-}
-
-// C19: even the orphan-affine path must leave a resident terminal owner to its PUBCOMP
-// finalizer; source completion is not permission to skip that finalizer's record scan.
-func TestOrphanSweepCannotMutateAnActiveSessionSlot(t *testing.T) {
-	t.Parallel()
-	rec, subject := testCensusSlot(mqttInflightPubRelTerminal)
-	sess, deleted := testCensusSessionForSlot(t, rec, subject, 91)
-	name, err := mqttParseInflightSubject(subject)
-	if err != nil {
-		t.Fatalf("parse fixture subject: %v", err)
-	}
-	sess.asm.sessByHash = map[string]*mqttSession{name.idHash: sess}
-	if sess.asm.disposeSettledAffineRegister(name, rec, 91) {
-		t.Fatal("the orphan sweep reported a terminal session slot disposed")
-	}
-	if len(*deleted) != 0 {
-		t.Fatalf("the orphan sweep issued deletes %v for a terminal session slot", *deleted)
 	}
 }
 
@@ -589,7 +570,7 @@ func testRecoveryReapSeesLaterPhase(t *testing.T, cancelled, retiredRefresh bool
 	ack := e.sess.pendingPublish[pi]
 	e.sess.mu.Unlock()
 	if retiredRefresh {
-		if _, ok := e.sess.markInflightRegisterRetired(e.c, pi, dur, sseq, ack.regSeq, ack.regNonce, _EMPTY_, _EMPTY_); !ok {
+		if _, ok := e.sess.markInflightRegisterRetired(e.c, pi, dur, sseq, ack.regSeq, ack.regNonce); !ok {
 			t.Fatal("mark the recovery fixture retired")
 		}
 	} else if cancelled {
@@ -646,54 +627,4 @@ func TestMQTTRecoveryDropByNonceIsGated(t *testing.T) {
 func TestMQTTRecoverySecondRetirementDropIsGated(t *testing.T) {
 	t.Parallel()
 	testRecoveryReapSeesLaterPhase(t, false, true)
-}
-
-// C19, OFF-SESSION: the non-resident arm applies the SHARED admission rule, so a remote
-// holder's live action token withholds the delete (issue #100, holistic review round 4, finding 3).
-//
-// The absence of a LOCAL session is exactly why this matters: it does not prove the absence of
-// an exchange. A `publish` slot carrying a live token belongs to a broker that may still be
-// writing that transmission — a shape that did not exist while PUBLISH actions lived in process
-// memory — and a phase-only gate admits it.
-//
-// Mutation M123: gate this arm on the phase alone, as round 4 found it.
-func TestOrphanSweepNonResidentRefusesALiveRemoteToken(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name      string
-		withToken bool
-		wantGone  bool
-	}{
-		{name: "a live remote token withholds", withToken: true},
-		{name: "the same slot with no token is disposed", wantGone: true},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			rec, subject := testCensusSlot(mqttInflightPublish)
-			rec.Retired = true // source-side suppression: the settleable affine shape
-			if tc.withToken {
-				rec.ActionToken = mqttNewInflightNonce()
-				rec.ActionClaim, rec.ActionClaimSeq = rec.Claim, rec.ClaimSeq
-			}
-			sess, deleted := testCensusSessionForSlot(t, rec, subject, 91)
-			name, err := mqttParseInflightSubject(subject)
-			if err != nil {
-				t.Fatalf("parse fixture subject: %v", err)
-			}
-			// Deliberately NOT registered in sessByHash: this is the non-resident arm.
-			if got := sess.asm.disposeSettledAffineRegister(name, rec, 91); got != tc.wantGone {
-				t.Fatalf("dispose = %v, want %v", got, tc.wantGone)
-			}
-			if tc.wantGone {
-				if len(*deleted) != 1 || (*deleted)[0] != 91 {
-					t.Fatalf("deleted %v, want [91]", *deleted)
-				}
-				return
-			}
-			if len(*deleted) != 0 {
-				t.Fatalf("deleted %v under a live action token held by another broker", *deleted)
-			}
-		})
-	}
 }

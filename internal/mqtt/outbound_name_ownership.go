@@ -237,8 +237,7 @@ func mqttValidateNameOwnershipBody(o *mqttNameOwnership, wantEpoch string) error
 
 // mqttOwnedStreamForResourceKind maps a resource kind to the physical stream its consumer
 // name lives on, and reports whether this kind is one whose name the ownership record governs.
-// Only the source and PUBREL consumers are: the affine consumer's name carries its own
-// generation and is the affine lifecycle's, and the payload resource is not a consumer.
+// Only the source and PUBREL consumers are: the payload resource is not a consumer.
 func mqttOwnedStreamForResourceKind(kind mqttResourceKind) (mqttOwnedStream, bool) {
 	switch kind {
 	case mqttResourceSourceConsumer:

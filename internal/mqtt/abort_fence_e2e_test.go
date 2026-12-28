@@ -68,7 +68,7 @@ func TestAnAbortIsFencedByItsGenerationsPhase(t *testing.T) {
 	if _, err := e.asm.jsa.commitAuthorityTransition(testClosure(e, al.rec, al.seq, "txn-close")); err != nil {
 		t.Fatalf("closing the generation: %v", err)
 	}
-	e.accept(t, "txn-g2", testGen2, "tenure-g2", true, mqttClosingTargets{})
+	e.accept(t, "txn-g2", testGen2, "tenure-g2", true)
 	_, ord, _ := mqttParseGenToken(testGen)
 
 	// OPEN: the abort lands and no revision moves.
@@ -485,7 +485,7 @@ func TestAnUnresolvedStandingWithholdsTheTeardown(t *testing.T) {
 	})
 }
 
-// A fenced generation record (the completion certificate, the affine readiness) written by a
+// A fenced generation record (the completion certificate) written by a
 // background actor is admitted before every attempt: each rewrites the authority as its fence.
 // Refused, it sends nothing: no record and the authority unmoved. Mutation: the admit ignored.
 func TestAFencedRecordWriteIsAdmittedPerAttempt(t *testing.T) {

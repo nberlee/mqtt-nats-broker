@@ -234,12 +234,9 @@ var testDeleteDispositions = map[string]string{
 	"orphan_qos2_sweep.go:(mqttAccountSessionManager).deleteOrphanPubRelConsumers#1": "mqttDeletePaced",
 	"outbound_discard_exec.go:(mqttAccountSessionManager).deleteRecoveryConsumer#1":  "mqttDeletePaced",
 	"outbound_source_retire.go:(mqttSession).deleteRetiredConsumer#1":                "mqttDeletePaced",
-	"qos2_shared_affine.go:(mqttSession).ensureQ2AffineConsumerSubscription#1":       "mqttDeleteForeground",
-	"qos2_shared_affine.go:(mqttSession).finishQ2AffineUnwind#1":                     "mqttDeleteForeground",
 	"sess_manager.go:(mqttAccountSessionManager).sweepOrphanedConsumersBefore#1":     "mqttDeletePaced",
 	"sess_teardown.go:(mqttSession).deleteTeardownTargets#1":                         "mqttDeleteForeground",
 	"sess_teardown.go:(mqttSession).deleteTeardownTargets#2":                         "mqttDeleteForeground",
-	"sess_teardown.go:(mqttSession).deleteTeardownTargets#3":                         "mqttDeleteForeground",
 	"shared_lifecycle_ops.go:(mqttJSA).deleteSharedIncarnationConsumer#1":            "mqttDeleteForeground",
 	"shared_lifecycle_sweep.go:(mqttAccountSessionManager).sweepSharedConsumers#1":   "mqttDeletePaced",
 }

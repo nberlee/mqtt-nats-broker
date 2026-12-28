@@ -9,8 +9,8 @@
 // would pass against the defect. So each test connects, subscribes, disconnects WITHOUT a
 // clean start so the session object survives in the manager, and only then reconnects.
 //
-// Membership is QoS 1 throughout so these required tests exercise the supported group
-// durable without entering the parked affine path. QoS 0 would use the raw queue
+// Membership is QoS 1 throughout so these required tests exercise the group
+// durable. QoS 0 would use the raw queue
 // subscription and could pass whether the durable exists or not.
 package mqtt
 
@@ -326,7 +326,6 @@ func TestMQTTSharedGroupLevelUpCompanionIsRepairedToo(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			o := testMQTTDefaultOptionsV5()
-			o.MQTT.ExperimentalSharedQoS2 = false
 			o.MQTT.AckWait = 400 * time.Millisecond
 			s := testMQTTRunServer(t, o)
 			t.Cleanup(func() { testMQTTShutdownServer(s) })

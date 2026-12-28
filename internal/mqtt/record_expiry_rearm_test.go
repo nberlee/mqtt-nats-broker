@@ -75,7 +75,7 @@ func (e *testRecordExpiryEnv) plant(t *testing.T, cid string, disconnectedAt int
 	al := e.asm.jsa.loadOutboundAuthority(cid, e.asm.sessStreamEpoch)
 	if al.status == mqttOutboundAbsent {
 		testAcceptAndBindAs(t, &e.asm.jsa, e.asm.domainTk, cid, e.asm.sessStreamEpoch, mqttNewInflightNonce(),
-			_EMPTY_, mqttNewInflightNonce(), false, mqttClosingTargets{}, false)
+			_EMPTY_, mqttNewInflightNonce(), false, false)
 		al = e.asm.jsa.loadOutboundAuthority(cid, e.asm.sessStreamEpoch)
 	}
 	if al.rec == nil {

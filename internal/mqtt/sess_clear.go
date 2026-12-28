@@ -266,7 +266,6 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	sess.pendingDrainDisposals = nil
 	sess.pendingPublish = nil
 	sess.pendingPubRel = nil
-	sess.refusedCarriers = nil
 	sess.cpending = nil
 	sess.deferred = nil
 	// The resume cutoff and its late-NAK bookkeeping name the discarded incarnation's
@@ -354,21 +353,8 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// The CONNECT reuse path happens to clear this again after calling clear(), so
 	// the hazard is not reachable through it today; that is a caller compensating
 	// for state clear() left inconsistent, in one of its seven call sites. The
-	// invariant belongs here, beside the re-mint that breaks it — exactly as the
-	// affine path already does with q2AffSubscribed below.
+	// invariant belongs here, beside the re-mint that breaks it.
 	sess.pubRelSubscribed = false
-	sess.q2AffConsumer = nil
-	sess.q2AffGen = _EMPTY_
-	sess.q2AffSubscribed = false
-	sess.q2AffDeliverySubject = _EMPTY_
-	sess.q2AffDeliverySubjectB = nil
-	// Reopen the move fence. clear() is not only a teardown: the expired-session
-	// path reuses this very object as a fresh session, and a permanently closed
-	// fence would make every later shared QoS 2 subscribe on it fail. Safe here
-	// because the fence only has to hold across the drain above — from this point
-	// on there is no generation and no readiness, so beginQ2AffOp admits nothing
-	// regardless.
-	sess.q2AffClosing = false
 	// Re-mint the incarnation generation. clear() is not only a teardown: two paths
 	// REUSE this very object as a fresh session (the clean-start discard and the
 	// overdue-record path), and both must provision under a generation that the
@@ -588,17 +574,6 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	var durs []string
 	var pubRelDur string
 
-	// Close the session-affine QoS 2 fence FIRST and wait for every in-flight move
-	// to finish. A move captures readiness under the lock and then performs
-	// JetStream round trips, so without this a delayed claim CAS could land after
-	// the scan below and leave a `claimed` record naming a generation that no
-	// longer exists — which contenders would honor forever, stalling a live
-	// message on a dead session. See qos2_shared_affine.go.
-	sess.mu.Lock()
-	q2AffWasReady := sess.q2AffReady
-	sess.mu.Unlock()
-	q2AffGen, q2AffDur := sess.closeQ2AffAndDrain()
-
 	// No inbound QoS 2 release of this incarnation is executing: each runs under its
 	// completion lease, and the permit proves the tracker drained (sess_lease.go).
 
@@ -663,28 +638,20 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	}
 	intact := func(cause error) error {
 		retiring = false
-		sess.mu.Lock()
-		sess.q2AffClosing = false
-		sess.q2AffReady = q2AffWasReady
-		sess.mu.Unlock()
 		return fmt.Errorf("discarding session %q: %v: %w", id, cause, errMQTTClearRefusedBeforeClaim)
 	}
 
 	target := &mqttTeardownTarget{
 		id: id, idHash: idHash, gen: retiringGen,
 		durs: durs, pubRelDur: pubRelDur,
-		q2AffGen: q2AffGen, q2AffDur: q2AffDur,
 	}
 
-	// THE RETIREMENT THIS DISCARD AUTHORIZES, captured while the record still stands: the targets
-	// just read under the fence (the affine consumer, its generation, and the PUBREL proof source)
-	// are the only moment they are still readable, since the record that named them is about to
-	// go. The claim binds it to the standing ownership and commits it with the marker.
+	// THE RETIREMENT THIS DISCARD AUTHORIZES. The claim binds it to the standing ownership and
+	// commits it with the marker.
 	ret := mqttRetirementRequest{
 		Gen: retiringGen, SessWID: retiringWID, SessSeq: seq,
 		Reason: mqttRetireSessionEnd,
 	}
-	ret.AffineDurable, ret.AffineGen, ret.PubRelDurable = mqttAffineRetireDescriptor(q2AffDur, q2AffGen, pubRelDur)
 
 	// No persisted record means there is nothing to arbitrate and nothing to
 	// release: the only resources in scope are ones this object created, under a
@@ -797,10 +764,6 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	}
 	if err := sess.deleteTeardownTargets(target, noWait); err != nil {
 		return err
-	}
-	if sess.asm != nil {
-		sess.asm.finishAffinePrerequisites(sess.asm.server(), id, sess.asm.sessStreamEpoch,
-			retiringGen, own, target)
 	}
 
 	// THE METADATA RELEASE IS GATED ON DURABLE FACTS ABOUT THE CLOSED GENERATION, on the

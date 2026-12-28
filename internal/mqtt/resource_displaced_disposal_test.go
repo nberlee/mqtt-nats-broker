@@ -192,7 +192,7 @@ func TestResourceDisplacedDisposalCollected(t *testing.T) {
 				if x == nil || x.Abandoned == nil {
 					return fmt.Errorf("exchange not abandoned yet: %+v", x)
 				}
-				ci, err := asB.jsa.lookupConsumer(mqttInflightSourceStream(w.key.dur), w.key.dur)
+				ci, err := asB.jsa.lookupConsumer(mqttStreamName, w.key.dur)
 				if err != nil {
 					return err
 				}

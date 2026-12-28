@@ -43,8 +43,7 @@
 //	    reach a drained consumer through cons — which would otherwise create a
 //	    second durable on the same filter and double-deliver every new message.
 //
-// Scope: PLAIN consumers only. A started shared-subscription QoS 2 delivery is
-// already session-affine (qos2_shared_affine.go), and shared QoS 1 redistribution
+// Scope: PLAIN consumers only. A shared subscription is granted at most QoS 1, and its redistribution
 // to another member is permitted and stays documented.
 
 package mqtt
@@ -806,7 +805,7 @@ func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscri
 			// deliveries only — the same rule as the withheld ones below.
 			//
 			// CANCELLED, not merely skipped. Skipping leaves the entry in place, and the
-			// delivery callback still waiting in storeInflightRegister would then confirm
+			// delivery callback still waiting in runInflightAdmission would then confirm
 			// its CAS and enqueue the PUBLISH — after this UNSUBSCRIBE has committed and
 			// given up this membership's tracking, leaving the client holding an exchange
 			// nothing on this side remembers. (The consumer itself may SURVIVE, as a drain
@@ -1062,7 +1061,7 @@ func (sess *mqttSession) enrolFloorClaimsLocked(recovery ...*mqttDisposal) {
 //
 //   - ENROL, so the drain claims a delivery it owes and does not ack it away;
 //   - CANCEL, and this half is what a "skip" would have got wrong: a callback parked in
-//     storeInflightRegister confirms against the pending ENTRY's identity, not against drain
+//     runInflightAdmission confirms against the pending ENTRY's identity, not against drain
 //     membership, so leaving the entry in place lets it transmit a sequence the reactivated
 //     drain does not claim. Recording only the nonce verdict is not enough either — the
 //     entry has to go;
@@ -2575,8 +2574,7 @@ func (sess *mqttSession) restoreDrains(c *client, skip map[string]bool) {
 //
 // The consumer being GONE is reported as LOSS, not completion — its started
 // deliveries went with it, because the messages stream is interest-retained — and
-// the log names the client, the durable and each lost sequence, matching the
-// posture the affine path takes for a lost delivery.
+// the log names the client, the durable and each lost sequence.
 //
 // It runs AFTER the past-PUBREC barrier and skips every durable the barrier could
 // not resolve, because past PUBREC a claim no longer depends on its source message
@@ -3215,15 +3213,10 @@ type mqttStoredPubRel struct {
 	pi     uint16
 	srcDur string
 	srcSeq uint64
-	// affRef is the session-affine shared QoS 2 assignment this record proves the
-	// client answered PUBREC for, as a tri-state: absent on every PUBREL that does not
-	// complete an affine copy, malformed on a shape this broker does not write, and it
-	// is the caller's job to keep those two apart.
-	affRef mqttPubRelAffineRef
 	// shapeErr is this record's own decode verdict from mqttDecodeStoredPubRel, non-nil for
 	// a shape this broker does not write. It travels WITH the record because the callers'
-	// dispositions differ: a reader that would act on the record skips it, while the
-	// affine-proof walk and the teardown must still see what they are about to destroy.
+	// dispositions differ: a reader that would act on the record skips it, while terminal
+	// disposal must refuse on one that names its exchange.
 	shapeErr error
 	// owner is the EXCHANGE identity this record belongs to, as a tri-state. Carried here
 	// because every consumer of this scan decides something on the record's behalf — does
@@ -3258,36 +3251,11 @@ func mqttPubRelSourceKey(dur string, seq uint64) string {
 // The dispositions genuinely differ per caller, so a refusal that is right for one is wrong
 // for another. Register recovery and drain recovery must not DERIVE anything from an
 // unsupported record — it would suppress a live source as past PUBREC, or confirm an intent
-// — so they skip it. The affine-proof walk and the teardown must SEE it: their question is
-// what evidence is about to be destroyed with the consumer that retains it, and a record
-// they cannot attribute is still evidence they may not destroy unread. Dropping it here
-// would have made the teardown silently destroy an affine PUBREC proof it exists to secure.
+// — so they skip it. Terminal disposal must SEE it: an unsupported record that names the slot's
+// exchange keeps the slot, and dropping it here would let the slot go first.
 //
 // refused is the count, for the diagnostic a caller emits to an operator.
 func (sess *mqttSession) scanPubRelRecords(pubRelSubject string) (records []mqttStoredPubRel, refused int, ok bool) {
-	return sess.scanPubRelRecordsCharged(pubRelSubject, nil)
-}
-
-// pubRelScanHooked reports whether a fixture stages the PUBREL scan's answer.
-func (sess *mqttSession) pubRelScanHooked() bool {
-	if sess.asm == nil {
-		return false
-	}
-	sess.asm.mu.RLock()
-	defer sess.asm.mu.RUnlock()
-	return sess.asm.testInflightPubRelScan != nil
-}
-
-// scanPubRelRecordsCharged is scanPubRelRecords with a per-record CHARGE, for the one caller that
-// runs under a bounded budget: the recovery pass.
-//
-// charge is called before each load and reports whether the scan may continue. Exhausting it
-// returns ok=FALSE — the same disposition as a scan that could not be read in full, and the
-// correct one: a partial walk of the stored PUBRELs establishes nothing about the proofs they
-// carry, and a caller that treated it as complete would secure some proofs and destroy the rest.
-// nil means unbounded, which is every production teardown.
-func (sess *mqttSession) scanPubRelRecordsCharged(pubRelSubject string,
-	charge func() bool) (records []mqttStoredPubRel, refused int, ok bool) {
 	if sess.asm != nil {
 		sess.asm.mu.RLock()
 		hook := sess.asm.testInflightPubRelScan
@@ -3300,10 +3268,6 @@ func (sess *mqttSession) scanPubRelRecordsCharged(pubRelSubject string,
 		return nil, 0, true
 	}
 	for seq := uint64(1); ; {
-		if charge != nil && !charge() {
-			// INCOMPLETE, and reported as such rather than as an empty tail.
-			return records, refused, false
-		}
 		smsg, err := sess.jsa.loadNextMsgFromSeq(mqttOutStreamName, pubRelSubject, seq)
 		if err != nil {
 			if isErrorOtherThan(err, JSNoMessageFoundErr) {
@@ -3325,9 +3289,19 @@ func (sess *mqttSession) scanPubRelRecordsCharged(pubRelSubject string,
 		}
 		records = append(records, mqttStoredPubRel{
 			seq: smsg.Sequence, pi: shape.pi, srcDur: shape.srcDur, srcSeq: shape.srcSeq,
-			affRef: shape.affRef, owner: shape.owner, shapeErr: derr,
+			owner: shape.owner, shapeErr: derr,
 		})
 	}
+}
+
+// pubRelScanHooked reports whether a fixture stages the PUBREL scan's answer.
+func (sess *mqttSession) pubRelScanHooked() bool {
+	if sess.asm == nil {
+		return false
+	}
+	sess.asm.mu.RLock()
+	defer sess.asm.mu.RUnlock()
+	return sess.asm.testInflightPubRelScan != nil
 }
 
 func (sess *mqttSession) recoverDrainPubRels(c *client) map[string]bool {
@@ -3609,7 +3583,7 @@ func (sess *mqttSession) recoverDrainPubRels(c *client) map[string]bool {
 
 // recordDrainIntentPubRec records, on an ORDINARY owner slot still at publish, the PUBREC a drain
 // intent proves, and reports whether the drain may proceed: true when the PUBREC is recorded, the
-// slot is already past PUBREC, the slot is a slot-only class, or no slot of this exchange stands
+// slot is already past PUBREC, or no slot of this exchange stands
 // (the drain's own checks decide that case, unchanged); false only when an ordinary exchange's
 // PUBREC could not be recorded.
 //
@@ -3630,7 +3604,7 @@ func (sess *mqttSession) recordDrainIntentPubRec(idHash, gen string, pi uint16, 
 		return true
 	case cur.Nonce != ownerNonce || cur.Dur != dur || cur.Seq != sseq || cur.PI != pi:
 		return true
-	case cur.State != mqttInflightPublish || mqttDurIsSlotOnlyClass(cur.Dur):
+	case cur.State != mqttInflightPublish:
 		return true
 	}
 	ref := mqttSlotRefFromRecord(subject, smsg.Sequence, cur)
@@ -3663,9 +3637,7 @@ func (sess *mqttSession) recreateDrainPubRel(c *client, idHash, pubRelSubject st
 	}
 	for i := 0; i < mqttDrainPubRelAttempts; i++ {
 		msgId := mqttPubRelMsgId(idHash, d.cc.Durable, sseq, attempt)
-		// No affine reference: a DRAINED source is a plain QoS 2 consumer's, never a
-		// shared group's affine copy, so there is no assignment for it to name.
-		natsMsg, headerLen := mqttNewCorrelatedPubRel(pi, ownerNonce, d.cc.Durable, sseq, msgId, _EMPTY_, _EMPTY_)
+		natsMsg, headerLen := mqttNewCorrelatedPubRel(pi, ownerNonce, d.cc.Durable, sseq, msgId)
 		resp, err := sess.jsa.storeMsg(pubRelSubject, headerLen, natsMsg)
 		if err != nil {
 			return err

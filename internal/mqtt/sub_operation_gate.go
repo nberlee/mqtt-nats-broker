@@ -32,8 +32,8 @@ import (
 // A live connection has no such window — its restore gate is already open — so the ownership
 // write needs a gate of its own, scoped to the packet that owes it.
 //
-// WHY NOT A PER-SUBSCRIPTION FLAG. A shared QoS 2 SUBSCRIBE provisions the PUBREL and affine
-// subscriptions BEFORE processSharedJSConsumer, and ensurePubRelConsumerSubscription installs
+// WHY NOT A PER-SUBSCRIPTION FLAG. A SUBSCRIBE that carries a QoS 2 filter provisions the PUBREL
+// subscription BEFORE its shared filters are processed, and ensurePubRelConsumerSubscription installs
 // its delivery subscription with a bare c.processSub whose NATS handler goes live BEFORE
 // processSub returns. There is no subscription to hang a flag on. That is issue #54's first
 // refutation and it applies here unchanged; do not re-propose an mqttSub field.
@@ -124,9 +124,7 @@ type mqttSubPacketFacts struct {
 	//
 	// A CAS REJECTION, AND NOTHING ELSE. The predicate was briefly "any failed record
 	// write", and that was wrong in a way only the full suite could show: it converted an
-	// ordinary per-filter failure — an affine provisioning save that could not persist —
-	// into a connection-level refusal, breaking contracts owned by the affine items rather
-	// than by issue #80. The distinction is evidential:
+	// ordinary per-filter failure into a connection-level refusal. The distinction is evidential:
 	//
 	//   - a CAS rejection means the expected-sequence write was REFUSED, which is positive
 	//     evidence that the subject moved;
@@ -144,13 +142,10 @@ type mqttSubPacketFacts struct {
 	//
 	// Set, never cleared, and preserved across every per-filter `continue`.
 	//
-	// ALL FOUR record writes reachable from a SUBSCRIBE packet feed it, and each needed its
+	// BOTH record writes reachable from a SUBSCRIBE packet feed it, and each needed its
 	// own classification because none of them reports one by default:
 	//
 	//   - the early per-filter membership save, through updateWithDetail;
-	//   - the affine provisioning save, which now returns its own CAS verdict rather than
-	//     the bare error covering four operations that touch no record at all;
-	//   - the affine-unwind save, through saveClassifiedDetail;
 	//   - the void-register store, through the classified siblings of BOTH chains that
 	//     reach it — secureRegCancellationsClassified and
 	//     deleteInflightRegistersClassified, the latter also via
@@ -184,12 +179,12 @@ type mqttSubPacketFacts struct {
 // local failure stored nothing and moved nothing, and an ambiguity is this connection's own
 // bytes maybe-landing, which if they landed landed under its own CAS. Treating either as
 // evidence converted an ordinary per-filter failure into a connection-level refusal and
-// broke 1352 tests in the fulltests suite — a contract the affine paths own, not this one.
+// broke 1352 tests in the fulltests suite.
 //
 // AN AMBIGUITY DOES NOT BLOCK THE QUIET BRANCH EITHER, and a review round read that as a
 // defect. The reasoning and the residual are at the quiet branch in mqttProcessSubs: a quiet
 // packet installed nothing, so its open releases only traffic backed by interest predating
-// the packet, and withholding that would break the affine items' per-filter contract.
+// the packet, and withholding that would break the per-filter contract.
 //
 // LIVE SUBSCRIBE ONLY. The CONNECT restore path deliberately keeps issue #79's narrower trigger
 // (interestRestored alone): a record write that fails there already refuses the CONNECT —
@@ -254,7 +249,7 @@ type mqttSubGate struct {
 // armSubGate installs a fresh verdict for one SUBSCRIBE packet and returns it.
 //
 // Called from mqttProcessSubs BEFORE processSubs, and therefore before
-// ensurePubRelConsumerSubscription and ensureQ2AffineConsumerSubscription install anything.
+// anything installs a delivery subscription.
 // That is the whole point: at the instant a gate is armed, the packet has installed NO
 // interest yet, which is what bounds the residual in docs/CONFORMANCE.md to deliveries whose
 // interest predates the packet.
@@ -714,8 +709,7 @@ func (c *client) mqttSettleLiveArbitration(asm *mqttAccountSessionManager, sess 
 //     eviction, so the list dies with the object and nobody had to think about it; keeping
 //     the object alive would leave stale callbacks to fire during a LATER, unrelated
 //     resolution, because commitUncertainWrites drains an unkeyed session-wide list. A
-//     SUBSCRIBE really registers these — the affine unwind and the affine provisioning both
-//     do.
+//     SUBSCRIBE really registers these.
 //   - the void-register revision is left UNCREDITED. Crediting is settleLandedAttempt's act
 //     and its premise is durability, which is false here.
 //

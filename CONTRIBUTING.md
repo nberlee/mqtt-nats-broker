@@ -23,19 +23,18 @@ make build       # host binary
 ```
 
 `make lint` covers Markdown as well as Go (`make lint-go` / `make lint-md` run them
-separately). `make lint-go` runs golangci-lint four times with one configuration:
+separately). `make lint-go` runs golangci-lint three times with one configuration:
 production only (`--tests=false`, the only pass that reports a declaration nothing but
-tests still reaches), the default tests, and both tagged builds (`mqtt_fulltests`, and
-with `mqtt_experimental_shared_qos2`); each must be clean. Markdown rules live in
-`.markdownlint.jsonc`; vendored third-party docs are excluded via `.markdownlintignore`,
-since their style is upstream's decision. `make lint-md` needs npm: it installs the
-markdownlint-cli of `.github/markdownlint/package-lock.json` beside that file and runs
-that one. CI runs the same linters and configuration: it
-builds the pinned golangci-lint with the module's Go and runs `make lint-go`. Build it the
-same way locally (`GOTOOLCHAIN=go1.27.5 go install
+tests still reaches), the default tests, and the tagged build (`mqtt_fulltests`); each
+must be clean. Markdown rules live in `.markdownlint.jsonc`; vendored third-party docs are
+excluded via `.markdownlintignore`, since their style is upstream's decision. `make
+lint-md` needs npm: it installs the markdownlint-cli of
+`.github/markdownlint/package-lock.json` beside that file and runs that one. CI runs the
+same linters and configuration: it builds the pinned golangci-lint with the module's Go
+and runs `make lint-go`. Build it the same way locally (`GOTOOLCHAIN=go1.27.5 go install
 github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`): the release binaries are
-built with Go 1.27.0 and cannot read the export data Go 1.27.3 and later write, so they report
-every import as a typecheck error.
+built with Go 1.27.0 and cannot read the export data Go 1.27.3 and later write, so they
+report every import as a typecheck error.
 
 ### Known vulnerabilities
 
@@ -199,7 +198,6 @@ default tree; the behavioral shims that replace NATS-server's runtime live in
 |---|---|---|
 | none | the default tree: transport, session, end-to-end, auth and unit tests | `make test`, CI `build-test` |
 | `mqtt_fulltests` | the upstream regression suite (`mqtt_test.go`, `mqtt_v5_test.go`) and the broker's own tests that need its harness | `make full-suite`; CI `fulltests` runs it under `-race` in eight `make test-shard` jobs |
-| `mqtt_fulltests mqtt_experimental_shared_qos2` | the parked shared-subscription QoS 2 suite, in place of its disabled twins | `make experimental-shared-qos2-tests`; CI on demand only (run the workflow by hand), non-gating, eight `make test-shard` jobs |
 | `mqtt_cluster_reference` | upstream cluster, leafnode and internal-API tests, kept unbuilt as reference | never built |
 | `mqtt_tls_reference` | upstream TLS configuration tests, kept unbuilt as reference | never built |
 

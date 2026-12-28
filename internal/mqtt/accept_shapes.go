@@ -214,9 +214,7 @@ func mqttCheckAcceptShapeRules(t *mqttAuthorityTransition) error {
 			return fmt.Errorf("a clean start of %q does not close its predecessor %q", a.ID, prev.Gen)
 		}
 		if ret := t.Retire; ret == nil || ret.Gen != prev.Gen || ret.Tenure != prev.Tenure ||
-			ret.OwnerTxn != prev.OwnerTxn || ret.Reason != mqttRetireCleanStart ||
-			mqttValidateRetireTargets(getHash(a.ID), prev.Gen, mqttClosingTargets{AffineDurable: ret.AffineDurable,
-				AffineGen: ret.AffineGen, PubRelDurable: ret.PubRelDurable}) != nil {
+			ret.OwnerTxn != prev.OwnerTxn || ret.Reason != mqttRetireCleanStart {
 			return fmt.Errorf("a clean start of %q carries no retirement of its predecessor's ownership", a.ID)
 		}
 
@@ -272,7 +270,6 @@ type mqttAcceptRequest struct {
 	CleanStart   bool
 	PriorExpiry  uint32
 	PriorClean   bool
-	Retire       mqttClosingTargets
 	RecordExists bool
 	// ForkCkPinned / ForkCkSeq: fork repair decided its merge against the QoS 1 checkpoint at this
 	// sequence (0 = absent); a different one re-drives fork repair (errMQTTForkFenceMoved).
@@ -465,9 +462,6 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 		if err := installNext(); err != nil {
 			return nil, err
 		}
-		if err := mqttValidateRetireTargets(getHash(r.ID), prev.Gen, r.Retire); err != nil {
-			return nil, fmt.Errorf("the clean start of %q names an unsupported retirement target: %w", r.ID, err)
-		}
 		_, pord, _ := mqttParseGenToken(prev.Gen)
 		nl.Outstanding = append(nl.Outstanding, mqttOutstandingGen{
 			Ord: pord, Phase: mqttOutstandingOpen, Acqs: pl.GenAcqs,
@@ -486,7 +480,7 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 		if herr != nil {
 			return nil, herr
 		}
-		enr, cerr := mqttComposeClosingEnrolment(r.ID, r.Epoch, prev.Gen, r.Retire, cur, curSeq, hdr, hdrSeq)
+		enr, cerr := mqttComposeClosingEnrolment(r.ID, r.Epoch, prev.Gen, cur, curSeq, hdr, hdrSeq)
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -497,8 +491,7 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 		t.Extra = enr.Members
 		t.Retire = &mqttRetirementRequest{
 			Gen: prev.Gen, Tenure: prev.Tenure, OwnerTxn: prev.OwnerTxn,
-			Reason:        mqttRetireCleanStart,
-			AffineDurable: r.Retire.AffineDurable, AffineGen: r.Retire.AffineGen, PubRelDurable: r.Retire.PubRelDurable,
+			Reason: mqttRetireCleanStart,
 		}
 
 	default:
@@ -553,16 +546,6 @@ func mqttComposeBind(prev *mqttOutboundAuthority, prevSeq uint64, txn, nonce str
 		},
 		Prev: prev, PrevSeq: prevSeq, Auth: &next,
 	}, nil
-}
-
-// mqttValidateRetireTargets refuses a Clean Start's retirement targets that are not a whole affine
-// descriptor or nothing: the closing enrols them, so a PUBREL consumer named alone would be
-// enrolled without the affine target it belongs to.
-func mqttValidateRetireTargets(idHash, gen string, r mqttClosingTargets) error {
-	if r.AffineDurable == _EMPTY_ && r.AffineGen == _EMPTY_ && r.PubRelDurable == _EMPTY_ {
-		return nil
-	}
-	return mqttValidateAffineDescriptor(idHash, gen, r.AffineGen, r.AffineDurable, r.PubRelDurable)
 }
 
 // mqttSameOutstanding reports whether two outstanding lists are equal.

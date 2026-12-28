@@ -270,7 +270,7 @@ func TestAResumeIsNotTheSameOwnership(t *testing.T) {
 	capturedGen, capturedTenure, capturedOwner := first.Gen, first.Tenure, first.OwnerTxn
 
 	// A RESUMING handoff: the same generation, a new tenure, and no retirement.
-	e.accept(t, "txn-resume", first.Gen, "tenure-resumed", false, mqttClosingTargets{})
+	e.accept(t, "txn-resume", first.Gen, "tenure-resumed", false)
 	al := jsa.loadOutboundAuthority(e.id, e.epoch)
 	if al.status != mqttOutboundValid || al.rec.Gen != capturedGen ||
 		al.rec.Tenure == capturedTenure {
@@ -776,7 +776,7 @@ func TestAnActionIsAttributedToWhatAcquiredIt(t *testing.T) {
 	displaced := first.Tenure
 
 	// A RESUME: the same generation, a new tenure.
-	e.accept(t, "txn-resume", first.Gen, "tenure-resumed", false, mqttClosingTargets{})
+	e.accept(t, "txn-resume", first.Gen, "tenure-resumed", false)
 
 	hand := func(txn string, acq uint64, mutate func(*mqttOutboundAction)) error {
 		cur := jsa.loadOutboundAuthority(e.id, e.epoch)

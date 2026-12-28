@@ -19,20 +19,9 @@ import (
 	"fmt"
 )
 
-// The clean start's displaced-record proof (issue #107 8b): which targets the predecessor
-// generation's retirement names, read from the record the acceptance batch displaces. The
+// The clean start's displaced-record proof (issue #107 8b): the PUBREL consumer the predecessor
+// generation's teardown target names, read from the record the acceptance batch displaces. The
 // acceptance itself is one batch (accept_shapes.go, accept_drive.go, issue #133).
-
-// mqttCleanStartRetireTargets carries a clean start's predecessor backing-resource names —
-// captured from the resident session BEFORE it is reset — so the discarding handoff's retire
-// request can enrol them for recovery in the closing batch. Empty where the predecessor holds
-// none; the shared-group durables are deliberately absent, since a generation's shared
-// acquisitions are released from its own ledger by the closing, never named by a retirement.
-type mqttCleanStartRetireTargets struct {
-	AffineDurable string
-	AffineGen     string
-	PubRelDurable string
-}
 
 // errMQTTDisplacedRecordUnproven refuses a clean start, before anything is detached, whose
 // displaced record could not be proven: unreadable, or undecodable or naming another identity at
@@ -58,56 +47,56 @@ var errMQTTDisplacedRecordUnproven = errors.New("the session record a clean star
 //	                                                         superseded; the re-drive runs)
 //	  this object's record at seq                         -> hand off, naming ITS targets
 //
-// ok reports a handoff; an error refuses the CONNECT with the incumbent intact (the proof's
+// handoff reports one; an error refuses the CONNECT with the incumbent intact (the proof's
 // unwind). The batch's CAS at the proven sequence is what makes the record read the displaced
 // one. Other discards — disconnect, expiry, gone-retirement — mark from the owning
 // incarnation's own state, which is theirs to snapshot; this disposition is the CONNECT's.
-func (sess *mqttSession) displacedRetireTargets(p *mqttPreparedClear) (mqttCleanStartRetireTargets, bool, error) {
+func (sess *mqttSession) displacedRetireTargets(p *mqttPreparedClear) (pubRelDur string, handoff bool, err error) {
 	sess.mu.Lock()
 	wid, seq, gen, domainTk, idHash := sess.wid, sess.seq, sess.gen, sess.domainTk, sess.idHash
 	sess.mu.Unlock()
 	if seq == 0 {
-		return mqttCleanStartRetireTargets{}, false, nil
+		return _EMPTY_, false, nil
 	}
 	al := p.auth
 	switch {
 	case !p.authRead:
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: the discard boundary read no authority", errMQTTDisplacedRecordUnproven)
+		return _EMPTY_, false, fmt.Errorf("%w: the discard boundary read no authority", errMQTTDisplacedRecordUnproven)
 	case al.status == mqttOutboundAbsent:
-		return mqttCleanStartRetireTargets{}, false, nil
+		return _EMPTY_, false, nil
 	case al.status != mqttOutboundValid || al.rec == nil:
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: the authority reads %v", errMQTTDisplacedRecordUnproven, al.status)
+		return _EMPTY_, false, fmt.Errorf("%w: the authority reads %v", errMQTTDisplacedRecordUnproven, al.status)
 	}
 	switch al.rec.State {
 	case mqttAuthorityClosed:
-		return mqttCleanStartRetireTargets{}, false, nil
+		return _EMPTY_, false, nil
 	case mqttAuthorityServing:
 		if al.rec.Gen != gen {
-			return mqttCleanStartRetireTargets{}, false, nil
+			return _EMPTY_, false, nil
 		}
 	default:
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: the authority is in state %d", errMQTTDisplacedRecordUnproven, al.rec.State)
+		return _EMPTY_, false, fmt.Errorf("%w: the authority is in state %d", errMQTTDisplacedRecordUnproven, al.rec.State)
 	}
 	if wid == _EMPTY_ {
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: the record at %d carries no write identity", errMQTTDisplacedRecordUnproven, seq)
+		return _EMPTY_, false, fmt.Errorf("%w: the record at %d carries no write identity", errMQTTDisplacedRecordUnproven, seq)
 	}
 	smsg, lerr := sess.jsa.loadSessionMsg(domainTk, idHash)
 	switch {
 	case lerr != nil && isErrorOtherThan(lerr, JSNoMessageFoundErr):
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, lerr)
+		return _EMPTY_, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, lerr)
 	case lerr != nil || smsg == nil || smsg.Sequence != seq:
-		return mqttCleanStartRetireTargets{}, false, nil
+		return _EMPTY_, false, nil
 	}
 	ps := &mqttPersistedSession{}
 	if uerr := json.Unmarshal(smsg.Data, ps); uerr != nil {
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, uerr)
+		return _EMPTY_, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, uerr)
 	}
 	if ps.WID != wid || ps.Gen != gen || ps.Teardown != nil {
-		return mqttCleanStartRetireTargets{}, false, fmt.Errorf("%w: at sequence %d it names write identity %q generation %q, not %q %q",
+		return _EMPTY_, false, fmt.Errorf("%w: at sequence %d it names write identity %q generation %q, not %q %q",
 			errMQTTDisplacedRecordUnproven, seq, ps.WID, ps.Gen, wid, gen)
 	}
 	t := mqttTeardownTargetFromRecord(ps, idHash)
-	return mqttCleanStartRetireTargets{AffineDurable: t.q2AffDur, AffineGen: t.q2AffGen, PubRelDurable: t.pubRelDur}, true, nil
+	return t.pubRelDur, true, nil
 }
 
 // mqttIsMetadataContention reports whether an ownership metadata-commit error is a same-subject

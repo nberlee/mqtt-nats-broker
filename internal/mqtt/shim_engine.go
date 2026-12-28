@@ -145,13 +145,6 @@ type MQTTOpts struct {
 
 	// Websocket is the MQTT-over-WebSocket listener; Port 0 leaves it disabled.
 	Websocket WebsocketOpts
-
-	// ExperimentalSharedQoS2 enables the session-affine shared-subscription
-	// QoS 2 implementation. It is intentionally not exposed by the production
-	// command. With the zero-value default, a shared subscription requesting
-	// QoS 2 is granted and persisted at QoS 1; non-shared QoS 2 is unaffected.
-	// Persisted state created with this option has no compatibility guarantee.
-	ExperimentalSharedQoS2 bool
 }
 
 // WebsocketOpts configures the MQTT-over-WebSocket listener (transport_websocket*.go). It
@@ -1087,16 +1080,15 @@ const (
 // checkSubDeliveryVerdict evaluates the identity's subscribe permissions, both sides, for one
 // concrete delivery on a service-owned route (admitsDelivery): the DENY side as nats-server
 // applies it to a delivery, and the subject inside some ALLOW entry. The ALLOW side is not
-// settled by the subscription having been granted: a resumed session's restored drains and
-// affine copies have no SUB of the current identity behind them, and a SUBSCRIBE the broker
+// settled by the subscription having been granted: a resumed session's restored drains
+// have no SUB of the current identity behind them, and a SUBSCRIBE the broker
 // granted although NATS refused it (docs/CONFORMANCE.md, "The SUBACK of a SUBSCRIBE can
 // misstate NATS's verdict") must not open these routes to a subject outside every allow
 // entry or one a deny entry names. A subject only a queue-scoped allow entry covers still
 // passes: which queue may hold the subscription is NATS's decision at the SUB.
 //
 // queue is the subscription's queue group, and it must be the group the delivery
-// actually belongs to -- see the affine guard, whose sub.queue is nil and whose
-// group comes from its claim instead.
+// actually belongs to.
 func (c *client) checkSubDeliveryVerdict(subject, queue string) mqttSubDeliveryVerdict {
 	return c.subDeliveryVerdict(subject, func(p *mqttSubjectPermissions) mqttSubDeliveryVerdict {
 		if !p.admitsDelivery(subject, queue) {

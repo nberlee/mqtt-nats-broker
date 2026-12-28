@@ -488,8 +488,7 @@ func (as *mqttAccountSessionManager) reconcileResumedConsumers(sess *mqttSession
 	}
 
 	// Everything the phase does is tracked so a failure undoes exactly that and
-	// nothing else — the same undo-exactly-what-you-did shape as the affine
-	// path. installed is keyed by deliver subject so the step-3 removal of a
+	// nothing else. installed is keyed by deliver subject so the step-3 removal of a
 	// stale step-2 subscription keeps the set identity-current.
 	installed := make(map[string]struct{})
 	// The subset of installed that delivers for a durable THIS phase minted, and

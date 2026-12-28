@@ -120,12 +120,8 @@ var reattemptCensus = map[string]reattemptRow{
 		done:      "LEFT: a contention wait is a category error for a walk restart"},
 	"inflight_register.go:(mqttSession).runInflightAdmission": {store: 0, fg: 0, fors: []string{"attempt := 0; ; attempt++"}, budgets: []string{"budget = attempt + 1"},
 		class:     "the shared admission ladder; loops on its entrance's budget (reattemptEntranceBudgets), spaces only an attempt its write reports contended, before the reread, and takes one more attempt past the budget only when its entrance's extension says so (nil for every entrance but the delivery one); the delivery entrance's lifecycle, when supplied, gives up at the head of any attempt after the first exactly as the spent budget does",
-		exhausted: "by entrance: see admitThroughAuthority and storeInflightRegister",
+		exhausted: "by entrance: see admitThroughAuthority",
 		done:      "CONVERTED via its budget parameter"},
-	"inflight_register.go:(mqttSession).storeInflightRegister": {store: 1, fg: 0, fors: nil, budgets: nil,
-		class:     "EXPERIMENTAL: the affine route's (issue #300) standalone pair write, unreachable from the production command",
-		exhausted: "unspaced, three attempts; exhaustion re-offers at AckWait",
-		done:      "LEFT: issue #300, not a supported route"},
 	"outbound_admission_batch.go:(mqttSession).attemptAdmissionBatch": {store: 0, fg: 1, fors: []string{"attempt := 0; ; attempt++", "i, it := range items", "_, it := range items", "_, it := range items", "k, it := range items"}, budgets: []string{"budget := fg.budget(mqttForegroundAcquireAttempts)", "budget = attempt + 1"},
 		class:     "FG-AUTHORITY: a subscription's batched creates (opAdmitPublishes), announced for the whole batch by admitInflightPublishBatch; spaces only an attempt that reached its commit, before re-reading the batch's register subjects; the range headers build the attempt, locate an occupied slot and abandon an unresolved verdict's participants, they bound nothing",
 		exhausted: "as admitThroughAuthority for the same writers; a batch whose every attempt lost to a stale expectation with every slot empty is EXTENDED while its connection serves (mqttDeliveryContentionExtension), an occupied slot splits it in order, an unresolved verdict abandons every participant, a cancelled one queuing the withdrawal it may owe (abandonAdmissionOwingWithdrawal), a spent receipt budget releases every participant unsent under the pressure gate (receipt_pressure.go), any other refusal hands its head to the single ladder; exhaustion, and the delivery callback's lifecycle ending at the head of any attempt after the first (mqttDeliveryLifecycle), abandon every participant and re-offer at AckWait",
@@ -200,7 +196,6 @@ var reattemptCensus = map[string]reattemptRow{
 // ladder, which loops on that parameter and names neither budget itself.
 var reattemptEntranceBudgets = map[string]string{
 	"outbound_admit_orchestrate.go:(mqttSession).admitUnderReservation": "fg.budget(mqttForegroundAcquireAttempts)",
-	"inflight_register.go:(mqttSession).storeInflightRegister":          "mqttInflightStoreAttempts",
 }
 
 type reattemptObserved struct {
@@ -307,8 +302,8 @@ func TestBoundedReattemptLoopsAreClassified(t *testing.T) {
 			continue
 		}
 		key, budget := c.Fn.String(), "<missing>"
-		if len(c.Args) > 8 {
-			budget = c.Args[8]
+		if len(c.Args) > 6 {
+			budget = c.Args[6]
 		}
 		want, ok := reattemptEntranceBudgets[key]
 		if !ok {

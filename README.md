@@ -187,7 +187,7 @@ behavior, are in [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 | QoS 0 / 1 / 2 | ✅ | ✅ |
 | Retained messages | ✅ | ✅ |
 | Persistent sessions (JetStream) | ✅ | ✅ |
-| Shared subscriptions | — | ✅ QoS 0/1; QoS 2 experimental and not part of alpha |
+| Shared subscriptions | — | ✅ QoS 0/1; QoS 2 is granted QoS 1 |
 | Will (+ delay) | ✅ | ✅ (delay) |
 | Message / session expiry, reason codes, properties | — | ✅ |
 | TLS / mTLS, live certificate rollover | ✅ | ✅ |
@@ -195,10 +195,9 @@ behavior, are in [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 | HA cross-instance session takeover | ✅ | ✅ |
 | MQTT over WebSocket / secure WebSocket | ✅ | ✅ |
 
-MQTT 5 is always enabled. A shared subscription requesting QoS 2 is granted QoS 1 for
-the alpha, while non-shared QoS 2 is unchanged; the experimental shared QoS 2 code is
-kept behind a test-only option
-([issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)).
+MQTT 5 is always enabled. A shared subscription requesting QoS 2 is granted QoS 1,
+while non-shared QoS 2 is unchanged; shared QoS 2 is
+[issue #313](https://github.com/nberlee/mqtt-nats-broker/issues/313).
 
 ## Security in one minute
 

@@ -23,8 +23,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // issue #99 WP4 (plan rev 20): the autonomous custody reconciliation driver. T2 - T2i.
@@ -981,13 +979,12 @@ func TestDispatcherCostBound(t *testing.T) {
 	})
 	// MOVED-PROBE delta (WP3 edit 7; M43's target): a same-delivery, marker-absent, `Cancelled`
 	// occupant that reaches BOTH the pre-classification probe site and the register-only
-	// replacement site costs exactly ONE marker probe across the two, for an ordinary AND an
-	// experimental affine occupant. Counted at the instance marker-load seam while the ladder runs
-	// synchronously in a quiescent env; a probe is attributed to the cancelled occupant by the
-	// register standing beside it at the probe (the fixture's class tag), so a probe after the
-	// replacement landed is not counted against the two sites. Site witnesses: the
-	// pre-classification probe ran (a tagged probe exists) and the replacement site was reached
-	// (the register-only replacement landed, inheriting the occupant's lineage).
+	// replacement site costs exactly ONE marker probe across the two. Counted at the instance
+	// marker-load seam while the ladder runs synchronously in a quiescent env; a probe is attributed
+	// to the cancelled occupant by the register standing beside it at the probe (the fixture's class
+	// tag), so a probe after the replacement landed is not counted against the two sites. Site
+	// witnesses: the pre-classification probe ran (a tagged probe exists) and the replacement site was
+	// reached (the register-only replacement landed, inheriting the occupant's lineage).
 	t.Run("moved-probe", func(t *testing.T) {
 		countTagged := func(events []string, tag string) int {
 			n := 0
@@ -1001,7 +998,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		t.Run("ordinary-replacement", func(t *testing.T) {
 			o := testOrdinaryCancelledOccupant(t, "f097-t2g-probe-ord", true)
 			e := o.e
-			if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+			if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
 				t.Fatalf("fixture: the allocation over the refuted cancellation must be admitted (events %v)", o.log())
 			}
 			rec, _ := e.loadRegister(t, 11)
@@ -1013,39 +1010,6 @@ func TestDispatcherCostBound(t *testing.T) {
 			n := countTagged(events, "probe(ordinary cancelled)")
 			if n == 0 {
 				t.Fatalf("witness: the pre-classification probe never ran (events %v)", events)
-			}
-			if n != 1 {
-				t.Fatalf("the classification and replacement sites must cost exactly ONE marker probe, got %d (events %v)",
-					n, events)
-			}
-		})
-		t.Run("affine-replacement", func(t *testing.T) {
-			e := testNewInflightEnv(t, "f097-t2g-probe-aff")
-			affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + nuid.Next()[:6]
-			const sseq = 9
-			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 11)
-			occ := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 11, Dur: affDur, Seq: sseq,
-				QoS: 2, Nonce: mqttNewInflightNonce()})
-			if _, err := e.asm.storeInflightPair(subject, 0, 0, occ); err != nil {
-				t.Fatalf("fixture: seeding the affine occupant pair: %v", err)
-			}
-			e.sess.mu.Lock()
-			e.sess.last_pi = 10
-			e.sess.mu.Unlock()
-			o := testCancelledOccupantOn(t, e, affDur, sseq, 2, occ, true)
-			if !mqttDurIsSlotOnlyClass(o.occ.Dur) {
-				t.Fatalf("fixture: the occupant must be slot-only, got %+v", o.occ)
-			}
-			stored := e.sess.storeInflightRegister(e.c, o.pi, 2, affDur, sseq, o.nonce, _EMPTY_, _EMPTY_)
-			rec, _ := e.loadRegister(t, 11)
-			events := o.log()
-			if !stored || rec == nil || rec.Nonce != o.nonce || rec.Lin != o.occ.Lin {
-				t.Fatalf("witness: the replacement site must be reached (register-only replacement inheriting %q), "+
-					"stored %v, got %+v (events %v)", o.occ.Lin, stored, rec, events)
-			}
-			n := countTagged(events, "probe(slot-only cancelled)")
-			if n == 0 {
-				t.Fatalf("witness: the pre-classification probe never ran for the slot-only class (events %v)", events)
 			}
 			if n != 1 {
 				t.Fatalf("the classification and replacement sites must cost exactly ONE marker probe, got %d (events %v)",
@@ -1067,7 +1031,7 @@ func TestDispatcherCostBound(t *testing.T) {
 				return e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subject)
 			}
 			e.asm.mu.Unlock()
-			if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+			if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
 				t.Fatal("fixture: the allocation over an undecided cancelled occupant must abandon")
 			}
 			if n := o.probes.Load(); n != 1 {

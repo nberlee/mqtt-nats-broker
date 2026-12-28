@@ -228,7 +228,7 @@ func (l *testLongLived) s4s2(t *testing.T, first bool) {
 		}
 		emitted := false
 		defer func() { e.sess.endPubRelSend(e.c, seed.pi, sendTok, emitted) }()
-		if !e.sess.bindActionToPubRelLocked(seed.pi, act, seed.reply(1), mqttPubRelAffineRef{}) ||
+		if !e.sess.bindActionToPubRelLocked(seed.pi, act, seed.reply(1)) ||
 			!e.sess.pubRelWriteKindLocked(seed.pi, act) {
 			e.sess.mu.Unlock()
 			t.Fatal("S2: the acquired action did not become the PUBREL entry")
@@ -650,8 +650,7 @@ var testLongLivedBoundedContainers = map[string]int{
 //     with the retry still due later, again with no goroutine and no hint left: done when
 //     sess.custodyRetry is empty.
 //   - retained_terminal_cleanup.go:115 (a terminal slot over a live source),
-//     pubrel_action.go:1355 / :1423 / :1822 (action reconcile, owed materialization, slot-only
-//     terminal), inflight_register.go:7502 (an unresolved PUBLISH drain), pubrel_intent_resolution.go:55
+//     pubrel_action.go:1355 / :1423 / :1822 (action reconcile, owed materialization), inflight_register.go:7502 (an unresolved PUBLISH drain), pubrel_intent_resolution.go:55
 //     (an unresolved PUBREC intent), pubcomp_completion.go:136 (an owed PUBCOMP completion),
 //     outbound_disposal.go:263 (a disposal), outbound_pubrel_rematerialize.go:160 (a missing
 //     canonical), outbound_retained_replay.go:236 / :302 / :320 (an owed retained emission, close or

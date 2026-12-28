@@ -263,7 +263,7 @@ func TestMQTTTerminalizeAdoptsTheObservedCounterOnATerminalSlot(t *testing.T) {
 		t.Fatalf("fixture: the reference must predate the redelivery's acquisition (both %d)", cur.Acq)
 	}
 	testRetainedSourceState(e, nil)
-	if res := e.sess.mqttTerminalizeOnPubComp(e.c, ref); res.outcome != mqttTerminalDone {
+	if res := e.sess.mqttTerminalizeOnPubComp(ref); res.outcome != mqttTerminalDone {
 		t.Fatalf("a terminal slot observed afresh must be finished whatever counter the reference "+
 			"captured: outcome %v (recorded %v)", res.outcome, res.recorded)
 	}
@@ -489,69 +489,4 @@ func TestMQTTPubCompDelegatedToAnAcquiredRedeliveryWritesNothing(t *testing.T) {
 	}
 	e.s.finishOwedActions()
 	testAnsweredConverged(t, f, "the delegated drain finishes the answered exchange")
-}
-
-// The delegated arm for the slot-only class (experimental affine, issue #300), pinned structurally:
-// a delegation over the identifier's send hold marks its live action, and write entry then refuses
-// it.
-//
-// Mutation M8 (as above).
-func TestMQTTSlotOnlyDelegationMarksTheLiveAction(t *testing.T) {
-	e := testNewInflightEnv(t, "answered-slot-only")
-	testReadyForPubRelDelivery(t, e)
-	dur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + mqttNewInflightNonce()
-	ref := testRow2SlotOnlyReady(t, e, 23, dur)
-	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, ref.nonce, 0)
-	if act == nil {
-		t.Fatal("fixture: the slot-only holder was not acquired")
-	}
-	defer e.sess.startActionDrain(e.c, act)
-	e.sess.mu.Lock()
-	defer e.sess.mu.Unlock()
-	if e.sess.pendingPubRel == nil {
-		e.sess.pendingPubRel = make(map[uint16]*mqttPending)
-	}
-	e.sess.pendingPubRel[23] = &mqttPending{kind: mqttPendingAffine, regNonce: act.slot.nonce, slot: act.slot}
-	if !e.sess.pubRelWriteKindLocked(23, act) {
-		t.Fatal("fixture: an unanswered slot-only action must be writable")
-	}
-	if !e.sess.answerLocalActionLocked(23, act.token, true) {
-		t.Fatal("the live slot-only action reserving the identifier must take the delegation")
-	}
-	if !act.pubCompAnswered || e.sess.pubRelWriteKindLocked(23, act) {
-		t.Fatalf("the delegated slot-only action must be marked answered and refused at write entry "+
-			"(answered %v)", act.pubCompAnswered)
-	}
-	delete(e.sess.pendingPubRel, 23)
-}
-
-// A STALE delegation never answers a successor (holistic review round 2): a slot-only handler whose
-// finalize observed one token, resuming after another action took the identifier, still reports the
-// identifier reserved but marks nothing — the successor's PUBREL is still owed.
-//
-// Mutation M9: mark the slot-only identifier's live action whatever token finalize observed.
-func TestMQTTSlotOnlyStaleDelegationLeavesTheSuccessorWritable(t *testing.T) {
-	e := testNewInflightEnv(t, "answered-slot-only-stale")
-	testReadyForPubRelDelivery(t, e)
-	dur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + mqttNewInflightNonce()
-	ref := testRow2SlotOnlyReady(t, e, 24, dur)
-	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, ref.nonce, 0)
-	if act == nil {
-		t.Fatal("fixture: the slot-only successor was not acquired")
-	}
-	defer e.sess.startActionDrain(e.c, act)
-	e.sess.mu.Lock()
-	defer e.sess.mu.Unlock()
-	if e.sess.pendingPubRel == nil {
-		e.sess.pendingPubRel = make(map[uint16]*mqttPending)
-	}
-	e.sess.pendingPubRel[24] = &mqttPending{kind: mqttPendingAffine, regNonce: act.slot.nonce, slot: act.slot}
-	defer delete(e.sess.pendingPubRel, 24)
-	stale := mqttNewInflightNonce() // the token a predecessor's finalize observed
-	if !e.sess.answerLocalActionLocked(24, stale, true) {
-		t.Fatal("the slot-only identifier is still reserved by the successor's send hold")
-	}
-	if act.pubCompAnswered || !e.sess.pubRelWriteKindLocked(24, act) {
-		t.Fatalf("a stale delegation answered the successor's action (answered %v)", act.pubCompAnswered)
-	}
 }

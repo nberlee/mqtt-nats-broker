@@ -14,7 +14,6 @@
 package mqtt
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -24,57 +23,22 @@ import (
 //
 // # What one closing batch contains
 //
-// The permanent transition outcome, the generation closure, the enrolment's resource and duty
-// members, the SEALED ledger, the directory shard header taking the next ordinal, the recovery
-// root at that ordinal, and the authority record last, carrying the commit flag. All of it is in
-// the $MQTT.inflight. space of one stream and goes in one atomic batch, so it commits together or
-// not at all.
+// The permanent transition outcome, the generation closure, the SEALED ledger, the directory shard
+// header taking the next ordinal, the recovery root at that ordinal, and the authority record last,
+// carrying the commit flag. All of it is in the $MQTT.inflight. space of one stream and goes in one
+// atomic batch, so it commits together or not at all.
 //
-// # Which durables are enrolled, and the selector is the DISPOSITION
+// # No durable is enrolled by a closure
 //
-// The shared group durables are NOT enrolled. A group consumer is held by several generations
-// at once, so no per-generation resource could express it; a generation's ACQUISITIONS of it
-// are released by the closing from the generation's own acquisition ledger in the $MQTT.shared. space
+// A source or PUBREL consumer was provisioned as a resource of its generation, with its cleanup
+// duty, before its CREATE, and the recovery executor retires it from that record. A shared group
+// consumer is held by several generations at once: a generation's ACQUISITIONS of it are released
+// by the closing from the generation's own acquisition ledger in the $MQTT.shared. space
 // (shared_lifecycle_ops.go, closeSharedGeneration), before its record goes.
-//
-// The AFFINE consumer is enrolled by the closure, and every closure DISCARDS (issue #133): a
-// generation becomes noncurrent only by being discarded. The affine generation outlives
-// incarnations, which is exactly why no session-generation fact could ever authorize deleting one
-// (issue #40 course E); the discarding closure that enrols it is that authorization.
-//
-// Ownership is therefore per TARGET and the selector is the closure itself: exactly one
-// mechanism owns each durable, and which one is a durable fact rather than a property of
-// whichever code path happens to run.
-//
-// # The affine resource carries the PUBREL durable as a FIELD
-//
-// Securing the PUBREC proofs reads the records the PUBREL consumer carries, so the readiness work
-// needs that NAME after every transient teardown object is gone. The PUBREL consumer is not
-// enrolled here because it already is: it was provisioned as a resource of its generation, with
-// its provisioning and cleanup duties, before its CREATE, and since issue #107 7d the recovery executor
-// retires it from that record once the generation is discarded. A name is data; nothing has to
-// finish a field.
-
-// mqttClosingTargets is what the closing caller says the retiring generation holds.
-//
-// COMPLETENESS OF THIS IS THE CALLER'S ASSERTION, and the boundary says so rather than pretending
-// to check it: the membership lives in a session record the accepted batch has already displaced,
-// and `$MQTT_sess` carries MaxMsgsPer 1, so the predecessor's body is evicted by the very write
-// that displaces it. What the boundary does enforce is every structural fact about what is here.
-type mqttClosingTargets struct {
-	// AffineDurable and AffineGen name the session's own affine QoS 2 consumer, empty when the
-	// record carried none. PubRelDurable is the proof source the readiness work needs.
-	AffineDurable string
-	AffineGen     string
-	PubRelDurable string
-}
 
 // mqttClosingEnrolment is the members a closing batch adds beside its closure.
 type mqttClosingEnrolment struct {
 	Members []mqttTransitionMember
-	// Incs names the resource incarnation minted for each durable, so a caller can report what
-	// it enrolled. The affine one is under AffineDurable's name.
-	Incs map[string]string
 	// RootShard and RootOrd are the address the closure must record.
 	RootShard uint64
 	RootOrd   uint64
@@ -84,81 +48,25 @@ type mqttClosingEnrolment struct {
 //
 // gen is the generation being CLOSED, which is not always the transition's own: a discarding
 // finalization installs its successor while closing its predecessor. Every closure discards
-// (issue #133), so a named affine target is always enrolled.
+// (issue #133).
 //
-// The ledger member SEALS as it allocates, in the one act, because that is what makes the
-// enrolment's completeness establishable at all: after the seal no further ordinal can be taken,
-// so the set of duties naming this generation's durables is fixed by the same batch that wrote
-// them.
-func mqttComposeClosingEnrolment(id, epoch, gen string, t mqttClosingTargets,
+// The ledger member SEALS: after it no further ordinal can be taken, so the set of duties naming
+// this generation's durables is fixed by the batch that ends it.
+func mqttComposeClosingEnrolment(id, epoch, gen string,
 	cur *mqttGenLedger, curSeq uint64, hdr *mqttDirShard, hdrSeq uint64) (*mqttClosingEnrolment, error) {
 
 	seal, serr := mqttSealGenLedgerMember(id, epoch, gen, cur, curSeq)
 	if serr != nil {
 		return nil, serr
 	}
-	out := &mqttClosingEnrolment{Members: []mqttTransitionMember{seal}, Incs: map[string]string{}}
+	out := &mqttClosingEnrolment{Members: []mqttTransitionMember{seal}}
 
 	// THE SEALED LEDGER JUST COMPOSED is the one every later member has to agree with, so it is
 	// read back out of the members rather than recomputed. Recomputing it here would be a second
 	// definition of the bound, and the two would drift.
-	sealedHi, lidx, lerr := mqttSealedHiOf(out.Members, id, epoch, gen)
+	sealedHi, lerr := mqttSealedHiOf(out.Members, id, epoch, gen)
 	if lerr != nil {
 		return nil, lerr
-	}
-
-	if t.AffineDurable != _EMPTY_ {
-		inc := mqttNewInflightNonce()
-		sealedHi++
-		r := &mqttOutboundResource{
-			ID: id, Epoch: epoch, Gen: gen, Inc: inc,
-			Kind: mqttResourceAffineConsumer, Name: t.AffineDurable, State: mqttResourceLive,
-			// PENDING, and truthfully so: a delayed create may still land under this name. The
-			// on-behalf materializer reads a winner's record, checks its teardown marker and
-			// creates afterwards, and its own comment says that check does not close the race.
-			// The provisioning seal is what records that nothing further can materialize it, and
-			// the seal requires the readiness assertion.
-			Prov: mqttProvisioningPending, Deps: []mqttResourceEdge{},
-			AffGen: t.AffineGen, PubRelDur: t.PubRelDurable,
-		}
-		if verr := mqttValidateOutboundResource(r, id, epoch, gen, inc); verr != nil {
-			return nil, fmt.Errorf("refusing to enrol an unsupported affine consumer: %w", verr)
-		}
-		rbody, merr := json.Marshal(r)
-		if merr != nil {
-			return nil, merr
-		}
-		d := &mqttDutyEntry{
-			ID: id, Epoch: epoch, Gen: gen, Ord: sealedHi,
-			Kind: mqttDutyCleanup, Ref: inc, State: mqttDutyNotYetActionable,
-		}
-		dbody, merr := json.Marshal(d)
-		if merr != nil {
-			return nil, merr
-		}
-		idHash := getHash(id)
-		out.Members = append(out.Members,
-			mqttTransitionMember{subj: mqttResourceSubject(idHash, gen, inc), expect: 0, body: rbody},
-			mqttTransitionMember{subj: mqttDutySubject(idHash, gen, sealedHi), expect: 0, body: dbody},
-		)
-		out.Incs[t.AffineDurable] = inc
-
-		// AND THE SEAL MOVES WITH IT. The sealed-ledger member composed above is rewritten to
-		// the bound this batch now installs, so exactly one ledger member stands and it names
-		// the whole allocation.
-		lo, del := uint64(1), uint64(1)
-		if cur != nil {
-			lo, del = cur.Lo, cur.Del
-		}
-		led := &mqttGenLedger{
-			ID: id, Epoch: epoch, Gen: gen, State: mqttGenLedgerSealed, Hi: sealedHi, SealedHi: sealedHi,
-			Lo: lo, Del: del,
-		}
-		lbody, merr := json.Marshal(led)
-		if merr != nil {
-			return nil, merr
-		}
-		out.Members[lidx].body = lbody
 	}
 
 	shardMember, rootMember, ord, aerr := mqttAllocateRecoveryRoot(id, epoch, gen, hdr, hdrSeq, sealedHi)
@@ -185,24 +93,24 @@ func (m mqttTransitionMember) shardOf() uint64 {
 	return 0
 }
 
-// mqttSealedHiOf finds the sealed bound a composed member set installs, and where that member is.
-func mqttSealedHiOf(members []mqttTransitionMember, id, epoch, gen string) (uint64, int, error) {
+// mqttSealedHiOf finds the sealed bound a composed member set installs.
+func mqttSealedHiOf(members []mqttTransitionMember, id, epoch, gen string) (uint64, error) {
 	want := mqttGenLedgerSubject(getHash(id), gen)
-	for i, m := range members {
+	for _, m := range members {
 		if m.subj != want {
 			continue
 		}
 		led, derr := mqttDecodeGenLedger(m.body, id, epoch, gen)
 		if derr != nil {
-			return 0, 0, fmt.Errorf("the composed ledger for generation %q cannot be read back: %w", gen, derr)
+			return 0, fmt.Errorf("the composed ledger for generation %q cannot be read back: %w", gen, derr)
 		}
 		if led.State != mqttGenLedgerSealed {
-			return 0, 0, fmt.Errorf("the composed ledger for generation %q is not sealed, so this "+
+			return 0, fmt.Errorf("the composed ledger for generation %q is not sealed, so this "+
 				"batch does not close it", gen)
 		}
-		return led.SealedHi, i, nil
+		return led.SealedHi, nil
 	}
-	return 0, 0, fmt.Errorf("the composed enrolment for generation %q carries no ledger member", gen)
+	return 0, fmt.Errorf("the composed enrolment for generation %q carries no ledger member", gen)
 }
 
 // ---------------------------------------------------------------------------

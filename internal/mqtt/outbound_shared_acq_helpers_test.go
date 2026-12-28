@@ -149,8 +149,8 @@ func (e *testInflightEnv) trackUnsupportedSharedShape(t *testing.T, dur string, 
 		t.Fatalf("trackPublish(%s/%d): pi=%d isNew=%v", dur, sseq, pi, isNew)
 	}
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.storeInflightRegister(e.c, pi, qos, dur, sseq, e.nonceOf(pi), _EMPTY_, _EMPTY_) {
-		t.Fatalf("storeInflightRegister(%d, %s/%d) refused", pi, dur, sseq)
+	if !e.sess.testStoreRegister(e.c, pi, qos, dur, sseq, e.nonceOf(pi)) {
+		t.Fatalf("testStoreRegister(%d, %s/%d) refused", pi, dur, sseq)
 	}
 	return pi
 }

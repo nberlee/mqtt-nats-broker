@@ -334,8 +334,8 @@ func (sess *mqttSession) handBackTerminalProof(subject string, seq uint64, r *mq
 	if ref == nil {
 		return mqttHandBackTerminalProof{}
 	}
-	class, x := sess.ackExchangeFor(r, ref.name.gen)
-	if class != mqttAckExchange || x.Phase != mqttExchangeTerminal || x.QoS != r.QoS || x.Abandoned == nil ||
+	x, ok := sess.ackExchangeFor(r, ref.name.gen)
+	if !ok || x.Phase != mqttExchangeTerminal || x.QoS != r.QoS || x.Abandoned == nil ||
 		x.ID != sess.id || x.Epoch != sess.asm.sessStreamEpoch || x.Gen != ref.name.gen {
 		return mqttHandBackTerminalProof{}
 	}
@@ -344,4 +344,34 @@ func (sess *mqttSession) handBackTerminalProof(subject string, seq uint64, r *mq
 		return mqttHandBackTerminalProof{}
 	}
 	return mqttHandBackTerminalProof{subject: subject, seq: seq, record: *r}
+}
+
+// A REFUSED delivery is re-offered on an exponential backoff, because a plain NAK is re-offered
+// immediately and a refusal that PERSISTS then becomes a request storm: one message was measured
+// at 9214 deliveries in ten seconds. The delay is derived from JetStream's OWN delivery count for
+// that message, so it needs no per-message state and survives a broker restart. The first refusal
+// is paced at the base delay, which keeps a common race fast; a persistent one settles at the
+// cap, which also paces its diagnostics.
+const (
+	mqttPacedRefusalBaseDelay = 100 * time.Millisecond
+	mqttPacedRefusalMaxDelay  = 30 * time.Second
+	mqttPacedRefusalMaxShift  = 12 // 100ms << 12 is already past the cap
+)
+
+// mqttPacedRefusalNak is a NAK carrying the backoff for a delivery count, returned as a value so
+// every route that hands a message back uses ONE rule. A PERMANENT refusal, such as a shared
+// group's subscribe deny, is the case the cap is for.
+func mqttPacedRefusalNak(deliveryCount uint64) []byte {
+	delay := mqttPacedRefusalBaseDelay
+	if deliveryCount > 1 {
+		shift := deliveryCount - 1
+		if shift > mqttPacedRefusalMaxShift {
+			shift = mqttPacedRefusalMaxShift
+		}
+		delay = mqttPacedRefusalBaseDelay << shift
+	}
+	if delay > mqttPacedRefusalMaxDelay {
+		delay = mqttPacedRefusalMaxDelay
+	}
+	return []byte(fmt.Sprintf("%s {\"delay\":%d}", AckNak, int64(delay)))
 }

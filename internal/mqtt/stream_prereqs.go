@@ -227,7 +227,7 @@ func ensureBrokerStream(api brokerStreamAPI, cfg *StreamConfig,
 // startup, so a startup check would cover nothing a runtime one does not, and the paths
 // that cannot tolerate it refuse it at runtime — admission against a source consumer
 // (readiness checks the stream limit and the consumer's effective threshold, issue #107 7c-lc),
-// a drain (whether an UNSUBSCRIBE or a QoS 0 downgrade created it) and the shared/affine
+// a drain (whether an UNSUBSCRIBE or a QoS 0 downgrade created it) and the shared
 // consumers (drainingVerdictOf in unsub_drain.go; the shared-subscription guard), with the
 // supported-configuration boundary recorded in docs/CONFORMANCE.md. The same field IS fatal on
 // $MQTT_out: that asymmetry is the derive-per-owner rule, not an inconsistency.
@@ -1047,15 +1047,16 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 		{
 			name: mqttQoS2AssignStreamName,
 			txt:  "QoS2 shared assignment",
-			// Shared-subscription QoS 2 assignment claims. A durable record per
-			// (group durable, source sequence) elects and then holds the session
-			// that owns a STARTED delivery, indefinitely and independently of any
-			// deduplication window. See qos2_shared_affine.go.
+			// Reserved for shared-subscription QoS 2 and empty: this format defines the
+			// stream, no broker of it writes a record, and one found there is refused.
 			cfg:       qos2AssignCfg,
 			preCreate: stampEpoch(qos2AssignCfg),
 			validate: func(si *StreamInfo) error {
 				if verr := validateQoS2AssignStream(si, replicas, as.sessStreamEpoch); verr != nil {
 					return stopAll(verr, mqttQoS2AssignStreamName, "assignment-claim")
+				}
+				if rerr := refuseQoS2AssignRecords(si); rerr != nil {
+					return stopAll(rerr, mqttQoS2AssignStreamName, "assignment-claim")
 				}
 				return nil
 			},
@@ -1063,13 +1064,8 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 		{
 			name: mqttOutStreamName,
 			txt:  "QoS2 outgoing",
-			// $MQTT_out carries both the pending PUBREL records and the
-			// session-affine copies of started shared-subscription QoS 2 deliveries.
-			// Its InterestPolicy retention is load-bearing in both directions: it is
-			// how a discarded session's undelivered copies disappear with its
-			// consumer, and it is why a copy must never be stored before that
-			// consumer exists (a store with no interest returns success and keeps
-			// nothing).
+			// $MQTT_out carries the pending PUBREL records. Its InterestPolicy
+			// retention is load-bearing in both directions: see validateOutStream.
 			cfg:       outCfg,
 			preCreate: stampEpoch(outCfg),
 			validate: func(si *StreamInfo) error {
@@ -1299,4 +1295,135 @@ func (as *mqttAccountSessionManager) rollbackEphemeralConsumers(created mqttEphe
 				c.stream, c.name, derr)
 		}
 	}
+}
+
+// validateQoS2AssignStream verifies the $MQTT_qos2assign stream's configuration, which format 4
+// fixes: every broker of the format decides the same way about the same stream, so the
+// conditions stay as they are although nothing writes there. The stream is reserved for the
+// assignment records of shared-subscription QoS 2 and is empty; a record in it is refused by
+// refuseQoS2AssignRecords.
+func validateQoS2AssignStream(si *StreamInfo, wantReplicas int, bundleEpoch string) error {
+	if si == nil {
+		return fmt.Errorf("stream info unavailable")
+	}
+	cfg := si.Config
+	if err := validateBrokerOwnedStreamShape(&cfg, []string{mqttQoS2AssignStreamSubjectPrefix + ">"}, wantReplicas); err != nil {
+		return err
+	}
+	if cfg.Retention != LimitsPolicy {
+		return fmt.Errorf("retention is %v (want limits)", cfg.Retention)
+	}
+	if cfg.Discard != DiscardOld {
+		return fmt.Errorf("discard is %v (want old)", cfg.Discard)
+	}
+	if cfg.MaxMsgsPer != 1 {
+		return fmt.Errorf("max_msgs_per_subject is %d (want 1)", cfg.MaxMsgsPer)
+	}
+	if cfg.MaxMsgs > 0 || cfg.MaxBytes > 0 || cfg.MaxAge > 0 {
+		return fmt.Errorf("global limits set (max_msgs=%d max_bytes=%d max_age=%v; want all unlimited): they would evict assignment records",
+			cfg.MaxMsgs, cfg.MaxBytes, cfg.MaxAge)
+	}
+	if len(cfg.Sources) > 0 {
+		return fmt.Errorf("stream has sources (want none): a foreign record could enter the assignment space")
+	}
+	if cfg.MaxMsgSize > 0 {
+		return fmt.Errorf("max_msg_size is %d (want unlimited): it would reject an assignment record independently of any broker preflight", cfg.MaxMsgSize)
+	}
+	if cfg.DenyDelete {
+		return fmt.Errorf("deny_delete is set: an assignment record could never be deleted")
+	}
+	if cfg.SubjectDeleteMarkerTTL != 0 {
+		return fmt.Errorf("subject_delete_marker_ttl is %v (want 0): marker messages would be read as assignment records", cfg.SubjectDeleteMarkerTTL)
+	}
+	// The bundle stamp: this stream carries the account's recovery epoch, which is
+	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// independently recoverable stores (issue #70).
+	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
+		return err
+	}
+	return nil
+}
+
+// refuseQoS2AssignRecords refuses a $MQTT_qos2assign stream that holds a record. No broker of
+// this format writes one: a record there was left by a test build with the removed shared
+// QoS 2 experiment enabled, it can own a delivery this broker cannot decode, and it is refused
+// rather than skipped. The COUNT decides, never the last sequence, which an emptied stream keeps.
+func refuseQoS2AssignRecords(si *StreamInfo) error {
+	if si != nil && si.State.Msgs != 0 {
+		return fmt.Errorf("the stream holds %d record(s) of the removed shared-subscription QoS 2 experiment, "+
+			"which this broker cannot read", si.State.Msgs)
+	}
+	return nil
+}
+
+// validateOutStream verifies $MQTT_out can carry the stored PUBRELs: appended, delivered by each
+// session's PUBREL consumer, and dropped with that consumer. Its conditions are part of format 4
+// (every broker of the format decides the same way about the same stream), which is why
+// DenyDelete stays fatal and DenyPurge stays an audited NON-prerequisite.
+//
+// InterestPolicy is load-bearing in BOTH directions: it is how a discarded session's
+// undelivered PUBRELs disappear when its durable is deleted, and it is why one must never be
+// stored before its consumer exists - a store with no interest returns success and keeps
+// nothing.
+//
+// maxAckPending is the broker's effective per-consumer cap
+// (opts.MQTT.MaxAckPending or mqttDefaultMaxAckPending). A stream
+// ConsumerLimits.MaxAckPending below it makes JetStream reject the PUBREL
+// durable create outright, so every QoS 2 resume fails; a limit at or
+// above the cap changes nothing, so only a lower one is fatal. A reload that
+// raises the broker cap past the stream limit is not covered by this startup
+// check; the consumer-create rejection remains the backstop (stated residual
+// in docs/CONFORMANCE.md).
+func validateOutStream(si *StreamInfo, wantReplicas, maxAckPending int, bundleEpoch string) error {
+	if si == nil {
+		return fmt.Errorf("stream info unavailable")
+	}
+	cfg := si.Config
+	if err := validateBrokerOwnedStreamShape(&cfg, []string{mqttOutSubjectPrefix + ">"}, wantReplicas); err != nil {
+		return err
+	}
+	if cfg.Retention != InterestPolicy {
+		return fmt.Errorf("retention is %v (want interest): a discarded session's undelivered PUBRELs would not be dropped with its consumer", cfg.Retention)
+	}
+	if cfg.MaxMsgsPer > 0 {
+		// A session's PUBRELs share one subject, so a per-subject cap would evict pending ones.
+		return fmt.Errorf("max_msgs_per_subject is %d (want unlimited)", cfg.MaxMsgsPer)
+	}
+	if cfg.MaxMsgs > 0 || cfg.MaxBytes > 0 || cfg.MaxAge > 0 {
+		return fmt.Errorf("global limits set (max_msgs=%d max_bytes=%d max_age=%v; want all unlimited): they would evict pending PUBREL state",
+			cfg.MaxMsgs, cfg.MaxBytes, cfg.MaxAge)
+	}
+	if len(cfg.Sources) > 0 {
+		return fmt.Errorf("stream has sources (want none): a foreign record could be delivered as a PUBREL")
+	}
+	if cfg.MaxMsgSize > 0 {
+		return fmt.Errorf("max_msg_size is %d (want unlimited): it would reject a PUBREL the broker max-payload preflight already admitted", cfg.MaxMsgSize)
+	}
+	if cfg.SubjectDeleteMarkerTTL != 0 {
+		return fmt.Errorf("subject_delete_marker_ttl is %v (want 0): marker messages would be delivered to a session's PUBREL consumer as if they were PUBRELs", cfg.SubjectDeleteMarkerTTL)
+	}
+	if cfg.MaxConsumers > 0 {
+		// One PUBREL durable per QoS 2 session, so a finite cap eventually rejects a
+		// legitimate session's resume.
+		return fmt.Errorf("max_consumers is %d (want unlimited): the broker creates per-session PUBREL durables, so a cap eventually rejects a legitimate session", cfg.MaxConsumers)
+	}
+	if cfg.ConsumerLimits.InactiveThreshold != 0 {
+		// A stream-forced inactivity threshold would give every session's PUBREL
+		// durable a delete timer, reaping resumable-session state while the client
+		// is offline.
+		return fmt.Errorf("stream imposes a consumer inactivity limit (%v): it would reap a disconnected session's PUBREL consumer", cfg.ConsumerLimits.InactiveThreshold)
+	}
+	if cfg.DenyDelete {
+		return fmt.Errorf("deny_delete is set: a stored PUBREL could not be deleted at its sequence")
+	}
+	if l := cfg.ConsumerLimits.MaxAckPending; l != 0 && l < maxAckPending {
+		return fmt.Errorf("stream consumer max_ack_pending limit is %d, below the broker's effective cap %d: JetStream would reject the PUBREL durable create, failing every QoS 2 resume", l, maxAckPending)
+	}
+	// The bundle stamp: this stream carries the account's recovery epoch, which is
+	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// independently recoverable stores (issue #70).
+	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
+		return err
+	}
+	return nil
 }

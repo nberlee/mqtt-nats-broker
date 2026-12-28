@@ -186,14 +186,6 @@ func (as *mqttAccountSessionManager) abandonPendingAcceptance(clientID string, a
 			Gen: al.rec.Gen, Tenure: al.rec.Tenure, OwnerTxn: al.rec.OwnerTxn,
 			SessWID: rec.WID, SessSeq: smsg.Sequence, Reason: mqttRetireAbandoned,
 		}
-		var affDur, pubRelDur string
-		if rec.Q2Aff != nil {
-			affDur = rec.Q2Aff.Durable
-		}
-		if rec.PubRel != nil {
-			pubRelDur = rec.PubRel.Durable
-		}
-		ret.AffineDurable, ret.AffineGen, ret.PubRelDurable = mqttAffineRetireDescriptor(affDur, rec.Q2AffGen, pubRelDur)
 		t, err = as.jsa.composeTeardownClaim(mqttTeardownClaimRequest{
 			ID: clientID, Epoch: as.sessStreamEpoch, Txn: mqttNewInflightNonce(), Prev: al.rec, PrevSeq: al.seq,
 			Retire: ret, RecSubj: recSubj, RecSeq: smsg.Sequence, Marker: body, Nonce: nonce,

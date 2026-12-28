@@ -411,8 +411,8 @@ func TestDuplicatePubCompOverTheReservationSettlesNothing(t *testing.T) {
 //
 // Mutation M19: the worker stops when its record is no longer the map's -> no attempt is observed
 // with member=false, and with the newer worker's cleanup held too the slot survives.
-// Mutation M14 (re-homed here when T5d's redelivery premise was removed): the worker hands
-// recorded-but-indeterminate cleanup to retainAndReconcileTerminal -> W1 makes no attempt after
+// Mutation M14 (re-homed here when T5d's redelivery premise was removed): the worker drops
+// a recorded-but-indeterminate cleanup -> W1 makes no attempt after
 // its detach.
 func TestDetachedWorkerKeepsItsCleanupOwnership(t *testing.T) {
 	t.Parallel()
@@ -557,7 +557,7 @@ func testPendingDrainWorld(t *testing.T, clientID string) (*testPubCompWorld, *m
 		t.Fatal("the PUBREL action was not acquired")
 	}
 	live := testSlotRefAt(t, w.e.sess, w.seed.pi, mqttInflightPubRelReady, true)
-	if res := w.e.sess.mqttTerminalizeOnPubComp(w.e.c, live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
+	if res := w.e.sess.mqttTerminalizeOnPubComp(live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
 		t.Fatalf("PUBCOMP over a live action concluded %+v", res)
 	}
 	if got := testRealExchangePhase(t, w.e, w.seed); got != mqttExchangeTerminalPendingDrain {

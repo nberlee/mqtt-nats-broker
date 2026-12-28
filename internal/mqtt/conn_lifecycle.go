@@ -164,7 +164,6 @@ func (s *Server) createMQTTClient(conn net.Conn, plain bool, ws *wsListenerConfi
 	now := time.Now()
 
 	mqtt := &mqtt{
-		experimentalSharedQoS2: opts.MQTT.ExperimentalSharedQoS2,
 		// The abort latch, made before the client exists anywhere another goroutine can
 		// close it (inbound_pipeline.go).
 		inAbort: make(chan struct{}),

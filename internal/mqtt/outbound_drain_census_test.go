@@ -42,7 +42,7 @@ import (
 // count; the token-retention test is what catches that.
 var mqttDrainEntrySites = map[string]mqttOutputSite{
 	"pubrel_action.go|mqttAcquirePubRelAction|startActionDrain":                {1, "the acquiring goroutine's unwind defer, before hand-off"},
-	"pubrel_action.go|acquireActionFromPublish|startActionDrain":               {1, "the acquiring goroutine's unwind defer, before hand-off"},
+	"pubrel_action.go|acquireActionFromIntent|startActionDrain":                {1, "the acquiring goroutine's unwind defer, before hand-off"},
 	"pubrel_action.go|resolveUnacquiredAction|startActionDrain":                {3, "the acquiring goroutine resolving its own failed acquisition"},
 	"pubrel_action.go|startActionDrain|scheduleActionReconcile":                {3, "a drain that already ran enrols its own retry"},
 	"pubrel_action.go|scheduleActionReconcile|noteOwedAction":                  {1, "a drain that already ran hands itself to shutdown"},

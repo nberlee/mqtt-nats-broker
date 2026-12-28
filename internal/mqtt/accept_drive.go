@@ -71,7 +71,7 @@ func mqttAcceptReadToSend(id, stage string) {
 // re-send after same-subject contention (10164); stepAllow charges its per-CONNECT allowance of
 // re-attempts for every other re-send or recomposition, which a re-drive does not replenish.
 func (sess *mqttSession) acceptOwnership(tok recordTx, cleanStart bool,
-	targets mqttCleanStartRetireTargets, budget *mqttOwnershipBudget, retryOK, stepAllow func() error,
+	budget *mqttOwnershipBudget, retryOK, stepAllow func() error,
 	willDelayCapable bool) (gen, tenure, nonce string, anchor *mqttWillAnchorRef, err error) {
 
 	jsa := budget.deadlineView(sess.jsa)
@@ -85,11 +85,6 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, cleanStart bool,
 	// admitted, so the composition contends only with what was admitted before it.
 	fg := sess.announceForegroundAuthority()
 	defer fg.release()
-	var retire mqttClosingTargets
-	if cleanStart {
-		retire.AffineDurable, retire.AffineGen, retire.PubRelDurable =
-			mqttAffineRetireDescriptor(targets.AffineDurable, targets.AffineGen, targets.PubRelDurable)
-	}
 	// THE BUDGET OUTLASTS THE PRE-ADMITTED WRITERS: each composition after the first follows a
 	// batch PROVEN never to land because the authority moved under it (resolveAcceptance's
 	// retry), which is contention, so it draws on the announcement's derived budget and the
@@ -158,7 +153,7 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, cleanStart bool,
 		r := mqttAcceptRequest{
 			ID: id, Epoch: epoch, Txn: mqttNewInflightNonce(), Tenure: mqttNewInflightNonce(),
 			Nonce: mqttNewInflightNonce(), At: time.Now().UnixNano(), CleanStart: cleanStart,
-			PriorExpiry: sess.expiryInterval, PriorClean: sess.clean, Retire: retire, RecordExists: sess.seq != 0,
+			PriorExpiry: sess.expiryInterval, PriorClean: sess.clean, RecordExists: sess.seq != 0,
 			DisplacedMarker: sess.displacedMarker, WillDelayCapable: willDelayCapable,
 			ForkCkPinned: sess.forkCkPinned, ForkCkSeq: sess.forkCkSeq,
 		}

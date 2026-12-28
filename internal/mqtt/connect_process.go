@@ -959,16 +959,13 @@ restoreSession:
 	// clean start over a LIVE serving authority does NOT destroy the record before acquiring
 	// ownership — that premature destruction is what issue #107's row-9 ordering corrects (Codex
 	// consult 6): the accepted batch displaces the predecessor record in place through a
-	// discarding handoff, so its identity (cshWID/cshSeq) is captured before the reset, its
-	// backing-resource targets ride the closing batch, and its held durables are cleaned only
-	// once the successor is serving. Left false, this is a plain discard or a resume.
+	// discarding handoff, so the durables it held are captured before the reset and are
+	// cleaned only once the successor is serving. Left false, this is a plain discard or a resume.
 	var (
 		cleanStartHandoff bool
 		cshRetiringGen    string
-		cshTargets        mqttCleanStartRetireTargets
+		cshPubRelDur      string
 		cshDurs           []string
-		cshQ2AffGen       string
-		cshQ2AffDur       string
 	)
 
 	if exists {
@@ -1177,17 +1174,16 @@ restoreSession:
 				cerr     error
 			)
 			// P2 (issue #107 8b): a clean start that will hand off from a SERVING predecessor names
-			// the retirement targets of the record the accepted batch DISPLACES, read here under
+			// the PUBREL consumer of the record the accepted batch DISPLACES, read here under
 			// the record fence and before the detach, never from this object's memory; and a
 			// clean start never discards where a marker built from memory could be continued into
 			// a receipt for a generation that may still serve. ONE disposition, defaulting to
 			// refuse with the incumbent intact (consult 123): see displacedRetireTargets.
-			var displaced *mqttCleanStartRetireTargets
+			var displacedPubRelDur string
+			var handoff bool
 			capsule, prepared, cerr = asm.retireBoundIncarnationChecked(es, func(s *mqttSession, p *mqttPreparedClear) error {
-				t, ok, derr := s.displacedRetireTargets(p)
-				if ok {
-					displaced = &t
-				}
+				var derr error
+				displacedPubRelDur, handoff, derr = s.displacedRetireTargets(p)
 				return derr
 			})
 			if cerr != nil {
@@ -1221,9 +1217,9 @@ restoreSession:
 			// authority must NOT destroy its record and then acquire ownership — that premature
 			// destruction leaves the authority serving with no record to hand off from, and the
 			// next transition refuses (issue #107 row-9 ordering, Codex consult 6). Instead the accepted
-			// batch displaces the predecessor record IN PLACE through a discarding handoff: its
-			// identity (cshWID/cshSeq) and its backing-resource targets are captured HERE, before
-			// the reset, and its held durables are cleaned only AFTER the successor is serving.
+			// batch displaces the predecessor record IN PLACE through a discarding handoff: the
+			// durables it held are captured HERE, before the reset, and are cleaned only AFTER the
+			// successor is serving.
 			// Absent or CLOSED authority — including a record already gone — keeps the ordinary
 			// destroy-then-create path.
 			es.mu.Lock()
@@ -1233,15 +1229,11 @@ restoreSession:
 			// (issue #107 8a; see mqttPreparedClear.auth): the disposition proved this object's record
 			// at s1Seq under an authority SERVING at s1Gen, or chose the discard arm, or refused
 			// (issue #107 8b; displacedRetireTargets). Nothing here re-decides it.
-			if displaced != nil {
-				// Quiesce the QoS 2 move fence exactly as destroy does — a move admitted before
-				// this point performs JetStream round trips, so draining it here is what stops
-				// one landing after the record has moved. (No inbound release is executing: the
-				// permit drained their leases.) Capture the
-				// retirement targets, then re-mint the object as a FRESH incarnation while KEEPING
+			if handoff {
+				// No inbound release is executing: the permit drained their leases. Capture the
+				// held durables, then re-mint the object as a FRESH incarnation while KEEPING
 				// seq at the predecessor's, because the handoff CAS is conditioned on it. No record
 				// and no resource is deleted on this path.
-				es.closeQ2AffAndDrain()
 				es.mu.Lock()
 				var durs []string
 				for sid, cc := range es.cons {
@@ -1269,8 +1261,7 @@ restoreSession:
 				}
 				cleanStartHandoff = true
 				cshRetiringGen = s1Gen
-				cshDurs, cshTargets = durs, *displaced
-				cshQ2AffGen, cshQ2AffDur = displaced.AffineGen, displaced.AffineDurable
+				cshDurs, cshPubRelDur = durs, displacedPubRelDur
 			} else if err := prepared.destroy(capsule.permit, false); err != nil {
 				if errors.Is(err, errMQTTClearSuperseded) {
 					// R1 at transition T1. The base this discard claimed is not current,
@@ -1397,19 +1388,14 @@ restoreSession:
 			es.clean, es.expiryInterval = sessClean, expiry
 		}
 		es.disconnectedAt = 0
-		// Clear these flags so we resubscribe to the PUBREL and session-affine QoS 2
-		// delivery subjects if needed: both subscriptions belonged to the previous
-		// connection and went with it, while the consumers behind them (and their
-		// pending deliveries) are session state that survives.
+		// Clear this flag so we resubscribe to the PUBREL delivery subject if needed: the
+		// subscription belonged to the previous connection and went with it, while the
+		// consumer behind it (and its pending deliveries) is session state that survives.
 		es.pubRelSubscribed = false
-		es.q2AffSubscribed = false
-		// A resumed session must re-prove its affine delivery path before any move
-		// may use it, and its PUBREL path before it stores a PUBREL: in both cases
-		// the persisted consumer config is not evidence that the consumer still
-		// exists, and $MQTT_out's interest retention silently drops what it stores
-		// when it does not. See ensureQ2AffineConsumerSubscription and
-		// ensurePubRelConsumerSubscription.
-		es.q2AffReady = false
+		// A resumed session must re-prove its PUBREL path before it stores a PUBREL: the
+		// persisted consumer config is not evidence that the consumer still exists, and
+		// $MQTT_out's interest retention silently drops what it stores when it does not.
+		// See ensurePubRelConsumerSubscription.
 		es.pubRelVerified = false
 		// A resumed session's retained (QoS 1/2) entries are deliberately NOT dropped here,
 		// and this is where they used to be (issue #103). An admitted retained exchange is
@@ -1567,12 +1553,6 @@ restoreSession:
 		return rd.admitCreateRetry()
 	}
 	for {
-		var driveTargets mqttCleanStartRetireTargets
-		if cleanStartHandoff {
-			// The predecessor's backing-resource targets ride the discarding handoff's closing
-			// batch (issue #107 row 9).
-			driveTargets = cshTargets
-		}
 		tl.begin("ownership")
 		// ONE BATCH PER ACCEPTANCE (issue #133): the ownership and the record land together or
 		// not at all, so nothing is left standing to finalize or abandon.
@@ -1580,7 +1560,7 @@ restoreSession:
 			es.flushFastCheckpointBeforeAccept()
 		}
 		ogen, otenure, ononce, oanchor, oerr := es.acceptOwnership(acceptTok,
-			!sessp, driveTargets, ownBudget, retryOK, stepAllow, mqttWillIsDelayed(c.mqtt.proto, cp.will, expiry))
+			!sessp, ownBudget, retryOK, stepAllow, mqttWillIsDelayed(c.mqtt.proto, cp.will, expiry))
 		if oerr == nil {
 			acceptNonce = ononce
 			// THE CONNECTION'S WILL ANCHOR, when its acceptance allocated one: the broker holding
@@ -1622,18 +1602,17 @@ restoreSession:
 	}
 	// A clean-start HANDOFF has now installed the successor SERVING authority. The metadata
 	// batch displaced the predecessor record; the later finalization closed the predecessor
-	// generation with Discard, sealed its inventory ledger and enrolled its affine target for
-	// recovery; its source and PUBREL consumers were enrolled when they were provisioned. Its
-	// SHARED acquisition ledger, in the $MQTT.shared. space, is in neither batch: the recovery executor seals
-	// and releases it under the same closure and certifies only once it reads sealed and empty
-	// (issue #107 7e). The classification transfers the rest to the recovery executor (issue #107 7d)
-	// and what remains here is the generation's inbound QoS 2 holds and ordinary registers,
-	// best-effort: no record of the predecessor generation is left to withhold and nothing adopts
-	// a retry, so a cleanup error does not itself fail a CONNECT whose successor is already
-	// serving, and what it leaves is the orphan sweep's, licensed by that discarding closure
-	// (docs/CONFORMANCE.md, "A session teardown fails closed on an unreadable in-flight
-	// register"). Cleanup ownership stays partitioned; classification runs before any physical
-	// delete (Codex consult 6). See sess_teardown_partition.go.
+	// generation with Discard and sealed its inventory ledger; its source and PUBREL consumers were
+	// enrolled when they were provisioned. Its SHARED acquisition ledger, in the $MQTT.shared. space,
+	// is in neither batch: the recovery executor seals and releases it under the same closure and
+	// certifies only once it reads sealed and empty (issue #107 7e). The classification transfers the
+	// rest to the recovery executor (issue #107 7d) and what remains here is the generation's inbound
+	// QoS 2 holds and ordinary registers, best-effort: no record of the predecessor generation is left
+	// to withhold and nothing adopts a retry, so a cleanup error does not itself fail a CONNECT whose
+	// successor is already serving, and what it leaves is the orphan sweep's, licensed by that
+	// discarding closure (docs/CONFORMANCE.md, "A session teardown fails closed on an unreadable
+	// in-flight register"). Cleanup ownership stays partitioned; classification runs before any
+	// physical delete (Codex consult 6). See sess_teardown_partition.go.
 	if cleanStartHandoff {
 		tl.begin("predecessor")
 		// The acceptance batch committed the predecessor's discarding closure: its retirement is
@@ -1641,8 +1620,7 @@ restoreSession:
 		// root with every other outstanding generation (kickRetirementAfterAcceptance).
 		target := &mqttTeardownTarget{
 			id: cid, idHash: es.idHash, gen: cshRetiringGen,
-			durs: cshDurs, pubRelDur: cshTargets.PubRelDurable,
-			q2AffGen: cshQ2AffGen, q2AffDur: cshQ2AffDur,
+			durs: cshDurs, pubRelDur: cshPubRelDur,
 		}
 		if own, cerr := asm.classifyTeardownGeneration(cid, asm.sessStreamEpoch, cshRetiringGen, target); cerr != nil {
 			es.jsa.c.Errorf("MQTT: clean-start predecessor classification for %q: %v", cid, cerr)
@@ -2318,8 +2296,8 @@ restoreSession:
 	// gate opens only once the leave has settled.
 	//
 	// The cost is bounded and paid by QoS 0 alone: it has no redelivery to wait for, so
-	// mqttDeliverMsgCbQoS0 DROPS while the verdict is unopened, whereas QoS 1/2, PUBREL and
-	// affine deliveries wait. A dropped QoS 0 message is what QoS 0 means; serving one under a
+	// mqttDeliverMsgCbQoS0 DROPS while the verdict is unopened, whereas QoS 1/2 and
+	// PUBREL deliveries wait. A dropped QoS 0 message is what QoS 0 means; serving one under a
 	// membership whose ownership is still unproven is not recoverable.
 	//
 	// Every exit below therefore owes the verdict a terminal: open on success, abandon on
@@ -2780,8 +2758,7 @@ restoreSession:
 	// rather than being dropped in silence behind a Session-Present acknowledgement.
 	//
 	// The CONNECT's record transaction ends HERE, before the resume work below.
-	// resendPendingRedelivery re-establishes the affine QoS 2 path under a
-	// transaction of its own, and the fence's blocking form would deadlock against
+	// resendPendingRedelivery opens a transaction of its own, and the fence's blocking form would deadlock against
 	// one still held by this frame. Idempotent, so the deferred release is a no-op.
 	endAcceptTx()
 

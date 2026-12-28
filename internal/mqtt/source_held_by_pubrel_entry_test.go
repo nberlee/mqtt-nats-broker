@@ -22,8 +22,7 @@ import "testing"
 // promoted PUBREL action entry, the recovered placeholder, PUBCOMP's terminal reservation —
 // and each is staged ALONE, so a predicate that reads only some of them fails here.
 //
-// The negative cases are the ones the predicate must not swallow: a sourceless (retained)
-// exchange, and a source on the experimental slot-only class, which keeps its own order.
+// The negative case is the one the predicate must not swallow: a sourceless (retained) exchange.
 func TestSourceRepresentedByAPubRelEntryIsNotAdmitted(t *testing.T) {
 	const (
 		srcDur  = "f115-src"
@@ -47,7 +46,7 @@ func TestSourceRepresentedByAPubRelEntryIsNotAdmitted(t *testing.T) {
 	}
 	promoted := func() *mqttPending {
 		act := &mqttSendAction{slot: slot(srcDur, srcSeq)}
-		return mqttPromotePubRelAction(nil, act, relDur, 3, testInflightAckSubject(relDur, 3, 1))
+		return mqttPromotePubRelAction(act, relDur, 3, testInflightAckSubject(relDur, 3, 1))
 	}
 	placeholder := func() *mqttPending {
 		return mqttNewPubRelPlaceholder(srcDur, srcSeq, mqttNewInflightNonce())
@@ -108,17 +107,6 @@ func TestSourceRepresentedByAPubRelEntryIsNotAdmitted(t *testing.T) {
 		}
 		if sess.sourcePendingPubRelLocked(srcDur, srcSeq) {
 			t.Fatal("a sourceless exchange spoke for a source")
-		}
-	})
-
-	t.Run("slot-only source", func(t *testing.T) {
-		aff := mqttQ2AffineConsumerDurablePrefix + "f115"
-		pub := &mqttPending{jsDur: aff, sseq: srcSeq, slot: slot(aff, srcSeq)}
-		sess := &mqttSession{pendingPubRel: map[uint16]*mqttPending{
-			pi: mqttNewPubRelSuccessor(nil, pub, relDur, 0, _EMPTY_),
-		}}
-		if sess.sourcePendingPubRelLocked(aff, srcSeq) {
-			t.Fatal("the slot-only class is declined by the ordinary predicate; it keeps its own order")
 		}
 	})
 }

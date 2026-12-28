@@ -155,12 +155,9 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 }
 
 // mqttDeliveryHoldable reports whether this subscription's offers may be held: a non-shared QoS 1/2
-// subscription, or a shared one granted QoS 1 while the experimental affine shared QoS 2 option is
-// off. Its collected offers are the fresh register-backed deliveries (publish_deliver.go's batchable:
-// a non-shared QoS 2 one, a shared QoS 1 one with its acquisition);
-// a shared QoS 0 delivery and a hand-back flush what was collected before acting. With the affine
-// option on, a shared subscription never holds: the affine move ignores its flush's result, so it
-// must never meet a collected run.
+// subscription, or a shared one granted QoS 1. Its collected offers are the fresh register-backed
+// deliveries (publish_deliver.go's batchable: a non-shared QoS 2 one, a shared QoS 1 one with its
+// acquisition); a shared QoS 0 delivery and a hand-back flush what was collected before acting.
 func mqttDeliveryHoldable(sub *subscription) bool {
 	cc := sub.client
 	if cc == nil || cc.mqtt == nil || cc.mqtt.sess == nil {
@@ -168,7 +165,7 @@ func mqttDeliveryHoldable(sub *subscription) bool {
 	}
 	sess := cc.mqtt.sess
 	sess.mu.Lock()
-	ok := sub.mqtt != nil && (!sub.mqtt.shared || (sub.mqtt.qos == 1 && !cc.mqtt.experimentalSharedQoS2))
+	ok := sub.mqtt != nil && (!sub.mqtt.shared || sub.mqtt.qos == 1)
 	sess.mu.Unlock()
 	return ok
 }

@@ -459,17 +459,10 @@ var mqttTestPubRelDeliveryDoneHookV atomic.Pointer[func(sub *subscription, reply
 // seam here it is unreachable from a test: the enqueue returns too quickly to be raced,
 // so a fixture would have to call the primitive directly and would then prove nothing
 // about this callback's own wiring.
-// mqttTestCustodyTransferV counts ENTRIES to the inline custody repair, which is the only
-// way to observe its once-per-delivery contract. Counting durable writes cannot: one
-// legitimate invocation issues up to mqttInflightStoreAttempts of them, because
-// casInflightSlot retries internally, so a write count conflates "the repair ran twice"
-// with "one repair retried".
-var mqttTestCustodyTransferV atomic.Pointer[func()]
-
 var mqttTestPubRelWriteBlockV atomic.Pointer[func()]
 
-// The two MIXED output sites (issue #107 WP-F step 1): the raw writers that still carry supported QoS 0
-// and actionless acknowledgements beside issue #300's slot-only QoS 1/2, and so stay outside both
+// The two MIXED output sites (issue #107 WP-F step 1): the raw writers that still carry QoS 0
+// and actionless acknowledgements, and so stay outside both
 // boundaries. A call count cannot say which traffic a site carries; this hook lets a test watch the
 // frames themselves and show that no supported QoS 1/2 PUBLISH or PUBREL ever passes.
 const (

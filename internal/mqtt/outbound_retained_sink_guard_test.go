@@ -94,8 +94,7 @@ func TestSourcelessCoordinatesAreRefusedAtEveryOrdinarySink(t *testing.T) {
 			})
 			refused(t, "the source cache", func() bool {
 				sc := &mqttInflightSourceCache{as: e.asm, consumers: map[string]*ConsumerInfo{}, known: map[string]bool{},
-					resolved: map[string]bool{}, states: map[string]mqttInflightSourceState{},
-					subjects: map[string]string{}}
+					resolved: map[string]bool{}, states: map[string]mqttInflightSourceState{}}
 				sc.resolve([]*mqttInflightRecord{rec})
 				return len(sc.known) == 0 && len(sc.states) == 0
 			})

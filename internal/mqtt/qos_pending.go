@@ -47,35 +47,12 @@ type mqttPending struct {
 	// replayHint is the NAK this process owes the entry's replay (replay_hint.go): armed only
 	// where recovery installs an acting register entry or the resume's allowance cuts a replay.
 	replayHint mqttReplayHint
-	// q2AffClaim is the subject of the assignment claim that authorized this
-	// delivery, set only for a session-affine shared QoS 2 copy. It travels with
-	// the pending entry because the claim's affine-side completion can only be
-	// recorded from the terminal paths (PUBREC, expiry, oversize discard), which
-	// see the packet identifier and nothing else. See qos2_shared_affine.go.
-	q2AffClaim string
-	// q2AffCopy is the SUBJECT of the copy this delivery carried, OBSERVED by the
-	// delivery gate rather than derived from anything. It travels with the claim
-	// subject because the terminal transition must be bound to the copy it belongs to:
-	// re-reading whatever claim occupies the subject at PUBREC time would credit a
-	// replacement election with a delivery it never made, and a bare incarnation
-	// cannot say WHICH copy a claim reference is for — so a reference naming another
-	// claim's valid subject would let that claim's own copy be acknowledged away
-	// unpublished (issue #69).
-	q2AffCopy string
-	// pubRelAffRef is the affine assignment reference carried by the STORED PUBREL
-	// this entry tracks, read back off the record by mqttDeliverPubRelCb rather than
-	// remembered from the PUBREC. That is what makes it available on a connection that
-	// did not store it — the crash window this whole mechanism exists for — so PUBCOMP
-	// can refuse to acknowledge a PUBREL away while the proof it carries is unrecorded.
-	// Meaningful on pendingPubRel entries only.
-	pubRelAffRef mqttPubRelAffineRef
-
 	// qos is this exchange's RECORDED QoS, and the wire QoS of every PUBLISH admitted for
 	// it. Ordinarily that is the value its in-flight register holds; a RETAINED allocation
 	// has no register until its admission lands, so until then it is the QoS selected when
 	// the identifier was allocated, which the admission then records. It is NOT a claim
 	// that a transmission happened: an admitted replacement donates the occupant's QoS to
-	// an allocation that may never have been transmitted (storeInflightRegister's
+	// an allocation that may never have been transmitted (the ladder's
 	// same-source arm). This broker has no durable "was transmitted" fact: its one durable
 	// transmission fact is the opposite one, the allocation's unsent marker, which proves
 	// the PUBLISH never went out (issue #76, issue #90).
@@ -139,7 +116,7 @@ type mqttPending struct {
 	// regForeign marks a reservation NO TERMINAL PATH MAY SETTLE. The identifier stays
 	// reserved (the client may hold it), but nothing acts
 	// on the record behind it. Only recovery installs it, over a record this object may not
-	// install — unreadable, an affine pair its own source does not prove, a shared shape
+	// install — unreadable, a shared shape
 	// this broker does not write, or a member of a source group recovery refused as a whole
 	// (poisoned) — where settling it would destroy the evidence on the strength of the
 	// state that was just refused. See inflight_register.go.
@@ -191,20 +168,13 @@ type mqttPending struct {
 	// answers are correct (present: proven-unsent, DUP=0; absent: possibly-attempted, DUP=1).
 	intentUnresolved bool
 
-	// terminalReconcile marks the in-memory reservation installed after PUBCOMP when
-	// terminal slot cleanup could not be confirmed. The durable terminal slot remains
-	// the authority; this bit only prevents duplicate retry workers for its local
-	// reservation. See retainAndReconcileTerminal.
-	terminalReconcile bool
-
 	// pubCompAnswered marks a TERMINAL RESERVATION: the Hold this broker installs once it has
 	// decided the exchange complete and owns its advance to pubrel_terminal. Set only by
 	// mqttNewTerminalReservation, whose every installer follows the exchange's PUBCOMP — the
 	// handler's conversion, an owed or recorded completion, a drain or recovery that observed
-	// the terminal slot or the exchange's recorded Terminal phase — or, for the slot-only class,
-	// recovery's own completion decision. No PUBREL is owed for such an exchange, so a stored
-	// PUBREL of it is withheld before admission (answeredByPubComp). See docs/ARCHITECTURE.md,
-	// "A PUBREL exchange decided complete is not admitted again".
+	// the terminal slot or the exchange's recorded Terminal phase. No PUBREL is owed for such an
+	// exchange, so a stored PUBREL of it is withheld before admission (answeredByPubComp). See
+	// docs/ARCHITECTURE.md, "A PUBREL exchange decided complete is not admitted again".
 	pubCompAnswered bool
 
 	// (see the session's piSpaceIncomplete for the other half of R3)
@@ -503,8 +473,7 @@ type mqttSendAction struct {
 	// without a client, as the shutdown pass is — can still record its abandonment on the
 	// connection it was acquired for. outAction is the exact action record an ORDINARY acquisition
 	// landed through the authority, published under sess.mu in the section that moves the holder
-	// tentative -> acquired, and never on an adoption. Nil for a slot-only holder, which has no
-	// authority record (the experimental affine class, issue #300).
+	// tentative -> acquired, and never on an adoption. Nil until an acquisition lands.
 	exec      *mqttExecCell
 	lin       string
 	outAction *mqttOutboundAction

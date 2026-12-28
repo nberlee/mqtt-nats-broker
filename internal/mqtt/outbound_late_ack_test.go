@@ -1112,7 +1112,7 @@ func TestDifferentSourceArmReservesAPossiblyAttemptedOccupant(t *testing.T) {
 	if pi != 11 || !isNew {
 		t.Fatalf("fixture: the allocation must land on the occupied identifier 11, got %d (new %v)", pi, isNew)
 	}
-	if e.sess.admitInflightPublish(e.c, pi, 2, dur, 600, e.nonceOf(pi), _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, pi, 2, dur, 600, e.nonceOf(pi), nil) {
 		t.Fatal("an allocation over a possibly-attempted occupant of another delivery must not be admitted")
 	}
 	if !askedOccupant.Load() {
@@ -1325,7 +1325,7 @@ func TestInheritedReplacementCancellationEnrolsTheDrain(t *testing.T) {
 		return out, err
 	}
 	e.asm.mu.Unlock()
-	e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil)
 	if !registerOnly.Load() {
 		t.Fatal("witness: the admission never landed a register-only replacement over the inherited occupant")
 	}
@@ -1360,13 +1360,11 @@ func TestInheritedReplacementCancellationEnrolsTheDrain(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // T12. Marker-only arm 4 must not wedge the genuine population: a cancellation whose unsent marker
-// STANDS is still withdrawn (WithdrawnUnsent) and its register cleaned, for every class.
+// STANDS is still withdrawn (WithdrawnUnsent) and its register cleaned.
 //   - `tombstone-then-door`: the production cancellation writer over a marker-standing ordinary
 //     register withdraws in the same batch; the door then finishes the tombstone (exchange ended).
 //   - `teardown-ladder`: the consumer teardown's register ladder (purge, then voidRegistersOnStream)
 //     withdraws and deletes the never-sent obligation, register and marker both.
-//   - `affine`: an EXPERIMENTAL AFFINE (slot-only) pair with its marker standing is removed whole by
-//     the same ladder; nothing is fabricated for a class with no exchange.
 func TestMarkerBackedCancellationStillWithdraws(t *testing.T) {
 	t.Parallel()
 	t.Run("tombstone-then-door", func(t *testing.T) {
@@ -1410,36 +1408,6 @@ func TestMarkerBackedCancellationStillWithdraws(t *testing.T) {
 		testCustodyEventually(t, "the withdrawn obligation's charge is released", func() bool {
 			return !testCustodyHasExchange(f.e.sess, f.lin)
 		})
-	})
-	t.Run("affine", func(t *testing.T) {
-		t.Parallel()
-		a := newT36Affine(t, "f088-t12-affine")
-		if !a.e.sess.storeInflightRegister(a.e.c, a.pi, a.qos, a.dur, a.sseq, a.nonce, _EMPTY_, _EMPTY_) {
-			t.Fatal("fixture: the affine pair must land")
-		}
-		marker, _ := a.e.loadMarker(t, a.pi)
-		if rec, _ := a.register(t); rec == nil || marker == nil || !mqttDurIsSlotOnlyClass(rec.Dur) {
-			t.Fatalf("fixture: a slot-only pair with its marker standing is required, got %+v / %+v", rec, marker)
-		}
-		a.e.sess.mu.Lock()
-		regs, _ := a.e.sess.purgeConsumerPendingLocked(a.dur, mqttTestLicenceLocked(a.e.sess, nil))
-		a.e.sess.mu.Unlock()
-		if len(regs) != 1 || regs[0].pi != a.pi {
-			t.Fatalf("fixture: the teardown must void exactly the never-sent affine pair, got %+v", regs)
-		}
-		if unproven := a.e.sess.voidRegistersOnStream(a.e.c, regs, mqttLicenceOf(a.e.c)); unproven {
-			t.Fatal("the marker-backed affine void must be proven on the register store")
-		}
-		if rec, smsg := a.register(t); smsg != nil {
-			t.Fatalf("the marker-backed affine register must be removed, got %+v", rec)
-		}
-		testCustodyEventually(t, "the affine marker follows its register", func() bool {
-			m, _ := a.e.loadMarker(t, a.pi)
-			return m == nil
-		})
-		if x := a.exchange(); x != nil {
-			t.Fatalf("an affine delivery has no exchange, so none may be fabricated: %+v", x)
-		}
 	})
 }
 
@@ -2063,14 +2031,10 @@ func testCancelledOccupantOn(t *testing.T, e *testInflightEnv, dur string, sseq 
 	e.asm.testInflightMarkerLoad = func(subject string) (*StoredMsg, error) {
 		if subject == markerSubject {
 			o.probes.Add(1)
-			// Class tag: the occupant the probe is asked about, read beside it.
+			// The occupant the probe is asked about, read beside it.
 			tag := "probe"
 			if r, _, _ := e.asm.jsa.loadInflightRecord(o.subject); r != nil && r.Cancelled {
-				if mqttDurIsSlotOnlyClass(r.Dur) {
-					tag = "probe(slot-only cancelled)"
-				} else {
-					tag = "probe(ordinary cancelled)"
-				}
+				tag = "probe(ordinary cancelled)"
 			}
 			o.note(tag)
 		}
@@ -2129,7 +2093,7 @@ func TestMarkerlessCancelledOccupantIsReplacedRegisterOnly(t *testing.T) {
 		e.asm.mu.Unlock()
 		// Non-fatal: the admission's verdict follows from the replacement below, which is the target
 		// (M26).
-		if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+		if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
 			t.Errorf("the allocation over a refuted cancellation must be admitted (events %v)", o.log())
 		}
 		if !registerOnly.Load() {
@@ -2213,7 +2177,7 @@ func TestCancelledOccupantMarkerIndeterminateAbandons(t *testing.T) {
 		return write()
 	}
 	e.asm.mu.Unlock()
-	if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, _EMPTY_, _EMPTY_, nil) {
+	if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
 		t.Fatal("an allocation over a cancelled occupant whose marker is indeterminate must not be admitted")
 	}
 	if o.probes.Load() == 0 {
@@ -2239,64 +2203,6 @@ func TestCancelledOccupantMarkerIndeterminateAbandons(t *testing.T) {
 	if inst == 0 {
 		t.Fatal("the abandoned identifier must stay excluded")
 	}
-}
-
-// T22c (WP3 edit 7, all classes: C4 section 4). An EXPERIMENTAL AFFINE (slot-only) occupant with
-// an occupant cancellation and its unsent marker STANDING: the pre-classification probe runs for
-// this class too (witness, class-tagged, before any delete), the genuine cancellation is reaped
-// through the door at its exact sequence, and the create is retried and lands this allocation's
-// pair.
-//
-// INPUT, STATED: the affine occupant pair is seeded through the slot-only pair writer and its
-// cancellation written at the raw register boundary (no in-memory entry for it).
-func TestAffineCancelledOccupantMarkerBackedCleanup(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "f088-t22c")
-	affDur := mqttQ2AffineConsumerDurablePrefix + e.sess.idHash + "_" + nuid.Next()[:6]
-	const sseq = 9
-	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 11)
-	occ := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 11, Dur: affDur, Seq: sseq, QoS: 2,
-		Nonce: mqttNewInflightNonce()})
-	if _, err := e.asm.storeInflightPair(subject, 0, 0, occ); err != nil {
-		t.Fatalf("fixture: seeding the affine occupant pair: %v", err)
-	}
-	if m, _ := e.loadMarker(t, 11); m == nil || m.Nonce != occ.Nonce {
-		t.Fatalf("fixture: the occupant's marker must stand, got %+v", m)
-	}
-	e.sess.mu.Lock()
-	e.sess.last_pi = 10
-	e.sess.mu.Unlock()
-	o := testCancelledOccupantOn(t, e, affDur, sseq, 2, occ, false)
-	if !mqttDurIsSlotOnlyClass(o.occ.Dur) {
-		t.Fatalf("fixture: the occupant must be slot-only, got %+v", o.occ)
-	}
-	if !e.sess.storeInflightRegister(e.c, o.pi, 2, affDur, sseq, o.nonce, _EMPTY_, _EMPTY_) {
-		t.Fatalf("the create must be retried and land after the marker-backed cleanup (events %v)", o.log())
-	}
-	events := o.log()
-	firstProbe, firstDelete := -1, -1
-	for i, ev := range events {
-		if firstProbe < 0 && ev == "probe(slot-only cancelled)" {
-			firstProbe = i
-		}
-		if firstDelete < 0 && ev == "delete:"+itoa(int(o.occSeq)) {
-			firstDelete = i
-		}
-	}
-	if firstProbe < 0 {
-		t.Fatalf("witness: the pre-classification probe never ran for the slot-only cancelled occupant (events %v)", events)
-	}
-	if firstDelete < 0 || firstDelete < firstProbe {
-		t.Fatalf("the occupant must be reaped at its exact sequence %d after the probe (events %v)", o.occSeq, events)
-	}
-	rec, _ := e.loadRegister(t, 11)
-	if rec == nil || rec.Nonce != o.nonce || rec.Cancelled || !mqttDurIsSlotOnlyClass(rec.Dur) {
-		t.Fatalf("the retried create must land this allocation's register, got %+v", rec)
-	}
-	if m, _ := e.loadMarker(t, 11); m == nil || m.Nonce != o.nonce {
-		t.Fatalf("the retried create must land this allocation's marker, got %+v", m)
-	}
-	t.Logf("observed events: %v", events)
 }
 
 // T1 (issue #99 takeover stranding, memory half). The client refused PUBRECs L on broker A; A's in-call

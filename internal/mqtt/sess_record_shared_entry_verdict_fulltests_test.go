@@ -35,6 +35,7 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			entry  func(r *testSharedAdmitRig) (sid string, cc map[string]any)
+			member string // one more top-level member of the record, instead of a Cons entry
 			refuse bool
 		}{
 			// Each refused row carries exactly one of the three marks.
@@ -50,6 +51,9 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 				entry: func(r *testSharedAdmitRig) (string, map[string]any) {
 					return "plain/topic", map[string]any{"durable_name": r.dur}
 				}},
+			// The state of the removed shared QoS 2 experiment is refused by the same decode, and
+			// its references-only reading (mqttRetiredSessionReferences) must not reach an executor.
+			{name: "a member of the removed shared QoS 2 experiment", refuse: true, member: "q2affgen"},
 			{name: "control: the record as saved"},
 		} {
 			t.Run(exec.name+"/"+tc.name, func(t *testing.T) {
@@ -78,6 +82,9 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 					sid, cc := tc.entry(r)
 					testRewriteSessionRecordCons(t, r.e, sess.id, sid, cc)
 				}
+				if tc.member != _EMPTY_ {
+					testRewriteSessionRecord(t, r.e, sess.id, func(m map[string]any) { m[tc.member] = "x" })
+				}
 
 				exec.run(r, gen)
 
@@ -101,6 +108,20 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 // leaving every other key exactly as stored.
 func testRewriteSessionRecordCons(t *testing.T, e *testInflightEnv, clientID, sid string, cc map[string]any) {
 	t.Helper()
+	testRewriteSessionRecord(t, e, clientID, func(m map[string]any) {
+		cons, _ := m["cons"].(map[string]any)
+		if cons == nil {
+			cons = make(map[string]any)
+		}
+		cons[sid] = cc
+		m["cons"] = cons
+	})
+}
+
+// testRewriteSessionRecord rewrites a client's stored record through edit, leaving every key it
+// does not touch exactly as stored.
+func testRewriteSessionRecord(t *testing.T, e *testInflightEnv, clientID string, edit func(m map[string]any)) {
+	t.Helper()
 	smsg := testLoadRawSessionRecord(t, e, clientID)
 	if smsg == nil {
 		t.Fatalf("no record for %q to rewrite", clientID)
@@ -109,12 +130,7 @@ func testRewriteSessionRecordCons(t *testing.T, e *testInflightEnv, clientID, si
 	if err := json.Unmarshal(smsg.Data, &m); err != nil {
 		t.Fatalf("decode the stored record: %v", err)
 	}
-	cons, _ := m["cons"].(map[string]any)
-	if cons == nil {
-		cons = make(map[string]any)
-	}
-	cons[sid] = cc
-	m["cons"] = cons
+	edit(m)
 	body, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)

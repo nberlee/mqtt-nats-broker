@@ -100,22 +100,6 @@ type mqttRecoveryBudget struct {
 	left     int
 	reserve  int
 	progress int
-	// readiness is the ONE account-wide readiness attempt a pass may make.
-	//
-	// The assignment stream is keyed by GROUP DURABLE, not by client, so establishing that a
-	// retiring generation's assignments are discarded is an account-wide walk and cannot be
-	// expressed as a filtered one. Charging it against the per-operation budget does not bound
-	// it — it starves it: with a stable population larger than one pass, the budget expires
-	// before the walk reaches the end, every pass repeats the same prefix, and readiness is never
-	// published. That is permanent starvation on a FINITE population, which is a different thing
-	// from the absent latency bound this mechanism does state.
-	//
-	// So the readiness attempt is bounded by COUNT rather than by operations: at most one per
-	// pass, run to completion, and cancellable between RECORD UNITS — a unit already entered
-	// finishes, nested retries and mutations included. It costs exactly what the
-	// production teardown already pays for the same generation — `discardQ2AffClaimsFor` is that
-	// same account-wide walk — so the pass performing it adds no cost that the teardown did not.
-	readiness bool
 	// refused records that the CURRENT visit had an attempt refused by its client's foreground
 	// coordinator (admitRecoveryAttempt). Sticky for the visit: it admits nothing more, and the
 	// visit reports itself REFUSED however its later bookkeeping goes. visitRecoveryRoot clears it
@@ -160,25 +144,6 @@ func (b *mqttRecoveryBudget) fitsAUnit() bool {
 	return b.left-b.reserve >= mqttRecoveryMinimumUnit
 }
 
-// takeReadinessAttempt claims this pass's single account-wide readiness attempt.
-func (b *mqttRecoveryBudget) takeReadinessAttempt() bool {
-	if b.readiness {
-		return false
-	}
-	b.readiness = true
-	return true
-}
-
-// readinessSpent says whether this pass has already performed its one account-wide readiness walk.
-//
-// The pass ENDS after the root that spent it (see walkRecoveryShard), which is what makes the
-// single attempt fair: a root that spends the attempt and fails is left behind by the shard's own
-// traversal position, so the next visit to that shard offers the attempt to its SIBLING rather
-// than to the same failing root again.
-func (b *mqttRecoveryBudget) readinessSpent() bool {
-	return b.readiness
-}
-
 // mqttRecoveryPassRuns counts COMPLETED passes, for the tests that wait on one. Package level and
 // atomic because several account managers sweep concurrently and an observer watches across them.
 var mqttRecoveryPassRuns atomic.Uint64
@@ -186,9 +151,8 @@ var mqttRecoveryPassRuns atomic.Uint64
 // sweepOutboundRecovery walks part of the directory and finishes what it can.
 //
 // stop is checked between store operations rather than only between roots, so shutdown latency is
-// bounded by one operation rather than by a whole sweep — EXCEPT inside the account-wide readiness
-// walk, whose granularity is one RECORD-PROCESSING UNIT (see performAffineReadiness), and plus the
-// bounded progress bookkeeping a stopping pass still performs.
+// bounded by one operation rather than by a whole sweep, plus the bounded progress bookkeeping a
+// stopping pass still performs.
 func (as *mqttAccountSessionManager) sweepOutboundRecovery(s *Server, stop func() bool) {
 	defer mqttRecoveryPassRuns.Add(1)
 
@@ -217,11 +181,6 @@ func (as *mqttAccountSessionManager) sweepOutboundRecovery(s *Server, stop func(
 			continue
 		}
 		as.walkRecoveryShard(s, hdr, hdrSeq, b, stop)
-		if b.readinessSpent() {
-			// The shard walk has already written its traversal position, so ending the pass here
-			// costs root throughput for this pass and nothing durable.
-			return
-		}
 		if !b.fitsAUnit() {
 			return
 		}
@@ -285,19 +244,6 @@ func (as *mqttAccountSessionManager) walkRecoveryShard(s *Server, hdr *mqttDirSh
 			}
 		}
 		pos++
-		if b.readinessSpent() {
-			// THE READINESS QUANTUM IS THE TRAVERSAL QUANTUM. The attempt is spent BEFORE either
-			// helper can succeed, so a root whose proof resolution fails permanently would take it
-			// on every pass and a sibling visited after it would never get one — the roots are
-			// visited in ordinal order, so that starvation is stable rather than incidental.
-			//
-			// Ending the walk here, AFTER pos has advanced past this root and BEFORE another root
-			// is visited, couples the two: the shard resumes at the sibling, and the failing root
-			// comes back on the next cycle. The break falls through to the traversal write below
-			// rather than returning, because a position that is never persisted starves exactly
-			// the sibling this is here to protect.
-			break
-		}
 	}
 
 	// THE TRAVERSAL POSITION IS WRITTEN BACK AGAINST THE HEADER AS IT NOW STANDS, so a concurrent
@@ -335,10 +281,6 @@ func (as *mqttAccountSessionManager) walkRecoveryShard(s *Server, hdr *mqttDirSh
 func (as *mqttAccountSessionManager) visitRecoveryRoot(s *Server, root *mqttRecoveryRoot,
 	rootSeq uint64, b *mqttRecoveryBudget, stop func() bool) (refused bool) {
 
-	// COUNTED, so that "the pass ends after the root that spends the readiness attempt" is a
-	// measurable fact rather than a claim. Whether that coupling holds cannot be read off the
-	// starvation it prevents: reproducing the starvation needs two roots whose sweeps roll in
-	// lockstep, which no fixture can arrange deterministically.
 	if h := mqttTestRecoveryRootVisitHookV.Load(); h != nil {
 		(*h)()
 	}
@@ -449,8 +391,7 @@ func (as *mqttAccountSessionManager) visitAdmittedRecoveryRoot(s *Server, root *
 
 // mqttTestRecoveryRootVisitHookV fires once per root the pass visits.
 //
-// Package level for the same reason the readiness seam is: the walk is reached through helpers
-// that hold no test state.
+// Package level because the walk is reached through helpers that hold no test state.
 var mqttTestRecoveryRootVisitHookV atomic.Pointer[func()]
 
 // reportPacedRecoveryVisit hands a periodic visit whose consumer delete found no paced slot (issue

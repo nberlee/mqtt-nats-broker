@@ -64,7 +64,7 @@ func scanProvenance(t *testing.T) (sites map[provSite]int, funcs map[string]*ast
 		return "expr"
 	}
 	persist := map[string]bool{
-		"storeCancellationTombstone": true, "opTombstoneRegister": true, "storePendingFenceCAS": true,
+		"storeCancellationTombstone": true, "opTombstoneRegister": true,
 	}
 	for _, e := range entries {
 		name := e.Name()
@@ -137,9 +137,8 @@ var frozenProvenance = map[provSite]int{
 	// The withdraw-unsent ending: an occupant cancellation beside the exchange's ending.
 	{fn: "mqttWithdrawUnsentTransition", what: "Cancelled=true"}:                        1,
 	{fn: "mqttWithdrawUnsentTransition", what: "CancelOrigin=mqttCancelOriginOccupant"}: 1,
-	// The fence's two persistence paths, one per class (rule 2).
-	{fn: "storeCancellationTombstone", what: "call storePendingFenceCAS"}: 1,
-	{fn: "storeCancellationTombstone", what: "call opTombstoneRegister"}:  1,
+	// The fence's one persistence path (rule 2).
+	{fn: "storeCancellationTombstone", what: "call opTombstoneRegister"}: 1,
 	// THE BOUNDARY'S expected bodies (not writers): the tombstone-register and withdraw-unsent
 	// rules compare the member against the occupant with an occupant cancellation set.
 	{fn: "checkRegisterReplacements", what: "Cancelled=true"}:                        1,
@@ -216,7 +215,7 @@ func TestCancellationRegisterProducersAreFrozen(t *testing.T) {
 		})
 		return found
 	}
-	for _, fn := range []string{"storeInflightCAS", "storeInflightPair", "casInflightSlot"} {
+	for _, fn := range []string{"storeInflightCAS", "casInflightSlot"} {
 		if !refuses(fn, "mqttRefuseGenericFenceWrite") {
 			t.Errorf("%s does not refuse a pending-fence body: a generic sink could mint the provenance", fn)
 		}
@@ -224,12 +223,9 @@ func TestCancellationRegisterProducersAreFrozen(t *testing.T) {
 	if !refuses("clearCertifiedActionToken", "mqttCancelOriginPendingCreate") {
 		t.Error("clearCertifiedActionToken does not state the generic fence refusal")
 	}
-	if !refuses("storePendingFenceCAS", "mqttValidPendingFence") {
-		t.Error("storePendingFenceCAS writes without validating the fence form")
-	}
 
 	// THE RECOVERY PARTITION DIVERTS FENCES FIRST: before the shared-record exchange validation
-	// and before any affine claim pass sees a register.
+	// and before any later route sees a register.
 	fd := funcs["recoverInflightRegistersOnce"]
 	if fd == nil {
 		t.Fatal("recoverInflightRegistersOnce is gone")
@@ -254,8 +250,8 @@ func TestCancellationRegisterProducersAreFrozen(t *testing.T) {
 	if divert == token.NoPos {
 		t.Fatal("recovery no longer identifies pending fences")
 	}
-	for _, later := range []string{"sharedRecordUnsupported", "claimRecoveredTransferableInflight",
-		"claimRecoveredRetiredPubRelInflight"} {
+	for _, later := range []string{"sharedRecordUnsupported", "classifyRecoveredRetained",
+		"recoverExchangeRouteLocked", "bindRecoveryOpaqueLocked"} {
 		p := first[later]
 		if p == token.NoPos {
 			t.Errorf("recovery no longer calls %s: re-derive this ordering assertion", later)

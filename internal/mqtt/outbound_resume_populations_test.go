@@ -310,7 +310,7 @@ func TestDelayedAdmissionAgainstTheSuccessorsFinalize(t *testing.T) {
 			if pi == 0 || !isNew {
 				t.Fatalf("allocate: pi=%d isNew=%v", pi, isNew)
 			}
-			e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, _EMPTY_, _EMPTY_, nil)
+			e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil)
 			e.asm.mu.Lock()
 			e.asm.testAdmitWrite = nil
 			e.asm.mu.Unlock()

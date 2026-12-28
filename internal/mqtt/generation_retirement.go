@@ -40,7 +40,7 @@ const mqttTransitionRetireGeneration mqttTransitionKind = "retire-generation"
 
 // mqttGenerationPurgeFilters are every subject filter of generation gen of the client of idHash.
 // Generation identities are never reissued, so the filters need no class list: the exact
-// records keyed by the generation (closure, ledger, completion certificate, readiness, teardown
+// records keyed by the generation (closure, ledger, completion certificate, teardown
 // binding), everything keyed below it (duties, resources, exchanges, actions, close
 // certificates, material, canonical PUBRELs, generation-scoped outcomes), and its shared ledger.
 func mqttGenerationPurgeFilters(idHash, gen string) []string {

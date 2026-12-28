@@ -136,10 +136,10 @@ func newMQTTAbandonedAckBindingFromTerminal(sess *mqttSession, epoch, subject st
 func newMQTTAckRouteBinding(sess *mqttSession, ack *mqttPending) *mqttAllocationAckBinding {
 	// A RETAINED entry is not routed by an AckRoute: its register names its materialization
 	// (Payload), which the entry does not carry, so a binding built from the entry could not match
-	// its register; it keeps HEAD's handling. The experimental slot-only class is issue #300's.
+	// its register; it keeps HEAD's handling.
 	if sess == nil || sess.asm == nil || ack == nil || !ack.slot.slotOK() || ack.slot.name.gen != sess.gen ||
 		ack.slot.name.idHash != sess.idHash || ack.regNonce == _EMPTY_ || ack.ev.lin == _EMPTY_ ||
-		ack.slot.nonce != ack.regNonce || mqttDurIsSlotOnlyClass(ack.jsDur) || ack.kind == mqttPendingRetained {
+		ack.slot.nonce != ack.regNonce || ack.kind == mqttPendingRetained {
 		return nil
 	}
 	return &mqttAllocationAckBinding{

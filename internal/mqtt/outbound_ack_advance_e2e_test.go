@@ -28,11 +28,11 @@ import (
 //
 // This is the row-3 completion flip reaching production: an ordinary obligation carries a
 // durable exchange, so the client's acknowledgement must move the exchange off PUBLISH — a
-// slot-only write would leave the exchange at PUBLISH for recovery to resend under a fresh
+// write of the slot alone would leave the exchange at PUBLISH for recovery to resend under a fresh
 // identifier, the very at-most-once break the exchange exists to close.
 //
 // Mutation check: revert the `case mqttInflightPublish:` arm of attemptTerminalRegisterRelease
-// to the slot-only advancePublishTerminal for an ordinary slot, and the exchange stays at
+// to a CAS of the slot alone, and the exchange stays at
 // PUBLISH here.
 func TestOrdinaryPubAckAdvancesExchangeToTerminal(t *testing.T) {
 	t.Parallel()
@@ -160,7 +160,7 @@ func testExchangePhaseIs(t *testing.T, sess *mqttSession, nonce string, want mqt
 // what a deliver executor will act on, and a PUBLISH-phase exchange reads as delivery owed for a
 // message the client has already accepted.
 //
-// Mutation M1: route the PUBREC's exchange arm back to the slot-only CAS, and the exchange stays
+// Mutation M1: route the PUBREC's exchange arm back to a CAS of the slot alone, and the exchange stays
 // at PUBLISH and the verdict is deliver.
 func TestOrdinaryPubRecAdvancesExchangeToPubRecObserved(t *testing.T) {
 	t.Parallel()
@@ -261,16 +261,9 @@ func TestOrdinaryPubRecReattemptsALostBatch(t *testing.T) {
 	testMQTTFlush(t, sub, nil, subr)
 }
 
-// A SHARED slot's acknowledgement completes slot-only, without an exchange lookup.
-//
-// A shared-group delivery is admitted by the pre-issue #107 writer until 7a, so it has no exchange;
-// the class gate recognises it by its durable's prefix, BEFORE any read, and ends it on the slot
-// alone. Without that prefix answer the gate would look the exchange up, find none, and refuse —
-// and a refused terminal cleanup writes nothing and parks on its continuation, so the register
-// would stand on the identifier indefinitely.
-//
-// Mutation M2: delete the shared/affine prefix exemption, and the register is never removed.
-func TestSharedPubAckCompletesSlotOnly(t *testing.T) {
+// A shared-group QoS 1 delivery's PUBACK removes its register: left standing, it would hold the
+// identifier indefinitely.
+func TestSharedPubAckRemovesItsRegister(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptionsV5()
 	s := testMQTTRunServer(t, o)

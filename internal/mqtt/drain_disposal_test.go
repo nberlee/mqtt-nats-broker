@@ -421,7 +421,7 @@ func TestSubscribeRollbackMustNotResurrectARetiredDrain(t *testing.T) {
 
 	tok := sess.beginRecordTx()
 	consSnap := map[string]*ConsumerConfig{}
-	sess.rollbackSubscribePacket(c, tok, nil, consSnap, snap, true)
+	sess.rollbackSubscribePacket(c, tok, nil, consSnap, snap)
 
 	sess.mu.Lock()
 	revived, revivedRev := sess.drains[sid], sess.drainByDur[dur]
@@ -478,7 +478,7 @@ func TestRetirementIsTerminalAfterDisposal(t *testing.T) {
 	}
 
 	tok := sess.beginRecordTx()
-	sess.rollbackSubscribePacket(c, tok, nil, map[string]*ConsumerConfig{}, snap, true)
+	sess.rollbackSubscribePacket(c, tok, nil, map[string]*ConsumerConfig{}, snap)
 	sess.mu.Lock()
 	back := sess.drains[sid]
 	sess.mu.Unlock()

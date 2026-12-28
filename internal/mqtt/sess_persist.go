@@ -19,13 +19,82 @@ package mqtt
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // mqttPersistedSessionFields is mqttPersistedSession without its methods, so its
 // UnmarshalJSON can run the ordinary decode without recursing into itself.
 type mqttPersistedSessionFields mqttPersistedSession
+
+// mqttPersistedSessionWire is the session record as it is decoded: the supported fields, and the
+// two members of the removed shared QoS 2 experiment, read only so that their PRESENCE is seen.
+type mqttPersistedSessionWire struct {
+	*mqttPersistedSessionFields
+	Q2Aff    json.RawMessage `json:"q2aff"`
+	Q2AffGen json.RawMessage `json:"q2affgen"`
+}
+
+// errMQTTSessRecordRetiredSharedQoS2 marks the decode's refusal of a session record that carries
+// state of the removed shared QoS 2 experiment. It has a type of its own because an undecodable
+// record ends an account-wide walk, and nothing ever removes this one: the two walks that
+// protect resources by reference still read its references (mqttRetiredSessionReferences).
+var errMQTTSessRecordRetiredSharedQoS2 = errors.New("the session record carries state of the removed " +
+	"shared-subscription QoS 2 experiment, which this broker does not support: stop this account's " +
+	"brokers and recreate the broker-owned JetStream state (the $MQTT_* streams)")
+
+// mqttRefuseRetiredSharedQoS2 refuses a decoded record that names the experiment's state: either of
+// its two members, whatever the value; a shared membership at QoS 2 or above, which a supported
+// broker never stores because it grants QoS 1; or its durable under a plain or drained subscription.
+func mqttRefuseRetiredSharedQoS2(w *mqttPersistedSessionWire) error {
+	refuse := func(what string) error {
+		return fmt.Errorf("session %q: %s: %w", w.ID, what, errMQTTSessRecordRetiredSharedQoS2)
+	}
+	switch {
+	case w.Q2Aff != nil:
+		return refuse("it has a q2aff member")
+	case w.Q2AffGen != nil:
+		return refuse("it has a q2affgen member")
+	}
+	for key, m := range w.SharedSubs {
+		if m.QoS >= 2 {
+			return refuse(fmt.Sprintf("shared subscription %q has QoS %d", key, m.QoS))
+		}
+	}
+	for sid, cc := range w.Cons {
+		if mqttDurIsRetiredAffine(cc.Durable) {
+			return refuse(fmt.Sprintf("subscription %q names consumer %q", sid, cc.Durable))
+		}
+	}
+	for sid, d := range w.Drains {
+		if d != nil && d.Cons != nil && mqttDurIsRetiredAffine(d.Cons.Durable) {
+			return refuse(fmt.Sprintf("drain %q names consumer %q", sid, d.Cons.Durable))
+		}
+	}
+	return nil
+}
+
+// mqttRetiredSessionReferences reads what a record refused with errMQTTSessRecordRetiredSharedQoS2
+// REFERENCES. The result may only protect a resource from deletion: it is not a session, and
+// nothing may be restored, executed, rewritten or deleted on the strength of it.
+func mqttRetiredSessionReferences(b []byte) (*mqttPersistedSession, error) {
+	ps := &mqttPersistedSession{}
+	if err := json.Unmarshal(b, (*mqttPersistedSessionFields)(ps)); err != nil {
+		return nil, err
+	}
+	return ps, nil
+}
+
+// mqttRetiredAffineDurablePrefix names the per-session consumer of the removed shared QoS 2
+// experiment. mqttDurIsRetiredAffine is asked only where a stored record is decoded, so that a
+// record naming one is refused; nothing past a decode ever sees such a name.
+const mqttRetiredAffineDurablePrefix = "$MQTT_Q2AFF_"
+
+func mqttDurIsRetiredAffine(dur string) bool {
+	return strings.HasPrefix(dur, mqttRetiredAffineDurablePrefix)
+}
 
 // UnmarshalJSON refuses a record whose Cons carries an entry no broker writes: a subscription
 // mapped to null, or a SHARED group consumer configuration (mqttSharedConsInRecord).
@@ -41,7 +110,8 @@ type mqttPersistedSessionFields mqttPersistedSession
 // that each must remember to check. The enumeration missed readers twice: the overdue CONNECT
 // discard and record-driven expiry deadlocked on a null entry and the orphan sweep panicked
 // (issue #235), and both release-verdict executors closed and released an acquisition on the
-// say-so of a shared entry's record. An absent, empty or null cons map promises nothing and
+// say-so of a shared entry's record. State of the removed shared QoS 2 experiment is refused here
+// for the same reason (mqttRefuseRetiredSharedQoS2). An absent, empty or null cons map promises nothing and
 // decodes as before.
 //
 // The decode is in place, so a caller's pre-seeded field survives an omitted key exactly as
@@ -49,7 +119,8 @@ type mqttPersistedSessionFields mqttPersistedSession
 // it. Only a refusal, which follows a successful field decode, resets the receiver, so
 // nothing can act on the content it refused.
 func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
-	if err := json.Unmarshal(b, (*mqttPersistedSessionFields)(ps)); err != nil {
+	wire := mqttPersistedSessionWire{mqttPersistedSessionFields: (*mqttPersistedSessionFields)(ps)}
+	if err := json.Unmarshal(b, &wire); err != nil {
 		return err
 	}
 	for sid, cc := range ps.Cons {
@@ -76,6 +147,10 @@ func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
 					"a shape this format does not define (a prototype of it wrote one); the session must be recreated", id, sid)
 			}
 		}
+	}
+	if err := mqttRefuseRetiredSharedQoS2(&wire); err != nil {
+		*ps = mqttPersistedSession{}
+		return err
 	}
 	return nil
 }
@@ -115,8 +190,6 @@ func (sess *mqttSession) buildPersistedSessionLocked() mqttPersistedSession {
 		SharedSubs:        sess.sharedSubs,
 		Cons:              cons,
 		PubRel:            sess.pubRelConsumer,
-		Q2Aff:             sess.q2AffConsumer,
-		Q2AffGen:          sess.q2AffGen,
 		Gen:               sess.gen,
 		VoidedRegs:        mqttSortedNonces(sess.voidedRegNonces),
 		AcqReleases:       sess.acqReleasesSortedLocked(),

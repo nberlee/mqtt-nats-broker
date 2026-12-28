@@ -48,9 +48,6 @@ import "sync/atomic"
 // attempt prepared while it served CASes a sequence the change has since moved past. A preparing,
 // reserving or absent authority refuses instead — a cancelled intent restores its predecessor's
 // generation, and nothing here may read a transient state as retirement.
-//
-// The slot-only (experimental affine) class has no authority to advance, and keeps its plain
-// disposal; its cancellation durability is issue #300's.
 
 // mqttTestPendingFenceDisposalHookV observes each decision for a test: whether an advance was
 // committed and the result. Nil in production.
@@ -93,9 +90,6 @@ func (sess *mqttSession) fenceBeforePendingFenceDisposal(subject string, cur *mq
 
 	if cur == nil {
 		return false
-	}
-	if mqttDurIsSlotOnlyClass(cur.Dur) {
-		return true
 	}
 	advanced := false
 	if h := mqttTestPendingFenceDisposalHookV.Load(); h != nil {

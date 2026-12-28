@@ -217,17 +217,15 @@ func (e *testOutboundEnv) claimTr(t *testing.T, prev *mqttOutboundAuthority, pre
 	if prev != nil && (al.status != mqttOutboundValid || al.rec.Rev != prev.Rev) {
 		t.Fatalf("the claim %q expects a predecessor at revision %d, but the authority reads %v", txn, prev.Rev, al.status)
 	}
-	return e.accept(t, txn, gen, tenure, true, mqttClosingTargets{})
+	return e.accept(t, txn, gen, tenure, true)
 }
 
 // accept is one acceptance and its bind, of whatever shape the standing authority calls for: a
 // creation, a reopen, a resume (clean false over a serving authority) or a Clean Start handoff,
-// whose closing enrols the retire targets. It returns the bind and the authority's sequence.
-func (e *testOutboundEnv) accept(t *testing.T, txn, gen, tenure string, clean bool,
-	retire mqttClosingTargets) (*mqttAuthorityTransition, uint64) {
-
+// It returns the bind and the authority's sequence.
+func (e *testOutboundEnv) accept(t *testing.T, txn, gen, tenure string, clean bool) (*mqttAuthorityTransition, uint64) {
 	t.Helper()
-	return testAcceptAndBind(t, &e.asm.jsa, e.asm.domainTk, e.id, e.epoch, txn, gen, tenure, clean, retire)
+	return testAcceptAndBind(t, &e.asm.jsa, e.asm.domainTk, e.id, e.epoch, txn, gen, tenure, clean)
 }
 
 // testAdmitNothing is an admission that carries no obligation of its own.

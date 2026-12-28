@@ -265,7 +265,7 @@ type mqttAccountSessionManager struct {
 	testFinalizeStore func(subject string, expectSeq uint64, rec *mqttWillOutbox) (uint64, error)
 
 	// testSessionLoad, when non-nil, replaces the point session-record load used by
-	// the orphan QoS 2 sweep and the shared-affine record refusal for THIS account
+	// the orphan QoS 2 sweep and the incarnation proof for THIS account
 	// manager only (instance-scoped). Set/read under mu. Used to drive a decision on
 	// a synthesized record and to inject a load error so the caller defers on an
 	// indeterminate read. Nil in production. See loadFenceSession.
@@ -489,32 +489,6 @@ type mqttAccountSessionManager struct {
 	// A returned error abandons the claim as indeterminate. Nil in production.
 	testQoS2PreClaim func(holdSubject, gen string, holdSeq uint64) error
 
-	// Seams for the shared-subscription QoS 2 session-affine move
-	// (qos2_shared_affine.go), instance-scoped and set/read under mu. Each step is
-	// routed separately because every interesting failure here is "this ONE
-	// operation did not commit while the others did": a claim CAS that is rejected
-	// or lost, a copy store that succeeds while its response is lost, or a load
-	// that is indeterminate rather than absent. Nil in production.
-	testQ2AffClaimStore func(subject string, expectSeq uint64, rec *mqttQ2AffClaim) (uint64, error)
-	testQ2AffClaimLoad  func(subject string) (*mqttQ2AffClaim, uint64, error)
-	testQ2AffCopyStore  func(subject string, hdrLen int, msg []byte) (uint64, error)
-	testQ2AffCopyLoad   func(subject string) (*StoredMsg, error)
-
-	// testQ2AffMoveDone, when non-nil, reports the resolved disposition of every
-	// shared QoS 2 move attempt on this account manager. Like testQoS2FinalizeDone,
-	// it exists because the decision is often unobservable on the wire: a contender
-	// that correctly declines to deliver sends nothing at all, and "declined" and
-	// "still running" look identical to a reader. Nil in production.
-	testQ2AffMoveDone func(claimSubject string, res mqttQ2AffMoveResult)
-
-	// testQ2AffCopyAck, when non-nil, replaces the CONFIRMED acknowledgement of an
-	// affine copy on the retired-source recovery route. That route's correctness is an
-	// ORDER — record AffineDone, then confirm the ack, then forget the retirement — and
-	// the order is only observable if a test can make each step succeed or fail
-	// independently. A real confirmed ack needs a live JetStream delivery, which cannot
-	// be staged around a seeded claim. Nil in production.
-	testQ2AffCopyAck func(reply string) error
-
 	// testSharedGroupLookupFail, when non-nil, is consulted for each group durable the
 	// resume's batched verification classifies, and a non-nil return replaces that
 	// durable's outcome with an INDETERMINATE one.
@@ -552,47 +526,6 @@ type mqttAccountSessionManager struct {
 	// production.
 	testSharedGroupLookupErr func(call int) error
 
-	// testQ2AffPreMaterialize, when non-nil, runs immediately BEFORE the
-	// claimed->materialized CAS, after the copy has been stored. It is the only
-	// seam inside the window where the copy is visible to a live affine consumer
-	// but the claim does not yet authorize delivery — the window the delivery gate
-	// exists for. A returned error abandons the transition. Nil in production.
-	testQ2AffPreMaterialize func(claimSubject string, seq uint64) error
-
-	// testQ2AffConsumerLookup, when non-nil, replaces EVERY affine consumer
-	// lookup: the contender's, before it restores a durable on behalf of an absent
-	// winner, and the owner's, inside the recovery that follows a create already
-	// refused for a storage-type conflict. It exists to prove a negative — the
-	// owner's PROVISIONING path performs no lookup at all, so a lookup forced to
-	// fail must leave every owner-side shape working exactly as it does today
-	// (issue #68). A lookup added outside lookupQ2AffineConsumer is invisible here,
-	// which is why that helper is the single route. Nil in production.
-	testQ2AffConsumerLookup func(durable string) (*ConsumerInfo, error)
-
-	// testQ2AffConsumerCreate, when non-nil, replaces the create-or-update a
-	// CONTENDER issues to restore an absent winner's affine durable. It carries the
-	// request so a test can assert WHAT was sent — which storage type was adopted,
-	// and, by counting, that a refusal happened with no create attempted at all.
-	// That last one is not observable any other way: most of D1's refusals produce
-	// the same final state as a create that was issued and then rejected. Nil in
-	// production.
-	testQ2AffConsumerCreate func(cfg *ConsumerConfig) (*JSApiConsumerCreateResponse, error)
-
-	// testQ2AffOutStreamInfo, when non-nil, replaces the $MQTT_out lookup a
-	// CONTENDER makes to read the live consumer limits before restoring a durable.
-	// An unreadable stream must be indeterminate rather than "no limits", and there
-	// is no non-destructive way to stage that against a real stream. Nil in
-	// production.
-	testQ2AffOutStreamInfo func() (*StreamInfo, error)
-
-	// testQ2AffSourceProbe, when non-nil, is called at the top of q2AffSourceGone and
-	// changes NOTHING about its answer. A pure observer, and the only way to prove the
-	// ORDER of the sourceless rule's two reads: that rule must read the source first and
-	// the copy LAST, so the reading its CAS consumes is as fresh as possible, and no
-	// existing seam can witness the source read at all. Nil in production, where the
-	// cost is one nil check.
-	testQ2AffSourceProbe func(*mqttQ2AffClaim)
-
 	// Seams for the outbound in-flight register (inflight_register.go),
 	// instance-scoped and set/read under mu. Routed only through the register's own
 	// store and load so a test can fail, stall or observe the write that must
@@ -620,10 +553,10 @@ type mqttAccountSessionManager struct {
 	// resumeEntitlementServes), for rigs that drive the whole store through these hooks.
 	testResumeAuthorityLoad func(id string) mqttAuthorityLoad
 	// testAckAdvance wraps the atomic acknowledgement advance (advanceExchangeAck), the write
-	// that REPLACES the slot-only CAS for an ordinary obligation, so the store seam above no
-	// longer sees it. It runs between the pre-batch read and the commit: a hook can refuse the
-	// batch, report a landed batch as failed ("response lost"), or land a racing write before
-	// calling write(). Keyed on req.To by the caller. Nil in production.
+	// that advances the register, so the store seam above never sees it. It runs between the pre-batch
+	// read and the commit: a hook can refuse the batch, report a landed batch as failed ("response
+	// lost"), or land a racing write before calling write(). Keyed on req.To by the caller. Nil in
+	// production.
 	testAckAdvance func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error)
 	// testDrainComplete wraps the PUBREL holder's atomic drain completion
 	// (completeExchangeDrain) exactly as testAckAdvance wraps the acknowledgement advance.
@@ -765,19 +698,11 @@ type mqttAccountSessionManager struct {
 	// suppress the delete rather than race it. Nil in production.
 	testInflightDelete func(seq uint64) error
 
-	// testInflightStorePair, when non-nil, replaces the atomic PAIR store (register plus
-	// unsent marker). A hook that reports success models "landed, response lost", which
-	// is the ambiguous outcome the nonce re-read resolves — for the pair as for the single
-	// register (testInflightStore). Nil in production.
-	testInflightStorePair func(subject string, regExpect, markerExpect uint64, r *mqttInflightRecord) (uint64, error)
 	// testInflightMarkerLoad, when non-nil, replaces the authoritative read of an unsent
 	// marker's subject. It exists so a fixture can stage the three read outcomes the
 	// marker boundary keeps apart — absent, present, indeterminate — on a chosen subject
 	// while every other load reaches real JetStream. Nil in production.
 	testInflightMarkerLoad func(subject string) (*StoredMsg, error)
-	// testMarkerGhosts is the marker a hooked register store (testInflightStore) claims
-	// to have landed beside each register subject, by nonce. See storeInflightPair.
-	testMarkerGhosts map[string]mqttTestMarkerGhost
 
 	// testRestoreFilterFail fails exactly ONE named exit of the CONNECT restore, for
 	// exactly one sid. Per-exit rather than a blanket failure because a fixture has
@@ -1424,10 +1349,8 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 				// this broker may have left behind, while this one walks a durable directory
 				// that any broker may walk at any time, so there is nothing about a fresh start
 				// that makes it urgent. It checks shutdown between store operations, so it adds
-				// at most one operation to the shutdown latency of this goroutine — except
-				// inside its account-wide readiness walk, where the granularity is one bounded
-				// RECORD UNIT rather than one operation, plus the pass's own bounded progress
-				// bookkeeping. See performAffineReadiness for why that walk cannot be charged.
+				// at most one operation to the shutdown latency of this goroutine, plus the
+				// pass's own bounded progress bookkeeping.
 				as.sweepOutboundRecovery(s, func() bool {
 					select {
 					case <-closeCh:
@@ -1613,7 +1536,12 @@ func (as *mqttAccountSessionManager) sweepOrphanedConsumersBefore(s *Server, cut
 	// Walk every session record; any referenced durable is not an orphan.
 	if err := as.walkSessionRecords(func(smsg *StoredMsg) error {
 		ps := &mqttPersistedSession{}
-		if err := json.Unmarshal(smsg.Data, ps); err != nil {
+		err := json.Unmarshal(smsg.Data, ps)
+		if errors.Is(err, errMQTTSessRecordRetiredSharedQoS2) {
+			// Refused, but its references are readable and still protect what they name.
+			ps, err = mqttRetiredSessionReferences(smsg.Data)
+		}
+		if err != nil {
 			// An undecodable record may still reference candidates: abort. That includes a
 			// shape this broker does not write, which the decode refuses (UnmarshalJSON).
 			s.Warnf("MQTT orphaned consumer sweep: unable to decode session record at sequence %v: %v", smsg.Sequence, err)
@@ -2295,16 +2223,11 @@ RESTORE:
 	}
 	ps.Gen = recGen
 
-	// A shared QoS 2 membership with no affine generation predates the affine path,
-	// and is REFUSED here rather than resumed. It has to be caught before the
-	// branches below: the teardown adoption derives shared durable names from every
-	// SharedSubs key, the overdue discard runs clear() over the same set, and an
-	// ordinary resume would REWRITE the record — after which materializeQ2AffOnBehalf
-	// reads the empty generation as proof the winner is gone and discards an
-	// assignment owed to a delivery already started. The sweep and both expiry paths
-	// enforce the same rule, so the record is uninterpretable everywhere rather than
-	// only where it is convenient. See mqttValidateRecordAffinePair.
-	if aerr := mqttValidateRecordAffinePair(ps, hash); aerr != nil {
+	// A shared membership without its acquisition references is REFUSED here rather than
+	// resumed, before the branches below: the teardown adoption and the overdue discard act on
+	// every SharedSubs key, and an ordinary resume would REWRITE the record. The sweep and both
+	// expiry paths enforce the same rule. See mqttValidateRecordSharedMemberships.
+	if aerr := mqttValidateRecordSharedMemberships(ps); aerr != nil {
 		return nil, false, fmt.Errorf("restoring session %q: %w; this record was written by "+
 			"a pre-release development broker and its format is not supported: stop this "+
 			"account's brokers and recreate the broker-owned JetStream state (the $MQTT_* "+
@@ -2404,8 +2327,6 @@ RESTORE:
 		sess.restoreDrainsFromRecord(ps)
 		sess.sharedSubs = ps.SharedSubs
 		sess.pubRelConsumer = ps.PubRel
-		sess.q2AffConsumer = ps.Q2Aff
-		sess.q2AffGen = ps.Q2AffGen
 		// Wait for the deletes (like the clean-start discard): a queued no-wait
 		// delete of the deterministic PUBREL durable could otherwise race the new
 		// session recreating it.
@@ -2453,13 +2374,6 @@ RESTORE:
 	sess.voidedRegsRev, sess.voidedRegsSavedRev, sess.voidedRegsHandoffRev = 0, 0, 0
 	sess.restoreDrainsFromRecord(ps)
 	sess.pubRelConsumer = ps.PubRel
-	// A persisted affine consumer proves only that one once existed: it may since
-	// have been deleted or have drifted from the persisted config. q2AffReady
-	// therefore stays FALSE here and is set only by
-	// ensureQ2AffineConsumerSubscription, after the delivery subscription is
-	// installed and the real consumer is create-or-update verified.
-	sess.q2AffConsumer = ps.Q2Aff
-	sess.q2AffGen = ps.Q2AffGen
 	sess.expiryInterval = ps.ExpiryInterval
 	sess.disconnectedAt = ps.DisconnectedAt
 	// The BYTES of the record just restored. The parent is nil because this broker did not
@@ -2471,4 +2385,14 @@ RESTORE:
 	sess.setRestoredGrantBodyLocked(smsg.Data)
 	as.addSession(sess, true)
 	return sess, true, nil
+}
+
+// server returns the Server behind this account manager's internal JetStream
+// client, for logging from paths that are handed no other context. Nil only in
+// hand-built test managers.
+func (as *mqttAccountSessionManager) server() *Server {
+	if as.jsa.c == nil {
+		return nil
+	}
+	return as.jsa.c.srv
 }

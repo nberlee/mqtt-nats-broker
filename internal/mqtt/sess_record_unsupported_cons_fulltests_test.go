@@ -85,7 +85,7 @@ func TestOverdueRecordWithANullConsumerEntryIsRefusedAndReleasesTheGate(t *testi
 	al := e.asm.jsa.loadOutboundAuthority(e.cid, e.asm.sessStreamEpoch)
 	if al.status == mqttOutboundAbsent {
 		testAcceptAndBindAs(t, &e.asm.jsa, e.asm.domainTk, e.cid, e.asm.sessStreamEpoch, mqttNewInflightNonce(),
-			_EMPTY_, mqttNewInflightNonce(), false, mqttClosingTargets{}, false)
+			_EMPTY_, mqttNewInflightNonce(), false, false)
 		al = e.asm.jsa.loadOutboundAuthority(e.cid, e.asm.sessStreamEpoch)
 	}
 	if al.rec == nil {

@@ -27,8 +27,8 @@ import (
 // an EVIDENCE DISPOSITION. The bit is no longer evidence that a PUBLISH was never sent (arm 4 is
 // marker-only, WP3 edit 1): a reader may treat it as a shape constraint, a provenance check, a
 // trigger for a MARKER probe, the recogniser of a refuted (marker-absent) clearance, its own
-// write's idempotence, the tombstone of an exchange a withdrawal positively ENDED, a conservative
-// exclusion that destroys nothing, or issue #300's experimental affine class — and never as a
+// write's idempotence, the tombstone of an exchange a withdrawal positively ENDED, or a conservative
+// exclusion that destroys nothing — and never as a
 // licence to destroy or free an ordinary register on the bit alone. A new reader fails this census
 // until it is classified here. Writers are T32's (TestCancellationRegisterProducersAreFrozen).
 
@@ -56,10 +56,6 @@ const (
 	// Conservative: the bit EXCLUDES the record from a claim, contest or admission, or retains
 	// it; nothing is destroyed or freed on it.
 	cancelledConservative cancelledDisposition = "conservative"
-	// Issue #300's EXPERIMENTAL AFFINE claim pass: a matching-nonce slot-only tombstone is that
-	// class's close decision and its exact generation is DELETED on the bit. Outside the ordinary
-	// contract (P-f); recorded here so the uniform rule (Q3) can see it, not classified as evidence-safe.
-	cancelledAffineClaimClose cancelledDisposition = "affine-claim-close"
 )
 
 // cancelledBacking names the behavioural tests that witness each disposition.
@@ -74,8 +70,6 @@ var cancelledBacking = map[cancelledDisposition][]string{
 	cancelledIdempotence:     {"TestWithdrawCancellationTombstoneEndsTheObligation"},
 	cancelledEndedWithdrawal: {"TestWithdrawLandedBeforeACrashIsFinishedByTheNextPass"},
 	cancelledConservative:    {"TestPendingFenceFromTheProducerIsDroppedOnColdResume"},
-	cancelledAffineClaimClose: {"TestPendingFenceFromTheProducerIsDroppedOnColdResume",
-		"TestMarkerBackedCancellationStillWithdraws"},
 }
 
 // frozenCancelledReaders is the FROZEN census: every production function reading `.Cancelled`
@@ -102,8 +96,8 @@ var frozenCancelledReaders = map[string]struct {
 		"the pre-classification marker probe's trigger"},
 	"settleOwnLandedRegister": {1, cancelledMarkerGated,
 		"our own ended (withdrawn) tombstone is reaped only through the gated door and the allocation abandoned"},
-	"recoverInflightRegistersOnce": {6, cancelledMarkerGated,
-		"the genuine-cancellation arm requires the walked marker (edit 4; and its observation seam); the custody-contest exclusions are conservative routings. (The exchange-reach exemption for a cancelled register was REMOVED: an occupant cancellation without its exchange is P-d2 and reserved like any register.)"},
+	"recoverInflightRegistersOnce": {3, cancelledMarkerGated,
+		"the genuine-cancellation arm requires the walked marker (edit 4; and its observation seam). (The exchange-reach exemption for a cancelled register was REMOVED: an occupant cancellation without its exchange is P-d2 and reserved like any register.)"},
 	"mqttClearsCancellation": {2, cancelledRefutedClearance, "the SHAPE half of the clearance; the boundary's evidence half requires the marker absent"},
 	"mqttAdvanceExchangeAckTransition": {1, cancelledRefutedClearance,
 		"the acknowledgement's builder clears an occupant cancellation; checkRefutedCancellation admits it only on the marker's absence"},
@@ -118,12 +112,8 @@ var frozenCancelledReaders = map[string]struct {
 		"our landed register already withdrawn: not confirmed (no live entry for an ended exchange)"},
 	"endUnsentBeforeDestroy": {1, cancelledEndedWithdrawal,
 		"after a LANDED withdrawal, only OUR tombstone (by identity) may be deleted"},
-	"retainedPairVerdict": {1, cancelledEndedWithdrawal, "a tombstone over an ENDED retained exchange"},
-	"claimRecoveredInflight": {2, cancelledAffineClaimClose,
-		"issue #300's slot-only claim pass: a cancelled record is never a transferable claim (conservative), but a " +
-			"matching-nonce affine tombstone is that class's close decision and is DELETED on the bit (open Q3 question)"},
-	"disposeSettledAffineRegister": {1, cancelledConservative, "a cancelled register is RETAINED by the orphan sweep"},
-	"pubRelAdmissionContext":       {1, cancelledConservative, "a cancelled slot contradicts a stored PUBREL: admission refused"},
+	"retainedPairVerdict":    {1, cancelledEndedWithdrawal, "a tombstone over an ENDED retained exchange"},
+	"pubRelAdmissionContext": {1, cancelledConservative, "a cancelled slot contradicts a stored PUBREL: admission refused"},
 }
 
 // scanCancelledReaders counts, per enclosing production function, the `.Cancelled` selectors

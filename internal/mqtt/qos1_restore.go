@@ -203,7 +203,7 @@ func mqttRestoredUntransmitted(ack *mqttPending) bool {
 // transmitted on this binding, and no section open on it (an open section's end decides instead).
 // A failed read proves nothing.
 func (sess *mqttSession) releaseRestoredBelowFloor(dur string) {
-	ci, err := sess.jsa.lookupConsumer(mqttInflightSourceStream(dur), dur)
+	ci, err := sess.jsa.lookupConsumer(mqttStreamName, dur)
 	deleted := err != nil && !isErrorOtherThan(err, JSConsumerNotFoundErr)
 	if err != nil && !deleted {
 		return
@@ -351,7 +351,7 @@ func mqttRestoredSourceNakSubject(dur string, sseq, dseq uint64) string {
 	if dur == _EMPTY_ || sseq == 0 || dseq == 0 {
 		return _EMPTY_
 	}
-	stream := mqttInflightSourceStream(dur)
+	stream := mqttStreamName
 	// The v1 layout: <prefix><stream>.<consumer>.<delivery count>.<sseq>.<dseq>.<ts>.<pending>.
 	subj := jsAckPre + fmt.Sprintf("%s.%s.1.%d.%d.0.0", stream, dur, sseq, dseq)
 	if !mqttSourceAckReplyBinds(subj, stream, dur, sseq) {
@@ -363,7 +363,7 @@ func mqttRestoredSourceNakSubject(dur string, sseq, dseq uint64) string {
 // mqttSourceDeliverySeq is the consumer delivery sequence of reply when it acknowledges exactly source
 // (dur, sseq), else 0.
 func mqttSourceDeliverySeq(reply, dur string, sseq uint64) uint64 {
-	if !mqttSourceAckReplyBinds(reply, mqttInflightSourceStream(dur), dur, sseq) {
+	if !mqttSourceAckReplyBinds(reply, mqttStreamName, dur, sseq) {
 		return 0
 	}
 	_, dseq, _, _, _ := ackReplyInfo(reply)

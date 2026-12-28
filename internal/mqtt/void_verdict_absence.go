@@ -32,9 +32,8 @@ package mqtt
 //     except from a register recovery reads, so it is asked BEFORE the listing: asked afterwards, a
 //     ladder that landed and finished in between would read as quiet beside a listing that missed it.
 //
-// The slot-only (experimental affine) create names no authority and a persisted nonce names no class,
-// so a connection with that experiment enabled retires nothing here. A pending cancellation fence can
-// still be written with such a nonce; it says "cancelled" itself and needs no verdict.
+// A pending cancellation fence can still be written with such a nonce; it says "cancelled" itself and
+// needs no verdict.
 
 // quietVerdictsLocked returns the standing verdicts whose nonce no attempt of this process carries or
 // can start one for: no admission reservation, whatever became of its lineage, and no scheduling

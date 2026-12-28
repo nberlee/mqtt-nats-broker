@@ -34,22 +34,20 @@ var errMQTTReplacementDepsNotReady = errors.New("the pair replacement's dependen
 // consumer can be deleted by a teardown that never knew an obligation depended on it, and the
 // register survives to prove nothing.
 //
-// It runs the SAME slot ladder as storeInflightRegister (runInflightAdmission): the preamble,
-// the classifier and its ~11 dispositions are shared and unchanged. The ONLY difference is the
-// WRITE — here the authority-carrying opAdmitPublish (create) and the replacement composer, in
-// place of the bare register/marker pair.
+// It runs the slot ladder (runInflightAdmission) with the authority-carrying write: opAdmitPublish
+// for a create, and the replacement composer.
 //
 // Both writes are wired: the create (opAdmitPublish) and the same-delivery replacement
 // (opReplacePublish, register-only or pair). Ordinary QoS 2 is admitted here, shared-group QoS 1 by
 // admitSharedInflightPublish, retained QoS 1/2 by admitRetainedCopyOnce and ordinary QoS 1 by the fast
-// path (qos1_fast.go). storeInflightRegister admits only the experimental affine route (issue #300).
+// path (qos1_fast.go).
 //
 // life is the delivery callback's lifecycle (mqttDeliveryLifecycle): the ladder stops at the head
 // of any attempt after the first once it has ended. Nil outside a delivery callback.
 //
 // An ordinary admission is QoS 2: an ordinary QoS 1 delivery is the QoS 1 fast path's and takes no
 // register (qos1_fast.go), so anything else is refused here, before a single write.
-func (sess *mqttSession) admitInflightPublish(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce, q2AffClaim, q2AffCopy string,
+func (sess *mqttSession) admitInflightPublish(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce string,
 	life *mqttDeliveryLifecycle) bool {
 	if qos != 2 {
 		c.Warnf("MQTT: refusing to admit delivery %s/%d at QoS %d for client %q: an ordinary "+
@@ -57,7 +55,7 @@ func (sess *mqttSession) admitInflightPublish(c *client, pi uint16, qos byte, js
 		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 		return false
 	}
-	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, q2AffClaim, q2AffCopy, nil, life)
+	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, nil, life)
 }
 
 // admitSharedInflightPublish is the SHARED-GROUP QoS 1 admission (issue #107 cutover, unit 7a): the same
@@ -75,12 +73,12 @@ func (sess *mqttSession) admitSharedInflightPublish(c *client, pi uint16, qos by
 		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 		return false
 	}
-	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, _EMPTY_, _EMPTY_, shared, life)
+	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, shared, life)
 }
 
 // admitThroughAuthority is the one admission body both entrances share. shared is nil for an
 // ordinary delivery.
-func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce, q2AffClaim, q2AffCopy string,
+func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce string,
 	shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
 	// THE CONNECTION'S OWN ENTITLEMENT AND THE §5.1 DEPENDENCIES, assembled ONCE before the
 	// ladder: they do not change across its retry attempts. The entitlement is the one this
@@ -107,7 +105,7 @@ func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, j
 		return false
 	}
 	defer sess.finishAdmissionCustody(gen, nonce)
-	return sess.admitUnderReservation(c, gen, pi, qos, jsDur, sseq, nonce, q2AffClaim, q2AffCopy, shared, life)
+	return sess.admitUnderReservation(c, gen, pi, qos, jsDur, sseq, nonce, shared, life)
 }
 
 // admitUnderReservation is admitThroughAuthority's ladder, run under the custody reservation its
@@ -116,7 +114,7 @@ func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, j
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16, qos byte, jsDur string, sseq uint64,
-	nonce, q2AffClaim, q2AffCopy string, shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
+	nonce string, shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
 	// A FOREGROUND AUTHORITY OPERATION for the whole ladder (outbound_foreground_priority.go): its
 	// bounded attempts are what a burst of background authority writes — the retained workers' and
 	// the issue #114 floor unit's resolutions, advances and watermark updates — would otherwise exhaust,
@@ -163,7 +161,7 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 	// AND PAST IT, while every attempt has lost only to a stale expectation: abandoning the offer
 	// would let its re-offer reach the client behind later messages (outbound_admission_contention.go).
 	ext := newDeliveryContentionExtension(sess, c, life)
-	return sess.runInflightAdmission(c, pi, qos, jsDur, sseq, nonce, q2AffClaim, q2AffCopy, fg.budget(mqttForegroundAcquireAttempts),
+	return sess.runInflightAdmission(c, pi, qos, jsDur, sseq, nonce, fg.budget(mqttForegroundAcquireAttempts),
 		func(regExpect, markerExpect uint64, registerOnly bool, cur, rec *mqttInflightRecord, subject string) (uint64, bool, error) {
 			if regExpect == 0 && !registerOnly {
 				// CREATE: the authority-carrying admission. opAdmitPublish compares the captured

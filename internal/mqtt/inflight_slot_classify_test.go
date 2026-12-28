@@ -23,7 +23,7 @@ import (
 
 // The slot classifier, arm by arm (issue #107, row 1).
 //
-// The classifier replaces the DECISION half of storeInflightRegister's ladder, so what these
+// The classifier replaces the DECISION half of the admission ladder, so what these
 // tests have to pin is not only "each arm answers correctly" but the PRECEDENCE between arms —
 // the ladder's order is load-bearing in three places, and an implementation that got every arm
 // right individually and the order wrong would be a different protocol.
@@ -364,7 +364,7 @@ func TestSlotMarkerIsAskedForExactlyOneDisposition(t *testing.T) {
 	}
 }
 
-// TestSlotClassifierDrivesTheLiveLadder drives the REAL storeInflightRegister through one
+// TestSlotClassifierDrivesTheLiveLadder drives the REAL ladder (runInflightAdmission) through one
 // planted occupant per shape and asserts the observable outcome.
 //
 // Its predecessor compared the arm the ladder took against the disposition the classifier
@@ -390,7 +390,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		}
 		subject := e.regSubject(pi)
 		plant(e, subject, pi)
-		return e, subject, e.sess.storeInflightRegister(e.c, pi, 2, dur, 7700, nonce, _EMPTY_, _EMPTY_)
+		return e, subject, e.sess.testStoreRegister(e.c, pi, 2, dur, 7700, nonce)
 	}
 
 	t.Run("an unreadable occupant is refused and left alone", func(t *testing.T) {

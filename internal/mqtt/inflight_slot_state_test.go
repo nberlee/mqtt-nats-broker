@@ -96,12 +96,6 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		{"a pending fence that is not the sparse QoS 1 form", func(r *mqttInflightRecord) {
 			r.Cancelled, r.CancelOrigin = true, mqttCancelOriginPendingCreate
 		}, false},
-		{"partial affine reference", func(r *mqttInflightRecord) {
-			r.Q2AffClaim = "$MQTT_qos2assign.x"
-		}, false},
-		{"the other half of a partial affine reference", func(r *mqttInflightRecord) {
-			r.Q2AffCopy = "$MQTT.out.x"
-		}, false},
 		{"QoS 1 publish, with custody", func(r *mqttInflightRecord) { r.QoS = 1 }, true},
 		{"QoS 1 publish_terminal", func(r *mqttInflightRecord) {
 			r.QoS, r.State = 1, mqttInflightPublishTerminal
@@ -142,10 +136,6 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 			r.QoS, r.State, r.Claim = 1, mqttInflightPubRelReady, other
 			r.PubRelDurable, r.PubRelStreamSeq = "PUBREL_QOS1", 9
 			r.ActionToken, r.ActionClaim = nonce, other
-		}, false},
-		{"QoS 1 carrying an affine reference", func(r *mqttInflightRecord) {
-			r.QoS = 1
-			r.Q2AffClaim, r.Q2AffCopy = "$MQTT_qos2assign.x", "$MQTT.out.x"
 		}, false},
 		{"QoS 1 marked retired", func(r *mqttInflightRecord) { r.QoS, r.Retired = 1, true }, false},
 		// The LINEAGE is mandatory and is never defaulted to the nonce: a record that
@@ -357,7 +347,7 @@ func TestInflightRecordKeySetIsDerivedFromTheStruct(t *testing.T) {
 	}
 	// And nothing else. A key the struct does not declare must never be admitted, which
 	// is the closed schema itself.
-	for _, never := range []string{"action_claim", "pubrel_dur", "pubrel_seq", "ACTION", "actiontoken"} {
+	for _, never := range []string{"action_claim", "pubrel_dur", "pubrel_seq", "ACTION", "actiontoken", "q2aff", "q2affcopy"} {
 		if _, ok := keys[never]; ok {
 			t.Errorf("the key set admits %q, which no struct tag declares", never)
 		}
@@ -367,7 +357,7 @@ func TestInflightRecordKeySetIsDerivedFromTheStruct(t *testing.T) {
 	body, err := json.Marshal(freshRegisterLineage(&mqttInflightRecord{
 		PI: 7, Dur: "d", Seq: 41, QoS: 2, Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
 		State: mqttInflightPublish, Claim: "c", ClaimSeq: 3,
-		Q2AffClaim: "a", Q2AffCopy: "b", Retired: true, Cancelled: true,
+		Retired: true, Cancelled: true,
 		CancelOrigin: mqttCancelOriginOccupant, // issue #90: the provenance member marshals too
 		ActionToken:  "t", ActionClaim: "c", ActionClaimSeq: 3,
 		PubRelDurable: "pd", PubRelStreamSeq: 9,
@@ -445,29 +435,6 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 			w: want{publish: true, publishTerminal: true, intended: true, ready: true, terminal: true},
 		},
 		{
-			// An action is acquired to TRANSMIT, so the two TERMINAL phases are excluded:
-			// nothing transmits from them.
-			//
-			// `pubrel_intended` IS an origin. The live path materializes an owed slot by
-			// admitting a delivered record that proves the canonical identity, and that
-			// admission installs the tuple and the action in ONE CAS — so refusing the
-			// origin refused the arrow, and every exchange whose PUBREL had to be
-			// recreated was stranded: admission declined, nothing transmitted, and the
-			// client waited for a PUBREL that never came. The exact custody predicate is
-			// tested at the CAS boundary.
-			name: "acquire-action", d: mqttSlotAcquireAction,
-			w: want{publish: true, intended: true, ready: true},
-		},
-		{
-			// Quiescent PHASES, and pubrel_intended is one of them: C-III quantifies
-			// custody over every supported quiescent slot, and an owed slot nobody can
-			// take custody of can never be materialized. A live TOKEN is withheld by the
-			// caller rather than refused here, which keeps the identifier reserved and
-			// lets the rest of the session resume.
-			name: "transfer-custody", d: mqttSlotTransferCustody,
-			w: want{publish: true, intended: true, ready: true},
-		},
-		{
 			// A fresh allocation may replace only a PUBLISH occupant for the same source;
 			// replacing a later phase would erase its canonical/action identity.
 			name: "replace-publish", d: mqttSlotReplacePublish,
@@ -480,15 +447,9 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 			w: want{publish: true, publishTerminal: true, intended: true, ready: true, terminal: true},
 		},
 		{
-			// The acknowledged terminal arrow: ONE origin, because a PUBACK ends a PUBLISH
-			// phase and nothing else. Its identity and token predicates live at the CAS.
-			name: "advance-acknowledged-terminal", d: mqttSlotAdvanceAcknowledgedTerminal,
-			w: want{publish: true},
-		},
-		{
 			// The PUBLISH branch of terminal, and ONLY that phase. It may not borrow the
 			// PUBREL branch's disposition, whose duplicate scan, canonical acknowledgement
-			// and affine disposal all presuppose a canonical record it never has.
+			// and disposal all presuppose a canonical record it never has.
 			name: "delete-publish-terminal", d: mqttSlotDeletePublishTerminal,
 			w: want{publishTerminal: true},
 		},
@@ -521,7 +482,7 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 	// the refusal came from the table rather than from the guard above it — so it is
 	// asserted separately and against every disposition the type has.
 	for _, st := range []mqttInflightState{_EMPTY_, "not-a-state", "PUBLISH", "pubrel"} {
-		for d := mqttSlotDeleteComplete; d <= mqttSlotAdvancePhase; d++ {
+		for d := mqttSlotDeleteComplete; d <= mqttSlotDeletePendingFence; d++ {
 			if mqttInflightTransitionAllowed(d, st) {
 				t.Errorf("disposition %v must be refused on unsupported state %q", d, st)
 			}
@@ -970,11 +931,10 @@ func testNamesInflightRecordType(e ast.Expr) bool {
 //
 // scanPubRelRecords deliberately RETURNS every record with its decode verdict attached,
 // because the callers' dispositions differ — a reader that would derive something skips an
-// unsupported record, while the affine-proof walk and the generation teardown must see what
-// they are about to destroy. That design has one failure mode: a caller that reads the
-// record's fields and never consults the verdict. Round 21 found exactly that in BOTH affine
-// consumers, where a well-formed affine reference on a record whose identifier, owner or
-// source correlation was illegal could record PubRecProven and reap an assignment claim.
+// unsupported record, while the terminal disposal must see what
+// it is about to destroy. That design has one failure mode: a caller that reads the
+// record's fields and never consults the verdict, and so derives
+// something from a record whose identifier, owner or source correlation is illegal.
 //
 // Four consumers is a small set today, which is precisely when a list becomes a guard: the
 // fifth is the one nobody remembers. So the rule is mechanical — a function that ranges over
@@ -983,9 +943,8 @@ func testNamesInflightRecordType(e ast.Expr) bool {
 // WHAT THIS GUARD DOES NOT CATCH, stated because a guard read as stronger than it is, is
 // worse than none: it detects an ABSENT check, not a DISABLED one. A mutation reducing a
 // consumer's check to `if false && r.shapeErr != nil` still mentions the field and passes
-// here. That mutation is caught by the behavioural tests instead — the two affine routes
-// have their own — and deleting the check outright, which is what a new consumer actually
-// looks like, is caught here.
+// here. That mutation is caught by the behavioural tests instead, and deleting the check outright,
+// which is what a new consumer actually looks like, is caught here.
 func TestStoredPubRelConsumersAllConsultTheVerdict(t *testing.T) {
 	t.Parallel()
 	seen := 0
@@ -1033,7 +992,7 @@ func TestStoredPubRelConsumersAllConsultTheVerdict(t *testing.T) {
 	}
 	if seen < 4 {
 		t.Errorf("only %d consumer(s) found; the known set is four — register recovery, drain "+
-			"recovery, the affine proof walk and the generation teardown — so the matcher has "+
+			"recovery, the terminal disposal and the stored-PUBREL lookup — so the matcher has "+
 			"stopped seeing some of them", seen)
 	}
 }

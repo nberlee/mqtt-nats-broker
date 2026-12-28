@@ -80,9 +80,6 @@ const (
 	// of one group's consumers, stated in docs/CONFORMANCE.md.
 	mqttSharedRetiringMax = 16
 
-	// mqttSharedIncMaxDigits is the width of an incarnation ordinal in a name: math.MaxUint64.
-	mqttSharedIncMaxDigits = 20
-
 	// mqttSharedAcquireAttempts bounds one acquisition's settlement loop, the
 	// mqttCloseEpisodeAttempts pattern: exhausting it fails the filter and enters abort
 	// settlement, after which no attempt of that nonce is issued again. The closing's seal

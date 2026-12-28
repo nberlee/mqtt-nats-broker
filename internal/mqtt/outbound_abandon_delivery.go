@@ -84,7 +84,7 @@ func mqttValidateRetainedAbandonment(f *mqttExchangeAbandonment) error {
 }
 
 // errMQTTAbandonNoEvidence reports that the op's own reads did not find the delivery as an
-// abandonment needs it — moved, tokened, not at publish, of another arm (affine, or ordinary for a
+// abandonment needs it — moved, tokened, not at publish, of another arm (ordinary for a
 // retained decision and the reverse), not the delivery the decision named, or its last
 // acquisition unreadable. Nothing was written.
 var errMQTTAbandonNoEvidence = errors.New("no evidence that the denied delivery stands as an abandonment needs it")
@@ -176,7 +176,7 @@ func (jsa *mqttJSA) opAbandonDeniedDelivery(r *mqttAbandonDeliveryRequest) (mqtt
 	if rmsg == nil || reg == nil || reg.State != mqttInflightPublish || reg.ActionToken != _EMPTY_ ||
 		reg.Nonce != ev.Nonce || reg.Lin != ev.Lin || reg.PI != ev.PI || reg.retainedSource() != retained ||
 		(retained && reg.Payload != ev.Payload) ||
-		(!retained && (mqttDurIsSlotOnlyClass(reg.Dur) || reg.Dur != ev.Dur || reg.Seq != ev.Seq)) {
+		(!retained && (reg.Dur != ev.Dur || reg.Seq != ev.Seq)) {
 		return mqttOpOutcome{}, errMQTTAbandonNoEvidence
 	}
 	x, xSeq, xerr := jsa.loadOutboundExchange(r.ID, r.Epoch, ev.Gen, reg.Lin)
@@ -289,10 +289,6 @@ func (jsa *mqttJSA) checkAbandonmentRegister(a *mqttTransitionAttempt, extra []m
 			"a holder may be writing its PUBLISH right now", a.Txn, subj, cur.ActionToken)
 	}
 	retained := cur.retainedSource()
-	if !retained && mqttDurIsSlotOnlyClass(cur.Dur) {
-		return fmt.Errorf("transition %q abandons the register on %q of source %q: only an ordinary "+
-			"or retained delivery is abandoned; an affine one keeps its own disposal", a.Txn, subj, cur.Dur)
-	}
 	paired := false
 	for _, x := range extra {
 		if cls, ok := mqttOutboundObligationClass(x.subj); !ok || cls != mqttExchangeClassTk {

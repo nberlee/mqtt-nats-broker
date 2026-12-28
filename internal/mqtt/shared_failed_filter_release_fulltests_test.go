@@ -147,8 +147,8 @@ func TestMQTTSharedFailedFilterReleaseRunsFromTheResolver(t *testing.T) {
 		return nil
 	})
 
-	// The continuation runs from the resolver. It is driven rather than waited on, exactly as
-	// the affine ambiguity fixtures do, because the connection that issued the write is gone.
+	// The continuation runs from the resolver. It is driven rather than waited on,
+	// because the connection that issued the write is gone.
 	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
 		asm.reconcileResidentRecordState(s)
 		if sess.isSeqUncertain() {

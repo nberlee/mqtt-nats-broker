@@ -211,10 +211,9 @@ func (as *mqttAccountSessionManager) createOrRestoreSession(clientID string, opt
 //
 // Every field takes exactly one kind, enforced by reflection in
 // TestSharedGroupConfigFieldCoverage. A LIST of fields worth checking is what this
-// deliberately is not: a list cannot close a struct a dependency bump can extend, and the
-// affine path already recorded that every list an earlier revision of it wrote turned out
-// to be missing one. The comparison below is whole-struct; this table exists to justify the
-// only two categories of field the comparison may not take literally.
+// deliberately is not: a list cannot close a struct a dependency bump can extend. The comparison
+// below is whole-struct; this table exists to justify the only two categories of field the
+// comparison may not take literally.
 type sharedGroupFieldKind int
 
 const (

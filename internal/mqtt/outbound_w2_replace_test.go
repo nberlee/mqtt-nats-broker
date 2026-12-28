@@ -170,7 +170,7 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 
-	if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+	if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil) {
 		t.Fatal("the register-only replacement was refused")
 	}
 	// ROUTE WITNESS: the replacement arm wrote register-only, and that was the ladder's last
@@ -327,7 +327,7 @@ func TestFailedRegisterOnlyAttemptRetriesOnAFreshLineage(t *testing.T) {
 		return send()
 	})
 
-	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -426,7 +426,7 @@ func TestRegisterOnlyLostResponseChargesOnce(t *testing.T) {
 				return 0, errors.New("test: the register-only replacement's response was lost")
 			})
 
-			if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil) {
+			if !sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil) {
 				t.Fatal("the register-only replacement whose response was lost was not adopted")
 			}
 			if !lost.Load() || !handled.Load() {
@@ -555,7 +555,7 @@ func TestAReplacementRespectsAThirdStandingExchange(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 
-	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, _EMPTY_, _EMPTY_, nil)
+	admitted := sess.admitInflightPublish(e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil)
 	// ROUTE WITNESS: the ladder decided a pair replacement and its replacement arm wrote.
 	mu.Lock()
 	decided, w := pairDecided, append([]bool(nil), writes...)

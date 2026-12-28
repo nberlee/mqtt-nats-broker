@@ -381,9 +381,9 @@ func testFgArms() []testFgArmCase {
 			o := testMQTTDefaultOptions()
 			s := testMQTTRunServer(t, o)
 			t.Cleanup(func() { testMQTTShutdownServer(s) })
-			_, _, sess, c, _, nonce, ref := testPubRelReady(t, o, s, "fgarm-pubcomp")
+			_, _, sess, _, _, nonce, ref := testPubRelReady(t, o, s, "fgarm-pubcomp")
 			return &testFgArm{sess: sess, op: "op-ack-advance", subject: ref.name.subject, completion: true,
-				run: func() bool { return sess.mqttTerminalizeOnPubComp(c, ref).recorded },
+				run: func() bool { return sess.mqttTerminalizeOnPubComp(ref).recorded },
 				refuseUncommitted: func(t *testing.T) *atomic.Int32 {
 					var n atomic.Int32
 					testSetAckAdvance(t, sess, func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
