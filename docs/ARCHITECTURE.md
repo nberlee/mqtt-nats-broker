@@ -3623,7 +3623,12 @@ shared by all four, each leg of the displacement has its own single owner:
   as the write it authorizes, so there is no check-then-act window; `shutdownDisconnect` is
   the one exception, reserving the claim under the lock and attempting its capped write
   (`writeActionlessFrameBy`) after releasing it, so it can suppress a competing 0x8E and then
-  write nothing. The
+  write nothing. Whether the client is owed one is `connAckWritten`, read under `c.mu`,
+  because a client can read its CONNACK before the broker records it. The drain cannot take
+  `c.mu` on every connection: setup holds it across the TLS handshake, which for a silent
+  peer only the drain's close ends. So `connAckTurn` decides once between the two. If the
+  drain gets it, no success CONNACK is written and the connection closes; if the CONNACK's
+  writer got it, the drain waits for that write under `c.mu`. The
   first ELIGIBLE claimant — of the four paths, the parse-error footer, the packet-too-large
   0x95, or the shutdown drain's 0x8B — consumes the connection's one notification and every
   later sender is silent, which is what [MQTT-3.14.4-1] requires ("after sending a DISCONNECT

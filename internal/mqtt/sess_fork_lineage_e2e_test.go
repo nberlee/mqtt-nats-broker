@@ -271,6 +271,7 @@ func testE2ELiveCompetingOwner(t *testing.T, s *Server, node, clientID string, i
 	pc.mu.Lock()
 	pc.flags.set(connectReceived)
 	pc.mu.Unlock()
+	pc.connAckTurn.Store(mqttConnAckBegun)
 	pc.connAckWritten.Store(true)
 	sess.mu.Lock()
 	sess.c = pc

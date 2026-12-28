@@ -1547,6 +1547,7 @@ func (e *testRejectionEnv) bindSocketOver(t *testing.T, proto byte, out *testWir
 	bc.mu.Lock()
 	bc.flags.set(connectReceived)
 	bc.mu.Unlock()
+	bc.connAckTurn.Store(mqttConnAckBegun)
 	bc.connAckWritten.Store(true)
 
 	e.sess.mu.Lock()
@@ -2655,6 +2656,7 @@ func TestMQTTBoundRejectionNoReentryAfterForeign(t *testing.T) {
 	bc.mu.Lock()
 	bc.flags.set(connectReceived)
 	bc.mu.Unlock()
+	bc.connAckTurn.Store(mqttConnAckBegun)
 	bc.connAckWritten.Store(true)
 	e.sess.mu.Lock()
 	e.sess.c = bc
