@@ -3432,11 +3432,69 @@ system crash can keep only part of an acknowledged atomic batch. nats-server v2.
 deletes a batch's staging copy when the commit returns, before the stream's own file is
 synced (`docs/known-upstream-issues.md`, BATCH-SYNC-UNDER-STREAM-LOCK, "Power loss", with
 the measurements). The broker writes session, ownership and in-flight records in such
-batches and relies on each being whole; it does not detect or repair a partial one, and
-what each partial batch does to its session has not been analyzed. A nats-server process
-that stops while the operating system keeps running does not lose written data this way.
-`sync_interval: always` showed no partial batch in 11 runs, and keeps the CONNECT wait
-above. Replicated streams were not measured.
+batches, all of them on `$MQTT_sess`, and relies on each being whole; it does not detect
+or repair a partial one. A nats-server process that stops while the operating system keeps
+running does not lose written data this way. `sync_interval: always` showed no partial
+batch in 11 runs, and keeps the CONNECT wait above, with #9095 too. `sync_interval: 1s`
+showed none in 20 runs, all cut 1.5 to 5 seconds into the load; it shortens the exposure
+and does not end it, and it is no upper limit, because nats-server times the next sync from
+the end of the previous one. Replicated streams were not measured. What to set is in
+`docs/INSTALLATION.md`, "Prerequisites".
+
+**What a partial batch does to its session**
+([issue #299](https://github.com/nberlee/mqtt-nats-broker/issues/299)). The records of a
+batch are stored in order, and which of them survive decides the effect. Most batches
+begin with their transaction outcome and end with the ownership record, or with the
+session record right after it; a client ID's first CONNECT and its retirement begin with
+the lifecycle registry entry. In the table a cut is named by the last record that
+survived, and "refused" means that the connection closes without a CONNACK.
+
+| Interrupted batch | Harmful cut | What the client meets | What ends it |
+|---|---|---|---|
+| First CONNECT of a client ID | Any | Every CONNECT is refused, Clean Start included | Nothing the broker does |
+| Clean Start over an existing session | From the old generation's closure up to, not including, the ownership record | The old session resumes with Session Present 1 but gets no new QoS 1/2 message, and a Clean Start is refused | Nothing the broker does |
+| The same | The ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
+| End of a session | From the generation's closure up to, not including, the ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
+| First CONNECT after a session ended | The QoS 1 checkpoint | Every CONNECT is refused | The lifecycle sweep, if the ended session had already been cleaned up; otherwise nothing the broker does |
+| The same | The ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
+| Retirement of an ended client ID's records | Any | A fresh session, on whose first connection a QoS 2 SUBSCRIBE fails | Reconnecting |
+| Admission of a QoS 2, shared QoS 1 or retained delivery | From the in-flight register up to, not including, the last duty entry (retained: the payload reference) | The session resumes; new outbound QoS 1/2 messages are withheld, and unless the generation ledger survived the interrupted one too (retained: always) | Clean Start |
+| Creation of a subscription's consumer, or reserving the stored copy of a retained message for a delivery | From the generation ledger up to, not including, the last duty entry | The session resumes and SUBSCRIBE is granted, but no QoS 1/2 message arrives | Clean Start |
+| Claim to send a PUBLISH or PUBREL | The action record | That packet is not sent; other deliveries continue. Retained PUBLISH: the broker closes the connection because it cannot settle that message, so SUBSCRIBE and new deliveries fail too | Clean Start |
+| Recording a PUBREC, or a shared or retained PUBACK | The exchange | QoS 2: no PUBREL, and a new SUBSCRIBE to a filter that was unsubscribed meanwhile gets 0x80. Shared QoS 1: the message is sent again under another identifier, and the old one stays reserved. Retained: new outbound QoS 1/2 messages are withheld | Clean Start |
+| Joining a shared group | The group's ledger | The session resumes once, and the next resume is refused | Clean Start |
+
+Clean Start discards the session with its undelivered messages. Where nothing the broker
+does ends the state, the repair is the one for the whole unit: recreate the seven streams,
+or restore a backup set (`docs/OPERATIONS.md`, "The seven streams" and "Backup and
+restore"). Both affect every client: recreating loses all broker state, restoring loses
+what was written since the backup.
+
+The lifecycle sweep runs every 15 minutes and not at start, and it leaves a client ID
+alone while a CONNECT of that client is in progress, so repeated CONNECTs can postpone it.
+
+No difference was observed at the other cuts of these batches, among them the one that
+keeps only the transaction outcome of a batch that begins with it, nor at any cut of the
+batches for binding a CONNECT, a takeover without Clean Start, a Will's anchor, the
+cleanup of consumers and finished generations, or closing and leaving a shared group.
+Whether a Will was then published was not checked. No message was seen at a client it was
+not for.
+
+**What this rests on.** A simulation on nats-server v2.15.4: the log of `$MQTT_sess` was
+cut after each member of a batch, for one batch of each combination of record kinds the
+exercised scenarios wrote, and a client then connected. The refusals nothing ends stood
+for 80 seconds of retries across about 16 sweeps, and the source shows no owner that
+repairs them. A missing PUBREL alone does not prove a partial batch: one whose claim
+survived whole, but which was not yet sent at a crash, is also not sent again
+("Outbound in-flight identifiers survive a restart and a failover", the residual on
+PUBREL tokens).
+
+Not exercised: abandoning an unfinished resume, withdrawing or cancelling an unsent
+delivery, abandoning a denied one, re-binding a PUBREL, retiring inventory positions, and
+batches that admit or claim several deliveries at once, where by the source a cut claim
+can hold back several packets. Nor was any loss but the end of this one log: a power loss
+can also drop whole acknowledged writes, leave the seven streams at different moments, and
+leave a hole inside a log, since nats-server recovers each block of a stream on its own.
 
 ### A reconnect racing its own DISCONNECT
 

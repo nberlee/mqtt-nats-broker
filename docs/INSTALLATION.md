@@ -30,6 +30,36 @@ the setting and cannot refuse early
 [Troubleshooting](TROUBLESHOOTING.md#subscribe-fails-once-a-stream-has-1000-consumers).
 The embedded topology sets it for you.
 
+**Disk sync on a single server.** With one stream replica, set
+`jetstream { sync_interval: 1s }`. By default nats-server syncs a stream's file to disk
+every 2 minutes, so a power loss or operating system crash can drop messages and session
+state the broker already acknowledged, and can keep part of a session's update. In the
+worst case that client ID is refused until all broker state is recreated or restored from
+a backup
+([Conformance](CONFORMANCE.md#a-power-loss-can-leave-an-r1-batch-partially-applied--upstream)).
+With `1s` the same can still happen, but normally only to the last second or so of writes.
+That is no upper limit: the next sync is timed from the end of the previous one, so a slow
+or stalled disk leaves more unsynced. It cost no measurable publishing throughput in one
+run. A crash of the NATS server or the broker alone loses nothing this way.
+
+Set `sync_interval: always` instead only where acknowledged state must survive a power
+loss, and accept what it costs. Every write then waits for the disk, on every stream of
+the server, other applications' included. In the same run, on a slow disk, QoS 1
+publishing fell from 1,820 to 221 messages per second with one publisher and from 12,570
+to 207 with eight; measure it on your own. It also gives up the open nats-server fix for
+slow CONNECT, QoS 2 and shared-subscription delivery with one replica, which helps only
+without `always`
+([Conformance](CONFORMANCE.md#connect-latency-on-an-r1-file-backed-session-stream--upstream-defect)).
+
+With three replicas, keep the default if the NATS servers cannot lose power together: a
+server that loses its last writes gets them back from the others. If they can, consider
+`1s`, because the replication log is synced at the same interval and a majority that fails
+at once can lose acknowledged state. Neither case was measured.
+
+The embedded image's own single-server configuration sets `1s`; the example for a cluster
+of broker pods leaves the default. To change either, mount your own
+([below](#the-container-images)).
+
 **NATS permissions.** Every identity an MQTT client authenticates as is denied `$MQTT.>`
 and the JetStream API and allowed to ask who it is
 ([Authentication and authorization](AUTHENTICATION.md#what-every-mqtt-identity-needs));

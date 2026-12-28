@@ -13,6 +13,24 @@ it reads and writes, and the nats-server version the embedded image runs
 removed or given a new default, its replacement if any, and what an operator must do
 (`docs/ARCHITECTURE.md`, "The configuration surface").
 
+## [Unreleased]
+
+### Changed
+
+- The embedded image's single-server configuration, which the chart's default install also
+  runs, syncs to disk every second (`sync_interval: 1s`) instead of every 2 minutes, so a
+  power loss normally costs the last second or so of acknowledged state. Nothing to do on
+  an upgrade; a mounted configuration of your own keeps what it sets
+  ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
+
+### Documentation
+
+- What a power loss can do to a session on a single server is now stated case by case: in
+  the worst one a client ID is refused until the broker state is recreated or restored.
+  The documentation recommends `sync_interval: 1s` for a single server you run yourself,
+  and says when to choose `always` and what it costs
+  ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
+
 ## [0.1.0-alpha.2] - 2026-12-27
 
 Ordinary QoS 1 delivery is one to two orders of magnitude faster, a long-lived session

@@ -130,7 +130,9 @@ normally `3` on a three-server JetStream cluster.
 
 There is no default. The broker cannot see the size of the NATS cluster, so it does not
 choose a count: startup refuses a missing count, `0` or a negative value before it
-connects to NATS. Use `1` for a single NATS server.
+connects to NATS. Use `1` for a single NATS server, and then choose how often that server
+syncs to disk: its default can lose acknowledged state at a power loss
+([Installation](INSTALLATION.md#prerequisites)).
 
 The count is also checked: at startup every existing broker-owned stream must have
 exactly that many replicas, or the broker refuses to start. Changing the setting

@@ -1261,8 +1261,9 @@ to which 2.15.1 added `n.scaleUp` (see the v2.15.0 → v2.15.1 audit above); `de
   from the batch's staging store, which the commit deletes on return, before the stream's
   file is synced unless `sync_interval: always` is set. A power loss after that can keep a
   partial batch for good: indivisibility there holds across a process kill, not across a
-  power loss (`docs/CONFORMANCE.md`, "A power loss can leave an R1 batch partially
-  applied").
+  power loss. What is then left follows from the member order: what a transition
+  authorizes is stored before the authority, and the session record after it
+  (`docs/CONFORMANCE.md`, "A power loss can leave an R1 batch partially applied").
 - **`MaxMsgsPer: 1`** turns a subject into a single-slot register: a new record
   evicts the old one, so a stream sequence names a record, never a subject.
 - **Every store receives a fresh sequence, assigned before the proposal and applied
@@ -19355,8 +19356,9 @@ server shut down (`Shutdown`, which steps down any raft leaderships it holds and
 the file store in order) and waited for. The defers in `run` are what order it, and a
 startup error after the server started returns through the same path. A crash runs
 none of it: what an R1 store had not yet synced is at risk (the file store syncs on a
-configured cadence, 2 minutes by default, which is not a durability deadline under
-stalled I/O), and R3 assets survive on the other peers.
+configured cadence, 1 second in the default configuration below and 2 minutes where none is
+set, which is not a durability deadline under stalled I/O), and R3 assets survive on the
+other peers.
 
 **Clustered.** No broker code beyond the above: the operator's configuration carries
 `server_name` (stable across restarts; the example takes it from
@@ -19378,16 +19380,16 @@ create the stream bundle concurrently, which the bundle preflight's rescans abso
 "The seven streams are one recreation unit").
 
 **The default configuration** (`embedded/nats.conf`, baked into the embedded image):
-loopback client listener, JetStream in `/data`, one account with JetStream and two
-users whose credentials are the broker's own variables: the service user
-(`MQTTNB_NATS_USER/PASS`) and the default user anonymous MQTT clients connect as
-(`MQTTNB_DEFAULT_USER/PASS`), denied publish and subscribe on `$MQTT.>`, `$JS.>`,
-`$KV.>` and `$O.>` (see "What a deployment must allow"). An unset
-variable fails the configuration parse, an empty password the enforcement. This is an
-anonymous MQTT default with the broker's internals protected, not authenticated-only
-MQTT; the service credentials must stay private (an MQTT client presenting them acts
-with the service user's rights), and they come from the environment, so `-nats-user`
-on the command line does not rewrite the baked users.
+loopback client listener, JetStream in `/data` synced to disk every second
+(`sync_interval: 1s`), one account with JetStream and two users whose credentials are the
+broker's own variables: the service user (`MQTTNB_NATS_USER/PASS`) and the default user
+anonymous MQTT clients connect as (`MQTTNB_DEFAULT_USER/PASS`), denied publish and
+subscribe on `$MQTT.>`, `$JS.>`, `$KV.>` and `$O.>` (see "What a deployment must allow").
+An unset variable fails the configuration parse, an empty password the enforcement. This
+is an anonymous MQTT default with the broker's internals protected, not authenticated-only
+MQTT; the service credentials must stay private (an MQTT client presenting them acts with
+the service user's rights), and they come from the environment, so `-nats-user` on the
+command line does not rewrite the baked users.
 
 **Upstream residual.** A connect the server refuses over an in-process connection (a wrong
 password, an account connection limit) is not refused promptly: nats.go's handshake write

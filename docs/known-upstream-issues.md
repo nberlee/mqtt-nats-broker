@@ -540,8 +540,8 @@ on v2.15.4 and on #9095:
 So #9095 does not introduce the exposure: it extends it to the commit and the first
 seconds after the acknowledgement, where v2.15.4 still completes the batch from the staging
 store (on #9095 that file is empty after the reboot). The runs under load show no increase
-with it. `docs/CONFORMANCE.md` states the exposure ("A power loss can leave an R1 batch
-partially applied").
+with it. `docs/CONFORMANCE.md` states the exposure and what a partial batch does to its
+session ("A power loss can leave an R1 batch partially applied").
 
 **What adopting it changes.** The commit and the seconds after it join that exposure. With
 `sync_interval: always` the sync stays under the stream's locks, so this defect stays open
