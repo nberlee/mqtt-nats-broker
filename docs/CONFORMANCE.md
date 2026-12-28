@@ -34,7 +34,9 @@ implementation record, not as an alpha release gate, unless the same section sep
 demonstrates a non-affine route.
 Other finding implementations may break an affine-only route without taking that repair
 into scope; [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) gathers
-the fallout for a future investment decision.
+the fallout. That implementation is to be replaced, not completed (`docs/ARCHITECTURE.md`,
+"Decision: a shared QoS 2 delivery is elected and stored in one batch"); until the
+replacement is built, the grant stays at QoS 1.
 
 Experimental persisted state has no compatibility promise. Disabling the gate, moving it
 across an upgrade or rollback, or restoring it into another build is unsupported. Detection,
@@ -2143,8 +2145,10 @@ alias. The affine shared-subscription QoS 2 path violates it (next section).
 **A demonstrated defect, not a residual or a fixed item**
 ([issue #75](https://github.com/nberlee/mqtt-nats-broker/issues/75)). The 2026-09-02 scope
 decision removed the affine path from the supported alpha, so it is not an alpha blocker;
-it is gathered under [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300)
-and becomes actionable only after a decision to invest in shared QoS 2.
+it is gathered under [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300).
+The path is to be deleted (`docs/ARCHITECTURE.md`, "Decision: a shared QoS 2 delivery is
+elected and stored in one batch"). The cause was never found, so its replacement has to
+pass the same ordering assertion.
 
 Same-topic QoS 2 messages delivered to a Shared Subscription member through the affine
 path can reach the client **out of publication order**, reproduced from a single

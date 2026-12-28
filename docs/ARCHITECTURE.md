@@ -660,10 +660,11 @@ seven broker-owned streams, with the data loss described under "The seven stream
 recreation unit".
 
 The architecture sections about affine claims, copies, consumers and correlated PUBRELs
-are retained as the design record and future starting point. Unless a section explicitly
-says otherwise, they describe the experimental path and do not widen the acceptance
-criteria of a supported-alpha change. A supported session/QoS fix may break that path; its
-affine-only fallout is accumulated in
+describe that code for as long as it is in the tree. It is to be replaced, not completed
+("Decision: a shared QoS 2 delivery is elected and stored in one batch"). Unless a section
+explicitly says otherwise, they describe the experimental path and do not widen the
+acceptance criteria of a supported-alpha change. A supported session/QoS fix may break that
+path; its affine-only fallout is accumulated in
 [issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300) instead of repaired
 or migrated as part of the general change.
 
@@ -4202,7 +4203,106 @@ does not do is make the teardown own exactly the set it enumerated — see
 "JetStream behaviors this design depends on" for why `State` and `State.Subjects` are not
 one snapshot, and `docs/CONFORMANCE.md` for the residuals that follow.
 
+## Decision: a shared QoS 2 delivery is elected and stored in one batch
+
+**Decided 2026-12-28
+([issue #173](https://github.com/nberlee/mqtt-nats-broker/issues/173)): the
+session-affine implementation described in the next section is replaced, not
+completed.** Nothing of the replacement is built. Until it is, a shared filter is
+granted at most QoS 1 ("Shared-subscription QoS boundary"), and the work is under
+[issue #300](https://github.com/nberlee/mqtt-nats-broker/issues/300).
+
+*What is decided.* A QoS 2 delivery to a member of a shared group becomes an obligation
+of that member's session, and everything it needs is on `$MQTT_sess`: the election that
+makes the session its owner, the exchange, and the message itself. One atomic batch
+under the session's authority stores all of it, and the group's copy is acknowledged
+only after that batch is stored. No claim on `$MQTT_qos2assign`, no copy on `$MQTT_out`
+and no consumer per session take part. `$MQTT_qos2assign` goes, in a format break that
+refuses the older store.
+
+Four rules bind whatever is built:
+
+- **The election is a create-only record per group incarnation and source sequence**, in
+  the same batch as the delivery. A broker that is offered an owned message acknowledges
+  it and delivers nothing. It needs nothing from the owner.
+- **A member at granted QoS 0 or 1 is arbitrated on the same record** when the message
+  was published at QoS 2. Reading that there is no owner is not enough: the reader can
+  pause, and another broker can elect an owner and send before it resumes.
+- **An elected delivery belongs to the session generation.** An UNSUBSCRIBE, a closed
+  connection or the group's last member leaving does not end it. A retained delivery is
+  withdrawn when its subscription departs before the first byte; an elected one is not.
+- **An ownership record goes only when no paused election for its message can still
+  land.** Deleting it after the group's copy is acknowledged is not enough (below).
+
+*What decided it.*
+
+- **One stream can commit it, two cannot.** The experiment elects on `$MQTT_qos2assign`
+  and copies to `$MQTT_out`, while the session's authority is on `$MQTT_sess`. An atomic
+  batch covers one stream, so no election there can depend on the authority in the same
+  commit ([issue #109](https://github.com/nberlee/mqtt-nats-broker/issues/109)), and the
+  source is acknowledged on a proof that is not atomic.
+- **The parts exist on the supported path.** Shared QoS 1 is admitted under the
+  authority, and a retained QoS 2 delivery already keeps its message and its PUBREL on
+  `$MQTT_sess`.
+- **The experiment has fallen behind.** Of 267 tests of the affine path and its cleanup,
+  30 fail, the same 30 on a second run; 15 of them were on record. The cluster tests of
+  that path were not run.
+
+*What it costs.*
+
+- **On one replica, a power loss can lose a message for the whole group.** It can leave
+  a batch partially applied (`docs/CONFORMANCE.md`, "A power loss can leave an R1 batch
+  partially applied"). An ownership record that survives without its message settles
+  that message for every member, and nobody receives it. Writing the ownership record
+  last excludes that where the surviving log ends inside the batch, not where it has a
+  hole. [nats-server #9095](https://github.com/nats-io/nats-server/pull/9095) matters
+  twice: it removes the sync that limits these batches on one replica, and it widens the
+  time in which one can stay partial. The design does not ask for `sync_interval:
+  always`, which would keep that sync.
+- **Message bodies share the stream that carries every session.** The table compares, on
+  three replicas, one batch that includes the body with a copy to a second stream
+  followed by the same batch without it.
+- **Supported traffic pays too.** A message published at QoS 2 and delivered through a
+  shared group costs one more record in the batch at QoS 1, and a stored write at QoS 0,
+  which has none today. This was not measured.
+- **Ownership records accumulate** until a safe rule to remove them early is proven. The
+  fallback keeps them until the group's incarnation retires.
+
+| Deliveries per second | One at a time | Eight at a time |
+|---|---|---|
+| Three replicas, 1 KiB: one batch / two streams | 635 / 411 | 4283 / 3456 |
+| Three replicas, 1022 KiB: one batch / two streams | 76 / 88 | 121 / 215 |
+| One replica, 1 KiB, one batch: v2.15.4 / with #9095 | 31 / 410 | 33 / 507 |
+
+These are admissions only, from single runs of one to two seconds, with all servers in
+one process on one disk. Read them as ratios.
+
+*What was rejected.*
+
+- **Completing the experiment**, for the reasons above.
+- **Leaving the message pending on the group's consumer until PUBREC.** An offline owner
+  would hold a MaxAckPending slot and draw a new offer every AckWait for as long as its
+  session lives, and the last member leaving would delete a message the owner is still
+  owed.
+- **Deleting the ownership record once the group's copy is acknowledged.** An election
+  composed before that and sent after it lands, and the message has two owners. This was
+  reproduced on v2.15.4 with one replica and with three. The same election was refused
+  when its batch also expected an unchanged second record that had been advanced first.
+- **A fixed set of reusable ownership slots.** Once a later message takes a slot,
+  "settled" and "never elected" read alike.
+- **An expiry on the ownership record.** Time does not prove that a paused election
+  cannot land.
+
+*What stays open.* How a disposition at QoS 0 or 1 is recorded and handed on, and when
+an ownership record may go. The second needs evidence this decision does not have: the
+refusal above was shown with its steps one after another, not racing on three replicas,
+and after a power loss `$MQTT_msgs` can give a sequence that a surviving record names to
+another message.
+
 ## Session-affine shared-subscription QoS 2
+
+**This section and its subsections describe the experimental implementation, which is to
+be deleted** (the decision above). No production configuration reaches it.
 
 A QoS 2 message delivered to an MQTT 5.0 Shared Subscription is pending on the
 queue-delivered **group** durable from the moment its PUBLISH is sent until the
