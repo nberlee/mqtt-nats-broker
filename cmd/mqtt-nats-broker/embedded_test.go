@@ -332,6 +332,23 @@ func TestEmbeddedModeServesMQTTInProcess(t *testing.T) {
 	}
 }
 
+// TestEmbeddedDefaultConfigurationSyncsEverySecond: the default configuration runs one
+// server, which has no peer to recover unsynced writes from. It sets a short sync interval,
+// and not "always", which syncs every write.
+func TestEmbeddedDefaultConfigurationSyncsEverySecond(t *testing.T) {
+	t.Setenv("MQTTNB_NATS_USER", "svc")
+	t.Setenv("MQTTNB_NATS_PASS", "svcpass")
+	t.Setenv("MQTTNB_DEFAULT_USER", "anon")
+	t.Setenv("MQTTNB_DEFAULT_PASS", "anonpass")
+	opts, err := server.ProcessConfigFile("../../embedded/nats.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.SyncInterval != time.Second || opts.SyncAlways {
+		t.Errorf("sync interval %v, always %v; want 1s, false", opts.SyncInterval, opts.SyncAlways)
+	}
+}
+
 // TestEmbeddedAuthPassthroughInProcess runs the repository's default configuration: an
 // MQTT client without credentials is admitted as the default user over its own
 // in-process connection, wrong credentials are refused, and the reserved namespace is

@@ -163,6 +163,48 @@ clustered NATS ([Configuration](CONFIGURATION.md#stream-replicas)). Check with
 `nats stream info '$MQTT_sess'`. Moving to three replicas means recreating the seven
 streams, which discards the broker state.
 
+## After a power loss on a single server
+
+With one stream replica and without `sync_interval: always`, a power loss or operating
+system crash can keep only part of a session's last update. nats-server may log this when
+it starts:
+
+```text
+Failed restoring partial batch write for stream '<account> > $MQTT_sess' at sequence ...
+```
+
+The line appears only when the stream ends inside such an update, so its absence does not
+prove the store whole. What a client can meet:
+
+- **Every CONNECT of one client ID closes without a CONNACK**, and the broker logs an
+  error. First try one Clean Start (Clean Session in 3.1.1), which discards that session.
+  If that is refused too, the error says what to do:
+  - `did not land within ... compositions` or `is retiring`: the lifecycle sweep may still
+    repair it. Stop the client, because its CONNECTs can postpone the sweep, and leave the
+    broker running. The sweep runs every 15 minutes, not at start; try again after a few
+    of them. At log level `debug` a sweep that failed says
+    `the lifecycle sweep did not complete`.
+  - `its authority is absent`, `its record is absent`, `inventory is already sealed`, or
+    `the session record moved under this connection` on every attempt with no other client
+    using the ID: the broker does not repair this.
+
+  Only when the broker does not repair it, or the sweeps passed without effect, recreate
+  the seven streams or restore a backup ([Operations](OPERATIONS.md#the-seven-streams)).
+  **Both affect every client**: recreating discards all broker state, restoring discards
+  what was written since the backup. If one client ID is all that is affected, giving that
+  client another ID avoids both.
+- **A session resumes but gets no new QoS 1 or 2 messages**, sometimes with `withholding
+  new outbound QoS 1/2 deliveries` or `unable to record the in-flight register` in the log
+  and sometimes with neither. Connect that client once with Clean Start (Clean Session in
+  3.1.1), which discards its session. If that is refused, the first case applies.
+- **A session resumes and its connection is soon closed**, with `its owed retained replayed
+  PUBLISH` ... `could not be settled` in the log. The same Clean Start ends it.
+
+The cases are in
+[Conformance](CONFORMANCE.md#a-power-loss-can-leave-an-r1-batch-partially-applied--upstream),
+the setting that makes them unlikely, and the one that prevents them at a cost, in
+[Installation](INSTALLATION.md#prerequisites).
+
 ## TLS
 
 - `MQTT TLS reload refused; keeping the active configuration`: the files on disk are
