@@ -33,8 +33,8 @@ error recurring, a review loop not converging, a suite red after an honest root-
 Routine calls are yours.
 
 1. Call `advisor()`. Its answer is a position, not the verdict.
-2. Put the question to Codex, with the options, their costs, the advisor's position and where you
-   disagree:
+2. Put the question to Codex, with the options, their costs, what each does to the owner's work
+   (Phase 2), the advisor's position and where you disagree:
 
    ```bash
    /usr/local/bin/codex-companion task --background --model gpt-6-astra \
@@ -47,6 +47,10 @@ Routine calls are yours.
    <job-id> --json`; it counts only when `completed` with a non-empty `rawOutput`.
 4. **Codex decides.** With primary-source evidence against its verdict (code, spec,
    `docs/ARCHITECTURE.md`), put the evidence to it in one more consult and take what comes back.
+   **It cannot decide against the owner's work.** An option that weakens or cancels that work is
+   not available to it or to you, however good its other arguments: take a compatible one. If
+   none exists, change nothing on that point, state the trade-off without a recommendation, and
+   leave the choice to the owner in the report.
 5. Append the question, options, both answers, the course and its cost to `<lane>/DECISIONS.md`.
 
 ## Phase 1: select and claim
@@ -81,12 +85,23 @@ documentation and upstream source where the item depends on them. Check `git log
 done. An issue's text can be older than the code: verify its premise at `HEAD` first, and if the
 finding no longer exists, prove that and close it instead of building.
 
+Then list **the owner's work the item touches**: their open upstream pull requests, the matching
+rows of `docs/known-upstream-issues.md`, and their recent decisions in the memory index. Read
+what each one is for, not only its title.
+
+```bash
+gh search prs --author=@me --state=open --owner=nats-io
+```
+
 ## Phase 3: plan
 
 Write `<lane>/plan.md` and keep it current. It states:
 
 - the finding as observable behavior, and why the obvious fix is wrong when it is;
+- the owner's work it touches, and for each option whether it helps, weakens or cancels that work;
 - the design: files, subjects, streams, and the order of the mutations;
+- for a setting the docs will recommend: whether the configurations this project ships set it too,
+  and if not, why not;
 - races between brokers, what a crash between each pair of steps leaves, and what cleans it up;
 - compatibility, against the boundary `CLAUDE.md` makes normative: within one format version the
   change coexists with the previous release or bumps the version; nothing is conditioned on a
@@ -162,9 +177,9 @@ while a round reads the tree. Continue until a completed round leaves nothing to
 4. Push, then `gh pr create --base main`. Pushing and signing need to run outside the sandbox.
 
 The description says what changed and why, with one `Closes #N` for each issue the merge
-completes; every entry of `DECISIONS.md` with its cost; the number of review rounds and the
-reviewed OID; what was verified locally, which mutations ran, and that the full suites are left to
-CI. No drafts in it.
+completes; every entry of `DECISIONS.md` with its biggest cost, a conflict with the owner's work
+first; the number of review rounds and the reviewed OID; what was verified locally, which
+mutations ran, and that the full suites are left to CI. No drafts in it.
 
 ## Phase 8: watch CI and fix it
 
@@ -206,8 +221,10 @@ job is red after two real fixes, run the consult protocol.
 
 - Update `RUN.md` with how it ended, and the item's memory file with its lesson and what a later
   change must not break.
-- Report briefly: the pull request, CI's result, what was decided on the owner's behalf, issues
-  created, anything still open, and every drafted comment in full. Stop there. The owner merges.
+- Report briefly, in this order: the pull request and CI's result; what was decided on the owner's
+  behalf, each with its biggest cost and a conflict with the owner's work first; issues created;
+  anything still open; every drafted comment in full. A cost that is in `DECISIONS.md` and not in
+  the report is a decision the owner has not seen. Stop there. The owner merges.
 
 ## Hard stops
 
