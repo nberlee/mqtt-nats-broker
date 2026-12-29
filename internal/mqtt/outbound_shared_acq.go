@@ -175,11 +175,13 @@ type mqttAdmitShared struct {
 }
 
 // mqttSharedElection is what an admission needs to elect its delivery: the message the ownership is
-// about, and the sequence that ownership was read at (0 when none stood, so the write creates it).
+// about, the sequence that ownership was read at (0 when none stood, so the write creates it), and the
+// sequence the source's floor was read at beside it (0 when none stood).
 type mqttSharedElection struct {
 	Seq    uint64
 	TS     int64
 	Expect uint64
+	Floor  uint64
 	// undecided: the admission ended because the ownership could not be read, so no later delivery of
 	// the same flush may be admitted past this one.
 	undecided bool

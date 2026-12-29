@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+	"time"
 )
 
 // The shared-group lifecycle's SWEEP arms (issue #107, the shared-group lifecycle transfer): what
@@ -33,7 +34,8 @@ import (
 //   - sweepSharedGroupRetirements walks the group records and finishes every retiring entry
 //     whose leaver crashed inside L2: the consumer's deletion classified (a consumer already
 //     gone is `gone`) and the entry removed. It also removes the ownerships that a writer paused
-//     across a retirement stored after its purge.
+//     across a retirement stored after its purge, and, of each LIVE incarnation, the ownerships whose
+//     sources the group has settled (sweepSettledOwnerships).
 //   - sweepAcqReleaseVerdicts is a pass OF ITS OWN over the session records that EXECUTES
 //     committed release verdicts, connected or not — the verdict is the release authority,
 //     and a hard crash leaves DisconnectedAt at zero on a record nothing else revisits when its
@@ -45,8 +47,8 @@ import (
 //     owner.
 //
 // Every arm acts only on records it READ. Exhaustion of any walk authorizes nothing, and
-// none deletes a group record or a ledger. removeLateOwnerships deletes the ownership records of
-// retired incarnations only.
+// none deletes a group record or a ledger. Ownership records are deleted of retired incarnations, and of
+// a live one under its floors only.
 
 // mqttSharedConsumerDisposition is what the consumer sweep decided about one shared consumer.
 type mqttSharedConsumerDisposition uint8
@@ -182,7 +184,67 @@ func (as *mqttAccountSessionManager) sweepSharedGroupRetirements(s *Server) {
 				s.Debugf("MQTT shared group sweep: removing late ownerships of incarnation %d of %q: %v", inc, g.Group, err)
 			}
 		}
+		if g.Live != nil {
+			as.sweepSettledOwnerships(s, g.Group, g.Live.Inc)
+		}
 	}
+}
+
+// mqttSharedAckFloorRead is one reading of how far a live incarnation's sources are settled.
+type mqttSharedAckFloorRead struct {
+	inc      uint64
+	ackFloor uint64
+	at       time.Time
+}
+
+// sweepSettledOwnerships removes the ownerships of a live incarnation whose sources are settled: those at
+// or below the ack floor of the group's consumer.
+//
+// THE ACK FLOOR IS ACTED ON ONLY ONCE IT IS OLD, nearly one sweep interval by this broker's own
+// monotonic clock. After a power loss a consumer or the message stream can come back behind what was
+// acknowledged, and a floor raised over a message that is offered again withholds it. A reading too young
+// to act on is kept, so passes that follow each other quickly do not restart its age.
+func (as *mqttAccountSessionManager) sweepSettledOwnerships(s *Server, qkey string, inc uint64) {
+	ci, err := as.jsa.lookupConsumer(mqttStreamName, mqttSharedConsumerDurablePrefix+qkey+"_"+mqttSharedIncToken(inc))
+	if err != nil || ci == nil {
+		s.Debugf("MQTT shared group sweep: the ack floor of incarnation %d of %q could not be read: %v", inc, qkey, err)
+		return
+	}
+	ackFloor, ok := as.agedAckFloor(qkey, mqttSharedAckFloorRead{inc: inc, ackFloor: ci.AckFloor.Stream, at: time.Now()})
+	if !ok {
+		return
+	}
+	through := mqttSharedSettledThrough(ackFloor)
+	if through == 0 {
+		return
+	}
+	n, err := as.jsa.removeSettledOwnerships(as.sessStreamEpoch, qkey, inc, through)
+	if err != nil {
+		s.Debugf("MQTT shared group sweep: removing the settled ownerships of incarnation %d of %q: %v", inc, qkey, err)
+	}
+	if n > 0 {
+		s.Debugf("MQTT shared group sweep: removed the ownerships of %d windows of incarnation %d of %q, settled up to %d",
+			n, inc, qkey, through)
+	}
+}
+
+// agedAckFloor returns the ack floor a pass may act on: the lower of cur and the reading kept from an
+// earlier pass, once that one is old enough. The kept reading is then replaced by cur.
+func (as *mqttAccountSessionManager) agedAckFloor(qkey string, cur mqttSharedAckFloorRead) (uint64, bool) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.sharedAckFloorRead == nil {
+		as.sharedAckFloorRead = make(map[string]mqttSharedAckFloorRead)
+	}
+	prev, ok := as.sharedAckFloorRead[qkey]
+	if ok && prev.inc == cur.inc && cur.at.Sub(prev.at) < mqttSessionExpirySweepInterval()/10*9 {
+		return 0, false
+	}
+	as.sharedAckFloorRead[qkey] = cur
+	if !ok || prev.inc != cur.inc {
+		return 0, false
+	}
+	return min(prev.ackFloor, cur.ackFloor), true
 }
 
 // lateOwnershipProbes is what this pass probes of a group (retiredToProbe), and moves its cursor. Group
@@ -198,18 +260,24 @@ func (as *mqttAccountSessionManager) lateOwnershipProbes(g *mqttSharedGroupRecor
 	return incs
 }
 
-// removeLateOwnerships removes the ownerships stored under a retired incarnation after its purge. A first
-// election at QoS 0 carries no authority the retirement moved and expects no record the purge removed, so
-// one paused across it can still land. It elects nobody, because the incarnation's consumer is gone; it only takes up space.
+// removeLateOwnerships removes the ownerships and floors stored under a retired incarnation after its
+// purge. An election at QoS 0 carries no authority the retirement moved, so a first one paused across the
+// purge can still land, and so can a hand-over checked before the purge was applied and a floor.
+// Neither elects or withholds anybody, because the incarnation's consumer is gone; they only take up space.
 //
 // NO MARK SAYS THAT AN INCARNATION IS CLEAN: a writer can be paused for longer than any mark waits. The
 // listing comes first because an empty purge is still a write on every replica.
 func (jsa *mqttJSA) removeLateOwnerships(qkey string, inc uint64) error {
-	subs, _, err := jsa.streamSubjects(mqttSessStreamName, mqttSharedOwnershipIncFilter(qkey, inc))
-	if err != nil || len(subs) == 0 {
-		return err
+	for _, filter := range mqttSharedIncElectionFilters(qkey, inc) {
+		subs, _, err := jsa.streamSubjects(mqttSessStreamName, filter)
+		if err != nil {
+			return err
+		}
+		if len(subs) > 0 {
+			return jsa.purgeSharedOwnerships(qkey, inc)
+		}
 	}
-	return jsa.purgeSharedOwnerships(qkey, inc)
+	return nil
 }
 
 // mqttSharedVerdictObservation is one pass's reading of a record's verdicts, keyed by the

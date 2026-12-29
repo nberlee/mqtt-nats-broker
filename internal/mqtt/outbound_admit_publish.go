@@ -254,7 +254,8 @@ func mqttAdmitPublishesTransition(a *mqttPublishAdmission, entries []mqttPublish
 		members = append(members,
 			mqttTransitionMember{subj: e.RegSubj, expect: 0, body: regBody},
 			mqttTransitionMember{subj: e.RegSubj + "." + mqttInflightMarkerSuffix, expect: 0, body: markerBody},
-			mqttTransitionMember{subj: mqttExchangeSubject(idHash, e.Exchange.Gen, e.Exchange.Nonce), expect: 0, body: xchBody},
+			mqttTransitionMember{subj: mqttExchangeSubject(idHash, e.Exchange.Gen, e.Exchange.Nonce), expect: 0, body: xchBody,
+				fence: e.Shared.electionFence()},
 		)
 		if e.Body != nil {
 			members = append(members, mqttTransitionMember{

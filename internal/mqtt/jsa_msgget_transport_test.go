@@ -109,7 +109,8 @@ func TestJSAMsgGetHasNoAlternateRoute(t *testing.T) {
 var jsaMsgGetResponseHolders = map[string]string{
 	jsaMsgGetDecodeArm:          "decodes the reply",
 	"mqttTraverseInventoryOnce": "holds batched responses a message-GET method decoded",
-	"loadSharedOwnerships":      "holds the ownership responses loadLastMsgForMulti decoded",
+	"loadElectionRecords":       "holds the ownership and floor responses loadLastMsgForMulti decoded",
+	"loadSharedFloors":          "holds the floor responses loadLastMsgForMulti decoded",
 	"withBoundaryPrefetch":      "holds the write boundary's prefetched responses, which loadLastMsgForMulti decoded",
 }
 

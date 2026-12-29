@@ -1103,8 +1103,11 @@ func mqttTransitionDigest(a *mqttTransitionAttempt, authExpect uint64, authBody 
 	lines := make([]string, 0, len(extra))
 	for _, e := range extra {
 		eh := sha256.Sum256(e.body)
-		lines = append(lines, e.subj+"\x00"+strconv.FormatUint(e.expect, 10)+"\x00"+
-			base64.RawURLEncoding.EncodeToString(eh[:]))
+		line := e.subj + "\x00" + strconv.FormatUint(e.expect, 10) + "\x00" + base64.RawURLEncoding.EncodeToString(eh[:])
+		if e.fence.subj != _EMPTY_ {
+			line += "\x00" + e.fence.subj + "\x00" + strconv.FormatUint(e.fence.seq, 10)
+		}
+		lines = append(lines, line)
 	}
 	sort.Strings(lines)
 	for _, l := range lines {

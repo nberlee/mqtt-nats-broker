@@ -17,8 +17,9 @@ removed or given a new default, its replacement if any, and what an operator mus
 
 **Moving from 0.1.0-alpha.2 does not keep the MQTT state.**
 
-- **Persisted format:** `5`. A broker of this release refuses a store of format 4
-  (0.1.0-alpha.2) or earlier, and an alpha.2 broker refuses a format-5 store. The move is
+- **Persisted format:** `6`. A broker of this release refuses a store of format 4
+  (0.1.0-alpha.2) or earlier, or of format 5, which only builds of `main` wrote. An alpha.2
+  broker refuses a format-6 store. The move is
   offline and starts with empty streams. The broker now keeps **six** streams: delete
   `$MQTT_qos2assign` with the others. An account that still holds it is refused at start,
   with a message that names it.
@@ -37,8 +38,14 @@ removed or given a new default, its replacement if any, and what an operator mus
 ### Changed
 
 - A message published at QoS 2 and delivered to a shared subscription at QoS 0 or 1 costs
-  one more stored record, which keeps two brokers from delivering it to two members
-  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313)).
+  one more stored record, which keeps two brokers from delivering it to two members. At
+  QoS 0 that record is written twice before the message is sent
+  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313),
+  [#314](https://github.com/nberlee/mqtt-nats-broker/issues/314)).
+- A shared group's records of which member took each QoS 2 message no longer accumulate
+  while the group has members: those of settled messages are removed every 15 minutes. What
+  a group keeps is in `docs/CONFORMANCE.md`, "Supported-alpha boundary for shared
+  subscriptions" ([#314](https://github.com/nberlee/mqtt-nats-broker/issues/314)).
 - The embedded image's single-server configuration, which the chart's default install also
   runs, syncs to disk every second (`sync_interval: 1s`) instead of every 2 minutes, so a
   power loss normally costs the last second or so of acknowledged state. Nothing to do on

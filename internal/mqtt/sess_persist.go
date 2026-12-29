@@ -210,22 +210,35 @@ func mqttFrameRecordWrite(seq uint64, body []byte) ([]byte, int) {
 // which is what makes the single-write form above literally the same framing it
 // always was rather than a special case of a new one.
 //
-// The binding between the two messages of an accept batch is ATOMICITY, never a
-// cross-subject CAS: each message keeps its own Nats-Expected-Last-Subject-Sequence
-// and the server evaluates both before committing either. The cross-subject variant
-// is refused inside a batch with 10164, which this codebase reads as transient
-// contention — so a design that reached for it would retry a permanent
-// misconfiguration forever.
+// The binding between the messages of a batch is ATOMICITY, never a cross-subject CAS
+// on another member: each message keeps its own Nats-Expected-Last-Subject-Sequence and
+// the server evaluates all of them before committing any. An expectation on a subject the
+// SAME batch writes is refused with 10164, which this codebase reads as transient
+// contention, so a design that reached for it would retry a permanent misconfiguration
+// forever. mqttFrameFencedWrite names a subject no member writes.
 //
 // commit marks the LAST message. Until the server sees it, an incomplete batch
 // stores nothing.
 func mqttFrameBatchWrite(seq uint64, body []byte, batchID string, batchSeq int, commit bool) ([]byte, int) {
+	return mqttFrameFencedWrite(mqttElectionFence{seq: seq}, body, batchID, batchSeq, commit)
+}
+
+// mqttFrameFencedWrite is mqttFrameBatchWrite with the expectation on ANOTHER subject, fence.subj, instead
+// of the message's own: the message is stored only while that subject's last sequence is fence.seq (0:
+// nothing stands there). An empty subject is the message's own.
+func mqttFrameFencedWrite(fence mqttElectionFence, body []byte, batchID string, batchSeq int, commit bool) ([]byte, int) {
 	bb := bytes.Buffer{}
 	bb.WriteString(hdrLine)
 	bb.WriteString(JSExpectedLastSubjSeq)
 	bb.WriteString(":")
-	bb.WriteString(strconv.FormatInt(int64(seq), 10))
+	bb.WriteString(strconv.FormatInt(int64(fence.seq), 10))
 	bb.WriteString(CR_LF)
+	if fence.subj != _EMPTY_ {
+		bb.WriteString(JSExpectedLastSubjSeqSubj)
+		bb.WriteString(":")
+		bb.WriteString(fence.subj)
+		bb.WriteString(CR_LF)
+	}
 	if batchID != _EMPTY_ {
 		bb.WriteString(JSBatchId)
 		bb.WriteString(":")

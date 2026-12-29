@@ -59,7 +59,8 @@ func (p *mqttPrefetchedReads) take(stream, subject string) (*JSApiMsgGetResponse
 // mqttBoundaryPrefetchSet is the subjects a transition's comparisons will read before any other
 // read decides them: every member carried at a nonzero expectation (the comparison re-reads what
 // the member overwrites) and the exchange each action member is acquired for. Deduplicated, in
-// member order, $MQTT.inflight. subjects only.
+// member order, $MQTT.inflight. subjects only, and the floor each first election is fenced on
+// (checkElectionFence).
 func mqttBoundaryPrefetchSet(id string, extra []mqttTransitionMember) []string {
 	var set []string
 	seen := map[string]bool{}
@@ -75,6 +76,9 @@ func mqttBoundaryPrefetchSet(id string, extra []mqttTransitionMember) []string {
 		}
 		if e.expect != 0 {
 			add(e.subj)
+		}
+		if e.fence.seq != 0 {
+			add(e.fence.subj)
 		}
 		if cls, ok := mqttOutboundObligationClass(e.subj); ok && cls == mqttActionClassTk {
 			if toks := strings.Split(e.subj[len(mqttOutboundRecordSubjectPrefix()):], "."); len(toks) == 5 {

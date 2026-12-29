@@ -327,7 +327,7 @@ func TestAnAcquiredQoS1MessageIsHandedOver(t *testing.T) {
 func TestAnUnreadableOwnershipCostsOnlyItsMessage(t *testing.T) {
 	rig := newTestElectionRig(t, "election-unreadable", testElectionAckWait)
 	var refused atomic.Int32
-	bad := rig.prefix + "1"
+	bad := mqttSharedOwnershipSubject(mqttSharedGroupKey(rig.group, testElectionTopic), 1, 1)
 	mqttTestOwnershipReadHook.Set(func(subj string) bool {
 		if subj == bad {
 			refused.Add(1)

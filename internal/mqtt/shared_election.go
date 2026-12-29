@@ -14,23 +14,22 @@
 package mqtt
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 )
 
 // The delivery side of a shared election: what a member's callback does about a message published at
 // QoS 2 that its group was offered. The record is shared_ownership.go's and the batch rules are
 // outbound_elections.go's.
 //
-// THE OWNERSHIP IS READ BEFORE ANYTHING IS ALLOCATED, in one request burst per callback, and that
-// read decides nothing by itself: every write that follows from it (the election in an admission,
-// the QoS 0 election, the first acquisition's mark) is conditioned on the sequence it read.
+// THE OWNERSHIP AND THE SOURCE'S FLOOR ARE READ BEFORE ANYTHING IS ALLOCATED, in one request burst per
+// callback, and that read decides nothing by itself: every write that follows from it (the election in
+// an admission, the QoS 0 election, the first acquisition's mark) is conditioned on what it read.
 //
-// UNDECIDED IS NOT ABSENT. An ownership that cannot be read, or that is about another message at the
-// same sequence, leaves the offer unacknowledged for AckWait, holding no identifier.
+// UNDECIDED IS NOT ABSENT. An ownership that cannot be read, one about another message at the same
+// sequence, and a missing one at or below the group's floor leave the offer unacknowledged for AckWait,
+// holding no identifier.
 
 // mqttElectionVerdict is what a read ownership lets an offer do.
 type mqttElectionVerdict uint8
@@ -49,7 +48,9 @@ const (
 type mqttOwnershipRead struct {
 	o   *mqttSharedOwnership
 	seq uint64
-	err error
+	// floor is the sequence the source's floor stood at beside an absent ownership (loadSharedElections).
+	floor uint64
+	err   error
 }
 
 func (r mqttOwnershipRead) verdict() mqttElectionVerdict {
@@ -90,23 +91,56 @@ func mqttPublishedAtQoS2(hdr []byte) bool {
 // loadSharedOwnerships reads the ownership of each source, in order. A read that did not positively
 // answer, a record this broker does not write, and a record about another message are all errors.
 func (jsa *mqttJSA) loadSharedOwnerships(epoch string, srcs []mqttElectionSource) []mqttOwnershipRead {
-	reads := make([]mqttOwnershipRead, len(srcs))
 	subjs := make([]string, len(srcs))
 	for i, s := range srcs {
 		subjs[i] = mqttSharedOwnershipSubject(s.group, s.inc, s.seq)
 	}
-	resps, err := jsa.loadLastMsgForMulti(mqttSessStreamName, subjs)
+	resps, err := jsa.loadElectionRecords(subjs)
+	reads := make([]mqttOwnershipRead, len(srcs))
 	for i, s := range srcs {
-		var resp *JSApiMsgGetResponse
-		if i < len(resps) {
-			resp = resps[i]
-		}
-		if h := mqttTestOwnershipReadHook.Get(); h != nil && h(subjs[i]) {
-			resp = nil
-		}
-		reads[i] = mqttOwnershipFromResponse(epoch, subjs[i], s, resp, err)
+		reads[i] = mqttOwnershipFromResponse(epoch, subjs[i], s, resps[i], err)
 	}
 	return reads
+}
+
+// loadSharedElections reads what electing each source depends on, in order: its ownership and, for one
+// without an ownership, its floor. A floor that does not leave the source open is that read's error: the
+// ownership may have been removed. A standing ownership needs no floor, whatever the floor says: it names
+// its message by timestamp, and a write over it expects its sequence.
+func (jsa *mqttJSA) loadSharedElections(epoch string, srcs []mqttElectionSource) []mqttOwnershipRead {
+	n := len(srcs)
+	subjs := make([]string, 2*n)
+	for i, s := range srcs {
+		subjs[i] = mqttSharedOwnershipSubject(s.group, s.inc, s.seq)
+		subjs[n+i] = mqttSharedFloorSubject(s.group, s.inc, mqttSharedFloorShardOf(s.seq))
+	}
+	resps, err := jsa.loadElectionRecords(subjs)
+	reads := make([]mqttOwnershipRead, n)
+	for i, s := range srcs {
+		reads[i] = mqttOwnershipFromResponse(epoch, subjs[i], s, resps[i], err)
+		if reads[i].err != nil || reads[i].o != nil {
+			continue
+		}
+		f := mqttSharedFloorFromResponse(epoch, subjs[n+i], resps[n+i], err)
+		reads[i].floor, reads[i].err = f.seq, f.admits(s)
+	}
+	return reads
+}
+
+// loadElectionRecords reads the last record on each subject in one request burst. A subject without an
+// answer has a nil response, and the error says why.
+func (jsa *mqttJSA) loadElectionRecords(subjs []string) ([]*JSApiMsgGetResponse, error) {
+	got, err := jsa.loadLastMsgForMulti(mqttSessStreamName, subjs)
+	resps := make([]*JSApiMsgGetResponse, len(subjs))
+	copy(resps, got)
+	if h := mqttTestOwnershipReadHook.Get(); h != nil {
+		for i, subj := range subjs {
+			if h(subj) {
+				resps[i] = nil
+			}
+		}
+	}
+	return resps, err
 }
 
 func mqttOwnershipFromResponse(epoch, subj string, s mqttElectionSource, resp *JSApiMsgGetResponse, err error) mqttOwnershipRead {
@@ -129,8 +163,8 @@ func mqttOwnershipFromResponse(epoch, subj string, s mqttElectionSource, resp *J
 	return mqttOwnershipRead{err: fmt.Errorf("reading the ownership on %q: %w", subj, err)}
 }
 
-// readElections reads, for a callback's offers on a shared durable, the ownership of every message
-// published at QoS 2. An offer it has no answer for reads as undecided (electionOf).
+// readElections reads, for a callback's offers on a shared durable, what electing every message
+// published at QoS 2 depends on. An offer it has no answer for reads as undecided (electionOf).
 //
 // Session lock NOT held on entry.
 func (col *mqttDeliveryCollector) readElections(sub *subscription, offers []mqttHeldOffer) {
@@ -157,7 +191,7 @@ func (col *mqttDeliveryCollector) readElections(sub *subscription, offers []mqtt
 		return
 	}
 	col.elections = make(map[mqttElectionSource]mqttOwnershipRead, len(srcs))
-	for i, r := range sess.jsa.loadSharedOwnerships(sess.asm.sessStreamEpoch, srcs) {
+	for i, r := range sess.jsa.loadSharedElections(sess.asm.sessStreamEpoch, srcs) {
 		col.elections[srcs[i]] = r
 	}
 }
@@ -175,15 +209,16 @@ func (col *mqttDeliveryCollector) electionOf(dur, reply string) (mqttElectionSou
 // exchange's. Nothing was written, and the source is not acknowledged: its next offer reads who has it.
 var errMQTTElectionEnded = errors.New("the message is no longer this delivery's to send")
 
-// mqttTestOwnershipReadHook fails one ownership read when it returns true. Nil in production.
+// mqttTestOwnershipReadHook fails one ownership or floor read when it returns true. Nil in production.
 var mqttTestOwnershipReadHook = new(mqttKnob[func(subject string) bool])
 
 // mqttTestElectionPauseHook runs before a write that follows from a read ownership: "qos0" before the
-// QoS 0 election, "acquire" before a first acquisition is committed. Nil in production.
+// QoS 0 election, "qos0-confirm" before each write confirming it, "acquire" before a first acquisition
+// is committed. Nil in production.
 var mqttTestElectionPauseHook = new(mqttKnob[func(site, subject string)])
 
-// redecide re-reads the ownerships of refused deliveries and moves each open one's expectation to what
-// stands now. A refused batch does not say which member lost, so the ownerships do. Items without an
+// redecide re-reads the ownerships and floors of refused deliveries and moves each open one's expectations
+// to what stands now. A refused batch does not say which member lost, so the ownerships do. Items without an
 // election are open: nothing about them is decided here.
 func (sess *mqttSession) redecide(shared []*mqttAdmitShared) []mqttElectionVerdict {
 	verdicts := make([]mqttElectionVerdict, len(shared))
@@ -200,9 +235,9 @@ func (sess *mqttSession) redecide(shared []*mqttAdmitShared) []mqttElectionVerdi
 	if len(srcs) == 0 {
 		return verdicts
 	}
-	for k, r := range sess.jsa.loadSharedOwnerships(sess.asm.sessStreamEpoch, srcs) {
+	for k, r := range sess.jsa.loadSharedElections(sess.asm.sessStreamEpoch, srcs) {
 		verdicts[at[k]] = r.verdict()
-		shared[at[k]].Election.Expect = r.seq
+		shared[at[k]].Election.Expect, shared[at[k]].Election.Floor = r.seq, r.floor
 	}
 	return verdicts
 }
@@ -222,7 +257,7 @@ func (sess *mqttSession) redecideBatch(c *client, items []*mqttBatchAdmission, a
 		case mqttElectionFinal:
 			abandon(items[i : i+1])
 		case mqttElectionUndecided:
-			c.Warnf("MQTT: withholding %d deliveries for client %q: who source %s/%d was elected for could not be read",
+			c.Warnf("MQTT: withholding %d deliveries for client %q: who source %s/%d was elected for is not known",
 				len(items)-i, sess.id, items[i].jsDur, items[i].sseq)
 			abandon(items[i:])
 			return kept, true
@@ -234,12 +269,18 @@ func (sess *mqttSession) redecideBatch(c *client, items []*mqttBatchAdmission, a
 }
 
 // electAtQoS0 elects this member for a message it will send at QoS 0, which has no exchange and so no
-// batch. Only a confirmed write lets the caller send. After any other answer another member may be the
-// elected one, or this write may still land: nothing is sent, and the source's next offer reads what
+// batch. Only a confirmed election lets the caller send. After any other answer another member may be the
+// elected one, or a write may still land: nothing is sent, and the source's next offer reads what
 // stands, so the group can lose the message, as QoS 0 allows.
 //
+// A write over a QoS 1 ownership expects its sequence and is confirmed by landing. A FIRST election takes
+// two writes, since one write carries one expectation. The first creates the ownership. The second
+// stores the same record again and expects the floor that was read before the first: a floor that had not
+// moved by then removed no ownership of this source before the first write, which therefore found no
+// owner. A floor that moved and still leaves the source open says the same, and is expected instead.
+//
 // Session lock NOT held on entry.
-func (sess *mqttSession) electAtQoS0(s mqttElectionSource, expect uint64) error {
+func (sess *mqttSession) electAtQoS0(s mqttElectionSource, e *mqttSharedElection) error {
 	epoch := sess.asm.sessStreamEpoch
 	o := &mqttSharedOwnership{Epoch: epoch, Group: s.group, Inc: s.inc, Seq: s.seq, TS: s.ts}
 	if err := mqttValidateSharedOwnership(o, epoch); err != nil {
@@ -253,17 +294,27 @@ func (sess *mqttSession) electAtQoS0(s mqttElectionSource, expect uint64) error 
 	if h := mqttTestElectionPauseHook.Get(); h != nil {
 		h("qos0", subj)
 	}
-	var bb bytes.Buffer
-	bb.WriteString(hdrLine)
-	bb.WriteString(JSExpectedLastSubjSeq)
-	bb.WriteByte(':')
-	bb.WriteString(strconv.FormatUint(expect, 10))
-	bb.WriteString(CR_LF)
-	bb.WriteString(CR_LF)
-	hdrLen := bb.Len()
-	bb.Write(body)
-	_, err = sess.jsa.storeMsg(subj, hdrLen, bb.Bytes())
-	return err
+	msg, hdr := mqttFrameRecordWrite(e.Expect, body)
+	if _, err := sess.jsa.storeMsg(subj, hdr, msg); err != nil || e.Expect != 0 {
+		return err
+	}
+	fence := mqttFirstElectionFence(s.group, s.inc, s.seq, e.Floor)
+	for attempt := 1; ; attempt++ {
+		if h := mqttTestElectionPauseHook.Get(); h != nil {
+			h("qos0-confirm", subj)
+		}
+		msg, hdr := mqttFrameFencedWrite(fence, body, _EMPTY_, 0, false)
+		_, err := sess.jsa.storeMsg(subj, hdr, msg)
+		if err == nil || !mqttIsStaleExpectation(err) || attempt == mqttSharedFloorAttempts {
+			return err
+		}
+		sess.authorityContentionWait()
+		f := sess.jsa.loadSharedFloors(epoch, []string{fence.subj})[0]
+		if ferr := f.admits(s); ferr != nil {
+			return ferr
+		}
+		fence.seq = f.seq
+	}
 }
 
 // acquisitionElection is the ownership member of a PUBLISH acquisition, or nil when it carries none.
