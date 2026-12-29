@@ -13804,7 +13804,9 @@ register still stood, or that the object still projected, at the last floor run.
 Hi]`: O(outstanding work plus what has not yet been reclaimed), not O(history). "Not yet
 reclaimed" is not small: the floor is a background writer that yields to every
 foreground delivery, so during a burst it does not advance and the span grows with the
-burst; at rest it retires history down to `mqttFloorSlack` (32). It yields WITHOUT
+burst, however long that lasts
+([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)); at rest it
+retires history down to `mqttFloorSlack` (32). It yields WITHOUT
 WAITING (`tryAdmitBackgroundAuthority`): the floor unit runs on the session's shared
 custody dispatcher, where a waiting admission would hold every other custody unit —
 hints, owed withdrawals, the hold releaser — behind the foreground for the burst's whole
