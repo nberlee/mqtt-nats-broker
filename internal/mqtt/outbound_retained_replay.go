@@ -200,9 +200,10 @@ func (d *mqttRetainedDriver) startContinuationLocked() bool {
 type mqttRetainedOwedKind uint8
 
 const (
-	// mqttRetainedOwedPublish: a restored retained PUBLISH that could not be sent.
+	// mqttRetainedOwedPublish: the head of the connection's first sends (outbound_send_order.go),
+	// which could not be sent.
 	mqttRetainedOwedPublish mqttRetainedOwedKind = iota + 1
-	// mqttRetainedOwedPubRel: a retained PUBREL that could not be sent.
+	// mqttRetainedOwedPubRel: the head of the connection's PUBRELs, which could not be sent.
 	mqttRetainedOwedPubRel
 	// mqttRetainedOwedWithdraw: an admitted, proven-unsent exchange whose withdrawal has not been
 	// confirmed (outbound_retained_withdraw.go).
@@ -302,6 +303,9 @@ func (sess *mqttSession) stepRetainedOwed(o *mqttRetainedOwed) bool {
 	current := sess.c == o.c && !sess.retainedQuarantinedLocked(o.nonce)
 	sess.mu.Unlock()
 	if !current || o.c.isClosed() {
+		if o.kind == mqttRetainedOwedPublish || o.kind == mqttRetainedOwedPubRel {
+			sess.endSendOrder(o.c)
+		}
 		return true // another connection's, or quarantined: nothing here may act for it
 	}
 	if o.closing {
@@ -310,17 +314,17 @@ func (sess *mqttSession) stepRetainedOwed(o *mqttRetainedOwed) bool {
 	settled := false
 	switch o.kind {
 	case mqttRetainedOwedPublish:
-		settled = sess.replayRestoredRetainedPublishOnce(o.c, o.pi, o.nonce)
+		settled = sess.resendOwedHead(o.c, o.nonce)
 	case mqttRetainedOwedPubRel:
-		settled = sess.emitRetainedPubRelOnce(o.c, o.pi, o.nonce, sess.admitBackgroundAuthority)
+		settled = sess.resendOwedPubRel(o.c, o.pi, o.nonce)
 	case mqttRetainedOwedWithdraw:
 		settled = sess.withdrawRetainedOnce(o.c, o.snap, true)
 	case mqttRetainedOwedInstall:
 		installed, owned := sess.installAbandonedRetainedPubRel(o.c, o.pi, o.snap)
 		if installed {
-			// The entry stands: what remains is its PUBREL, owned by this same owner.
-			o.kind, o.attempt = mqttRetainedOwedPubRel, 0
-			settled = sess.emitRetainedPubRelOnce(o.c, o.pi, o.nonce, sess.admitBackgroundAuthority)
+			// The entry stands: what remains is its PUBREL, which takes its place behind those owed.
+			sess.queuePubRel(o.c, o.pi)
+			settled = true
 		} else {
 			settled = !owned
 		}

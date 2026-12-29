@@ -49,8 +49,16 @@ type mqttAllocationAckBinding struct {
 	seq uint64
 	qos byte
 	acq uint64
-	// payload names a RETAINED delivery's copy (issue #107 7c), which has no source.
+	// payload names a RETAINED delivery's copy (issue #107 7c), body the digest of the message stored
+	// for a delivery that carries its own; neither has a source. At most one is set.
 	payload string
+	body    string
+}
+
+// selfContained reports whether b's delivery carries its own message: its PUBREL is the canonical
+// record its PUBREC advance creates, and no source is settled for it.
+func (b *mqttAllocationAckBinding) selfContained() bool {
+	return b != nil && (b.payload != _EMPTY_ || b.body != _EMPTY_)
 }
 
 type mqttAbandonedAckIndex struct {
@@ -69,7 +77,7 @@ func (b *mqttAllocationAckBinding) handBack() bool { return b != nil && b.role =
 // and source delivery. Upgrade (an abandonment's HandBack over an AckRoute) is allowed only here.
 func (b *mqttAllocationAckBinding) sameAllocation(o *mqttAllocationAckBinding) bool {
 	return b != nil && o != nil && b.name == o.name && b.nonce == o.nonce && b.ev.lin == o.ev.lin &&
-		b.dur == o.dur && b.seq == o.seq && b.payload == o.payload
+		b.dur == o.dur && b.seq == o.seq && b.payload == o.payload && b.body == o.body
 }
 
 // newMQTTAbandonedAckBinding constructs the ACK-only HandBack identity from a validated abandoned
@@ -91,7 +99,7 @@ func newMQTTAbandonedAckBinding(sess *mqttSession, epoch, subject string,
 	return &mqttAllocationAckBinding{
 		role: mqttAckRoleHandBack,
 		sess: sess, epoch: epoch, name: ref.name, nonce: rec.Nonce, ev: mqttEvidenceFromRecord(ref.name.gen, rec),
-		dur: rec.Dur, seq: rec.Seq, qos: rec.QoS, acq: rec.Acq, payload: rec.Payload,
+		dur: rec.Dur, seq: rec.Seq, qos: rec.QoS, acq: rec.Acq, payload: rec.Payload, body: rec.Body,
 	}
 }
 
@@ -155,7 +163,8 @@ func newMQTTAckRouteBinding(sess *mqttSession, ack *mqttPending) *mqttAllocation
 func (b *mqttAllocationAckBinding) matchesRecord(rec *mqttInflightRecord) bool {
 	return b != nil && rec != nil && mqttInflightRecordMatchesSubject(rec, b.name.subject) &&
 		rec.PI == b.name.pi && rec.Nonce == b.nonce && rec.Lin == b.ev.lin &&
-		rec.Dur == b.dur && rec.Seq == b.seq && rec.QoS == b.qos && rec.Payload == b.payload
+		rec.Dur == b.dur && rec.Seq == b.seq && rec.QoS == b.qos && rec.Payload == b.payload &&
+		rec.Body == b.body
 }
 
 func (b *mqttAllocationAckBinding) belongsTo(sess *mqttSession) bool {
@@ -317,7 +326,8 @@ func (b *mqttAllocationAckBinding) endedBy(sess *mqttSession, x *mqttOutboundExc
 	switch b.role {
 	case mqttAckRoleHandBack:
 		return x.Abandoned != nil && x.Abandoned.Alloc == b.nonce && x.Abandoned.Acq == b.acq &&
-			x.Abandoned.Dur == b.dur && x.Abandoned.Seq == b.seq && x.Abandoned.Payload == b.payload
+			x.Abandoned.Dur == b.dur && x.Abandoned.Seq == b.seq && x.Abandoned.Payload == b.payload &&
+			x.Abandoned.Body == b.body
 	case mqttAckRoleAckRoute:
 		return true
 	}

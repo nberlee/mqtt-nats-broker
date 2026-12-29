@@ -238,6 +238,9 @@ type mqttAccountSessionManager struct {
 	// release verdicts, keyed by record subject: a verdict is executed by the sweep only once
 	// the same (sequence, verdicts) has been observed on two consecutive passes. Guarded by mu.
 	sharedVerdictSeen map[string]mqttSharedVerdictObservation
+	// sharedProbeAt is, per group key, the retired incarnation the next group sweep probes for late
+	// ownerships (retiredToProbe). Guarded by mu.
+	sharedProbeAt map[string]uint64
 
 	// testPublishWill, when non-nil, replaces the delayed-Will publication for
 	// THIS account manager only (instance-scoped, so parallel tests stay
@@ -1209,7 +1212,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 		as.cleanupRetainedMessageCache(s, closeCh)
 	})
 
-	// Provision the seven broker-owned $MQTT_* streams through the one
+	// Provision the six broker-owned $MQTT_* streams through the one
 	// convergence shape (ensureBrokerStream): create-or-lose, an UNCONDITIONAL
 	// authoritative re-read, then per-owner validation over that re-read — a
 	// nonconforming stream is a startup failure with recreate guidance, never
@@ -1217,7 +1220,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// stream cannot be provisioned outside the helper without deleting its entry,
 	// which the table-coverage test refuses. Per-stream specials (the recovery
 	// epoch's generation, gate hooks and adoption, and the per-stream stamp that
-	// couples the eight) live in the entries, not around this loop.
+	// couples the six) live in the entries, not around this loop.
 	maxAckPending := int(opts.MQTT.MaxAckPending)
 	if maxAckPending == 0 {
 		maxAckPending = mqttDefaultMaxAckPending
@@ -1229,16 +1232,18 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// list matches it.
 	specs := as.brokerStreamSpecs(s, replicas, maxAckPending)
 
-	// Two lookup-only preflights, before anything is created, because the loop's own
+	// Three lookup-only preflights, before anything is created, because the loop's own
 	// shape creates an absent stream before it validates one.
 	//
 	// First: an account still holding a retired stream — the $MQTT_origin register,
 	// or $MQTT_inflight or $MQTT_shared, whose subject spaces now live on
 	// $MQTT_sess — is refused outright. Second: an account holding a PROPER SUBSET of
-	// the seven broker-owned streams is refused rather than silently completed —
-	// those eight are one recreation unit, and recreating a subset leaves records
-	// referencing identities the other streams have since reissued (issue #70). All
-	// take brokerStreamLookupAPI, so none can create what it is deciding about.
+	// the six broker-owned streams is refused rather than silently completed —
+	// those six are one recreation unit, and recreating a subset leaves records
+	// referencing identities the other streams have since reissued (issue #70). Third,
+	// and only once the bundle is known to be absent or in this format: a leftover
+	// $MQTT_qos2assign. All take brokerStreamLookupAPI, so none can create what it is
+	// deciding about.
 	if err := mqttRefuseRetiredOriginStream(jsa); err != nil {
 		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
 	}
@@ -1246,6 +1251,9 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
 	}
 	if err := mqttPreflightBrokerStreamBundle(jsa, specs, s.bundleSettleBudget, s.quitCh, abandon); err != nil {
+		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
+	}
+	if err := mqttRefuseLeftoverQoS2AssignStream(jsa); err != nil {
 		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
 	}
 	// Which purposes this attempt CONFIRMABLY created, which is the rollback's only
@@ -1537,10 +1545,6 @@ func (as *mqttAccountSessionManager) sweepOrphanedConsumersBefore(s *Server, cut
 	if err := as.walkSessionRecords(func(smsg *StoredMsg) error {
 		ps := &mqttPersistedSession{}
 		err := json.Unmarshal(smsg.Data, ps)
-		if errors.Is(err, errMQTTSessRecordRetiredSharedQoS2) {
-			// Refused, but its references are readable and still protect what they name.
-			ps, err = mqttRetiredSessionReferences(smsg.Data)
-		}
 		if err != nil {
 			// An undecodable record may still reference candidates: abort. That includes a
 			// shape this broker does not write, which the decode refuses (UnmarshalJSON).

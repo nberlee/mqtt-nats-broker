@@ -93,7 +93,9 @@ is CAS-rewritten under `MaxMsgsPer:1` but never deleted, so the witnessed
 rewritten-then-explicitly-deleted shape does not apply to it (a shared ledger is purged
 with its generation, below); as a permanent neighbour of records that are, its presence
 can keep a block holding an eligible deleted register from collapsing. No group-record
-revival is claimed: none has been witnessed. The
+revival is claimed: none has been witnessed. An ownership record and a stored shared QoS 2
+message are deleted. A revived one names a retired incarnation or an ended exchange, so it
+elects and delivers nothing, and the group sweep or the generation's purge removes it. The
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) cutover keeps
 long-lived records in the `$MQTT.inflight.` space too: every accepted CONNECT CASes the
 per-client authority and leaves lifecycle-scoped transition outcomes that live until the

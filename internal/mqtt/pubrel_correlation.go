@@ -42,12 +42,6 @@ const (
 	mqttPubRelSrcDurHeader = "Nmqtt-Q2SrcDur"
 	mqttPubRelSrcSeqHeader = "Nmqtt-Q2SrcSeq"
 
-	// mqttPubRelRetiredAffClaimHeader / mqttPubRelRetiredAffCopyHeader named an assignment of
-	// the removed shared QoS 2 experiment. Nothing writes them; a record carrying either is
-	// REFUSED (mqttDecodeStoredPubRel), because the assignment it names has no reader.
-	mqttPubRelRetiredAffClaimHeader = "Nmqtt-Q2AffClaim"
-	mqttPubRelRetiredAffCopyHeader  = "Nmqtt-Q2AffCopy"
-
 	// mqttPubRelOwnerHeader names the OUTBOUND QoS 2 EXCHANGE this record belongs to:
 	// the exchange nonce its durable owner slot in the $MQTT.inflight. space carries.
 	//
@@ -241,9 +235,7 @@ func mqttExactUint16Header(hdr []byte, key string) bool {
 //   - the source correlation may be ABSENT — an exchange with no source durable has none
 //     to name — but a PARTIAL one is refused rather than silently read as uncorrelated,
 //     because admitting it under that reading would give it an uncorrelated record's
-//     licence;
-//   - nothing may name the removed shared QoS 2 experiment, by either of its headers or by a
-//     source durable of its class: no code can continue such an exchange.
+//     licence.
 type mqttStoredPubRelShape struct {
 	pi     uint16
 	owner  mqttPubRelOwner
@@ -314,13 +306,6 @@ func mqttDecodeStoredPubRel(hdr []byte) (mqttStoredPubRelShape, error) {
 		// record's licence.
 		return out, fmt.Errorf("stored PUBREL for packet identifier %d carries a partial source correlation",
 			out.pi)
-	case mqttCountHeader(mqttPubRelRetiredAffClaimHeader, hdr) > 0 ||
-		mqttCountHeader(mqttPubRelRetiredAffCopyHeader, hdr) > 0:
-		return out, fmt.Errorf("stored PUBREL for packet identifier %d names an assignment of the removed "+
-			"shared-subscription QoS 2 experiment", out.pi)
-	case mqttDurIsRetiredAffine(out.srcDur):
-		return out, fmt.Errorf("stored PUBREL for packet identifier %d names source consumer %q of the removed "+
-			"shared-subscription QoS 2 experiment", out.pi, out.srcDur)
 	}
 	return out, nil
 }

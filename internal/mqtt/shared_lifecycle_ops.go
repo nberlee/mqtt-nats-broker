@@ -556,12 +556,33 @@ func (jsa *mqttJSA) deleteSharedIncarnationConsumer(qkey string, inc uint64) mqt
 	}
 }
 
-// retireSharedIncarnation is L2: delete the incarnation's consumer, classify, and record the
-// completion by removing the retiring entry. Repeat-safe: a repeat finds the consumer gone.
+// mqttTestOwnershipPurgeHook, when set, runs before the ownerships of an incarnation are purged and fails
+// the purge with its error. Nil in production.
+var mqttTestOwnershipPurgeHook = new(mqttKnob[func(qkey string, inc uint64) error])
+
+// purgeSharedOwnerships removes every ownership of an incarnation that is retiring or retired. By subject
+// and without a cutoff: an ordinal is issued once, so nothing under it is ever needed again.
+func (jsa *mqttJSA) purgeSharedOwnerships(qkey string, inc uint64) error {
+	if h := mqttTestOwnershipPurgeHook.Get(); h != nil {
+		if err := h(qkey, inc); err != nil {
+			return err
+		}
+	}
+	return jsa.purgeStream(mqttSessStreamName, mqttSharedOwnershipIncFilter(qkey, inc), 0, false)
+}
+
+// retireSharedIncarnation is L2: delete the incarnation's consumer, classify, purge its ownerships, and
+// record the completion by removing the retiring entry. Repeat-safe: a repeat finds both gone.
+//
+// THE PURGE FOLLOWS THE CONSUMER, which can offer nothing more by then, and precedes the entry's removal,
+// so a crash or a failure between them leaves the entry for the sweep.
 func (jsa *mqttJSA) retireSharedIncarnation(epoch, qkey string, inc uint64) error {
 	switch jsa.deleteSharedIncarnationConsumer(qkey, inc) {
 	case mqttSharedRetireAmbiguous:
 		return fmt.Errorf("deleting the consumer of incarnation %d of %q was unresolved; the retiring entry stands for the sweep", inc, qkey)
+	}
+	if err := jsa.purgeSharedOwnerships(qkey, inc); err != nil {
+		return fmt.Errorf("purging the ownerships of incarnation %d of %q, whose retiring entry stands for the sweep: %w", inc, qkey, err)
 	}
 	var lastErr error
 	for attempt := 0; attempt < mqttSharedReleaseAttempts; attempt++ {

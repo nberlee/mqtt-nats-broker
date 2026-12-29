@@ -67,7 +67,6 @@ const (
 	// the $MQTT.shared. space, and a generation's ACQUISITIONS of it are released by the closing from the
 	// generation's acquisition ledger (shared_lifecycle.go). A record carrying the old kind is an
 	// unsupported persisted shape and is refused, never interpreted.
-	// So is the "affine" kind of the removed shared QoS 2 experiment.
 )
 
 func mqttValidResourceKind(k mqttResourceKind) bool {

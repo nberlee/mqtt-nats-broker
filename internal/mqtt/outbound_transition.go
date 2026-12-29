@@ -454,13 +454,18 @@ type mqttAuthorityTransition struct {
 	// created empty by an acceptance installing a generation, rewritten under the new tenure by a
 	// resume at exactly the sequence it read. Legal on acceptance kinds only, checked there.
 	Checkpoint *mqttTransitionMember
+
+	// Elections are the shared ownership records this transition writes (outbound_elections.go),
+	// stored after the authority; the last one commits.
+	Elections []mqttTransitionMember
 }
 
 // commitAuthorityTransition writes the transition as one atomic batch and returns the
 // AUTHORITY's sequence.
 //
-// The authority is the commit member, so the acknowledgement names the record a later
-// transition must contend against. No other member's sequence is inferred from it: a caller
+// The acknowledgement names the commit member. That is the authority unless a session record or an
+// election follows it, so the authority's sequence is the acknowledged one less those members
+// (trailingMembers): it is what a later transition must contend against. No other member's sequence is inferred from it: a caller
 // needing one loads that subject authoritatively, exactly as the pair writer does for its
 // marker.
 // mqttTestTransitionAttemptV, when set, observes every transition attempt reaching its commit, in
@@ -535,6 +540,9 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		return 0, err
 	}
 	if err := mqttCheckAcceptanceSlots(t); err != nil {
+		return 0, err
+	}
+	if err := mqttCheckElectionSlot(t); err != nil {
 		return 0, err
 	}
 	if err := mqttCheckDisposalLicence(t, func(gen string) error {
@@ -764,6 +772,10 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		if err := checkRetainedAdmissionCoverage(a, t.Extra); err != nil {
 			return 0, err
 		}
+		// AND A SHARED DELIVERY IS ELECTED BY THE BATCH THAT STORES IT (outbound_elections.go).
+		if err := jsa.checkElections(t); err != nil {
+			return 0, err
+		}
 		// A GENERATION IS CLAIMED ONCE: an acceptance installs exactly its lifecycle's next
 		// ordinal, which the kind rule checks arithmetically (mqttCheckInstallsNextGeneration), so
 		// no closure has to be read to know a generation is fresh (issue #133).
@@ -797,7 +809,7 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		// create-only. Then what the transition authorizes. The authority is last and carries the
 		// commit flag, so the PubAck names it; an authority-free batch has no authority, and its
 		// last member commits.
-		total := 2 + len(t.Extra)
+		total := 2 + len(t.Extra) + len(t.Elections)
 		if free {
 			total--
 		}
@@ -840,10 +852,11 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 			if t.Checkpoint != nil {
 				add(t.Checkpoint.subj, t.Checkpoint.expect, t.Checkpoint.body, false)
 			}
-			// With a record slot the RECORD commits, last, so the acknowledgement names it; the
-			// authority lands directly before it, at the acknowledged sequence less one (an
-			// atomic batch's members are stored at consecutive sequences).
-			add(authSubject, t.PrevSeq, authBody, t.Record == nil)
+			// A session record or the elections follow the authority, and the last member commits.
+			add(authSubject, t.PrevSeq, authBody, t.trailingMembers() == 0)
+			for i, e := range t.Elections {
+				add(e.subj, e.expect, e.body, i == len(t.Elections)-1)
+			}
 			if t.Record != nil {
 				add(t.Record.subj, t.Record.expect, t.Record.body, true)
 			}
@@ -862,12 +875,13 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 			}
 		}
 		resp, err := jsa.sendTransitionBatch(msgs, batchID, total, a.Txn)
+		// THE AUTHORITY'S OWN SEQUENCE is what the receipt ledger compares and what the caller gets.
+		authSeq := uint64(0)
+		if err == nil {
+			authSeq = resp.Sequence - t.trailingMembers()
+		}
 		if rec != nil {
-			res, ack := mqttClassifySubmission(err), uint64(0)
-			if err == nil {
-				ack = resp.Sequence
-			}
-			l.returned(rec, true, res, t.PrevSeq, ack)
+			l.returned(rec, true, mqttClassifySubmission(err), t.PrevSeq, authSeq)
 		}
 		if err != nil {
 			return 0, err
@@ -878,9 +892,8 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 					return 0, oerr
 				}
 			}
-			return resp.Sequence - 1, nil
 		}
-		return resp.Sequence, nil
+		return authSeq, nil
 	}
 	if hook := jsa.testTransitionCommit.Load(); hook != nil {
 		return (*hook)(t, send)
@@ -1751,12 +1764,12 @@ func mqttTransitionWrittenMembers(t *mqttAuthorityTransition) ([]mqttTransitionM
 		})
 	}
 	members = append(members, t.Extra...)
-	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record} {
+	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
 		if slot != nil {
 			members = append(members, *slot)
 		}
 	}
-	return members, nil
+	return append(members, t.Elections...), nil
 }
 
 // mqttCheckTransitionMember classifies one caller-supplied batch member and refuses
@@ -1981,6 +1994,8 @@ func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, cls string,
 	switch cls {
 	case mqttRelClassTk:
 		return mqttCheckRetainedRelMember(a, idHash, e)
+	case mqttBodyClassTk:
+		return mqttCheckBodyMember(a, idHash, e)
 	case mqttExchangeClassTk:
 		// <cls>.<idHash>.<gen>.<nonce>
 		if len(toks) != 4 {

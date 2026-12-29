@@ -60,7 +60,7 @@ func (r *testSharedAdmitRig) admit(t *testing.T, dep *mqttAdmitShared) (uint16, 
 func (r *testSharedAdmitRig) dep() *mqttAdmitShared {
 	r.e.sess.mu.Lock()
 	defer r.e.sess.mu.Unlock()
-	return &mqttAdmitShared{Acq: r.acq, Tenure: r.e.sess.sharedTenure}
+	return &mqttAdmitShared{Acq: r.acq, Tenure: r.e.sess.sharedTenure, PubQoS: 1}
 }
 
 // exchangeOf reads the exchange standing beside the register on pi, if any.

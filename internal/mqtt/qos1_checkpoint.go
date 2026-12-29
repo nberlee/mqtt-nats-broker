@@ -163,11 +163,6 @@ func mqttValidateQoS1Checkpoint(ck *mqttQoS1Checkpoint) error {
 			if e.U == _EMPTY_ || e.Q == 0 {
 				return fmt.Errorf("%w: open entry %d has no source", errMQTTQoS1CheckpointMalformed, e.P)
 			}
-			if mqttDurIsRetiredAffine(e.U) {
-				// No code serves such a consumer, so no writer names one.
-				return fmt.Errorf("%w: open entry %d names a consumer of the removed shared QoS 2 experiment",
-					errMQTTQoS1CheckpointMalformed, e.P)
-			}
 			k := src{e.U, e.Q}
 			if _, dup := srcs[k]; dup {
 				return fmt.Errorf("%w: source %s/%d named twice", errMQTTQoS1CheckpointMalformed, e.U, e.Q)

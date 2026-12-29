@@ -194,10 +194,6 @@ func TestOrdinaryPubRelFormsAreUnchanged(t *testing.T) {
 	// A correlated PUBREL: the two source headers and the
 	// deduplication identity, in the order they have always been written.
 	corr, corrLen := mqttNewCorrelatedPubRel(9, "xxxxxxxxxxxxxxxxxxxxxx", "$MQTT_SHARED_0123456789abcdef_1", 17, "q2rel.x.y.17.0")
-	hdr := string(corr[:corrLen])
-	if strings.Contains(hdr, mqttPubRelRetiredAffClaimHeader) || strings.Contains(hdr, mqttPubRelRetiredAffCopyHeader) {
-		t.Fatalf("a correlated PUBREL grew a retired header: %q", hdr)
-	}
 	if c := mqttParsePubRelCorrelation(corr[:corrLen]); !c.Ok || c.SrcDur != "$MQTT_SHARED_0123456789abcdef_1" || c.SrcSeq != 17 {
 		t.Fatalf("the source correlation no longer round-trips: %+v", c)
 	}

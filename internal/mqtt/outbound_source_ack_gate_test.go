@@ -188,11 +188,15 @@ func testValidSharedAcq() mqttSharedAcqRef {
 }
 
 func testSharedPairExchange(ref *mqttSharedAcqRef) *mqttOutboundExchange {
-	return &mqttOutboundExchange{
+	x := &mqttOutboundExchange{
 		ID: "c", Epoch: "e", Gen: mqttNewSessGen(), Nonce: mqttNewInflightNonce(), PI: 7, QoS: 1,
 		Phase: mqttExchangePublish, AdmitTxn: mqttNewInflightNonce(), Tenure: mqttNewInflightNonce(),
 		SharedAcq: ref,
 	}
+	if ref != nil {
+		x.PubQoS = 1
+	}
+	return x
 }
 
 // T12a: the decoder refuses a malformed reference and accepts an absent one; it does not decide

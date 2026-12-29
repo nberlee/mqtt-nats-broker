@@ -79,6 +79,9 @@ type mqttReplacingAdmission struct {
 	Exchange *mqttOutboundExchange
 	// Deps are the fresh obligation's dependencies, for a PAIR replacement only.
 	Deps []mqttResourceDependency
+	// Shared is the fresh obligation's shared dependency, for a PAIR replacement only. Its election
+	// names the fresh exchange: the displaced one's is gone with it.
+	Shared *mqttAdmitShared
 
 	// Predecessor, when non-nil, is the predecessor obligation's ENDED successor, carried in
 	// this batch at PredecessorSeq. Nil when it is already ended.
@@ -110,6 +113,11 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 	if r.Register == nil {
 		return nil, fmt.Errorf("replacing a register requires the allocation displacing it")
 	}
+	// NO SOURCE, NO RE-OFFER, so a self-contained delivery is never replaced; two of them would also
+	// agree on their empty coordinates below.
+	if r.Occupant.selfContained() || r.Register.selfContained() {
+		return nil, fmt.Errorf("a delivery whose message is stored for it is never replaced")
+	}
 	// SAME DELIVERY. Every replacement arm is scoped to an occupant naming the same
 	// (Dur, Seq); another delivery's occupant is quarantined, reaped or abandoned.
 	if r.Occupant.Dur != r.Register.Dur || r.Occupant.Seq != r.Register.Seq {
@@ -127,6 +135,7 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 	rec.SourceAckReply = r.Occupant.SourceAckReply
 
 	members := make([]mqttTransitionMember, 0, 4+len(r.Deps))
+	var elections []mqttTransitionMember
 	idHash := getHash(r.Auth.ID)
 
 	// THE LINEAGE IS THE ONE DERIVATION'S, AND THE CALLER MUST ALREADY HOLD IT. The caller's
@@ -175,7 +184,7 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 		}
 
 	case mqttReplaceRegisterOnly:
-		if r.Exchange != nil || len(r.Deps) > 0 {
+		if r.Exchange != nil || len(r.Deps) > 0 || r.Shared != nil {
 			return nil, fmt.Errorf("a register-only replacement CONTINUES the occupant's " +
 				"obligation, so it admits no exchange and takes no dependency: the obligation " +
 				"already holds its edges, and a second set would duplicate its charge")
@@ -229,6 +238,13 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 			expect: 0,
 			body:   xchBody,
 		})
+		if r.Shared != nil && r.Shared.Election != nil {
+			el, eerr := mqttElectionMember(r.Auth.Epoch, idHash, r.Shared, r.Exchange)
+			if eerr != nil {
+				return nil, fmt.Errorf("replacing a register: %w", eerr)
+			}
+			elections = append(elections, el)
+		}
 		for _, d := range r.Deps {
 			if d.Resource == nil || d.Seq == 0 {
 				return nil, fmt.Errorf("a replacement's dependency needs its record and its read sequence")
@@ -295,7 +311,7 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 			State: mqttAuthorityServing, Rev: r.Auth.Rev + 1, Txn: r.Txn, OwnerTxn: r.Auth.OwnerTxn,
 			Life: r.Auth.Life,
 		},
-		Extra: members,
+		Extra: members, Elections: elections,
 	}, nil
 }
 

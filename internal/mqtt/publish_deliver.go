@@ -477,6 +477,9 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	if h != nil {
 		qos = h.qos
 	}
+	// What it was published at, before the grant reduces it: a shared group elects one member for a
+	// message published at QoS 2, whatever QoS that member takes it at (shared_election.go).
+	publishedAtQoS := min(qos, 2)
 	if qos > sub.mqtt.qos {
 		qos = sub.mqtt.qos
 	}
@@ -637,6 +640,24 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// Spec5 [3.8.2.1.2].
 	subID := sub.mqtt.subID
 
+	var election *mqttSharedElection
+	if sub.mqtt.shared && publishedAtQoS == 2 {
+		src, read := col.electionOf(sub.mqtt.jsDur, reply)
+		switch read.verdict() {
+		case mqttElectionUndecided:
+			dur := sub.mqtt.jsDur
+			col.unlockAndFlush(sess)
+			cc.Warnf("MQTT: withholding source %s/%d for client %q: who it was elected for could not be read: %v",
+				dur, src.seq, sess.id, read.err)
+			return
+		case mqttElectionFinal:
+			col.unlockAndFlush(sess)
+			_, _ = sess.submitSourceAck(reply, false, nil)
+			return
+		}
+		election = &mqttSharedElection{Seq: src.seq, TS: src.ts, Expect: read.seq}
+	}
+
 	if sharedQoS0 {
 		// Deliver at QoS0 (no packet identifier, no tracking) and ack the JS
 		// message so the group consumer does not redeliver it. Spec5 [4.8.2].
@@ -647,6 +668,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		// turn the acknowledgement into a NAK after a frame is already on the wire. A HandBack
 		// installed after this check can still overlap the write; the gate then hands back, and the
 		// result is the duplicate docs/CONFORMANCE.md states (consult 84).
+		q0dur := sub.mqtt.jsDur
 		if q0seq, _, _, _, _ := ackReplyInfo(reply); sess.sourceHandBackHeldLocked(sub.mqtt.jsDur, q0seq) {
 			sess.handBackAfterFlushLocked(col, sub.mqtt.jsDur, q0seq, reply)
 			return
@@ -676,6 +698,14 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		// whichever member AckWait reaches, as for a refused callback. QoS 0 owes no DUP.
 		if col.life.over() {
 			return
+		}
+		if election != nil {
+			src, _ := mqttElectionSourceOf(q0dur, reply)
+			if err := sess.electAtQoS0(src, election.Expect); err != nil {
+				cc.Debugf("MQTT: not sending source %s/%d to client %q at QoS 0: its election did not land: %v",
+					q0dur, src.seq, sess.id, err)
+				return
+			}
 		}
 		pc.mqttEnqueueQoS0PublishMsgTo(cc, sub, retainAsPub, subID, originalTopic, msg, props)
 		_, _ = sess.submitSourceAck(reply, false, nil)
@@ -772,7 +802,16 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// already stands keeps the route it was allocated on.
 	var pi uint16
 	var isNew bool
-	if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
+	// A SHARED QoS 2 DELIVERY IS STORED WITH ITS MESSAGE (outbound_body_delivery.go), and needs the
+	// acquisition it is elected under before anything is allocated. A drain's claim is never stored.
+	stored := sub.mqtt.shared && qos == 2 && !drainClaimed
+	if stored {
+		if _, ok := sess.sharedAcqForDeliveryLocked(sub.mqtt.jsDur); !ok || election == nil {
+			col.unlockAndFlush(sess)
+			return // unacknowledged: the group re-offers it
+		}
+		pi, isNew = sess.trackBodyPublish(cc, sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+	} else if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
 		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
 	} else {
 		// A CLAIMED RE-OFFER WITH NO STANDING ENTRY IS NEVER ALLOCATED: the exchange the drain claims
@@ -829,7 +868,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	var sharedDep *mqttAdmitShared
 	if isNew && pi != 0 && sub.mqtt.shared {
 		if acq, ok := sess.sharedAcqForDeliveryLocked(sub.mqtt.jsDur); ok {
-			sharedDep = &mqttAdmitShared{Acq: acq, Tenure: sess.sharedTenure}
+			sharedDep = &mqttAdmitShared{Acq: acq, Tenure: sess.sharedTenure, PubQoS: publishedAtQoS, Election: election}
 		}
 	}
 	if drainClaimed && pi != 0 {
@@ -851,10 +890,10 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// A FRESH ORDINARY DELIVERY JOINS THE COLLECTOR, and that is the one exit of the decision
 	// region that does not flush it: its admission is batched with the fresh deliveries collected
 	// beside it (outbound_admission_batch.go). Every other offer ends the batch before it acts.
-	// A shared-group QoS 1 delivery joins too, carrying its exact acquisition (sharedDep); without
+	// A shared-group delivery joins too, carrying its exact acquisition (sharedDep); without
 	// one it takes the single shared route, which refuses it.
 	batchable := isNew && pi != 0 && !drainClaimed && !fastEntry &&
-		(!sub.mqtt.shared || (qos == 1 && sharedDep != nil))
+		(!sub.mqtt.shared || sharedDep != nil)
 	sess.mu.Unlock()
 	// AFTER THE FLUSH, NO FURTHER STEP of a non-collected offer once the callback's lifecycle has
 	// ended, neither an expiry disposal nor an admission nor a send: a fresh allocation is abandoned
@@ -892,6 +931,15 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// Spec5 [3.3.2.3.3], [MQTT-4.4.0-1].
 	//
 	// A collected delivery is judged at its flush instead, once, against the original properties.
+	if batchable && stored {
+		col.collect(&mqttCollectedDelivery{
+			adm: &mqttBatchAdmission{pi: pi, qos: qos, jsDur: sub.mqtt.jsDur, sseq: sseq, nonce: regNonce, shared: sharedDep},
+			sub: sub, pc: pc, cc: cc, lic: mqttLicenceOf(cc), reply: reply,
+			body: &mqttDeliveryBody{Seq: election.Seq, TS: election.TS, Group: sharedDep.Acq.Group, Inc: sharedDep.Acq.Inc,
+				Subject: []byte(strippedSubj), Props: props, SubID: subID, Retain: retainAsPub, Bytes: len(msg), Payload: msg},
+		})
+		return
+	}
 	if batchable {
 		col.collect(&mqttCollectedDelivery{
 			adm: &mqttBatchAdmission{pi: pi, qos: qos, jsDur: sub.mqtt.jsDur, sseq: sseq, nonce: regNonce, shared: sharedDep},
@@ -966,6 +1014,7 @@ func (sess *mqttSession) sendAdmittedPublish(pc, cc *client, sub *subscription, 
 	// serve one incarnation. Taking it here rather than after admission fences the SIZE
 	// REFUSAL too, which is why that path's disposal now waits for the drain.
 	if !sess.acquirePublishAction(cc, pi, &sec.tok) {
+		sess.withdrawDisplaced(sec)
 		return // a peer holds the action, or the slot moved; AckWait re-offers
 	}
 	sess.transmitAcquired(sec)

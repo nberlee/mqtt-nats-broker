@@ -27,7 +27,7 @@ import (
 // physical act per step, re-classifying from the records on the next visit:
 //
 //	exchange, holds not released      -> discard-exchange: Discarded, holds released in the batch
-//	exchange, rel or own register     -> delete them, the rel FIRST (the register carries the rel's
+//	exchange, rel, body or register   -> delete them, the rel FIRST (the register carries the rel's
 //	                                     identity proof), confirmed, at exact sequences
 //	source / PUBREL consumer, no decision -> the generation-discarded disposal (closure-licensed)
 //	disposed, still held              -> waits: its holders are ended through their own duties
@@ -70,10 +70,10 @@ func (jsa *mqttJSA) classifyDiscardedExchangeDuty(id, epoch, gen string, d *mqtt
 			Why:         fmt.Sprintf("the records of discarded obligation %q could not be read: %v", d.Ref, serr),
 		}
 	}
-	if st.relSeq != 0 || st.regSeq != 0 {
+	if st.relSeq != 0 || st.body || st.regSeq != 0 {
 		return mqttDutyVerdict{
 			Disposition: mqttDutyOwesWork, Work: mqttDutyWorkDiscardCleanup,
-			Why: "the obligation ended, but its canonical PUBREL or its register still stands",
+			Why: "the obligation ended, but its canonical PUBREL, its stored message or its register still stands",
 		}
 	}
 	return mqttDutyVerdict{
@@ -87,11 +87,14 @@ func (jsa *mqttJSA) classifyDiscardedExchangeDuty(id, epoch, gen string, d *mqtt
 type mqttDiscardCleanupState struct {
 	rel    *mqttRetainedRel
 	relSeq uint64
+	// body: the message stored for the obligation's delivery stands (outbound_body.go).
+	body   bool
 	reg    *mqttInflightRecord
 	regSeq uint64
 }
 
-// loadDiscardCleanup reads an obligation's canonical PUBREL and the register at its identifier.
+// loadDiscardCleanup reads an obligation's canonical PUBREL, whether its stored message stands, and the
+// register at its identifier.
 //
 // The register counts only when it NAMES this obligation (its lineage is the exchange's nonce): an
 // identifier is allocation, not identity, and another obligation's register at the same identifier
@@ -110,6 +113,11 @@ func (jsa *mqttJSA) loadDiscardCleanup(id, epoch, gen string, x *mqttOutboundExc
 			return st, fmt.Errorf("its canonical PUBREL is not a record this broker writes: %w", derr)
 		}
 		st.rel, st.relSeq = rel, smsg.Sequence
+	}
+	if x.Body != _EMPTY_ {
+		if st.body, err = jsa.deliveryBodyStands(idHash, gen, x.Nonce); err != nil {
+			return st, fmt.Errorf("whether its stored message stands could not be read: %w", err)
+		}
 	}
 	reg, rmsg, rerr := jsa.loadInflightRecord(mqttInflightSubject(idHash, gen, x.PI))
 	switch {
@@ -163,6 +171,11 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 				s.Debugf("MQTT recovery pass: deleting the canonical PUBREL of %q/%q/%q: %v",
 					root.ID, root.Gen, x.Nonce, derr)
 			}
+		case st.body:
+			if derr := jsa.deleteDeliveryBody(getHash(root.ID), root.Gen, x.Nonce); derr != nil {
+				s.Debugf("MQTT recovery pass: deleting the stored message of %q/%q/%q: %v",
+					root.ID, root.Gen, x.Nonce, derr)
+			}
 		case st.regSeq != 0:
 			if derr := as.deleteDiscardRecord(st.regSeq); derr != nil {
 				s.Debugf("MQTT recovery pass: deleting the register of %q/%q/%q: %v",
@@ -181,7 +194,7 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 		if r.Kind == mqttResourcePubRelConsumer {
 			// ITS RECORDS GO WITH IT ($MQTT_out is interest-retained), so it is disposed of only while
 			// every resource record of the generation is one this broker can read: an unreadable one
-			// may name this consumer, as the removed shared QoS 2 experiment's did (`pubrel_dur`).
+			// may name this consumer.
 			if _, unreadable, err := as.enumerateGenerationResources(root.ID, root.Epoch, root.Gen); err != nil || unreadable > 0 {
 				s.Debugf("MQTT recovery pass: the PUBREL consumer of %q/%q is withheld: the generation's resources "+
 					"could not be read whole (%v, %d unreadable)", root.ID, root.Gen, err, unreadable)

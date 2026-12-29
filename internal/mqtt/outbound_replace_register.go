@@ -648,7 +648,7 @@ func (jsa *mqttJSA) checkRetainedAckPredecessor(a *mqttTransitionAttempt, cur, r
 	if rec.State == mqttInflightPubRelReady && cur.State != mqttInflightPubRelReady {
 		canon = mqttCanonicalCreatedHere
 	}
-	agrees, reason, verr := jsa.retainedPairVerdict(a.ID, a.Epoch, gen, cur, x, canon)
+	agrees, _, reason, verr := jsa.retainedPairVerdict(a.ID, a.Epoch, gen, cur, x, canon)
 	if verr != nil {
 		return fmt.Errorf("transition %q advances retained exchange %q whose canonical PUBREL cannot be read (%v)",
 			a.Txn, nonce, verr)
@@ -787,13 +787,13 @@ func (jsa *mqttJSA) checkAckPhaseAdvanceMembers(a *mqttTransitionAttempt, extra 
 			return fmt.Errorf("transition %q re-phases the slot on %q beside an exchange member whose standing "+
 				"phase was never validated", a.Txn, e.subj)
 		}
-		// A RETAINED SLOT ADVANCES ONLY OVER A CONSISTENT PAIR (consult 109): the standing register and
+		// A SELF-CONTAINED SLOT ADVANCES ONLY OVER A CONSISTENT PAIR (consult 109): the standing register and
 		// the exchange's validated PREDECESSOR — read whole, at the exchange member's own expected
 		// sequence — must agree by the one definition recovery restores pairs with. The advance
 		// stays tenure-agnostic (a client's answer crosses tenures); what it may not do is advance a
 		// contradiction a resume quarantines. A PUBREC creates the canonical this batch validates as
 		// its own member; every other arrow requires the standing one where the phase has it.
-		if cur.retainedSource() {
+		if cur.selfContained() {
 			if err := jsa.checkRetainedAckPredecessor(a, cur, rec, xchGen, xchNonce, xchExpect); err != nil {
 				return err
 			}
@@ -815,7 +815,7 @@ func (jsa *mqttJSA) checkAckPhaseAdvanceMembers(a *mqttTransitionAttempt, extra 
 			return fmt.Errorf("transition %q re-phases a %q slot on %q beside an exchange standing at phase %d, "+
 				"not %d", a.Txn, string(cur.State), e.subj, pred, want)
 		}
-		wantSlot, ok := mqttAckSlotArrow(cur.retainedSource(), cur.State, xch.Phase)
+		wantSlot, ok := mqttAckSlotArrow(cur.selfContained(), cur.State, xch.Phase)
 		if !ok || rec.State != wantSlot {
 			return fmt.Errorf("transition %q re-phases the slot to %q while the exchange advances to phase %d: "+
 				"the slot state must answer the acknowledgement's phase", a.Txn, string(rec.State), xch.Phase)

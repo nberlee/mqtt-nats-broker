@@ -110,10 +110,10 @@ type mqttAdvanceExchangeAckRequest struct {
 // (finalizeTerminalSlot refuses disposal while one stands), so PUBCOMP records completion on the
 // slot and the token keeps the cleanup waiting for its holder's drain.
 //
-// RETAINED SLOTS SKIP pubrel_intended (issue #107 7c): a retained exchange's canonical PUBREL is created
+// SELF-CONTAINED SLOTS SKIP pubrel_intended (issue #107 7c): such an exchange's canonical PUBREL is created
 // in the $MQTT.inflight. space in the SAME batch as the PUBREC advance, so there is no cross-stream store for
 // an intent phase to bridge and the arrow lands on pubrel_ready directly.
-func mqttAckSlotArrow(retained bool, from mqttInflightState, to mqttExchangePhase) (mqttInflightState, bool) {
+func mqttAckSlotArrow(selfContained bool, from mqttInflightState, to mqttExchangePhase) (mqttInflightState, bool) {
 	switch from {
 	case mqttInflightPublish, mqttInflightDeliveryAbandoned:
 		// An abandoned delivery answers to the same acknowledgements as a live one (unit C2):
@@ -123,7 +123,7 @@ func mqttAckSlotArrow(retained bool, from mqttInflightState, to mqttExchangePhas
 		case mqttExchangeTerminal, mqttExchangeRejected:
 			return mqttInflightPublishTerminal, true
 		case mqttExchangePubRecObserved:
-			if retained {
+			if selfContained {
 				return mqttInflightPubRelReady, true
 			}
 			return mqttInflightPubRelIntended, true
@@ -156,13 +156,13 @@ func mqttAckExchangeOrigin(from mqttInflightState) (mqttExchangePhase, bool) {
 // slot member at. The coarse kind gate and the token-installation gate both enumerate them, so
 // they have one home; the full shape and pairing validation is checkAckPhaseAdvanceMembers'.
 //
-// pubrel_ready is an advance's slot state for a RETAINED slot only: its PUBREC arrow lands there.
+// pubrel_ready is an advance's slot state for a SELF-CONTAINED slot only: its PUBREC arrow lands there.
 func mqttAdvanceKindSlotState(rec *mqttInflightRecord) bool {
 	switch rec.State {
 	case mqttInflightPublishTerminal, mqttInflightPubRelIntended, mqttInflightPubRelTerminal:
 		return true
 	case mqttInflightPubRelReady:
-		return rec.retainedSource()
+		return rec.selfContained()
 	}
 	return false
 }
@@ -193,7 +193,7 @@ func mqttIsAckPhaseAdvance(cur, rec *mqttInflightRecord) bool {
 	recognised := false
 	for _, to := range []mqttExchangePhase{mqttExchangeTerminal, mqttExchangeRejected,
 		mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain} {
-		if st, ok := mqttAckSlotArrow(cur.retainedSource(), cur.State, to); ok && st == rec.State {
+		if st, ok := mqttAckSlotArrow(cur.selfContained(), cur.State, to); ok && st == rec.State {
 			recognised = true
 			break
 		}
@@ -215,7 +215,7 @@ func mqttIsAckPhaseAdvance(cur, rec *mqttInflightRecord) bool {
 	// A RETAINED PUBREC arrow installs its in-flight canonical with the phase: that is the whole of
 	// what it adds, and the pair must be whole (the shape validator and the rel member check hold
 	// the rest).
-	if cur.retainedSource() && rec.State == mqttInflightPubRelReady && cur.State != mqttInflightPubRelReady {
+	if cur.selfContained() && rec.State == mqttInflightPubRelReady && cur.State != mqttInflightPubRelReady {
 		if rec.RelSubj == _EMPTY_ || rec.RelID == _EMPTY_ {
 			return false
 		}
@@ -281,7 +281,7 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 		return nil, fmt.Errorf("re-phasing the slot of exchange %q requires the sequence it was read at", r.Nonce)
 	}
 	reg := r.Register
-	slotTo, ok := mqttAckSlotArrow(reg.retainedSource(), reg.State, r.To)
+	slotTo, ok := mqttAckSlotArrow(reg.selfContained(), reg.State, r.To)
 	if !ok {
 		return nil, fmt.Errorf("an acknowledgement establishing phase %d does not re-phase a slot standing at %q: "+
 			"only a PUBLISH ending, a successful PUBREC and a PUBCOMP do", r.To, string(reg.State))
@@ -344,12 +344,14 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 	if reg.State == mqttInflightPublish && reg.Cancelled && !reg.Retired {
 		next.Cancelled, next.CancelOrigin = false, _EMPTY_
 	}
-	// THE RETAINED PUBREC ARROW CREATES ITS CANONICAL PUBREL in this batch, and the Publish-origin
-	// arrow fences on its copy's manifest (checkRetainedRelMembers, checkRetainedManifestArbitration).
+	// A SELF-CONTAINED PUBREC ARROW CREATES ITS CANONICAL PUBREL in this batch. At Publish origin a
+	// retained copy's arrow also fences on the copy's manifest (checkRetainedRelMembers,
+	// checkRetainedManifestArbitration). A body has no such record and needs none: its exchange's CAS
+	// is the fence, because a discard moves every exchange that still holds.
 	var retainedExtra []mqttTransitionMember
-	if reg.retainedSource() && slotTo == mqttInflightPubRelReady && reg.State != mqttInflightPubRelReady {
+	if reg.selfContained() && slotTo == mqttInflightPubRelReady && reg.State != mqttInflightPubRelReady {
 		if !mqttOutboundIdentTk(r.RelID) {
-			return nil, fmt.Errorf("a retained PUBREC advance of exchange %q requires the identity its canonical "+
+			return nil, fmt.Errorf("a self-contained PUBREC advance of exchange %q requires the identity its canonical "+
 				"PUBREL is created with", cur.Nonce)
 		}
 		idHash := getHash(prev.ID)
@@ -361,7 +363,9 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 			return nil, rerr
 		}
 		retainedExtra = append(retainedExtra, mqttTransitionMember{subj: next.RelSubj, expect: 0, body: relBody})
-		if reg.State == mqttInflightPublish {
+		switch {
+		case reg.State == mqttInflightPublish && reg.bodySource():
+		case reg.State == mqttInflightPublish:
 			if r.Manifest == nil || r.ManifestSeq == 0 {
 				return nil, fmt.Errorf("a retained PUBREC advance of exchange %q requires its copy's manifest", cur.Nonce)
 			}
@@ -371,7 +375,7 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 			}
 			retainedExtra = append(retainedExtra, mqttTransitionMember{
 				subj: mqttManifestSubject(idHash, r.Manifest.Gen, r.Manifest.Payload), expect: r.ManifestSeq, body: mb})
-		} else {
+		default:
 			// THE ABANDONED-ORIGIN ARROW HAS NO MATERIAL TO FENCE ON. The boundary refuses it in a
 			// Discarded generation by reading the closure, and only the authority CAS makes that
 			// read atomic with the batch: a Discard moves the authority, so one landing after the

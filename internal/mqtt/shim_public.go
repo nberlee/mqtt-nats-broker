@@ -32,6 +32,13 @@ func NewServer(nc *nats.Conn, opts *Options, nodeName string) *Server {
 	if opts.MaxPayload <= 0 {
 		opts.MaxPayload = 1024 * 1024 // 1MB default, as nats-server
 	}
+	// Whatever the broker accepts it has to store through nc, which refuses a message above the server's
+	// limit. A PUBLISH acknowledged on a larger bound of its own could be offered for good and never stored.
+	if nc != nil {
+		if limit := nc.MaxPayload(); limit > 0 && limit < int64(opts.MaxPayload) {
+			opts.MaxPayload = int32(limit)
+		}
+	}
 	s := &Server{
 		nrc:                nc,
 		opts:               opts,

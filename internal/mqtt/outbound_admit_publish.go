@@ -75,6 +75,11 @@ type mqttPublishAdmission struct {
 	// sequence it was read at. Their counts are incremented in this same batch.
 	Deps []mqttResourceDependency
 
+	// Shared is a shared delivery's dependency; its election, when it has one, is written by this
+	// batch. Body is the stored message of a register on the body arm.
+	Shared *mqttAdmitShared
+	Body   []byte
+
 	// Ledger is the generation's inventory ledger as it stands, and LedgerSeq the sequence it
 	// was read at. Nil when the generation has allocated nothing yet, which is a positive
 	// answer rather than a failure: the first allocation creates the ledger create-only.
@@ -125,6 +130,9 @@ type mqttPublishAdmissionEntry struct {
 	Register *mqttInflightRecord
 	RegSubj  string
 	Deps     []mqttResourceDependency
+	// Shared and Body are mqttPublishAdmission's.
+	Shared *mqttAdmitShared
+	Body   []byte
 }
 
 // mqttAdmitPublishTransition assembles the whole admission of one obligation: the batch form with
@@ -135,6 +143,7 @@ func mqttAdmitPublishTransition(a *mqttPublishAdmission) (*mqttAuthorityTransiti
 	}
 	return mqttAdmitPublishesTransition(a, []mqttPublishAdmissionEntry{{
 		Exchange: a.Exchange, Register: a.Register, RegSubj: a.RegSubj, Deps: a.Deps,
+		Shared: a.Shared, Body: a.Body,
 	}})
 }
 
@@ -165,6 +174,7 @@ func mqttAdmitPublishesTransition(a *mqttPublishAdmission, entries []mqttPublish
 	}
 	idHash := getHash(a.Auth.ID)
 	members := make([]mqttTransitionMember, 0, 3*len(entries)+len(entries)+3)
+	var elections []mqttTransitionMember
 	decls := make([]mqttDutyDeclaration, 0, len(entries))
 	// THE RESOURCES, folded: one successor per incarnation, every edge the batch adds applied to it
 	// in entry order. Two members on one subject would carry two expectations of which only the
@@ -246,6 +256,17 @@ func mqttAdmitPublishesTransition(a *mqttPublishAdmission, entries []mqttPublish
 			mqttTransitionMember{subj: e.RegSubj + "." + mqttInflightMarkerSuffix, expect: 0, body: markerBody},
 			mqttTransitionMember{subj: mqttExchangeSubject(idHash, e.Exchange.Gen, e.Exchange.Nonce), expect: 0, body: xchBody},
 		)
+		if e.Body != nil {
+			members = append(members, mqttTransitionMember{
+				subj: mqttBodySubject(idHash, e.Exchange.Gen, e.Exchange.Nonce), expect: 0, body: e.Body})
+		}
+		if e.Shared != nil && e.Shared.Election != nil {
+			el, eerr := mqttElectionMember(a.Auth.Epoch, idHash, e.Shared, e.Exchange)
+			if eerr != nil {
+				return nil, fmt.Errorf("admitting a publish: %w", eerr)
+			}
+			elections = append(elections, el)
+		}
 
 		// EVERY DEPENDENCY IS INCREMENTED IN THIS BATCH, at the sequence it was read. That is
 		// what makes it impossible for a deletion authorization to win on a count taken before
@@ -319,6 +340,6 @@ func mqttAdmitPublishesTransition(a *mqttPublishAdmission, entries []mqttPublish
 			State: mqttAuthorityServing, Rev: a.Auth.Rev + 1, Txn: a.Txn, OwnerTxn: a.Auth.OwnerTxn,
 			Life: a.Auth.Life,
 		},
-		Extra: members,
+		Extra: members, Elections: elections,
 	}, nil
 }

@@ -270,6 +270,18 @@ type mqttOutboundExchange struct {
 	// for an exchange whose source is not a shared group consumer.
 	SharedAcq *mqttSharedAcqRef `json:"shared_acq,omitempty"`
 
+	// PubQoS is the QoS the source message was PUBLISHED at, 1 or 2, on an exchange with a
+	// SharedAcq and on no other. Only a message published at QoS 2 has an ownership record
+	// (shared_ownership.go), and nothing else the exchange carries says which kind this was: a
+	// broker resuming the exchange reads it here to know that its first send must contend on that
+	// record. Immutable.
+	PubQoS byte `json:"pub_qos,omitempty"`
+
+	// Body is the digest of the message stored with a shared QoS 2 delivery (outbound_body.go), equal
+	// to its register's. Such an exchange holds no resource and depends on no acquisition: its source
+	// was acknowledged when it was admitted. Immutable, and still here once the register is gone.
+	Body string `json:"body,omitempty"`
+
 	// Holds names the logical-use resources — the source consumer and, for QoS 2, the canonical
 	// PUBREL consumer — this obligation holds an edge on (issue #107 7c-lc). It is the REVERSE INDEX of
 	// those resources' Deps: a resource is keyed (gen, inc) and names its dependents, so without
@@ -359,7 +371,8 @@ func mqttHoldsEqual(a, b []mqttExchangeHold) bool {
 // The fact is a UNION by source, like the register (issue #107 7c): an ORDINARY abandonment names the
 // source delivery it disposes of (Dur, Seq, Reply); a RETAINED one names the materialization
 // (Payload) and FORBIDS the delivery coordinates, because a retained delivery was never a source
-// delivery and a fabricated one would be settled by a reader that believes it.
+// delivery and a fabricated one would be settled by a reader that believes it. A delivery that
+// carries its own message names that (Body) under the same prohibition: its source is settled.
 type mqttExchangeAbandonment struct {
 	Reason  string `json:"reason"`
 	Tenure  string `json:"tenure"`
@@ -369,13 +382,14 @@ type mqttExchangeAbandonment struct {
 	Seq     uint64 `json:"seq,omitempty"`
 	Reply   string `json:"reply,omitempty"`
 	Payload string `json:"payload,omitempty"`
+	Body    string `json:"body,omitempty"`
 }
 
 // mqttExchangeAbandonmentMembers is every member either arm may carry; which are REQUIRED depends
-// on the arm (mqttExchangeAbandonmentOrdinaryRequired, mqttExchangeAbandonmentRetainedRequired).
+// on the arm (mqttExchangeAbandonmentRequired).
 var mqttExchangeAbandonmentMembers = map[string]struct{}{
 	"reason": {}, "tenure": {}, "alloc": {}, "acq": {}, "dur": {}, "seq": {}, "reply": {},
-	"payload": {},
+	"payload": {}, "body": {},
 }
 
 var (
@@ -385,10 +399,30 @@ var (
 	mqttExchangeAbandonmentRetainedRequired = map[string]struct{}{
 		"reason": {}, "tenure": {}, "alloc": {}, "acq": {}, "payload": {},
 	}
+	mqttExchangeAbandonmentBodyRequired = map[string]struct{}{
+		"reason": {}, "tenure": {}, "alloc": {}, "acq": {}, "body": {},
+	}
 )
+
+// mqttExchangeAbandonmentRequired is the member set of the arm the fact's own members select.
+func mqttExchangeAbandonmentRequired(fact map[string]json.RawMessage) map[string]struct{} {
+	if _, ok := fact["payload"]; ok {
+		return mqttExchangeAbandonmentRetainedRequired
+	}
+	if _, ok := fact["body"]; ok {
+		return mqttExchangeAbandonmentBodyRequired
+	}
+	return mqttExchangeAbandonmentOrdinaryRequired
+}
 
 // retained reports whether the fact is the retained arm.
 func (f *mqttExchangeAbandonment) retained() bool { return f != nil && f.Payload != _EMPTY_ }
+
+// selfContained reports whether the fact is about a delivery whose message is stored for it, as a
+// retained copy or as a body.
+func (f *mqttExchangeAbandonment) selfContained() bool {
+	return f != nil && (f.Payload != _EMPTY_ || f.Body != _EMPTY_)
+}
 
 // mqttValidateExchangeAbandonment is the closed schema of the fact: every member present and
 // meaningful, the reason in the closed set, and the reply an acknowledgement subject for
@@ -397,8 +431,8 @@ func mqttValidateExchangeAbandonment(f *mqttExchangeAbandonment) error {
 	switch {
 	case f == nil:
 		return fmt.Errorf("the abandonment fact is absent")
-	case f.retained():
-		return mqttValidateRetainedAbandonment(f)
+	case f.selfContained():
+		return mqttValidateSelfContainedAbandonment(f)
 	case !mqttValidAbandonReason(f.Reason):
 		return fmt.Errorf("the abandonment fact carries reason %q, which this broker does not abandon for", f.Reason)
 	case !mqttOutboundIdentTk(f.Tenure):
@@ -483,14 +517,19 @@ var mqttExchangeMembers = map[string]struct{}{
 }
 
 // mqttExchangeAllowedMembers is every member an exchange may carry: the mandatory ones, the
-// optional abandonment fact and the optional shared acquisition.
+// optional abandonment fact, and those that belong to one kind of source.
 var mqttExchangeAllowedMembers = func() map[string]struct{} {
-	m := map[string]struct{}{"abandoned": {}, "shared_acq": {}, "holds": {}, "retained_owner": {}}
+	m := map[string]struct{}{"abandoned": {}, "shared_acq": {}, "pub_qos": {}, "body": {}, "holds": {},
+		"retained_owner": {}}
 	for k := range mqttExchangeMembers {
 		m[k] = struct{}{}
 	}
 	return m
 }()
+
+// mqttExchangeScalarOptional is every optional member that is not a record of its own: absent or a
+// value, never null.
+var mqttExchangeScalarOptional = map[string]struct{}{"pub_qos": {}, "body": {}, "retained_owner": {}}
 
 var mqttActionMembers = map[string]struct{}{
 	"id": {}, "epoch": {}, "gen": {}, "nonce": {}, "acq": {}, "kind": {}, "pi": {},
@@ -515,15 +554,11 @@ func mqttDecodeOutboundExchange(data []byte, wantID, wantEpoch, wantGen, wantNon
 		if err := mqttJSONMembersAreExactAndUnique(fact, mqttExchangeAbandonmentMembers, "an abandonment fact"); err != nil {
 			return nil, err
 		}
-		req := mqttExchangeAbandonmentOrdinaryRequired
 		var arm map[string]json.RawMessage
 		if err := json.Unmarshal(fact, &arm); err != nil {
 			return nil, err
 		}
-		if _, ok := arm["payload"]; ok {
-			req = mqttExchangeAbandonmentRetainedRequired
-		}
-		if err := mqttJSONMembersArePresent(fact, req, "an abandonment fact"); err != nil {
+		if err := mqttJSONMembersArePresent(fact, mqttExchangeAbandonmentRequired(arm), "an abandonment fact"); err != nil {
 			return nil, err
 		}
 	}
@@ -535,8 +570,8 @@ func mqttDecodeOutboundExchange(data []byte, wantID, wantEpoch, wantGen, wantNon
 			return nil, err
 		}
 	}
-	if ro, ok := raw["retained_owner"]; ok && string(ro) == "null" {
-		return nil, fmt.Errorf("an outbound exchange's retained owner is null: it is absent or names an incarnation")
+	if err := mqttJSONOptionalMembersNotNull(data, mqttExchangeScalarOptional, "an outbound exchange"); err != nil {
+		return nil, err
 	}
 	if hs, ok := raw["holds"]; ok {
 		var items []json.RawMessage
@@ -649,6 +684,14 @@ func mqttValidateOutboundExchange(e *mqttOutboundExchange, wantID, wantEpoch, wa
 		if e.QoS != 1 {
 			return fmt.Errorf("outbound exchange depends on a shared acquisition at QoS %d; supported shared delivery is QoS 1", e.QoS)
 		}
+	}
+	if (e.SharedAcq != nil) != (e.PubQoS != 0) || e.PubQoS > 2 {
+		return fmt.Errorf("outbound exchange carries published QoS %d: an exchange depending on a shared "+
+			"acquisition states the QoS its message was published at, 1 or 2, and no other exchange does", e.PubQoS)
+	}
+	if e.Body != _EMPTY_ && (e.QoS != 2 || e.SharedAcq != nil || e.RetainedOwner != _EMPTY_ || len(e.Holds) != 0) {
+		return fmt.Errorf("outbound exchange %q stores its own message but is at QoS %d or depends on a source, "+
+			"a retained copy or a consumer", e.Nonce, e.QoS)
 	}
 	if e.RetainedOwner != _EMPTY_ && !mqttOutboundIdentTk(e.RetainedOwner) {
 		return fmt.Errorf("outbound exchange carries a malformed retained owner %q", e.RetainedOwner)

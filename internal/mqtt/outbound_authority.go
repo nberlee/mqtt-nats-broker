@@ -129,7 +129,8 @@ func mqttOutboundObligationClass(subject string) (string, bool) {
 	}
 	rest := subject[len(mqttOutboundRecordSubjectPrefix()):]
 	for _, cls := range []string{mqttExchangeClassTk, mqttActionClassTk, mqttResourceClassTk,
-		mqttLedgerClassTk, mqttDutyClassTk, mqttManifestClassTk, mqttChunkClassTk, mqttRelClassTk} {
+		mqttLedgerClassTk, mqttDutyClassTk, mqttManifestClassTk, mqttChunkClassTk, mqttRelClassTk,
+		mqttBodyClassTk} {
 		if strings.HasPrefix(rest, cls+".") {
 			return cls, true
 		}

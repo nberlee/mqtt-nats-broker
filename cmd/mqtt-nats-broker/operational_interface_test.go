@@ -66,7 +66,7 @@ func TestStartupOutcomeClassifiesCancellation(t *testing.T) {
 // fixtureClientCount reads how many clients a fixture's server still counts.
 var fixtureClientCount = (*server.Server).NumClients
 
-// startPartialBundleServer runs a JetStream server whose account holds one of the eight
+// startPartialBundleServer runs a JetStream server whose account holds only one of the
 // broker-owned streams, so a broker's stream preflight waits on the partial bundle (30 s)
 // after it has connected and before it serves. It returns once the server counts no
 // clients: the server drops the closed setup client asynchronously, and a count it still
@@ -93,7 +93,7 @@ func startPartialBundleServer(t *testing.T) *server.Server {
 	}
 	js, _ := jetstream.New(nc)
 	if _, err := js.CreateStream(context.Background(), jetstream.StreamConfig{Name: "$MQTT_out",
-		Subjects: []string{"partial.bundle.>"}, Metadata: map[string]string{"mqtt_nats_broker_format": "4"}}); err != nil {
+		Subjects: []string{"partial.bundle.>"}, Metadata: map[string]string{"mqtt_nats_broker_format": "5"}}); err != nil {
 		nc.Close()
 		t.Fatal(err)
 	}

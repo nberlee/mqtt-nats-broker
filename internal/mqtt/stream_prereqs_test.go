@@ -400,71 +400,7 @@ func TestValidateRetainedStream(t *testing.T) {
 
 }
 
-// Every field validateQoS2AssignStream rejects, rejected independently — plus a
-// positive row for the exact configuration the create path produces, so the
-// validator cannot reject its own output.
-func TestValidateQoS2AssignStream(t *testing.T) {
-	t.Parallel()
-	good := func() *StreamInfo {
-		return &StreamInfo{Config: StreamConfig{
-			Name:       mqttQoS2AssignStreamName,
-			Subjects:   []string{mqttQoS2AssignStreamSubjectPrefix + ">"},
-			Storage:    FileStorage,
-			Retention:  LimitsPolicy,
-			Discard:    DiscardOld,
-			MaxMsgsPer: 1,
-			Replicas:   3,
-			Metadata:   map[string]string{mqttSessEpochMetaKey: testBundleEpoch},
-		}}
-	}
-	if err := validateQoS2AssignStream(good(), 3, testBundleEpoch); err != nil {
-		t.Fatalf("the create path's own configuration was rejected: %v", err)
-	}
-	if err := validateQoS2AssignStream(good(), 1, testBundleEpoch); err == nil {
-		t.Fatal("a replica mismatch must be rejected")
-	}
-	if err := validateQoS2AssignStream(nil, 3, testBundleEpoch); err == nil {
-		t.Fatal("expected nil stream info to be rejected")
-	}
-	for _, tc := range []struct {
-		name string
-		mut  func(cfg *StreamConfig)
-	}{
-		{"wrong subject", func(c *StreamConfig) { c.Subjects = []string{"other.>"} }},
-		{"extra subject", func(c *StreamConfig) { c.Subjects = append(c.Subjects, "other.>") }},
-		{"no subjects", func(c *StreamConfig) { c.Subjects = nil }},
-		{"memory storage", func(c *StreamConfig) { c.Storage = MemoryStorage }},
-		{"interest retention", func(c *StreamConfig) { c.Retention = InterestPolicy }},
-		{"discard new", func(c *StreamConfig) { c.Discard = DiscardNew }},
-		{"max msgs per 0", func(c *StreamConfig) { c.MaxMsgsPer = 0 }},
-		{"max msgs per 2", func(c *StreamConfig) { c.MaxMsgsPer = 2 }},
-		{"global max msgs", func(c *StreamConfig) { c.MaxMsgs = 100 }},
-		{"global max bytes", func(c *StreamConfig) { c.MaxBytes = 1 << 20 }},
-		{"global max age", func(c *StreamConfig) { c.MaxAge = time.Hour }},
-		{"mirror", func(c *StreamConfig) { c.Mirror = &StreamSource{Name: "X"} }},
-		{"sources", func(c *StreamConfig) { c.Sources = []*StreamSource{{Name: "X"}} }},
-		{"wrong replicas", func(c *StreamConfig) { c.Replicas = 1 }},
-		{"max msg size", func(c *StreamConfig) { c.MaxMsgSize = 1024 }},
-		{"no ack", func(c *StreamConfig) { c.NoAck = true }},
-		{"sealed", func(c *StreamConfig) { c.Sealed = true }},
-		{"subject transform", func(c *StreamConfig) { c.SubjectTransform = &SubjectTransformConfig{Source: "a", Destination: "b"} }},
-		{"republish", func(c *StreamConfig) { c.RePublish = &RePublish{Source: "a", Destination: "b"} }},
-		{"subject delete marker ttl", func(c *StreamConfig) { c.SubjectDeleteMarkerTTL = time.Minute }},
-		{"allow msg counter", func(c *StreamConfig) { c.AllowMsgCounter = true }},
-		{"allow rollup", func(c *StreamConfig) { c.AllowRollup = true }},
-		{"async persist mode", func(c *StreamConfig) { c.PersistMode = AsyncPersistMode }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			si := good()
-			tc.mut(&si.Config)
-			if err := validateQoS2AssignStream(si, 3, testBundleEpoch); err == nil {
-				t.Fatalf("expected %s to be rejected", tc.name)
-			}
-		})
-	}
-}
-
-// validateOutStream's list is DIFFERENT from the assignment stream's, because the
+// validateOutStream's list is DIFFERENT from the register streams', because the
 // broker does different things to $MQTT_out: append-only stores, consumer
 // delivery, interest-based drop, exact-sequence deletes. It never purges there, so
 // DenyPurge is deliberately NOT a prerequisite — a positive row asserts that.
@@ -706,7 +642,6 @@ var mqttTestBrokerStreamNames = []string{
 	mqttWillQStreamName,
 	mqttStreamName,
 	mqttQoS2IncomingMsgsStreamName,
-	mqttQoS2AssignStreamName,
 	mqttOutStreamName,
 	mqttRetainedMsgsStreamName,
 }
@@ -717,10 +652,10 @@ var mqttTestBrokerStreamNames = []string{
 // The order is the whole point, and getting it wrong is a live trap: the table
 // is built before any epoch exists, $MQTT_sess MINTS one into its own create
 // config, the loop adopts THAT value in $MQTT_sess's post step, and only then do
-// the other seven entries' preCreate hooks stamp it. Presetting an unrelated
+// the other five entries' preCreate hooks stamp it. Presetting an unrelated
 // epoch on the manager and then running every preCreate — which an earlier
 // version of this helper did — leaves $MQTT_sess carrying one value and the
-// other seven carrying another, so every caller sees a bundle that disagrees
+// other five carrying another, so every caller sees a bundle that disagrees
 // with itself even against correct code.
 //
 // So: build, run entry 0's post over its own config to adopt, then run the
@@ -746,7 +681,7 @@ func testBrokerStreamSpecsAt(replicas int) []brokerStreamSpec {
 }
 
 // TestBrokerStreamsEnforceARequestedSingleReplica: a required count of 1 is enforced on every
-// one of the eight streams like any other count. There is no count that skips the comparison
+// one of the six streams like any other count. There is no count that skips the comparison
 // (issue #171), so a stream created at another count is refused at 1 as it is at 3.
 func TestBrokerStreamsEnforceARequestedSingleReplica(t *testing.T) {
 	t.Parallel()
@@ -799,7 +734,7 @@ func TestStartupRefusesABundleAtAnotherReplicaCount(t *testing.T) {
 
 // With provisioning table-driven, bypassing ensureBrokerStream requires
 // deleting a stream's entry — which this test refuses: the table must name
-// exactly the eight $MQTT_* streams, each with a non-nil validator and a config
+// exactly the six $MQTT_* streams, each with a non-nil validator and a config
 // the validator itself accepts.
 func TestBrokerStreamSpecTable(t *testing.T) {
 	t.Parallel()
@@ -842,7 +777,7 @@ func TestBrokerStreamSpecTable(t *testing.T) {
 	}
 	for _, spec := range specs {
 		if got := spec.cfg.Metadata[mqttSessEpochMetaKey]; got != epoch {
-			t.Fatalf("entry %q would be created carrying %q, want the minted %q: the eight "+
+			t.Fatalf("entry %q would be created carrying %q, want the minted %q: the six "+
 				"streams are one recreation unit and every one of them is stamped", spec.name, got, epoch)
 		}
 	}
@@ -980,7 +915,7 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		"AllowMsgSchedules":  {kind: dispWaived, reason: "the owner never emits schedule headers; independently enableable under DiscardOld, so this is a waiver, not domination — note a DEPLOYED schedules-enabled stream necessarily carries AllowRollup (forced at creation, checkStreamCfgLocked in server/stream.go), which the shared shape rejects on readback"},
 		"Duplicates":         {kind: dispWaived, reason: "this owner sets no Nats-Msg-Id, so a deduplication window is inert"},
 		// REJECTED for every validator, not waived: the account's recovery epoch
-		// lives in this map, and it is what makes the eight broker-owned streams one
+		// lives in this map, and it is what makes the six broker-owned streams one
 		// recreation unit (issue #70). This row is also the mechanical guard that no
 		// validator FORGOT the stamp check — the mutator writes a malformed epoch, so
 		// a validator missing validateBundleEpochStamp fails the bijection here rather
@@ -990,8 +925,7 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		"DiscardNewPer": {kind: dispDominated, reason: "requires Discard=DiscardNew (rejected here: this owner requires DiscardOld), and has no owner-relevant effect apart from that prerequisite (checkStreamCfgLocked in server/stream.go)"},
 	}
 
-	// The CAS-register commons (sess, willq, willcancel, qos2in, qos2assign,
-	// inflight): single-slot subjects, permanent limits retention, no consumers.
+	// The CAS-register commons (sess, willq, qos2in): single-slot subjects, permanent limits retention, no consumers.
 	register := func() {
 		d["Retention"] = fieldDisposition{kind: dispRejected, errWant: "retention"}
 		d["Discard"] = fieldDisposition{kind: dispRejected, errWant: "discard"}
@@ -1053,10 +987,6 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		register()
 		d["DenyDelete"] = fieldDisposition{kind: dispRejected, errWant: "deny_delete"}
 		d["DenyPurge"] = fieldDisposition{kind: dispRejected, errWant: "deny_purge"}
-	case mqttQoS2AssignStreamName:
-		register()
-		d["DenyDelete"] = fieldDisposition{kind: dispRejected, errWant: "deny_delete"}
-		d["DenyPurge"] = fieldDisposition{kind: dispWaived, reason: "nothing here purges by subject; the claim reap deletes exact sequences"}
 	case mqttStreamName:
 		interest()
 		d["AllowMsgTTL"] = fieldDisposition{kind: dispRejected, errWant: "allow_msg_ttl"}

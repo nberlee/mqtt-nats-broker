@@ -15,26 +15,50 @@ removed or given a new default, its replacement if any, and what an operator mus
 
 ## [Unreleased]
 
+**Moving from 0.1.0-alpha.2 does not keep the MQTT state.**
+
+- **Persisted format:** `5`. A broker of this release refuses a store of format 4
+  (0.1.0-alpha.2) or earlier, and an alpha.2 broker refuses a format-5 store. The move is
+  offline and starts with empty streams. The broker now keeps **six** streams: delete
+  `$MQTT_qos2assign` with the others. An account that still holds it is refused at start,
+  with a message that names it.
+
+### Added
+
+- **Shared subscriptions are granted QoS 2.** The broker stores each QoS 2 delivery together
+  with the choice of the member it goes to, so the message reaches exactly that member's
+  session, also when the member disconnects, unsubscribes or moves to another broker. Before,
+  such a subscription was granted QoS 1. A subscriber that asks for QoS 2 must now complete
+  the QoS 2 exchange. In a group that mixes grants, a message published at QoS 2 can still
+  reach two members (`docs/CONFORMANCE.md`, "Supported-alpha boundary for shared
+  subscriptions")
+  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313)).
+
 ### Changed
 
+- A message published at QoS 2 and delivered to a shared subscription at QoS 0 or 1 costs
+  one more stored record, which keeps two brokers from delivering it to two members
+  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313)).
 - The embedded image's single-server configuration, which the chart's default install also
   runs, syncs to disk every second (`sync_interval: 1s`) instead of every 2 minutes, so a
   power loss normally costs the last second or so of acknowledged state. Nothing to do on
   an upgrade; a mounted configuration of your own keeps what it sets
   ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
-- The largest QoS 2 PUBLISH the broker accepts grows by about 270 to 330 bytes, because it
-  no longer reserves room for the removed shared QoS 2 forms
-  ([#312](https://github.com/nberlee/mqtt-nats-broker/issues/312)).
+- The largest QoS 2 PUBLISH the broker accepts is about 30 to 110 bytes smaller, depending
+  on the topic length, because it has to fit the form in which a shared subscription's
+  delivery is stored
+  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313)).
+- With a NATS server whose `max_payload` is below 1 MiB, the broker takes that limit as its
+  own: it advertises it, and refuses a larger PUBLISH (QoS 1 and 2: reason 0x97) instead of
+  accepting what it cannot store. Every NATS server must have the same `max_payload`
+  ([#313](https://github.com/nberlee/mqtt-nats-broker/issues/313)).
 
 ### Removed
 
 - The unfinished implementation of QoS 2 for shared subscriptions, which only a test build
-  could switch on. Nothing changes for a release: a shared subscription that asks for QoS
-  2 is still granted QoS 1. A store such a test build wrote to is refused: the broker does
-  not start while `$MQTT_qos2assign` holds a record, and a client whose session carries
-  that state cannot connect. Stop the account's brokers and recreate the broker's streams
-  (`docs/ARCHITECTURE.md`, "Shared-subscription QoS boundary";
-  [#312](https://github.com/nberlee/mqtt-nats-broker/issues/312)).
+  could switch on. A store such a test build wrote is of an earlier persisted format and is
+  refused
+  ([#312](https://github.com/nberlee/mqtt-nats-broker/issues/312)).
 
 ### Fixed
 

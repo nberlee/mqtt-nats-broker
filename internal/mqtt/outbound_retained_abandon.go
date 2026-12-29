@@ -50,16 +50,13 @@ const (
 )
 
 // retainedReplayVerdict judges one retained PUBLISH against this connection, before any output
-// is acquired: the subscribe deny over the copy's topic first, then the frame as built against the
-// Maximum Packet Size. A refusal carries its abandonment reason.
-func (cc *client) retainedReplayVerdict(f mqttRetainedFrame, m *mqttRetainedManifest) (mqttRetainedReplayVerdict, string) {
-	subj, err := mqttTopicToNATSPubSubject([]byte(m.Topic))
-	if err != nil {
-		return mqttRetainedReplayIndeterminate, _EMPTY_
+// is acquired: the subscribe deny first, then the frame as built against the Maximum Packet Size. A
+// refusal carries its abandonment reason. A stored message that is lost has nothing to judge.
+func (cc *client) retainedReplayVerdict(pi uint16, qos byte, mat *mqttReplayMaterial) (mqttRetainedReplayVerdict, string) {
+	if mat.lost() {
+		return mqttRetainedReplayRefused, mqttAbandonReasonMessageLost
 	}
-	// Retained replay never rides a shared subscription (Spec5 [4.8.2]), so there is no queue,
-	// and the subject is rebuilt from the topic (checkRetainedTopicDenyVerdict).
-	switch cc.checkRetainedTopicDenyVerdict(string(subj)) {
+	switch cc.replaySubjectVerdict(mat) {
 	case mqttSubDeliverAllow:
 	case mqttSubDeliverDenied:
 		return mqttRetainedReplayRefused, mqttAbandonReasonACLDeny
@@ -67,20 +64,24 @@ func (cc *client) retainedReplayVerdict(f mqttRetainedFrame, m *mqttRetainedMani
 		return mqttRetainedReplayIndeterminate, _EMPTY_
 	}
 	// The DUP flag changes no length, so the frame's size is decided before the send section.
-	if _, fits := cc.mqttPrepareRetainedPublish(f, m, false); !fits {
+	if _, fits := cc.mqttPrepareReplay(pi, qos, mat, false); !fits {
 		return mqttRetainedReplayRefused, mqttAbandonReasonPacketTooLarge
 	}
 	return mqttRetainedReplayServable, _EMPTY_
 }
 
 // disposeUnservableRetained ends a retained PUBLISH this connection refused, by what its marker
-// proves: withdrawn when proven unsent, abandoned when possibly sent. m is the admitted copy the
-// allocation carries, whose payload the abandonment fact names.
+// proves: withdrawn when proven unsent, abandoned when possibly sent. mat is what the allocation
+// would have sent, which the abandonment fact names.
 //
 // No lock held on entry.
-func (sess *mqttSession) disposeUnservableRetained(c *client, pi uint16, nonce string, m *mqttRetainedManifest,
+func (sess *mqttSession) disposeUnservableRetained(c *client, pi uint16, nonce string, mat *mqttReplayMaterial,
 	reason string, background bool) {
 
+	if mat.lost() {
+		c.Errorf("MQTT: the message stored for packet identifier %d of client %q is gone or damaged: its delivery ends without it",
+			pi, sess.id)
+	}
 	ent, entOK := c.outboundEntitlement()
 	sess.mu.Lock()
 	p := sess.pendingPublish[pi]
@@ -92,9 +93,12 @@ func (sess *mqttSession) disposeUnservableRetained(c *client, pi uint16, nonce s
 	}
 	inc, possiblySent := p.retainedInc, p.transmitted
 	var ev mqttDenyEvidence
-	if possiblySent && entOK && m != nil {
+	if possiblySent && entOK && mat != nil {
 		ev = mqttDenyEvidence{Gen: sess.gen, Tenure: ent.Tenure, Subject: sess.inflightSubjectLocked(pi),
-			Nonce: p.regNonce, Lin: p.ev.lin, PI: pi, Reason: reason, Payload: m.Payload}
+			Nonce: p.regNonce, Lin: p.ev.lin, PI: pi, Reason: reason, Body: p.body}
+		if mat.m != nil {
+			ev.Payload = mat.m.Payload
+		}
 	}
 	sess.mu.Unlock()
 	if !possiblySent {
@@ -103,8 +107,8 @@ func (sess *mqttSession) disposeUnservableRetained(c *client, pi uint16, nonce s
 		sess.withdrawRetainedUnsent(c, pi, nonce, background)
 		return
 	}
-	if ev.Payload == _EMPTY_ {
-		// No entitlement or no copy to name: nothing here can decide the abandonment.
+	if !ev.selfContained() {
+		// No entitlement or nothing to name: nothing here can decide the abandonment.
 		sess.oweRetainedClose(c, pi, nonce, "abandonment")
 		return
 	}
@@ -203,7 +207,7 @@ func (sess *mqttSession) stepRetainedAbandonment(a *mqttRetainedAbandonment) mqt
 	mine := smsg != nil && rec != nil && rec.Nonce == ev.Nonce && rec.Lin == ev.Lin && rec.PI == ev.PI
 	switch {
 	case mine && rec.State == mqttInflightDeliveryAbandoned:
-		if rec.Payload != ev.Payload || rec.AbandonReason != ev.Reason || rec.AbandonTenure != ev.Tenure {
+		if rec.Payload != ev.Payload || rec.Body != ev.Body || rec.AbandonReason != ev.Reason || rec.AbandonTenure != ev.Tenure {
 			// Another decision's abandonment of this allocation: it is that decision's to apply.
 			return mqttRetainedAbandonPassed
 		}
@@ -249,7 +253,7 @@ func (sess *mqttSession) stepRetainedAbandonment(a *mqttRetainedAbandonment) mqt
 
 // applyRetainedAbandonment applies a standing retained abandonment to memory: the ACK-only binding
 // first, then the exact resident entry goes (settleAbandonedDeliveryLocked); the ledger releases
-// the charge on the observation, and the copy's reclamation is woken. Settled only once memory
+// the charge on the observation, and the cleanup of what it was sent from is woken. Settled only once memory
 // carries the binding — a refused application is retried, never reported done.
 //
 // No lock held on entry.
@@ -267,6 +271,10 @@ func (sess *mqttSession) applyRetainedAbandonment(a *mqttRetainedAbandonment, re
 		return mqttRetainedAbandonRetry
 	}
 	sess.hintCustody(ev.Gen, ev.Lin)
-	sess.wakeRetainedReclaim(ev.Gen, a.inc)
+	if ev.Body != _EMPTY_ {
+		sess.dropDeliveryBody(ev.Gen, ev.Lin)
+	} else {
+		sess.wakeRetainedReclaim(ev.Gen, a.inc)
+	}
 	return mqttRetainedAbandonSettled
 }

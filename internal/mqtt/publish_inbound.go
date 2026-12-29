@@ -554,6 +554,11 @@ func mqttQoS2FormCandidates(pp *mqttPublish, delivered int, retained bool, noLoc
 		// then never write the claim it must hold before delivering. See
 		// qos2_release_claim.go.
 		"release claim": mqttQoS2ClaimRecordMax(),
+		// SHARED BODY form: the message as its delivery to a member of a shared subscription stores
+		// it (outbound_body.go). Budgeted for every QoS 2 PUBLISH, because the publisher's broker
+		// does not know who subscribes: a message accepted without it would be lost to a group it
+		// was accepted for.
+		"shared body": mqttBodyFormMax(max(len(pp.subject), len(pp.mapped)), len(pp.props), pp.sz),
 	}
 }
 

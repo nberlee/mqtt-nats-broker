@@ -288,7 +288,7 @@ func validateMsgsStream(si *StreamInfo, wantReplicas, maxAckPending int, bundleE
 		return fmt.Errorf("stream consumer max_ack_pending limit is %d, below the broker's effective cap %d: JetStream would reject every consumer create, failing SUBSCRIBE", l, maxAckPending)
 	}
 	// The bundle stamp: this stream carries the account's recovery epoch, which is
-	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// what makes the six broker-owned streams one recreation unit rather than six
 	// independently recoverable stores (issue #70).
 	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
 		return err
@@ -363,7 +363,7 @@ func validateRetainedStream(si *StreamInfo, wantReplicas int, bundleEpoch string
 		return fmt.Errorf("max_consumers is %d (want unlimited): every broker creates its own ephemeral retained-messages consumer, so a cap eventually rejects a legitimate broker start", cfg.MaxConsumers)
 	}
 	// The bundle stamp: this stream carries the account's recovery epoch, which is
-	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// what makes the six broker-owned streams one recreation unit rather than six
 	// independently recoverable stores (issue #70).
 	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
 		return err
@@ -372,8 +372,8 @@ func validateRetainedStream(si *StreamInfo, wantReplicas int, bundleEpoch string
 }
 
 // validateBundleEpochStamp checks that a stream carries the account's recovery
-// epoch, which is what makes the seven broker-owned streams ONE recreation unit
-// rather than seven independently recoverable stores.
+// epoch, which is what makes the six broker-owned streams ONE recreation unit
+// rather than six independently recoverable stores.
 //
 // The epoch is minted by $MQTT_sess at its creation and adopted by every broker
 // from ensureBrokerStream's authoritative re-read, so a stream stamped with a
@@ -405,7 +405,7 @@ func validateBundleEpochStamp(cfg *StreamConfig, wantEpoch string) error {
 // mqttBundleMetadata is the stream metadata every broker-owned stream is created
 // with: the account's recovery epoch and the persisted format this build writes. One
 // constructor for both routes that stamp a create — the $MQTT_sess literal, which
-// mints the epoch, and the other seven's preCreate, which adopts it — so the two
+// mints the epoch, and the other five's preCreate, which adopts it — so the two
 // cannot drift apart on what a member carries.
 func mqttBundleMetadata(epoch string) map[string]string {
 	return map[string]string{
@@ -461,24 +461,24 @@ func mqttForeignStoreFormatRefusal(foreign []*StreamConfig) error {
 	}
 	if stamped == _EMPTY_ {
 		return fmt.Errorf("broker-owned streams carry no %q metadata (%s): they were written before the persisted format was versioned, or not by this broker, and this broker reads format %q only. "+
-			"They cannot be read or converted: stop ALL brokers for this account, delete ALL the broker-owned streams (%s) and restart, "+
+			"They cannot be read or converted: stop ALL brokers for this account, delete ALL the broker-owned streams (%s, and %s if present) and restart, "+
 			"which discards every session, retained message and in-flight QoS state (see docs/ARCHITECTURE.md \"The persisted format\")",
-			mqttStoreFormatMetaKey, strings.Join(found, ", "), mqttStoreFormat, mqttBrokerStreamBundleList)
+			mqttStoreFormatMetaKey, strings.Join(found, ", "), mqttStoreFormat, mqttBrokerStreamBundleList, mqttRetiredQoS2AssignStreamName)
 	}
 	return fmt.Errorf("broker-owned streams are in another persisted format (%q metadata: %s), and this broker reads format %q only. "+
 		"Run a broker release that reads format %q against this account. "+
-		"Only to discard the account's state entirely — every session, retained message and in-flight QoS state — stop ALL brokers, delete ALL the broker-owned streams (%s) and restart (see docs/ARCHITECTURE.md \"The persisted format\")",
-		mqttStoreFormatMetaKey, strings.Join(found, ", "), mqttStoreFormat, stamped, mqttBrokerStreamBundleList)
+		"Only to discard the account's state entirely — every session, retained message and in-flight QoS state — stop ALL brokers, delete ALL the broker-owned streams (%s, and %s if present) and restart (see docs/ARCHITECTURE.md \"The persisted format\")",
+		mqttStoreFormatMetaKey, strings.Join(found, ", "), mqttStoreFormat, stamped, mqttBrokerStreamBundleList, mqttRetiredQoS2AssignStreamName)
 }
 
 // mqttPreflightBrokerStreamBundle refuses an account whose broker-owned streams
-// are a PROPER SUBSET of the eight, before anything is created.
+// are a PROPER SUBSET of the six, before anything is created.
 //
 // It exists because ensureBrokerStream cannot enforce this: that helper sees one
 // stream and CREATES it when the lookup says absent, so by the time any
 // validator runs the missing member has already been provisioned — silently
 // re-establishing the partial-recreation hazard issue #70 records. The comparison
-// has to happen where all eight are visible and nothing has been created yet.
+// has to happen where all six are visible and nothing has been created yet.
 //
 // The names come from the SAME spec table the provisioning loop iterates, never
 // from a second list: a hand-maintained copy drifts from the table, and
@@ -497,15 +497,15 @@ func mqttForeignStoreFormatRefusal(foreign []*StreamConfig) error {
 //
 // Both undecided arms FAIL STARTUP, naming the stream. Folding either into
 // ABSENCE is the fail-open that matters most here: a transient lookup outage
-// read as absence turns an eight-present account into a zero-present one, this
+// read as absence turns a six-present account into a zero-present one, this
 // check admits, and the loop recreates the missing stream — the exact hazard,
 // arriving through the check meant to close it.
 //
 // Then, over the presence vector of ONE scan: zero admits (initial creation, or a
-// completed whole-bundle reset); eight admits (per-stream epoch validation in the loop
+// completed whole-bundle reset); six admits (per-stream epoch validation in the loop
 // enforces the bundle's identity from there); anything between is not admitted.
 //
-// The scan is eight independent lookups and therefore NOT atomic, which bounds
+// The scan is six independent lookups and therefore NOT atomic, which bounds
 // what admission can promise. Under create-only concurrency — every other actor
 // a broker running this same ordered provisioning — an admission cannot
 // wrongfully succeed: an all-absent observation may race a peer's creation but
@@ -513,7 +513,7 @@ func mqttForeignStoreFormatRefusal(foreign []*StreamConfig) error {
 // observation is truthful because presence is monotone when nothing deletes.
 // Concurrent DELETION breaks the second arm and is a stated residual
 // (docs/CONFORMANCE.md): an operator deleting streams behind this scan, leaving
-// $MQTT_sess for last, can be observed as eight-present. That requires violating
+// $MQTT_sess for last, can be observed as six-present. That requires violating
 // the all-brokers-stopped precondition the reset procedure states.
 //
 // A proper subset is RESCANNED, read-only, for up to budget before it is refused,
@@ -523,7 +523,7 @@ func mqttForeignStoreFormatRefusal(foreign []*StreamConfig) error {
 // overlaps a peer's ordered creation sees part of it. The wait arbitrates nothing and
 // grants no authority to create: each rescan is a fresh scan whose vector alone is
 // judged — results are never accumulated across scans, so a vector whose union is
-// complete but which no single scan saw complete stays refused — and eight-present then
+// complete but which no single scan saw complete stays refused — and six-present then
 // goes through the same per-stream validation as any start. A partial bundle that
 // persists for the whole budget (an interrupted first start, a partial deletion, or a
 // peer slower than the budget) is refused, and a scan that sees ZERO after a partial
@@ -553,13 +553,13 @@ func mqttPreflightBrokerStreamBundle(jsa brokerStreamLookupAPI, specs []brokerSt
 			return fmt.Errorf("the broker-owned streams this account held while this broker was starting are gone: "+
 				"a scan saw some of the %d, and a later one saw none, which only a deletion produces. "+
 				"Do not start brokers while streams are being deleted; see docs/ARCHITECTURE.md "+
-				"\"The seven streams are one recreation unit\"", len(specs))
+				"\"The six streams are one recreation unit\"", len(specs))
 		}
 		sawPartial = true
 		// No rescan STARTS once the budget is spent: the wait is clamped to what remains,
 		// and an exhausted budget refuses on the last vector observed. The budget bounds
 		// waiting on a partial bundle, not admission: a scan that by itself observed all
-		// eight admits whenever its last lookup returns, since refusing a complete bundle
+		// six admits whenever its last lookup returns, since refusing a complete bundle
 		// for its timing is the false refusal the rescans exist to remove.
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -588,12 +588,12 @@ func mqttBundleStopped(present, absent []string) error {
 }
 
 // mqttBundleSettleBudget is how long a starting broker keeps rescanning a partial
-// bundle before refusing it: long enough for a peer's provisioning of seven streams on a
+// bundle before refusing it: long enough for a peer's provisioning of six streams on a
 // replicated cluster, short enough that a genuinely partial bundle is reported while
 // the operator is still looking.
 const mqttBundleSettleBudget = 30 * time.Second
 
-// mqttBundleRescanInterval paces the rescans; each is eight lookups.
+// mqttBundleRescanInterval paces the rescans; each is six lookups.
 const mqttBundleRescanInterval = 250 * time.Millisecond
 
 // mqttScanBrokerStreamBundle is one scan: every member looked up once, its (si, err)
@@ -663,7 +663,7 @@ func mqttBundleRefusal(present, absent []string, specs []brokerStreamSpec, budge
 // with the scan's index, the stream just observed and whether that lookup returned it
 // present. Nil in production.
 //
-// It exists because the preflight's presence vector is assembled from eight INDEPENDENT
+// It exists because the preflight's presence vector is assembled from six INDEPENDENT
 // lookups, so a broker whose scan overlaps a peer's ordered creation can observe a
 // vector that never existed durably — the reason this check promises fail-closed
 // refusal rather than an atomic snapshot. That interleaving cannot be produced by
@@ -680,7 +680,7 @@ var mqttTestPreflightLookupHookV atomic.Pointer[func(scan int, name string, pres
 // enforces is how an operator is sent to delete the wrong thing.
 const mqttBrokerStreamBundleList = mqttSessStreamName + ", " + mqttWillQStreamName + ", " +
 	mqttStreamName + ", " + mqttQoS2IncomingMsgsStreamName + ", " +
-	mqttQoS2AssignStreamName + ", " + mqttOutStreamName + ", " + mqttRetainedMsgsStreamName
+	mqttOutStreamName + ", " + mqttRetainedMsgsStreamName
 
 // mqttBrokerStreamNames is the bundle's names in provisioning order, for
 // diagnostics that must tell an operator exactly what to delete.
@@ -793,6 +793,25 @@ func mqttRefuseRetiredMetadataStreams(jsa brokerStreamLookupAPI) error {
 		mqttBrokerStreamBundleList)
 }
 
+// mqttRefuseLeftoverQoS2AssignStream fails startup when the account still holds
+// $MQTT_qos2assign, which format 4 defined and this format does not.
+//
+// Lookup-only, and run AFTER the bundle preflight: a complete format-4 store holds this stream
+// too, and its operator must first be told which release still reads that store
+// (mqttForeignStoreFormatRefusal). Past that preflight the bundle is absent or in this format,
+// no record of it refers to the leftover, and deleting that one stream is the whole recovery.
+func mqttRefuseLeftoverQoS2AssignStream(jsa brokerStreamLookupAPI) error {
+	present, err := mqttRetiredStreamPresent(jsa, mqttRetiredQoS2AssignStreamName)
+	if err != nil || !present {
+		return err
+	}
+	return fmt.Errorf("this account still holds %s, which persisted format %q does not define: it was left "+
+		"by a broker of an earlier format, and nothing in this account's other streams refers to it. "+
+		"Stop ALL brokers for this account, delete %s and no other stream, and restart "+
+		"(see docs/ARCHITECTURE.md \"The persisted format\")",
+		mqttRetiredQoS2AssignStreamName, mqttStoreFormat, mqttRetiredQoS2AssignStreamName)
+}
+
 // brokerStreamSpec is one entry of the ordered provisioning table: everything
 // ensureBrokerStream needs for one broker-owned stream, plus the per-stream
 // post step. Provisioning iterates the table with a single loop, so no stream
@@ -810,7 +829,7 @@ type brokerStreamSpec struct {
 	post      func(*StreamInfo) error // runs after validation, on the authoritative info
 }
 
-// brokerStreamSpecs returns the ordered provisioning table for the eight
+// brokerStreamSpecs returns the ordered provisioning table for the six
 // broker-owned $MQTT_* streams. replicas is the operator's required count,
 // both the count a missing stream is created with and the count every existing
 // stream must carry; maxAckPending is the broker's effective per-consumer cap.
@@ -820,13 +839,13 @@ type brokerStreamSpec struct {
 // mqttProvisionEphemeralConsumers, which runs after every stream has validated.
 // $MQTT_rmsgs was already the last entry, so nothing is delayed by the move —
 // what it buys is that a reader confirms "no consumer is created until every
-// stream validated" at one call site rather than by auditing eight entries.
+// stream validated" at one call site rather than by auditing six entries.
 func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 	replicas, maxAckPending int) []brokerStreamSpec {
 
 	// The provisioning loop prefixes every error with the stream and account, so
 	// the guidance here carries only the verdict and the recovery. The recovery is
-	// the WHOLE BUNDLE, never this stream alone: records on each of the eight
+	// the WHOLE BUNDLE, never this stream alone: records on each of the six
 	// persist identities the others issue, so recreating a proper subset leaves
 	// stale references matching new unrelated state (issue #70). Startup refuses a
 	// proper subset outright (mqttPreflightBrokerStreamBundle), so guidance naming
@@ -889,7 +908,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 		// stream without this rejects.
 		AllowAtomicPublish: true,
 		// The account's recovery epoch, MINTED here, and the persisted format. This
-		// is the only stream that generates an epoch; the other seven are stamped with
+		// is the only stream that generates an epoch; the other five are stamped with
 		// the value adopted from this stream's authoritative re-read.
 		Metadata: mqttBundleMetadata(mqttGenSessEpoch()),
 	}
@@ -915,15 +934,6 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 	qos2InCfg := &StreamConfig{
 		Name:       mqttQoS2IncomingMsgsStreamName,
 		Subjects:   []string{mqttQoS2IncomingMsgsStreamSubjectPrefix + ">"},
-		Storage:    FileStorage,
-		Retention:  LimitsPolicy,
-		Discard:    DiscardOld,
-		MaxMsgsPer: 1,
-		Replicas:   replicas,
-	}
-	qos2AssignCfg := &StreamConfig{
-		Name:       mqttQoS2AssignStreamName,
-		Subjects:   []string{mqttQoS2AssignStreamSubjectPrefix + ">"},
 		Storage:    FileStorage,
 		Retention:  LimitsPolicy,
 		Discard:    DiscardOld,
@@ -958,7 +968,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 			// it from ensureBrokerStream's authoritative re-read in the post step,
 			// after validateSessStream has accepted it on that same snapshot. Every
 			// other broker-owned stream is then stamped with that value, which is
-			// what makes the eight one recreation unit.
+			// what makes the six one recreation unit.
 			cfg: sessCfg,
 			validate: func(si *StreamInfo) error {
 				if verr := validateSessStream(si, as.domainTk, replicas); verr != nil {
@@ -990,7 +1000,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 				// From the RE-READ (si), never from sessCfg: the config carries the
 				// value this broker ASKED for, and a create-race loser's ask is
 				// discarded. Adopting the ask would leave two brokers stamping the
-				// other seven streams with two different epochs.
+				// other five streams with two different epochs.
 				as.sessStreamEpoch = si.Config.Metadata[mqttSessEpochMetaKey]
 				return nil
 			},
@@ -1045,23 +1055,6 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 			},
 		},
 		{
-			name: mqttQoS2AssignStreamName,
-			txt:  "QoS2 shared assignment",
-			// Reserved for shared-subscription QoS 2 and empty: this format defines the
-			// stream, no broker of it writes a record, and one found there is refused.
-			cfg:       qos2AssignCfg,
-			preCreate: stampEpoch(qos2AssignCfg),
-			validate: func(si *StreamInfo) error {
-				if verr := validateQoS2AssignStream(si, replicas, as.sessStreamEpoch); verr != nil {
-					return stopAll(verr, mqttQoS2AssignStreamName, "assignment-claim")
-				}
-				if rerr := refuseQoS2AssignRecords(si); rerr != nil {
-					return stopAll(rerr, mqttQoS2AssignStreamName, "assignment-claim")
-				}
-				return nil
-			},
-		},
-		{
 			name: mqttOutStreamName,
 			txt:  "QoS2 outgoing",
 			// $MQTT_out carries the pending PUBREL records. Its InterestPolicy
@@ -1097,7 +1090,7 @@ func (as *mqttAccountSessionManager) brokerStreamSpecs(s *Server,
 // BOTH live here, in that order. The observer used to be the $MQTT_rmsgs entry's
 // post step, which was already the last table entry, so moving it changes no
 // ordering; what it buys is that "no consumer is created until every stream has
-// validated" is checkable at one call site instead of by auditing eight table
+// validated" is checkable at one call site instead of by auditing six table
 // entries, and that the provisioning table itself performs no durable mutation
 // beyond the stream creates ensureBrokerStream makes (issue #70).
 //
@@ -1297,65 +1290,6 @@ func (as *mqttAccountSessionManager) rollbackEphemeralConsumers(created mqttEphe
 	}
 }
 
-// validateQoS2AssignStream verifies the $MQTT_qos2assign stream's configuration, which format 4
-// fixes: every broker of the format decides the same way about the same stream, so the
-// conditions stay as they are although nothing writes there. The stream is reserved for the
-// assignment records of shared-subscription QoS 2 and is empty; a record in it is refused by
-// refuseQoS2AssignRecords.
-func validateQoS2AssignStream(si *StreamInfo, wantReplicas int, bundleEpoch string) error {
-	if si == nil {
-		return fmt.Errorf("stream info unavailable")
-	}
-	cfg := si.Config
-	if err := validateBrokerOwnedStreamShape(&cfg, []string{mqttQoS2AssignStreamSubjectPrefix + ">"}, wantReplicas); err != nil {
-		return err
-	}
-	if cfg.Retention != LimitsPolicy {
-		return fmt.Errorf("retention is %v (want limits)", cfg.Retention)
-	}
-	if cfg.Discard != DiscardOld {
-		return fmt.Errorf("discard is %v (want old)", cfg.Discard)
-	}
-	if cfg.MaxMsgsPer != 1 {
-		return fmt.Errorf("max_msgs_per_subject is %d (want 1)", cfg.MaxMsgsPer)
-	}
-	if cfg.MaxMsgs > 0 || cfg.MaxBytes > 0 || cfg.MaxAge > 0 {
-		return fmt.Errorf("global limits set (max_msgs=%d max_bytes=%d max_age=%v; want all unlimited): they would evict assignment records",
-			cfg.MaxMsgs, cfg.MaxBytes, cfg.MaxAge)
-	}
-	if len(cfg.Sources) > 0 {
-		return fmt.Errorf("stream has sources (want none): a foreign record could enter the assignment space")
-	}
-	if cfg.MaxMsgSize > 0 {
-		return fmt.Errorf("max_msg_size is %d (want unlimited): it would reject an assignment record independently of any broker preflight", cfg.MaxMsgSize)
-	}
-	if cfg.DenyDelete {
-		return fmt.Errorf("deny_delete is set: an assignment record could never be deleted")
-	}
-	if cfg.SubjectDeleteMarkerTTL != 0 {
-		return fmt.Errorf("subject_delete_marker_ttl is %v (want 0): marker messages would be read as assignment records", cfg.SubjectDeleteMarkerTTL)
-	}
-	// The bundle stamp: this stream carries the account's recovery epoch, which is
-	// what makes the seven broker-owned streams one recreation unit rather than seven
-	// independently recoverable stores (issue #70).
-	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
-		return err
-	}
-	return nil
-}
-
-// refuseQoS2AssignRecords refuses a $MQTT_qos2assign stream that holds a record. No broker of
-// this format writes one: a record there was left by a test build with the removed shared
-// QoS 2 experiment enabled, it can own a delivery this broker cannot decode, and it is refused
-// rather than skipped. The COUNT decides, never the last sequence, which an emptied stream keeps.
-func refuseQoS2AssignRecords(si *StreamInfo) error {
-	if si != nil && si.State.Msgs != 0 {
-		return fmt.Errorf("the stream holds %d record(s) of the removed shared-subscription QoS 2 experiment, "+
-			"which this broker cannot read", si.State.Msgs)
-	}
-	return nil
-}
-
 // validateOutStream verifies $MQTT_out can carry the stored PUBRELs: appended, delivered by each
 // session's PUBREL consumer, and dropped with that consumer. Its conditions are part of format 4
 // (every broker of the format decides the same way about the same stream), which is why
@@ -1420,7 +1354,7 @@ func validateOutStream(si *StreamInfo, wantReplicas, maxAckPending int, bundleEp
 		return fmt.Errorf("stream consumer max_ack_pending limit is %d, below the broker's effective cap %d: JetStream would reject the PUBREL durable create, failing every QoS 2 resume", l, maxAckPending)
 	}
 	// The bundle stamp: this stream carries the account's recovery epoch, which is
-	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// what makes the six broker-owned streams one recreation unit rather than six
 	// independently recoverable stores (issue #70).
 	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
 		return err

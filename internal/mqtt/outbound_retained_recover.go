@@ -14,9 +14,10 @@
 package mqtt
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -66,16 +67,12 @@ type mqttRecoveredRetained struct {
 	subject     string
 	seq         uint64
 	rec         *mqttInflightRecord
-	m           *mqttRetainedManifest
-	data        []byte
+	mat         *mqttReplayMaterial
 	markerSeq   uint64
 	transmitted bool
-}
-
-// mqttRetainedReplayMaterial is the verified material a restored retained PUBLISH replays from.
-type mqttRetainedReplayMaterial struct {
-	m    *mqttRetainedManifest
-	data []byte
+	// order is the entry's streamOrder: at PUBLISH the sequence of its exchange, which the admission
+	// wrote and nothing rewrites before the PUBREC; past it the sequence of the canonical PUBREL.
+	order uint64
 }
 
 // classifyRecoveredRetained decides one retained register. A *mqttRetainedQuarantineError
@@ -146,13 +143,14 @@ func (sess *mqttSession) classifyRecoveredRetained(as *mqttAccountSessionManager
 	}
 	// THE ONE CONSISTENCY DEFINITION decides the pair (retainedPairVerdict); only the material and
 	// the marker of a PUBLISH it would replay are checked here beyond it.
-	switch agrees, reason, verr := jsa.retainedPairVerdict(sess.id, epoch, gen, rec, x, mqttCanonicalRequired); {
+	agrees, relSeq, reason, verr := jsa.retainedPairVerdict(sess.id, epoch, gen, rec, x, mqttCanonicalRequired)
+	switch {
 	case verr != nil:
 		return nil, mqttRetainedRecoveryUnreadable(subject, "its canonical PUBREL", verr)
 	case !agrees:
 		return nil, quarantine(reason)
 	}
-	rr := &mqttRecoveredRetained{subject: subject, seq: seq, rec: rec}
+	rr := &mqttRecoveredRetained{subject: subject, seq: seq, rec: rec, order: relSeq}
 	switch rec.State {
 	case mqttInflightPublishTerminal, mqttInflightPubRelTerminal:
 		rr.kind = mqttRecoveredRetainedTerminal
@@ -169,25 +167,12 @@ func (sess *mqttSession) classifyRecoveredRetained(as *mqttAccountSessionManager
 		rr.kind = mqttRecoveredRetainedWithdrawn // our withdrawal's tombstone over the ended exchange
 		return rr, nil
 	}
-	m, _, merr := jsa.loadRetainedManifest(sess.id, epoch, gen, rec.Payload)
-	if errors.Is(merr, errMQTTStoreUnreadable) {
-		return nil, mqttRetainedRecoveryUnreadable(subject, "its copy's manifest", merr)
-	}
-	var data []byte
-	var verr error
-	if merr == nil {
-		if m.State != mqttManifestReady || m.Admitted != rec.Lin || m.AdmittedPI != rec.PI || m.Digest != rec.Digest ||
-			m.QoS != rec.QoS {
-			verr = errInflightReclassify
-		} else {
-			data, verr = jsa.verifyMaterial(m)
-			if errors.Is(verr, errMQTTStoreUnreadable) {
-				return nil, mqttRetainedRecoveryUnreadable(subject, "its copy's material", verr)
-			}
-		}
-	}
-	if merr != nil || verr != nil {
-		return nil, quarantine("its copy is absent, contradicts the register, or does not verify")
+	mat, why, err := sess.loadReplayMaterial(epoch, gen, rec)
+	switch {
+	case err != nil:
+		return nil, mqttRetainedRecoveryUnreadable(subject, why, err)
+	case mat == nil:
+		return nil, quarantine(why)
 	}
 	// GOOD MATERIAL IS NOT A FRESH PHASE. An answer landing on another broker after this pass's
 	// reads — a PUBREC that moved the exchange past PUBLISH, or an ending — leaves the copy intact
@@ -200,7 +185,10 @@ func (sess *mqttSession) classifyRecoveredRetained(as *mqttAccountSessionManager
 	load := as.loadInflightMarker(mqttMarkerCallerStore, subject)
 	switch {
 	case load.kind == mqttInflightResponsePresent && load.marker != nil && load.marker.Nonce == rec.Nonce:
-		rr.markerSeq = load.seq
+		// AN OUTPUT TOKEN BESIDE A STANDING MARKER IS A POSSIBLE SEND, as for an ordinary register
+		// (mqttRecoveredOutputAuthority): the token's holder may still consume the marker and write.
+		// The marker stays owed, for whoever sends next.
+		rr.markerSeq, rr.transmitted = load.seq, mqttRecoveredOutputAuthority(rec)
 	case load.kind == mqttInflightResponseAbsent:
 		rr.transmitted = true
 	case load.kind == mqttInflightResponseIndeterminate:
@@ -208,8 +196,45 @@ func (sess *mqttSession) classifyRecoveredRetained(as *mqttAccountSessionManager
 	default:
 		return nil, quarantine("its marker belongs to another allocation")
 	}
-	rr.kind, rr.m, rr.data = mqttRecoveredRetainedPublish, m, data
+	rr.kind, rr.mat, rr.order = mqttRecoveredRetainedPublish, mat, xSeq
 	return rr, nil
+}
+
+// loadReplayMaterial reads and verifies what a PUBLISH-phase self-contained register is resent from.
+// An error is a read the store did not answer, and what names it; a nil material is the positive
+// answer that none is usable, and what is the quarantine's reason.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) loadReplayMaterial(epoch, gen string, rec *mqttInflightRecord) (mat *mqttReplayMaterial, what string, err error) {
+	if rec.bodySource() {
+		b, berr := sess.jsa.loadDeliveryBody(epoch, sess.idHash, gen, rec.Lin, rec.Body)
+		switch {
+		case errors.Is(berr, errMQTTStoreUnreadable):
+			return nil, "its stored message", berr
+		case berr != nil || b.PI != rec.PI:
+			// THE MESSAGE IS LOST AND THE EXCHANGE IS NOT: the entry is restored to be ended by what its
+			// marker proves (retainedReplayVerdict), so the loss costs this message and nothing else.
+			return &mqttReplayMaterial{digest: rec.Body}, _EMPTY_, nil
+		}
+		return &mqttReplayMaterial{body: b, digest: rec.Body}, _EMPTY_, nil
+	}
+	const unusable = "its copy is absent, contradicts the register, or does not verify"
+	m, _, merr := sess.jsa.loadRetainedManifest(sess.id, epoch, gen, rec.Payload)
+	switch {
+	case errors.Is(merr, errMQTTStoreUnreadable):
+		return nil, "its copy's manifest", merr
+	case merr != nil || m.State != mqttManifestReady || m.Admitted != rec.Lin || m.AdmittedPI != rec.PI ||
+		m.Digest != rec.Digest || m.QoS != rec.QoS:
+		return nil, unusable, nil
+	}
+	data, verr := sess.jsa.verifyMaterial(m)
+	switch {
+	case errors.Is(verr, errMQTTStoreUnreadable):
+		return nil, "its copy's material", verr
+	case verr != nil:
+		return nil, unusable, nil
+	}
+	return &mqttReplayMaterial{m: m, data: data}, _EMPTY_, nil
 }
 
 // installRecoveredRetainedLocked installs the restored retained entries, custody-gated exactly as
@@ -236,7 +261,7 @@ func (sess *mqttSession) installRecoveredRetainedLocked(census *mqttCustodyCensu
 			// charge stays released, the identifier held by the ledger's abandoned exchange.
 			if !sess.settleAbandonedDeliveryLocked(mqttDenyEvidence{Gen: sess.gen, Tenure: rr.rec.AbandonTenure,
 				Subject: rr.subject, Nonce: rr.rec.Nonce, Lin: rr.rec.Lin, PI: rr.rec.PI,
-				Reason: rr.rec.AbandonReason, Payload: rr.rec.Payload}, rr.rec) {
+				Reason: rr.rec.AbandonReason, Payload: rr.rec.Payload, Body: rr.rec.Body}, rr.rec) {
 				unowned = append(unowned, rr.subject)
 			}
 			continue
@@ -304,8 +329,8 @@ func (sess *mqttSession) continueRecoveredRetainedTerminals(rrs []mqttRecoveredR
 				continue
 			}
 			if rr.kind == mqttRecoveredRetainedAbandoned {
-				// The abandonment fact releases the copy's material edge: reclaim it.
-				sess.wakeRetainedReclaimForPayload(ref.name.gen, rr.rec.Payload)
+				// The abandonment fact releases what the PUBLISH was sent from: clean it up.
+				sess.releaseRecoveredReplaySource(ref.name.gen, rr.rec)
 				continue
 			}
 			for attempt := 0; ; attempt++ {
@@ -321,7 +346,7 @@ func (sess *mqttSession) continueRecoveredRetainedTerminals(rrs []mqttRecoveredR
 					}
 					done = sess.reapRegisterWithVerdictGated(rr.seq, true, ref, d, mqttDestroyLicence{})
 					if done {
-						sess.wakeRetainedReclaimForPayload(ref.name.gen, rr.rec.Payload)
+						sess.releaseRecoveredReplaySource(ref.name.gen, rr.rec)
 					}
 				}
 				if done || !sess.servesGeneration(ref.name.gen) {
@@ -337,9 +362,10 @@ func (sess *mqttSession) continueRecoveredRetainedTerminals(rrs []mqttRecoveredR
 var mqttTestRetainedResumeReplayV atomic.Pointer[func(c *client)]
 
 // replayRecoveredRetained re-sends, after CONNACK and before the restore verdict opens, every
-// restored retained exchange this connection owns: a PUBLISH from its held, verified bytes (DUP as
-// the marker said), a PUBREL from its canonical. In identifier order; entries the custody gate
-// refused were never installed. Running while the verdict is still closed is what keeps every live
+// restored self-contained exchange this connection owns: a PUBLISH from its held, verified bytes (DUP
+// as the marker said), a PUBREL from its canonical. By streamOrder, because the packet identifiers do not
+// tell the order once they wrap: the PUBLISHes in the order they were first sent ([MQTT-4.6.0-1]), the
+// PUBRELs in the order their canonicals were created. Entries the custody gate refused were never installed. Running while the verdict is still closed is what keeps every live
 // delivery behind it.
 //
 // It reports whether every restored PUBLISH is settled. One that is still owed after its budget
@@ -360,22 +386,26 @@ func (sess *mqttSession) replayRecoveredRetained(c *client) bool {
 		go sess.discoverRetainedPayloads(disc.gen, disc.incs)
 	}
 	sess.mu.Lock()
+	order := map[uint16]uint64{} // an identifier is in one of the two maps
 	var pubs, rels []uint16
 	for pi, p := range sess.pendingPublish {
 		if p.kind == mqttPendingRetained && p.retainedReplay != nil {
-			pubs = append(pubs, pi)
+			pubs, order[pi] = append(pubs, pi), p.streamOrder
 		}
 	}
 	for pi, p := range sess.pendingPubRel {
 		if p.kind == mqttPendingRetained {
-			rels = append(rels, pi)
+			rels, order[pi] = append(rels, pi), p.streamOrder
 		}
 	}
 	sess.mu.Unlock()
-	sort.Slice(pubs, func(i, j int) bool { return pubs[i] < pubs[j] })
-	sort.Slice(rels, func(i, j int) bool { return rels[i] < rels[j] })
+	inOrder := func(a, b uint16) int {
+		return cmp.Or(cmp.Compare(order[a], order[b]), cmp.Compare(a, b))
+	}
+	slices.SortFunc(pubs, inOrder)
+	slices.SortFunc(rels, inOrder)
 	for _, pi := range rels {
-		sess.emitRetainedPubRel(c, pi)
+		sess.queuePubRel(c, pi)
 	}
 	for _, pi := range pubs {
 		if !sess.replayRestoredRetainedPublish(c, pi) {
@@ -402,10 +432,8 @@ func (sess *mqttSession) replayRestoredRetainedPublish(c *client, pi uint16) boo
 		mat := p.retainedReplay
 		qos, nonce := p.qos, p.regNonce
 		sess.mu.Unlock()
-		f := mqttRetainedFrame{pi: pi, nonce: nonce, qos: qos,
-			mat: &mqttRetainedMaterial{Topic: mat.m.Topic, QoS: qos, Props: mat.m.Props, ExpiresAt: mat.m.ExpiresAt,
-				SessionHash: mat.m.SessionHash, SubID: mat.m.SubID, Data: mat.data}}
-		if sess.transmitRetained(c, nil, f, mat.m, mqttLandedRegister{}, false) {
+		f := mqttRetainedFrame{pi: pi, nonce: nonce, qos: qos}
+		if sess.transmitRetained(c, nil, f, mat, false) {
 			return true
 		}
 		if attempt+1 >= mqttRetainedOwedAttempts || c.isClosed() {
@@ -414,25 +442,6 @@ func (sess *mqttSession) replayRestoredRetainedPublish(c *client, pi uint16) boo
 		}
 		time.Sleep(mqttRetainedStepBackoff(attempt))
 	}
-}
-
-// replayRestoredRetainedPublishOnce is the driver's re-attempt of a restored retained PUBLISH that
-// could not be sent: one background section. It reports whether the PUBLISH settled; an entry no
-// longer this allocation's is its own path's.
-func (sess *mqttSession) replayRestoredRetainedPublishOnce(c *client, pi uint16, nonce string) bool {
-	sess.mu.Lock()
-	p := sess.pendingPublish[pi]
-	if p == nil || p.kind != mqttPendingRetained || p.retainedReplay == nil || p.regNonce != nonce {
-		sess.mu.Unlock()
-		return true
-	}
-	mat := p.retainedReplay
-	qos, nonce := p.qos, p.regNonce
-	sess.mu.Unlock()
-	f := mqttRetainedFrame{pi: pi, nonce: nonce, qos: qos,
-		mat: &mqttRetainedMaterial{Topic: mat.m.Topic, QoS: qos, Props: mat.m.Props, ExpiresAt: mat.m.ExpiresAt,
-			SessionHash: mat.m.SessionHash, SubID: mat.m.SubID, Data: mat.data}}
-	return sess.transmitRetained(c, nil, f, mat.m, mqttLandedRegister{}, true)
 }
 
 // mqttRetainedDiscovery is one resume's resource census, for retained discovery after CONNACK.
@@ -512,19 +521,19 @@ func (sess *mqttSession) retainedQuarantinedLocked(nonce string) bool {
 // disagree about it (consult 108, row 9): the canonical must stand, decode, and name this
 // register's exchange and identifier. err reports a read the store did not answer; otherwise
 // agrees, or the quarantine reason that it does not.
-func (jsa *mqttJSA) retainedCanonicalAgrees(id, epoch, gen string, rec *mqttInflightRecord) (agrees bool, reason string, err error) {
+func (jsa *mqttJSA) retainedCanonicalAgrees(id, epoch, gen string, rec *mqttInflightRecord) (agrees bool, relSeq uint64, reason string, err error) {
 	smsg, lerr := jsa.loadLastMsgFor(mqttSessStreamName, rec.RelSubj)
 	if !mqttStoreAnswered(lerr) {
-		return false, _EMPTY_, lerr
+		return false, 0, _EMPTY_, lerr
 	}
 	if lerr != nil || smsg == nil {
-		return false, "its canonical PUBREL is absent", nil
+		return false, 0, "its canonical PUBREL is absent", nil
 	}
 	rel, derr := mqttDecodeRetainedRel(smsg.Data, id, epoch, gen, rec.Lin)
 	if derr != nil || rel.Identity != rec.RelID || rel.PI != rec.PI {
-		return false, "its canonical PUBREL does not decode or names another exchange", nil
+		return false, 0, "its canonical PUBREL does not decode or names another exchange", nil
 	}
-	return true, _EMPTY_, nil
+	return true, smsg.Sequence, _EMPTY_, nil
 }
 
 // mqttRetainedCanonicalCheck says whether the pair's canonical PUBREL must already stand.
@@ -538,23 +547,27 @@ const (
 	mqttCanonicalCreatedHere
 )
 
-// retainedPairVerdict is THE consistency definition of a retained exchange's records (consult 109):
+// retainedPairVerdict is THE consistency definition of a self-contained exchange's records, a retained
+// copy's or a stored body's (consult 109):
 // recovery's classification, the manifest close's boundary and the acknowledgement advance's
 // boundary consume this one verdict and recreate none of it. It decides identity and identifier
 // agreement, the legal pairs of register state and exchange phase, the abandonment fact's
 // agreement — historical too, after a late PUBREC — and, where the phase has one, the canonical
-// PUBREL. err reports a read the store did not answer; otherwise the pair agrees, or reason names
+// PUBREL, whose sequence relSeq is. err reports a read the store did not answer; otherwise the pair agrees, or reason names
 // the contradiction (the quarantine's evidence). The copy's material and the unsent marker are NOT
 // in it: recovery checks those itself, for the PUBLISH it would replay.
 func (jsa *mqttJSA) retainedPairVerdict(id, epoch, gen string, reg *mqttInflightRecord, x *mqttOutboundExchange,
-	canon mqttRetainedCanonicalCheck) (agrees bool, reason string, err error) {
+	canon mqttRetainedCanonicalCheck) (agrees bool, relSeq uint64, reason string, err error) {
 
 	if x == nil || x.PI != reg.PI || x.Nonce != reg.Lin {
-		return false, "its exchange is absent or names another identifier", nil
+		return false, 0, "its exchange is absent or names another identifier", nil
+	}
+	if x.Body != reg.Body {
+		return false, 0, "its exchange names another stored body", nil
 	}
 	f := x.Abandoned
 	factAgrees := func(full bool) bool {
-		if !f.retained() || f.Payload != reg.Payload || f.Alloc != reg.Nonce {
+		if !f.selfContained() || f.Payload != reg.Payload || f.Body != reg.Body || f.Alloc != reg.Nonce {
 			return false
 		}
 		if !full {
@@ -567,34 +580,34 @@ func (jsa *mqttJSA) retainedPairVerdict(id, epoch, gen string, reg *mqttInflight
 	}
 	switch reg.State {
 	case mqttInflightPublishTerminal, mqttInflightPubRelTerminal:
-		return true, _EMPTY_, nil // ended; the cleanup that follows legitimately removes the canonical
+		return true, 0, _EMPTY_, nil // ended; the cleanup that follows legitimately removes the canonical
 	case mqttInflightPublish:
 		if reg.Cancelled && !reg.Retired && mqttExchangePhaseEnded(x.Phase) {
-			return true, _EMPTY_, nil // our withdrawal's tombstone over the ended exchange
+			return true, 0, _EMPTY_, nil // our withdrawal's tombstone over the ended exchange
 		}
 		if x.Abandoned != nil {
-			return false, "its abandonment fact disagrees with its register or phase", nil
+			return false, 0, "its abandonment fact disagrees with its register or phase", nil
 		}
 		if x.Phase != mqttExchangePublish {
-			return false, "its register is at PUBLISH while its exchange is not", nil
+			return false, 0, "its register is at PUBLISH while its exchange is not", nil
 		}
-		return true, _EMPTY_, nil
+		return true, 0, _EMPTY_, nil
 	case mqttInflightPubRelReady:
 		if x.Phase != mqttExchangePubRecObserved {
-			return false, "its register is at pubrel_ready while its exchange is not past PUBREC", nil
+			return false, 0, "its register is at pubrel_ready while its exchange is not past PUBREC", nil
 		}
 		if x.Abandoned != nil && !factAgrees(false) {
-			return false, "its abandonment fact disagrees with its register or phase", nil
+			return false, 0, "its abandonment fact disagrees with its register or phase", nil
 		}
 		if canon == mqttCanonicalRequired {
 			return jsa.retainedCanonicalAgrees(id, epoch, gen, reg)
 		}
-		return true, _EMPTY_, nil
+		return true, 0, _EMPTY_, nil
 	case mqttInflightDeliveryAbandoned:
 		if x.Phase != mqttExchangeDeliveryAbandoned || !factAgrees(true) {
-			return false, "its abandonment fact disagrees with its register or phase", nil
+			return false, 0, "its abandonment fact disagrees with its register or phase", nil
 		}
-		return true, _EMPTY_, nil
+		return true, 0, _EMPTY_, nil
 	}
-	return false, "its register stands in a state this broker does not restore", nil
+	return false, 0, "its register stands in a state this broker does not restore", nil
 }

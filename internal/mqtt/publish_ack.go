@@ -124,7 +124,7 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 	var retainedPubRel bool
 	defer func() {
 		if retainedPubRel && err == nil {
-			sess.emitRetainedPubRel(c, pi)
+			sess.queuePubRel(c, pi)
 		}
 	}()
 	// Set when this PUBREC stored a PUBREL for a DRAINED source, whose claim only a
@@ -179,7 +179,7 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 			case mqttPubRelIntentConfirmed:
 				// An ABANDONED RETAINED exchange's advance created its canonical PUBREL (issue #107 7c):
 				// nothing is materialized, so the PUBREL entry is installed here and emitted from it.
-				if binding.payload != _EMPTY_ {
+				if binding.selfContained() {
 					sess.continueAbandonedRetainedPubRel(c, pi, ack)
 				}
 			case mqttPubRelIntentNotRecorded:
@@ -187,7 +187,7 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 				// nothing on this connection — no materializer, no rollback to a PUBLISH — so it is
 				// closed, as a live PUBREC whose advance is not recorded is; the resume restores
 				// the ACK-only identity and the client's PUBREC is taken again.
-				if binding.payload != _EMPTY_ {
+				if binding.selfContained() {
 					return errMQTTPubRelIntentNotRecorded
 				}
 			}
@@ -287,7 +287,7 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 					// A RETAINED exchange's PUBREL has no $MQTT_out delivery to re-offer (issue #107 7c):
 					// a NEW PUBREL action is acquired on the register and written from the canonical.
 					sess.mu.Unlock()
-					sess.emitRetainedPubRel(c, pi)
+					sess.queuePubRel(c, pi)
 					return nil
 				}
 				// The re-offer this NAK causes would otherwise be refused as a resend on this
@@ -659,7 +659,8 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 	case removed != nil && (!isPubRec || pubRecFailed) && removed.slot.slotOK():
 		// Advance the protocol now; only the terminal owner may settle this source.
 		releaseRegister(removed)
-		// A RETAINED exchange's ending is the wake for its copy's reclamation (issue #107 7c).
+		// A RETAINED exchange's ending is the wake for its copy's reclamation (issue #107 7c). A stored
+		// message goes with its terminal register (recoverPublishTerminalSlot).
 		if removed.kind == mqttPendingRetained && removed.retainedInc != _EMPTY_ {
 			sess.wakeRetainedReclaim(removed.ev.gen, removed.retainedInc)
 		}

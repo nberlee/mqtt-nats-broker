@@ -170,3 +170,126 @@ func TestMQTTStartupRefusesALayoutHoldingARetiredMetadataStream(t *testing.T) {
 		})
 	}
 }
+
+// The leftover $MQTT_qos2assign is decided on the same (info, error) matrix as every retired
+// stream, and its guidance deletes that one stream: nothing in a bundle of this format refers
+// to it, so telling an operator to delete the bundle would destroy state for nothing.
+func TestMQTTStartupRefusesALeftoverQoS2AssignStream(t *testing.T) {
+	t.Parallel()
+	info := &StreamInfo{Config: StreamConfig{Name: mqttRetiredQoS2AssignStreamName}}
+	notFound := ApiErrors[JSStreamNotFoundErr]
+	for _, tc := range []struct {
+		name          string
+		si            *StreamInfo
+		err           error
+		refuse, holds bool
+	}{
+		{"absent", nil, notFound, false, false},
+		{"present", info, nil, true, true},
+		{"present with a not-found error", info, notFound, true, true},
+		{"undecided: no info, no error", nil, nil, true, false},
+		{"undecided: some other error", nil, errors.New("no responders"), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stub := &stubStreamAPI{lookupResults: []func() (*StreamInfo, error){
+				func() (*StreamInfo, error) { return tc.si, tc.err }}}
+			err := mqttRefuseLeftoverQoS2AssignStream(stub)
+			if tc.refuse != (err != nil) {
+				t.Fatalf("refuse=%v, got %v", tc.refuse, err)
+			}
+			if stub.creates != 0 {
+				t.Fatalf("the check must create nothing, got %d create(s)", stub.creates)
+			}
+			if err == nil {
+				return
+			}
+			if !strings.Contains(err.Error(), mqttRetiredQoS2AssignStreamName) {
+				t.Fatalf("the refusal must name %s, got %v", mqttRetiredQoS2AssignStreamName, err)
+			}
+			if !tc.holds {
+				return
+			}
+			if !strings.Contains(err.Error(), "delete "+mqttRetiredQoS2AssignStreamName+" and no other stream") {
+				t.Fatalf("the refusal must delete that stream alone, got %v", err)
+			}
+			for _, name := range mqttTestBrokerStreamNames {
+				if strings.Contains(err.Error(), name) {
+					t.Fatalf("the refusal names %s, a stream the operator must keep: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+// Where the leftover is met decides what an operator is told. In a complete store of the format
+// that defined it, the format verdict must win: it names the release that still reads the store.
+// Alone, or beside a bundle of this format, the leftover is refused by name, nothing is created,
+// and deleting that one stream is the whole recovery.
+func TestMQTTStartupOrdersTheFormatVerdictBeforeTheLeftoverStream(t *testing.T) {
+	t.Parallel()
+	leftover := jetstream.StreamConfig{
+		Name:     mqttRetiredQoS2AssignStreamName,
+		Subjects: []string{"$MQTT.qos2.assign.>"},
+		Storage:  jetstream.FileStorage,
+	}
+	for _, tc := range []struct {
+		name         string
+		bundleFormat string // empty: no bundle
+		formatFirst  bool
+	}{
+		{"a complete format 4 store", "4", true},
+		{"alone", _EMPTY_, false},
+		{"beside a bundle of this format", mqttStoreFormat, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s, c, nc := newBringUpServer(t)
+			js, ctx := newJS(t, nc)
+			epoch := _EMPTY_
+			if tc.bundleFormat != _EMPTY_ {
+				restamp := map[string]func(*StreamConfig){}
+				for _, name := range mqttTestBrokerStreamNames {
+					restamp[name] = func(cfg *StreamConfig) { cfg.Metadata[mqttStoreFormatMetaKey] = tc.bundleFormat }
+				}
+				epoch = testCreateBundle(t, nc, restamp)
+			}
+			if _, err := js.CreateStream(ctx, leftover); err != nil {
+				t.Fatalf("planting the leftover: %v", err)
+			}
+			_, err := s.getOrCreateMQTTAccountSessionManager(c)
+			if err == nil {
+				t.Fatal("an account holding the leftover stream must not initialize")
+			}
+			if tc.formatFirst {
+				if !strings.Contains(err.Error(), "Run a broker release that reads format \"4\"") {
+					t.Fatalf("a format 4 store must be told which release reads it, got %v", err)
+				}
+				if !strings.Contains(err.Error(), mqttRetiredQoS2AssignStreamName) {
+					t.Fatalf("the reset must also name %s, which that store holds: %v", mqttRetiredQoS2AssignStreamName, err)
+				}
+				return
+			}
+			if !strings.Contains(err.Error(), "still holds "+mqttRetiredQoS2AssignStreamName) {
+				t.Fatalf("the failure must be the leftover's own diagnostic, got %v", err)
+			}
+			if tc.bundleFormat == _EMPTY_ {
+				for _, name := range mqttTestBrokerStreamNames {
+					if _, serr := js.Stream(ctx, name); serr == nil {
+						t.Fatalf("the refused start created %s", name)
+					}
+				}
+			}
+			if err := js.DeleteStream(ctx, mqttRetiredQoS2AssignStreamName); err != nil {
+				t.Fatalf("following the refusal's guidance: %v", err)
+			}
+			asm, err := s.getOrCreateMQTTAccountSessionManager(c)
+			if err != nil {
+				t.Fatalf("the broker must start once the leftover is deleted: %v", err)
+			}
+			if epoch != _EMPTY_ && asm.sessStreamEpoch != epoch {
+				t.Fatalf("the broker serves recovery epoch %q, not the kept bundle's %q", asm.sessStreamEpoch, epoch)
+			}
+		})
+	}
+}

@@ -21,19 +21,37 @@ compatibility boundary.
 
 ## Supported-alpha boundary for shared subscriptions
 
-The alpha supports shared subscriptions through granted QoS 1. By production default, a
-shared filter requesting QoS 2 receives SUBACK Granted QoS 1 (`0x01`) and is persisted as
-QoS 1; messages published at QoS 2 may consequently be delivered to that shared
-subscription at QoS 1. Non-shared QoS 2 remains supported. MQTT 5 continues to advertise
-Shared Subscription Available, because shared QoS 0/1 is supported.
+Shared subscriptions are granted the QoS they ask for, up to QoS 2, and MQTT 5 advertises
+Shared Subscription Available. A message delivered at QoS 2 belongs to the session it was
+stored for: it goes to no other member, and it ends with that session
+([MQTT-4.8.2-4], [MQTT-4.8.2-5]). The mechanism is in `docs/ARCHITECTURE.md`, "A shared QoS
+2 delivery is elected and stored in one batch".
 
-No option raises that grant. The experimental implementation that granted shared QoS 2 in
-a test build is removed
-([issue #312](https://github.com/nberlee/mqtt-nats-broker/issues/312)); its replacement is
-decided and not built (`docs/ARCHITECTURE.md`, "Decision: a shared QoS 2 delivery is
-elected and stored in one batch";
-[issue #313](https://github.com/nberlee/mqtt-nats-broker/issues/313)). A store that
-build wrote to is refused ("A store that granted shared QoS 2 is refused" below).
+What that leaves:
+
+- **A message published at QoS 2 can reach two members when one of them is granted QoS 0 or
+  1.** At QoS 1 a group may redistribute a message it was not told is acknowledged. A send
+  that a member acquired before the hand-over can still be written after another member was
+  elected, and a re-offer still queued at a stalled member can take a QoS 1 message back
+  after another member answered it. A group whose members are all granted QoS 2 is not
+  affected.
+- **A message whose stored copy is lost is not delivered.** Its exchange ends: withdrawn if
+  it was never sent, otherwise abandoned with its identifier held until the client answers
+  or the session ends. No other member receives it.
+- **A message too large for the member it is offered to is discarded for the group**, at
+  QoS 1 and 2, also when another member could take it. MQTT 5 leaves the choice between
+  that and another member to the server (section 3.1.2.11.4). Offered again instead, a
+  message no member can take would come back until it expires.
+- **A QoS 2 Will that cannot be stored for a shared group is dropped for that group**, with
+  an error in the log. A Will's size is not checked when its CONNECT is accepted; a PUBLISH
+  of that size is refused. The same drop meets a PUBLISH when the NATS servers do not have
+  one `max_payload`, which they must, and the member's broker has the smaller one.
+- **The election inherits [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112).**
+  A server that cannot read an ownership record admits a second one over it, and the message
+  then has two owners. That is an upstream defect the broker does not compensate for.
+- **Ownership records accumulate.** Each message published at QoS 2 to a group leaves one
+  small record until the group's last member leaves
+  ([issue #314](https://github.com/nberlee/mqtt-nats-broker/issues/314)).
 
 ## vibesrc/mqttconformance (primary) ✅
 
@@ -852,7 +870,9 @@ SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported p
 
 `sweepSharedGroupRetirements` (`$MQTT.shared.`) is not a suffix enumeration: it lists the
 group records by subject, defers the pass on an incomplete listing, and point-reads each,
-so a failed read skips that group until the next pass.
+so a failed read skips that group until the next pass. It lists the ownership records of up
+to two retired incarnations per group and removes them; a failed listing is repeated when
+the pass comes round to that incarnation again.
 
 The duty traversal (`traverseGenerationInventory`) reads named ordinals at exact
 addresses, so its exposure is
@@ -1210,7 +1230,7 @@ what is not claimed (no shared-block placement, no universal revival) are in "Th
 this design keeps in `$MQTT.inflight.`" above. Since 2026-11-09 the shared-group lifecycle
 records are in the `$MQTT.shared.` space of the same, delete-enabled `$MQTT_sess`
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)), giving up the
-`DenyDelete` isolation `$MQTT_shared` had; a group record or ledger is rewritten but never
+`DenyDelete` isolation `$MQTT_shared` had; a group record is rewritten but never
 deleted, and no group-record revival has been witnessed
 (`docs/known-upstream-issues.md`). The
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) authority classes
@@ -2124,32 +2144,6 @@ retirement work created after the displaced incarnation has drained, and its
 `CONSUMER.DELETE` is issued only for an incarnation the group record has moved into
 `retiring`, whose incarnation-qualified name no successor reuses.
 
-### A store that granted shared QoS 2 is refused, and nothing reclaims it
-
-Only a test build could grant shared QoS 2, and what it stored is refused, never skipped
-and never read around
-([issue #312](https://github.com/nberlee/mqtt-nats-broker/issues/312); the refused shapes
-are listed in `docs/ARCHITECTURE.md`, "Shared-subscription QoS boundary"). What that means
-for an account that holds such state:
-
-- **A client whose session record carries it cannot connect**, with Clean Start or
-  without. The record is never resumed, rewritten, claimed or deleted, by a CONNECT, by
-  expiry or by the sweeps, so it and the consumers it names persist. The orphan sweeps
-  honor its references and go on past it, so other sessions' leftovers are still
-  reclaimed.
-- **An in-flight register, stored PUBREL, outbound resource or delivery checkpoint that
-  carries it is unreadable**, with the cost any unreadable record of that kind has: an
-  identifier that stays reserved, new QoS 1/2 deliveries withheld from that session, or a
-  refused CONNECT. A discarded generation that holds such an outbound resource is never
-  retired, and its PUBREL consumer stands with the PUBRELs it retains.
-- **A record on `$MQTT_qos2assign` refuses the start** of every broker on the account.
-- **Leftovers on `$MQTT_out` without a session record are not detected.** A message on
-  `$MQTT.out.q2.>` or a `$MQTT_Q2AFF_*` consumer whose session has ended is named, read
-  and deleted by nothing. It costs storage until the streams are recreated.
-
-The recovery is one procedure for all of it: stop the account's brokers and reset the
-broker-owned `$MQTT_*` streams, all seven, which are one recreation unit.
-
 ### UNSUBSCRIBE completes what it started
 
 An UNSUBSCRIBE that leaves started QoS 1/2 deliveries behind converts the consumer into a
@@ -2744,7 +2738,7 @@ Residuals:
   mutation, a deletion or an identifier release, for the destructive readers too. An
   invalid or absent state is quarantined. An absent state is not tolerated as an older
   writer's shape (the compatibility boundary): a developer stream carrying older records
-  resets, and the seven broker-owned streams are one recreation unit
+  resets, and the six broker-owned streams are one recreation unit
   ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
 - **A marker-less drain intent does NOT refuse the session record, contrary to the plan.**
   A past-PUBREC intent with no usable exchange identity or packet identifier is restored
@@ -2767,6 +2761,14 @@ Residuals:
   canonical record, acquired on the exchange's own register
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c). A `$MQTT_out`
   PUBREL that no slot-backed exchange owns is refused.
+- **Toward an MQTT 3.1.1 client, a retained QoS 2 exchange's PUBREL can leave in another
+  order than the PUBRECs arrived.** There [MQTT-4.6.0-6] extends [MQTT-4.6.0-4] to the
+  server. It can pass the PUBREL of an ordinary delivery, which returns through a consumer
+  on `$MQTT_out`. It can also be passed itself: when the broker gave the delivery up and
+  cannot read its register as the late PUBREC arrives, that PUBREC is resolved in the
+  background, and a resume then repeats the order in which the PUBRELs were stored. A
+  client that hands a message on at PUBREL can see two messages swapped; none is lost or
+  duplicated by it. MQTT 5 sets no order for a server's PUBRELs.
 - **Promptness, not continuity, still depends on the reconnect being same-process.** A
   register-backed identifier is restored either way, and a fast-path QoS 1 one when its
   checkpoint carried it, but the immediate NAK-driven redelivery of a register-backed
@@ -3024,9 +3026,11 @@ the end of the previous one. Replicated streams were not measured. What to set i
 ([issue #299](https://github.com/nberlee/mqtt-nats-broker/issues/299)). The records of a
 batch are stored in order, and which of them survive decides the effect. Most batches
 begin with their transaction outcome and end with the ownership record, or with the
-session record right after it; a client ID's first CONNECT and its retirement begin with
-the lifecycle registry entry. In the table a cut is named by the last record that
-survived, and "refused" means that the connection closes without a CONNACK.
+session record right after it. A shared QoS 2 admission ends with the record of which
+member owns the message, after the session's own ownership record. A client ID's first
+CONNECT and its retirement begin with the lifecycle registry entry. In the table a cut is
+named by the last record that survived, and "refused" means that the connection closes
+without a CONNACK.
 
 | Interrupted batch | Harmful cut | What the client meets | What ends it |
 |---|---|---|---|
@@ -3037,15 +3041,17 @@ survived, and "refused" means that the connection closes without a CONNACK.
 | First CONNECT after a session ended | The QoS 1 checkpoint | Every CONNECT is refused | The lifecycle sweep, if the ended session had already been cleaned up; otherwise nothing the broker does |
 | The same | The ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
 | Retirement of an ended client ID's records | Any | A fresh session, on whose first connection a QoS 2 SUBSCRIBE fails | Reconnecting |
-| Admission of a QoS 2, shared QoS 1 or retained delivery | From the in-flight register up to, not including, the last duty entry (retained: the payload reference) | The session resumes; new outbound QoS 1/2 messages are withheld, and unless the generation ledger survived the interrupted one too (retained: always) | Clean Start |
+| Admission of a non-shared QoS 2, shared QoS 1 or retained delivery | From the in-flight register up to, not including, the last duty entry (retained: the payload reference) | The session resumes; new outbound QoS 1/2 messages are withheld, and unless the generation ledger survived the interrupted one too (retained: always) | Clean Start |
 | Creation of a subscription's consumer, or reserving the stored copy of a retained message for a delivery | From the generation ledger up to, not including, the last duty entry | The session resumes and SUBSCRIBE is granted, but no QoS 1/2 message arrives | Clean Start |
-| Claim to send a PUBLISH or PUBREL | The action record | That packet is not sent; other deliveries continue. Retained PUBLISH: the broker closes the connection because it cannot settle that message, so SUBSCRIBE and new deliveries fail too | Clean Start |
-| Recording a PUBREC, or a shared or retained PUBACK | The exchange | QoS 2: no PUBREL, and a new SUBSCRIBE to a filter that was unsubscribed meanwhile gets 0x80. Shared QoS 1: the message is sent again under another identifier, and the old one stays reserved. Retained: new outbound QoS 1/2 messages are withheld | Clean Start |
+| Claim to send a PUBLISH or PUBREL | The action record | That packet is not sent; other deliveries continue. Retained or shared QoS 2 PUBLISH: the broker closes the connection because it cannot settle that message, so SUBSCRIBE and new deliveries fail too | Clean Start |
+| Admission of a shared QoS 2 delivery | From the in-flight register up to, not including, the last duty entry | As the row above for that member; the group's other members are not affected | Clean Start |
+| Admission of a shared QoS 2 delivery | From the last duty entry up to, not including, the record of which member owns the message | The message is delivered from its stored copy and also elected again, so the same or another member receives it a second time | None needed |
+| Recording a PUBREC, or a shared or retained PUBACK | The exchange | Non-shared QoS 2: no PUBREL, and a new SUBSCRIBE to a filter that was unsubscribed meanwhile gets 0x80. Shared QoS 1: the message is sent again under another identifier, and the old one stays reserved. Retained, and shared QoS 2 (its PUBCOMP too): new outbound QoS 1/2 messages are withheld | Clean Start |
 | Joining a shared group | The group's ledger | The session resumes once, and the next resume is refused | Clean Start |
 
 Clean Start discards the session with its undelivered messages. Where nothing the broker
-does ends the state, the repair is the one for the whole unit: recreate the seven streams,
-or restore a backup set (`docs/OPERATIONS.md`, "The seven streams" and "Backup and
+does ends the state, the repair is the one for the whole unit: recreate the six streams,
+or restore a backup set (`docs/OPERATIONS.md`, "The six streams" and "Backup and
 restore"). Both affect every client: recreating loses all broker state, restoring loses
 what was written since the backup.
 
@@ -3072,7 +3078,7 @@ Not exercised: abandoning an unfinished resume, withdrawing or cancelling an uns
 delivery, abandoning a denied one, re-binding a PUBREL, retiring inventory positions, and
 batches that admit or claim several deliveries at once, where by the source a cut claim
 can hold back several packets. Nor was any loss but the end of this one log: a power loss
-can also drop whole acknowledged writes, leave the seven streams at different moments, and
+can also drop whole acknowledged writes, leave the six streams at different moments, and
 leave a hole inside a log, since nats-server recovers each block of a stream on its own.
 
 ### A reconnect racing its own DISCONNECT
@@ -3545,8 +3551,7 @@ What it does NOT do:
   3. **Untouched**, for reasons that differ per stream. **Deletes** carry no per-subject
      expectation. **`$MQTT.inflight.`**
      ([issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38)) needed no
-     lineage (identity conditioning plus bounded destruction). **`$MQTT_qos2assign`** is
-     written by nothing. **`$MQTT_qos2in`**
+     lineage (identity conditioning plus bounded destruction). **`$MQTT_qos2in`**
      ([issue #36](https://github.com/nberlee/mqtt-nats-broker/issues/36)) carries its
      expectation on every write;
      [issue #66](https://github.com/nberlee/mqtt-nats-broker/issues/66) and
@@ -3809,8 +3814,8 @@ and residuals:
   [issue #34](https://github.com/nberlee/mqtt-nats-broker/issues/34).
 - **The DIVERGENCE class closes with R-new**: its admission question is the same
   trichotomy (in-process contention, R-old, R-new).
-- **What the closure says nothing about.** `$MQTT_sess`, `$MQTT_qos2in`,
-  `$MQTT_qos2assign` and `$MQTT.inflight.`, each audited on its own terms
+- **What the closure says nothing about.** `$MQTT_sess`, `$MQTT_qos2in`
+  and `$MQTT.inflight.`, each audited on its own terms
   ([issue #36](https://github.com/nberlee/mqtt-nats-broker/issues/36),
   [issue #37](https://github.com/nberlee/mqtt-nats-broker/issues/37) and
   [issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38); see part 3 of the
@@ -3948,7 +3953,7 @@ Residuals and hard requirements:
   cannot be read. The sweep defers its finish by a pass; a CONNECT adoption finishes
   immediately by design.
 - **A whole-bundle reset loses every authority and registry**, along with everything else
-  the seven streams hold
+  the six streams hold
   ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
 - **A PUBREL durable standing under a RETIRED name is reaped, and the PUBRELs it held go
   with it.** Licensed by the name's RETIRED ownership record (written only by the batch
@@ -4046,10 +4051,10 @@ Four residuals follow, none conditioned on a rollout:
   replacement, a filtered purge, a compact at or below the tail, or expiry).
 
 Every sequence identity above, the fence included, is scoped to **one stream
-incarnation**; recreating `$MQTT_qos2in` alone is not SUPPORTED: the seven broker-owned
+incarnation**; recreating `$MQTT_qos2in` alone is not SUPPORTED: the six broker-owned
 streams are one recreation unit, a proper subset is REFUSED at the next manager
 initialization, and the supported operation is an all-brokers-stopped reset of the whole
-bundle (`docs/ARCHITECTURE.md`, "The seven streams are one recreation unit"). Refused is
+bundle (`docs/ARCHITECTURE.md`, "The six streams are one recreation unit"). Refused is
 not prevented: nothing stops an administrative deletion, a manual recreation, a partial
 restore, or a config mutation behind an already initialized manager. Two neighbouring
 consequences (a delivery after discard, and the orphan sweep condemning a live remote
@@ -4136,7 +4141,7 @@ the write, CAS, subject, acknowledgement, retention, deletion and purge semantic
 the protocol depends on). A non-conforming stream fails broker startup with
 recreate guidance rather than being mutated in place. Upgrading a pre-existing
 development store therefore means stopping **all** brokers for the account and
-resetting the whole seven-stream bundle — recreating this stream alone is REFUSED at
+resetting the whole six-stream bundle — recreating this stream alone is REFUSED at
 the next startup, since the broker-owned streams are one recreation unit; it is not a
 rolling upgrade.
 
@@ -4147,9 +4152,9 @@ rolling upgrade.
 cluster, nats-server v2.15.4 can answer the broker's startup re-read of a `$MQTT_*` stream
 whose creation it has just acknowledged with "stream not found"; the broker treats that as
 a refusal and exits (`lookup stream "<name>" after create: stream not found (10059)`). A
-supervisor restart brings it up once all seven streams exist (another broker completes the
+supervisor restart brings it up once all six streams exist (another broker completes the
 bundle, or the exit came after the last create). If the exiting broker was the only one
-provisioning and left one to six streams, every restart refuses the partial bundle and the
+provisioning and left one to five streams, every restart refuses the partial bundle and the
 documented whole-bundle reset is required (see "A concurrent first start refuses only when
 a peer outlasts the settle budget" under "Broker-owned stream prerequisites", below).
 Observed once in CI with three brokers creating their streams at once; not an alpha
@@ -4159,10 +4164,11 @@ blocker.
 
 Every broker-owned `$MQTT_*` stream is validated at account-manager initialization against
 the list its own protocol derives (see "Stream prerequisites" in `docs/ARCHITECTURE.md`):
-**all seven**, the provisioning table's closed set. Retired streams are refused, by name,
+**all six**, the provisioning table's closed set. Retired streams are refused, by name,
 by lookup-only preflights run before provisioning: `$MQTT_origin`, and `$MQTT_inflight`
 and `$MQTT_shared` (moved onto `$MQTT_sess` on 2026-11-09) and `$MQTT_teardown`
-([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
+([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)), and, once the bundle
+is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 dropped.
 
 - **A nonconforming stream fails broker startup**, with an error naming the stream, the
   offending setting, and the recovery. Nothing is repaired or updated in place.
@@ -4172,12 +4178,12 @@ and `$MQTT_shared` (moved onto `$MQTT_sess` on 2026-11-09) and `$MQTT_teardown`
   *after* a manager initialized leaves that manager serving on its original decision,
   while every later initialization (another broker, or the same one restarted) refuses,
   so that broker's `Start` fails and it does not serve. The recovery for both is
-  **stop-all**: stop every broker for the account, delete **all seven** broker-owned
-  streams, restart. The seven are one recreation unit; there is no in-place fix and no
+  **stop-all**: stop every broker for the account, delete **all six** broker-owned
+  streams, restart. The six are one recreation unit; there is no in-place fix and no
   partial procedure ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
 
   **What the enforcement catches, and what it does not.** A COUNT rule (lookup-only
-  preflight) refuses an account holding one to six of the seven, so an absent member is no
+  preflight) refuses an account holding one to five of the six, so an absent member is no
   longer silently recreated. A per-stream EPOCH stamp, minted by `$MQTT_sess` and compared
   by every validator, refuses a complete bundle assembled from different incarnations (a
   partial restore, a replacement without the account's stamp). **Neither catches an
@@ -4194,23 +4200,23 @@ and `$MQTT_shared` (moved onto `$MQTT_sess` on 2026-11-09) and `$MQTT_teardown`
     restore) does not fire one either: every claim pass defers a Will not yet decided, and
     one whose publish decision was persisted is published by its recovery.
   - **Restore skew within ONE incarnation is undetectable.** A common epoch does not prove
-    seven independently restored snapshots came from one coherent instant; two backups
+    six independently restored snapshots came from one coherent instant; two backups
     taken minutes apart are admitted while mutually inconsistent.
-  - **The preflight is seven independent lookups, not an atomic snapshot.** Under
+  - **The preflight is six independent lookups, not an atomic snapshot.** Under
     create-only concurrency (concurrent stream provisioning with nothing deleting; not the
     per-subject message CAS that
     [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) faults) an
     admission cannot wrongfully succeed. Concurrent DELETION can defeat it: streams
-    deleted behind the scan, `$MQTT_sess` last, can be observed as seven-present, and the
-    broker then recreates the other six EMPTY under the surviving epoch, a mixed bundle
+    deleted behind the scan, `$MQTT_sess` last, can be observed as six-present, and the
+    broker then recreates the other five EMPTY under the surviving epoch, a mixed bundle
     admitted. That requires violating the all-brokers-stopped precondition, which is why
     that precondition is load-bearing rather than advisory.
   - **A concurrent first start refuses only when a peer outlasts the settle budget.**
     A broker that observes a partial bundle rescans, read-only, for up to 30 s and admits
-    on a scan that sees all seven. A slower peer leaves it refusing; `Server.Start` treats
+    on a scan that sees all six. A slower peer leaves it refusing; `Server.Start` treats
     that as fatal with no retry, so recovery is a **restart** by the supervisor. This
     applies after every whole-bundle reset, not only at first install. If the broker that
-    admitted zero dies after creating one to six streams, every peer refuses after its
+    admitted zero dies after creating one to five streams, every peer refuses after its
     budget and the documented reset is required. Concurrent DELETION during the rescans is
     observable over the whole budget instead of one scan; it still requires violating the
     all-brokers-stopped precondition.
@@ -4330,8 +4336,8 @@ bundle") restore every state they capture, witnessed in
   messages, so upstream messages may arrive again or be skipped.
 - **Across a format change the MQTT state does not carry over**: no release converts
   formats, and the way back is a backup taken before the upgrade, losing everything
-  since. An embedded configuration whose NATS servers store anything besides the seven
-  streams has no supported reset across a format change: deleting the seven needs the
+  since. An embedded configuration whose NATS servers store anything besides the six
+  streams has no supported reset across a format change: deleting the six needs the
   server running, and in that topology it runs only inside a broker that refuses them.
 - **Two releases of one format serving together is untested** until a second release
   exists; `TestRollingRestartWithinOneBuildKeepsSessions` witnesses a rolling replacement
@@ -4553,7 +4559,7 @@ authorizes a deletion by absence: the orphan-consumer sweep stops its plain-cons
 deletion, and the QoS 2 orphan sweep stops its reclamation after its teardown-adoption
 pass (shared-consumer cleanup authorized by the group record may already have run in the
 same pass). The recovery is the compatibility boundary's: stop the account's brokers and
-reset all seven broker-owned `$MQTT_*` streams, one recreation unit. This is not a rolling
+reset all six broker-owned `$MQTT_*` streams, one recreation unit. This is not a rolling
 upgrade.
 
 ### The retained index is ordered by stream sequence, and a lost application is repaired
@@ -5055,7 +5061,7 @@ eight tests enforce that enumeration. What it claims is bounded:
 **So [issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)'s completeness
 deferral is NOT discharged**, and the census says so at its head: the interpretation
 surface is an unproven closure class, so neither completeness nor that discharge is
-claimed. That issue's remedy, the all-seven recreation contract, is keyed on the STREAM
+claimed. That issue's remedy, the all-six recreation contract, is keyed on the STREAM
 set rather than on the identities the streams carry, so the unclosed surface does not
 bound it.
 
@@ -5204,7 +5210,8 @@ unconditionally.
    removes it.
 
 **Storage accepted, stated.** One group record per logical group ever created in the
-recovery epoch, never deleted within it; one acquisition ledger per session generation
+recovery epoch, never deleted within it; one ownership record per message published at QoS
+2 to a group, until the group's incarnation retires; one acquisition ledger per session generation
 that acquired, purged when that generation retires
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)); and one
 `$MQTT.shared.` installation on the critical path of an accepted CONNECT whose

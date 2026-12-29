@@ -414,7 +414,7 @@ func (sess *mqttSession) trackPublishRetained(qos byte) uint16 {
 // its admission has confirmed it — the caller either confirms it or removes
 // it. See inflight_register.go.
 func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
-	return sess.trackPublishAs(jsDur, jsAckSubject, origin, false)
+	return sess.trackPublishAs(jsDur, jsAckSubject, origin, mqttRouteRegister)
 }
 
 // trackFastPublish is trackPublish for a delivery on the QoS 1 fast path (qos1_fast.go): a fresh
@@ -423,10 +423,34 @@ func (sess *mqttSession) trackPublish(jsDur, jsAckSubject string, origin mqttOff
 //
 // Session lock held on entry.
 func (sess *mqttSession) trackFastPublish(jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
-	return sess.trackPublishAs(jsDur, jsAckSubject, origin, true)
+	return sess.trackPublishAs(jsDur, jsAckSubject, origin, mqttRouteFast)
 }
 
-func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttOfferOrigin, fast bool) (packetID uint16, isNew bool) {
+// trackBodyPublish is trackPublish for a shared QoS 2 delivery, which is stored with its message
+// (outbound_body_delivery.go): a fresh allocation passes the same gates and is mapped to no source. A
+// source an earlier QoS 1 exchange of this session still holds keeps that exchange.
+//
+// Session lock held on entry.
+func (sess *mqttSession) trackBodyPublish(cc *client, jsDur, jsAckSubject string, origin mqttOfferOrigin) (packetID uint16, isNew bool) {
+	pi, isNew := sess.trackPublishAs(jsDur, jsAckSubject, origin, mqttRouteBody)
+	if isNew && !sess.beginRetainedSendLocked(cc, pi) {
+		sess.untrackPublish(pi, mqttUntrackUnanswered) // never sent: no binding
+		return 0, false
+	}
+	return pi, isNew
+}
+
+// mqttAllocationRoute is how a fresh allocation will be made durable.
+type mqttAllocationRoute uint8
+
+const (
+	mqttRouteRegister mqttAllocationRoute = iota // its register, beside the source it depends on
+	mqttRouteFast                                // the session's checkpoint (qos1_fast.go)
+	mqttRouteBody                                // its register, beside the message itself
+)
+
+func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttOfferOrigin, route mqttAllocationRoute) (packetID uint16, isNew bool) {
+	fast := route == mqttRouteFast
 	var pi uint16
 
 	if jsAckSubject == _EMPTY_ || jsDur == _EMPTY_ {
@@ -604,6 +628,13 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			return 0, false
 		}
 
+		if route == mqttRouteBody {
+			if !sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectEmpty(),
+				mqttNewRetainedAllocation(mqttNewInflightNonce(), 2, sess.allocationFenceLocked())) {
+				return 0, false
+			}
+			return pi, true
+		}
 		sess.mapSourceLocked(jsDur, sseq, pi)
 		isNew = true
 	}

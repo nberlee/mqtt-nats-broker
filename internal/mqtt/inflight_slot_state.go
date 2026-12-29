@@ -394,12 +394,13 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 	if err := mqttValidateCancelOrigin(r); err != nil {
 		return err
 	}
-	// THE RETAINED ARM (issue #107 7c) has its own exclusions; the ordinary arm may not borrow its
-	// canonical members. The canonical reference follows the source arm: a retained exchange's
+	// THE SELF-CONTAINED ARMS (retained, issue #107 7c, and body) have their own exclusions; the
+	// ordinary arm may not borrow their canonical members. The canonical reference follows the
+	// source arm: a self-contained exchange's
 	// release lives at an exchange-specific $MQTT.inflight. subject, an ordinary one's on a
 	// consumer at a sequence — different KINDS, so a record naming the other kind is refused.
-	if r.retainedSource() {
-		if err := mqttValidateRetainedRegisterShape(r); err != nil {
+	if r.selfContained() {
+		if err := mqttValidateSelfContainedRegisterShape(r); err != nil {
 			return err
 		}
 	} else if r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_ {
@@ -432,11 +433,7 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 	if hasFields && !abandoned && !mqttInflightAbandonSuccessor(r.State) {
 		return mqttShapeErr("abandonment fields outside the delivery_abandoned state and its acknowledgement successors")
 	}
-	reasonOK := mqttValidAbandonReason
-	if r.retainedSource() {
-		reasonOK = mqttValidRetainedAbandonReason
-	}
-	if hasFields && (!reasonOK(r.AbandonReason) || r.AbandonTenure == _EMPTY_) {
+	if hasFields && (!r.abandonsFor(r.AbandonReason) || r.AbandonTenure == _EMPTY_) {
 		return mqttShapeErr("an abandoned slot with no supported reason or no authorizing tenure")
 	}
 	if abandoned {
@@ -696,22 +693,25 @@ func mqttDoorDisposition(subject string, rec *mqttInflightRecord, d mqttInflight
 	return d
 }
 
-// mqttValidateRetainedRegisterShape is the retained arm's exclusions (issue #107 7c).
+// mqttValidateSelfContainedRegisterShape is the exclusions of the two arms whose message is stored
+// for the delivery: a retained copy (issue #107 7c) and a shared QoS 2 body.
 //
-// A retained delivery is one subscriber's copy of a materialized payload: it was never a
-// source-consumer delivery, so it carries no source ACK reply and no source retirement; its QoS 2
+// Such a delivery owes nothing to a source consumer, so it carries no source ACK reply and no source retirement; its QoS 2
 // canonical is the in-flight arm, whole or absent; and its PUBREC advance installs that canonical
 // in the same batch, so it is never at pubrel_intended (the phase that exists only to bridge the
 // ordinary path's cross-stream store).
-func mqttValidateRetainedRegisterShape(r *mqttInflightRecord) error {
+func mqttValidateSelfContainedRegisterShape(r *mqttInflightRecord) error {
+	if r.bodySource() && r.QoS != 2 {
+		return mqttShapeErr("a body register at a QoS other than 2")
+	}
 	if r.SourceAckReply != _EMPTY_ || r.Retired {
-		return mqttShapeErr("a retained register carrying source-delivery state")
+		return mqttShapeErr("a self-contained register carrying source-delivery state")
 	}
 	if r.PubRelDurable != _EMPTY_ || r.PubRelStreamSeq != 0 {
-		return mqttShapeErr("a retained register naming a consumer canonical PUBREL")
+		return mqttShapeErr("a self-contained register naming a consumer canonical PUBREL")
 	}
 	if r.State == mqttInflightPubRelIntended {
-		return mqttShapeErr("a retained register at pubrel_intended: its canonical is installed with the PUBREC advance")
+		return mqttShapeErr("a self-contained register at pubrel_intended: its canonical is installed with the PUBREC advance")
 	}
 	hasRel := r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_
 	if hasRel {
@@ -719,7 +719,7 @@ func mqttValidateRetainedRegisterShape(r *mqttInflightRecord) error {
 			return mqttShapeErr("a QoS 1 retained register naming a canonical PUBREL")
 		}
 		if err := mqttValidateCanonicalRef(r.canonical()); err != nil {
-			return mqttShapeErr("a retained register's canonical PUBREL is malformed: " + err.Error())
+			return mqttShapeErr("a self-contained register's canonical PUBREL is malformed: " + err.Error())
 		}
 	}
 	return nil

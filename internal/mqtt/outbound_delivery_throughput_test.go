@@ -17,9 +17,11 @@ package mqtt
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"sort"
@@ -65,6 +67,11 @@ type outboundDeliveryBenchCase struct {
 	// further `after` messages: delivery to a session that carries unreclaimed history at rest.
 	idle  time.Duration
 	after int
+	// shared subscribes the subscribers as one group. pub, when set, is the QoS the messages are
+	// published at when it differs from the subscription's. At QoS 0 nothing holds a backlog back,
+	// so the burst is published while the member is away and the clock starts at its reconnect.
+	shared bool
+	pub    byte
 }
 
 var outboundDeliveryBenchMatrix = []outboundDeliveryBenchCase{
@@ -72,6 +79,11 @@ var outboundDeliveryBenchMatrix = []outboundDeliveryBenchCase{
 	{name: "qos2_subs1_burst200", qos: 2, subs: 1, burst: 200},
 	{name: "qos1_subs4_burst200", qos: 1, subs: 4, burst: 200},
 	{name: "qos1_subs1_idle", qos: 1, subs: 1, burst: 300, idle: 45 * time.Second, after: 20},
+	{name: "shared_qos2", qos: 2, subs: 1, burst: 200, shared: true},
+	{name: "shared_qos1", qos: 1, subs: 1, burst: 200, shared: true},
+	{name: "shared_qos1_pub2", qos: 1, subs: 1, burst: 200, shared: true, pub: 2},
+	{name: "shared_qos0_pub1", qos: 0, subs: 1, burst: 500, shared: true, pub: 1},
+	{name: "shared_qos0_pub2", qos: 0, subs: 1, burst: 500, shared: true, pub: 2},
 }
 
 func TestMQTTOutboundDeliveryThroughput(t *testing.T) {
@@ -110,6 +122,7 @@ func TestMQTTOutboundDeliveryThroughput(t *testing.T) {
 type outboundDeliveryBenchSub struct {
 	id        string
 	idHash    string
+	v5        bool
 	c         net.Conn
 	br        *bufio.Reader
 	mu        sync.Mutex
@@ -138,15 +151,37 @@ type outboundDeliveryBenchResult struct {
 func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboundDeliveryBenchCase) outboundDeliveryBenchResult {
 	t.Helper()
 	topic := "obench/" + bc.name
+	filter, pub := topic, max(bc.pub, bc.qos)
+	if bc.shared {
+		filter = "$share/" + bc.name + "/" + topic
+	}
 	subs := make([]*outboundDeliveryBenchSub, bc.subs)
+	// Only MQTT 5 has shared subscriptions.
+	connect := func(id string, resumed bool) (net.Conn, *mqttReader) {
+		if !bc.shared {
+			c, mr := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, r.host, r.port)
+			testMQTTCheckConnAck(t, mr, mqttConnAckRCConnectionAccepted, resumed)
+			return c, mr
+		}
+		c, mr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, props: mqttV5ConnPropsSessionExpiry(3600)}, r.host, r.port)
+		if sp, reason, _ := testMQTTReadConnAckV5(t, mr); sp != resumed || reason != mqttReasonSuccess {
+			t.Fatalf("CONNACK: session present %v, reason %#x", sp, reason)
+		}
+		return c, mr
+	}
 	for i := range subs {
 		id := fmt.Sprintf("obench-%s-%d", bc.name, i)
-		c, mr := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, r.host, r.port)
+		c, mr := connect(id, false)
 		t.Cleanup(func() { c.Close() })
-		testMQTTCheckConnAck(t, mr, mqttConnAckRCConnectionAccepted, false)
-		testMQTTSub(t, 1, c, mr, []*mqttFilter{{filter: topic, qos: bc.qos}}, []byte{bc.qos})
+		if bc.shared {
+			if codes := testMQTTSubV5(t, c, mr, 1, []mqttV5SubFilter{{topic: filter, opts: bc.qos}}); len(codes) != 1 || codes[0] != bc.qos {
+				t.Fatalf("SUBACK %v, want QoS %d", codes, bc.qos)
+			}
+		} else {
+			testMQTTSub(t, 1, c, mr, []*mqttFilter{{filter: filter, qos: bc.qos}}, []byte{bc.qos})
+		}
 		testMQTTFlush(t, c, nil, mr)
-		subs[i] = &outboundDeliveryBenchSub{id: id, c: c, br: bufio.NewReader(c), gate: make(chan struct{}),
+		subs[i] = &outboundDeliveryBenchSub{id: id, v5: bc.shared, c: c, br: bufio.NewReader(c), gate: make(chan struct{}),
 			pis: map[uint16]string{}, completed: map[string]bool{}, firstPI: map[string]uint16{}}
 	}
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "obench-pub-" + bc.name, cleanSess: true}, r.host, r.port)
@@ -154,7 +189,21 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
 	publish := func(from, n int) {
 		for i := from; i < from+n; i++ {
-			testMQTTPublish(t, pc, pr, bc.qos, false, false, topic, uint16(i%65535+1), []byte(fmt.Sprintf("m%d", i)))
+			testMQTTPublish(t, pc, pr, pub, false, false, topic, uint16(i%65535+1), []byte(fmt.Sprintf("m%d", i)))
+		}
+	}
+	var resumedAt time.Time
+	if bc.qos == 0 {
+		for _, s := range subs {
+			testMQTTDisconnect(t, s.c, nil)
+			s.c.Close()
+		}
+		publish(0, bc.burst)
+		resumedAt = time.Now()
+		for _, s := range subs {
+			c, mr := connect(s.id, true)
+			t.Cleanup(func() { c.Close() })
+			s.c, s.br = c, bufio.NewReader(io.MultiReader(bytes.NewReader(mr.buf[mr.pos:]), c))
 		}
 	}
 	for _, s := range subs {
@@ -240,11 +289,16 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 	// THE BURST IS PUBLISHED, every publish acknowledged, before any subscriber reads: the whole
 	// burst is backlog. The clock runs from the first read to the last completed delivery; the quiet
 	// period that counts late duplicates is outside it.
-	publish(from, measured)
+	if resumedAt.IsZero() {
+		publish(from, measured)
+	}
 	census := startOutboundDeliveryCensus(sess)
 	defer census.stop()
 	waits.reset()
 	start := open()
+	if !resumedAt.IsZero() {
+		start = resumedAt
+	}
 	await(measured)
 	elapsed := time.Since(start)
 	time.Sleep(2 * time.Second)
@@ -312,6 +366,14 @@ func (s *outboundDeliveryBenchSub) read() {
 			if pqos > 0 {
 				pi = binary.BigEndian.Uint16(rest)
 				rest = rest[2:]
+			}
+			if s.v5 {
+				n, w := binary.Uvarint(rest) // the length of the properties; MQTT's variable byte integer
+				if w <= 0 || uint64(len(rest)-w) < n {
+					fail(fmt.Errorf("malformed properties"))
+					return
+				}
+				rest = rest[w+int(n):]
 			}
 			s.mu.Lock()
 			if first, seen := s.firstPI[string(rest)]; seen {
@@ -402,7 +464,7 @@ func outboundDeliveryBenchSettled(t *testing.T, r inboundAckBenchRig, subs []*ou
 		for _, stream := range []string{mqttStreamName, mqttOutStreamName} {
 			for ci := range r.js.ConsumersInfo(stream) {
 				for _, s := range subs {
-					if strings.Contains(ci.Name, s.idHash) && (ci.NumAckPending != 0 || ci.NumPending != 0) {
+					if (strings.Contains(ci.Name, s.idHash) || strings.HasPrefix(ci.Name, mqttSharedConsumerDurablePrefix)) && (ci.NumAckPending != 0 || ci.NumPending != 0) {
 						unsettled = fmt.Sprintf("%s on %s: %d pending, %d awaiting acknowledgement",
 							ci.Name, stream, ci.NumPending, ci.NumAckPending)
 					}

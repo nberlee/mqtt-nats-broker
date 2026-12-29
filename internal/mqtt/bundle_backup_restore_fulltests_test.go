@@ -19,8 +19,8 @@ import (
 )
 
 // The supported backup and restore of the broker-owned bundle (docs/OPERATIONS.md,
-// "Backup and restore"): every broker stopped, all seven streams backed up with their
-// consumers, and a restore of all seven from one set before any broker starts. These
+// "Backup and restore"): every broker stopped, all six streams backed up with their
+// consumers, and a restore of all six from one set before any broker starts. These
 // tests drive the procedure against real nats-servers whose lifetime they own, so a
 // broker can be stopped while its server keeps serving the backup.
 
@@ -325,7 +325,7 @@ func testBackupWillPending(t *testing.T, js nats.JetStreamContext) {
 	})
 }
 
-// testBackupConsumers lists every consumer of the seven streams: durable names with
+// testBackupConsumers lists every consumer of the six streams: durable names with
 // their creation time, and the names and inactivity thresholds of the ephemerals.
 type testBackupConsumers struct {
 	durables   map[string]time.Time
@@ -384,10 +384,10 @@ func testBackupSourcePresent(js nats.JetStreamContext, seq uint64) bool {
 // A backup taken with every broker stopped, restored before any broker starts, serves
 // every state it captured: the procedure in docs/OPERATIONS.md, "Backup and restore",
 // once into a fresh server (disaster recovery) and once into the same account after
-// the seven were deleted (a rollback).
+// the six were deleted (a rollback).
 func TestBackupRestoreServesTheBundleItCaptured(t *testing.T) {
 	t.Parallel()
-	for _, into := range []string{"a fresh server", "the same account after deleting the seven"} {
+	for _, into := range []string{"a fresh server", "the same account after deleting the six"} {
 		t.Run("into "+into, func(t *testing.T) {
 			t.Parallel()
 			ns1, nc1, _ := testBackupNATS(t, testBackupStoreDir(t))
@@ -579,8 +579,8 @@ func testBackupServesTheCapturedState(t *testing.T, b testBroker, st testBackupS
 	}
 }
 
-// A restore of six of the seven is refused at broker start, and the missing member is
-// not created: the procedure's "all seven" is enforced, not advised.
+// A restore of five of the six is refused at broker start, and the missing member is
+// not created: the procedure's "all six" is enforced, not advised.
 func TestRestoreRefusesAPartialBundle(t *testing.T) {
 	t.Parallel()
 	ns, nc, _ := testBackupNATS(t, testBackupStoreDir(t))
@@ -593,24 +593,24 @@ func TestRestoreRefusesAPartialBundle(t *testing.T) {
 
 	set := testSnapshotBundle(t, nc)
 	testDeleteBundle(t, nc)
-	var six []string
+	var five []string
 	for _, name := range mqttTestBrokerStreamNames {
-		if name != mqttQoS2AssignStreamName {
-			six = append(six, name)
+		if name != mqttWillQStreamName {
+			five = append(five, name)
 		}
 	}
-	testRestoreBundle(t, nc, set, six...)
+	testRestoreBundle(t, nc, set, five...)
 
 	_, err := testBackupBrokerStart(t, ns, "part-b", 0)
 	if err == nil {
-		t.Fatal("a broker started on six of the seven restored streams; the bundle must be refused")
+		t.Fatal("a broker started on five of the six restored streams; the bundle must be refused")
 	}
-	if !strings.Contains(err.Error(), "of the 7 broker-owned streams") {
+	if !strings.Contains(err.Error(), "of the 6 broker-owned streams") {
 		t.Fatalf("refused for another reason: %v", err)
 	}
 	js, _ := nc.JetStream()
-	if _, serr := js.StreamInfo(mqttQoS2AssignStreamName); serr == nil {
-		t.Fatalf("the refused start created %s", mqttQoS2AssignStreamName)
+	if _, serr := js.StreamInfo(mqttWillQStreamName); serr == nil {
+		t.Fatalf("the refused start created %s", mqttWillQStreamName)
 	}
 }
 

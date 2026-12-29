@@ -13,7 +13,7 @@ import (
 )
 
 // The backup procedure in docs/OPERATIONS.md is written as natscli commands, so its
-// commands are run as written: `nats backup stream` for each of the seven, `nats backup
+// commands are run as written: `nats backup stream` for each of the six, `nats backup
 // validate`, `nats stream rm`, `nats backup restore stream`. The other tests in this
 // family speak the same JetStream API directly; this one proves the documented commands,
 // their backup directories and their validation reach the same result.

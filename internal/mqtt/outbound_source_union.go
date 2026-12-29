@@ -15,7 +15,8 @@ package mqtt
 
 import "fmt"
 
-// Two validated tagged unions (issue #107, row 7; design D4).
+// Two validated tagged unions (issue #107, row 7; design D4). The source has a third arm since
+// shared QoS 2 deliveries carry their own message: the body (outbound_body.go).
 //
 // # Why the source shape has to become one
 //
@@ -52,6 +53,8 @@ const (
 	// mqttSourceRetained: replayed from durable material identified by a manifest. There is no
 	// consumer and no sequence, and inventing them is the defect this union removes.
 	mqttSourceRetained mqttSourceKind = "retained"
+	// mqttSourceBody: the message stored with the delivery itself, named by its digest.
+	mqttSourceBody mqttSourceKind = "body"
 )
 
 // mqttObligationSource is where one obligation's material comes from.
@@ -70,7 +73,8 @@ type mqttObligationSource struct {
 	Dur    string `json:"dur,omitempty"`
 	Seq    uint64 `json:"seq,omitempty"`
 
-	// Payload and Digest belong to the RETAINED arm and are forbidden on the ordinary one.
+	// Payload belongs to the RETAINED arm. Digest belongs to it and to the BODY arm. Both are
+	// forbidden on the ordinary one.
 	Payload string `json:"payload,omitempty"`
 	Digest  string `json:"digest,omitempty"`
 }
@@ -123,6 +127,14 @@ func mqttValidateObligationSource(s *mqttObligationSource) error {
 				"is no consumer it was delivered from, and fabricating one makes every reader "+
 				"that trusts them wrong", s.Stream, s.Inc, s.Dur, s.Seq)
 		}
+	case mqttSourceBody:
+		if s.Digest == _EMPTY_ {
+			return fmt.Errorf("a body source carries no digest, so the stored message cannot be checked")
+		}
+		if s.Payload != _EMPTY_ || s.Stream != _EMPTY_ || s.Inc != _EMPTY_ || s.Dur != _EMPTY_ || s.Seq != 0 {
+			return fmt.Errorf("a body source carries coordinates %q/%q/%q/%q/%d: its message is stored "+
+				"with the delivery and nowhere else", s.Payload, s.Stream, s.Inc, s.Dur, s.Seq)
+		}
 	default:
 		return fmt.Errorf("obligation source carries an unsupported kind %q", s.Kind)
 	}
@@ -135,7 +147,7 @@ type mqttCanonicalKind string
 const (
 	// mqttCanonicalConsumer: an ordinary exchange's release, on $MQTT_out at a sequence.
 	mqttCanonicalConsumer mqttCanonicalKind = "consumer"
-	// mqttCanonicalInflight: a retained exchange's release, at a unique exchange-specific
+	// mqttCanonicalInflight: a self-contained exchange's release, at a unique exchange-specific
 	// subject in the $MQTT.inflight. space. A DIFFERENT KIND of reference, not a different value.
 	mqttCanonicalInflight mqttCanonicalKind = "inflight"
 )

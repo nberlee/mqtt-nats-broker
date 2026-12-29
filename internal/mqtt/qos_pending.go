@@ -30,13 +30,19 @@ type mqttPending struct {
 	// the exchange depends on, carried so its terminal observations wake that copy's
 	// reclamation. Set by mqttPromoteRetainedLanded and nothing else.
 	retainedInc string
-	// retainedReplay is a RESTORED retained PUBLISH's verified material (issue #107 7c): read and
+	// body is the digest of the message stored with a shared QoS 2 delivery, empty on every other
+	// entry (outbound_body.go).
+	body string
+	// retainedReplay is what a RESTORED self-contained PUBLISH is resent from (issue #107 7c): read and
 	// verified by the resume before any acquisition, so the replay never reads payload material.
 	// Set by mqttRecoveredRetainedPending and mqttWithRetainedReplay, and nothing else.
-	retainedReplay *mqttRetainedReplayMaterial
-	sseq           uint64 // stream sequence
-	jsAckSubject   string // the ACK subject to send the ack to
-	jsDur          string // JS durable name
+	retainedReplay *mqttReplayMaterial
+	// streamOrder places a RESTORED self-contained entry in the order its packet was first sent:
+	// the stream sequence of a record written once in that step (replayRecoveredRetained).
+	streamOrder  uint64
+	sseq         uint64 // stream sequence
+	jsAckSubject string // the ACK subject to send the ack to
+	jsDur        string // JS durable name
 	// origin is the subscription and connection whose offer made this ALLOCATION, captured
 	// with it (trackPublish) so an abandonment records or NAKs the source as that offer's
 	// withholding (abandonInflightRegister), never as whichever connection a later lookup

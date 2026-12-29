@@ -14,6 +14,7 @@
 package mqtt
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -72,10 +73,14 @@ var errMQTTSharedAcqPair = errors.New("the register and its exchange disagree ab
 // mqttCheckSharedAcqPair is THE pair rule, checked wherever a register and its exchange are both in
 // hand: a register on a shared durable requires an exchange naming exactly the acquisition of that
 // durable's incarnation, and any other register requires an exchange naming none. A contradiction is
-// an unsupported persisted shape and is refused, never inferred or repaired.
+// an unsupported persisted shape and is refused, never inferred or repaired. The two also name the
+// same stored body, or neither names one.
 func mqttCheckSharedAcqPair(reg *mqttInflightRecord, x *mqttOutboundExchange) error {
 	if reg == nil || x == nil {
 		return fmt.Errorf("%w: the pair is incomplete", errMQTTSharedAcqPair)
+	}
+	if reg.Body != x.Body {
+		return fmt.Errorf("%w: the register names body %q and its exchange %q", errMQTTSharedAcqPair, reg.Body, x.Body)
 	}
 	if !mqttIsSharedDurable(reg.Dur) {
 		if x.SharedAcq != nil {
@@ -162,6 +167,36 @@ func (sess *mqttSession) sharedAcqForDeliveryLocked(jsDur string) (mqttSharedAcq
 type mqttAdmitShared struct {
 	Acq    mqttSharedAcqRef
 	Tenure mqttSharedTenure
+	// PubQoS is the QoS the offered message was published at, before the member's grant reduced it.
+	// The admission refuses an unset one: a delivery that forgot it would skip its election.
+	PubQoS byte
+	// Election is the ownership this admission writes, set exactly when PubQoS is 2.
+	Election *mqttSharedElection
+}
+
+// mqttSharedElection is what an admission needs to elect its delivery: the message the ownership is
+// about, and the sequence that ownership was read at (0 when none stood, so the write creates it).
+type mqttSharedElection struct {
+	Seq    uint64
+	TS     int64
+	Expect uint64
+	// undecided: the admission ended because the ownership could not be read, so no later delivery of
+	// the same flush may be admitted past this one.
+	undecided bool
+}
+
+// mqttElectionMember composes the ownership member electing exchange x through dependency s.
+func mqttElectionMember(epoch, idHash string, s *mqttAdmitShared, x *mqttOutboundExchange) (mqttTransitionMember, error) {
+	o := &mqttSharedOwnership{Epoch: epoch, Group: s.Acq.Group, Inc: s.Acq.Inc, Seq: s.Election.Seq,
+		TS: s.Election.TS, QoS: x.QoS, Owner: &mqttSharedOwner{IDHash: idHash, Gen: x.Gen, Nonce: x.Nonce}}
+	if err := mqttValidateSharedOwnership(o, epoch); err != nil {
+		return mqttTransitionMember{}, err
+	}
+	b, err := json.Marshal(o)
+	if err != nil {
+		return mqttTransitionMember{}, err
+	}
+	return mqttTransitionMember{subj: mqttSharedOwnershipSubject(o.Group, o.Inc, o.Seq), expect: s.Election.Expect, body: b}, nil
 }
 
 // errMQTTSharedAcqNotReady refuses an attempt whose shared dependency cannot be shown ready. A

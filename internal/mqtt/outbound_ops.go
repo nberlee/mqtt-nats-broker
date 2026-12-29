@@ -290,6 +290,9 @@ type mqttAdmitPublishRequest struct {
 	// the delivery callback captured (outbound_shared_acq.go). Set exactly when the register's
 	// source is a shared group durable; its readiness is checked here, after the authority read.
 	Shared *mqttAdmitShared
+
+	// Body is the encoded delivery body of a register on the body arm, and nil on every other.
+	Body []byte
 }
 
 // mqttAdmitDependency is one resource an admission takes an edge on, in one role.
@@ -350,6 +353,8 @@ func (jsa *mqttJSA) opAdmitPublish(r *mqttAdmitPublishRequest) (mqttOpOutcome, e
 		Register: r.Register,
 		RegSubj:  mqttInflightSubject(getHash(r.ID), auth.Gen, r.Register.PI),
 		Deps:     deps,
+		Shared:   r.Shared,
+		Body:     r.Body,
 		Ledger:   led, LedgerSeq: ledSeq,
 	})
 	if terr != nil {
@@ -402,6 +407,8 @@ type mqttAdmitPublishesEntry struct {
 	Register *mqttInflightRecord
 	Deps     []mqttAdmitDependency
 	Shared   *mqttAdmitShared
+	// Body is mqttAdmitPublishRequest's.
+	Body []byte
 }
 
 // mqttTestAdmitBatchBeforeAuthorityHook runs inside opAdmitPublishes after every check that reads
@@ -421,7 +428,7 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 		if err := mqttCheckAdmitRegister(r.ID, e.Register); err != nil {
 			return mqttOpOutcome{}, err
 		}
-		if mqttIsSharedDurable(e.Register.Dur) && len(e.Deps) != 0 {
+		if (mqttIsSharedDurable(e.Register.Dur) || e.Register.bodySource()) && len(e.Deps) != 0 {
 			return mqttOpOutcome{}, fmt.Errorf("admitting publishes for %q: shared delivery %s/%d carries "+
 				"a resource dependency; its dependency is its acquisition", r.ID, e.Register.Dur, e.Register.Seq)
 		}
@@ -457,7 +464,7 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 		}
 		// A SHARED create's dependency is its acquisition, checked here, after the authority read,
 		// against this attempt's one set of readiness reads; any other create refuses a Shared.
-		if mqttIsSharedDurable(e.Register.Dur) && sharedReads == nil {
+		if e.Shared != nil && sharedReads == nil {
 			sharedReads = newMQTTSharedReadinessReads()
 		}
 		if err := jsa.admitSharedDependencyIn(sharedReads, r.ID, r.Epoch, auth.Gen, e.Register, e.Shared, x); err != nil {
@@ -479,6 +486,7 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 		entries = append(entries, mqttPublishAdmissionEntry{
 			Exchange: x, Register: e.Register,
 			RegSubj: mqttInflightSubject(idHash, auth.Gen, e.Register.PI), Deps: deps,
+			Shared: e.Shared, Body: e.Body,
 		})
 	}
 	led, ledSeq, lerr := jsa.loadGenLedger(r.ID, r.Epoch, auth.Gen)
@@ -522,10 +530,11 @@ type mqttReplacePublishRequest struct {
 }
 
 // admitSharedDependency states a fresh obligation's shared dependency on its exchange, or refuses.
-// A register on a shared group durable is admitted only WITH its dependency, only at QoS 1, and only
-// against a readiness observation taken now — after the caller's authority read, inside this
-// attempt — so the batch's authority CAS fences it (outbound_shared_acq.go). A dependency supplied
-// for any other register is refused.
+// A shared delivery is admitted only WITH its dependency (at QoS 1 on the group's durable, at QoS 2
+// on its own stored body), only with the election its published QoS requires, and only against a
+// readiness observation taken now — after the caller's authority read, inside this attempt — so the
+// batch's authority CAS fences it (outbound_shared_acq.go). A dependency supplied for any other
+// register is refused.
 func (jsa *mqttJSA) admitSharedDependency(id, epoch, gen string, reg *mqttInflightRecord, s *mqttAdmitShared,
 	x *mqttOutboundExchange) error {
 	return jsa.admitSharedDependencyIn(nil, id, epoch, gen, reg, s, x)
@@ -536,7 +545,8 @@ func (jsa *mqttJSA) admitSharedDependency(id, epoch, gen string, reg *mqttInflig
 func (jsa *mqttJSA) admitSharedDependencyIn(rr *mqttSharedReadinessReads, id, epoch, gen string,
 	reg *mqttInflightRecord, s *mqttAdmitShared, x *mqttOutboundExchange) error {
 
-	if !mqttIsSharedDurable(reg.Dur) {
+	body := reg.bodySource()
+	if !mqttIsSharedDurable(reg.Dur) && !body {
 		if s != nil {
 			return fmt.Errorf("admitting a publish for %q on %q: a shared dependency was supplied for a "+
 				"non-shared source", id, reg.Dur)
@@ -547,15 +557,28 @@ func (jsa *mqttJSA) admitSharedDependencyIn(rr *mqttSharedReadinessReads, id, ep
 		return fmt.Errorf("admitting a publish for %q on %q: a shared delivery is never admitted without "+
 			"its acquisition", id, reg.Dur)
 	}
-	if x.QoS != 1 {
-		return fmt.Errorf("admitting a publish for %q on %q at QoS %d: supported shared delivery is QoS 1",
-			id, reg.Dur, x.QoS)
+	if body != (x.QoS == 2) {
+		return fmt.Errorf("admitting a publish for %q on %q at QoS %d: a shared delivery is stored with its "+
+			"message at QoS 2 and on its group's durable at QoS 1", id, reg.Dur, x.QoS)
 	}
-	if err := jsa.mqttSharedAcqReadyForDependency(rr, id, epoch, gen, reg.Dur, s); err != nil {
+	if s.PubQoS != 1 && s.PubQoS != 2 || (s.PubQoS == 2) != (s.Election != nil) || s.PubQoS < x.QoS {
+		return fmt.Errorf("admitting a shared publish for %q at QoS %d published at QoS %d with an election %v",
+			id, x.QoS, s.PubQoS, s.Election != nil)
+	}
+	dur := reg.Dur
+	if body {
+		// The acquisition admits the delivery, but the stored delivery does not depend on it.
+		dur = mqttSharedDurableOf(s.Acq)
+	}
+	if err := jsa.mqttSharedAcqReadyForDependency(rr, id, epoch, gen, dur, s); err != nil {
 		return err
 	}
+	if body {
+		x.Body = reg.Body
+		return mqttCheckSharedAcqPair(reg, x)
+	}
 	ref := s.Acq
-	x.SharedAcq = &ref
+	x.SharedAcq, x.PubQoS = &ref, s.PubQoS
 	return mqttCheckSharedAcqPair(reg, x)
 }
 
@@ -640,6 +663,7 @@ func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcom
 			Register:       r.Register,
 			Exchange:       x,
 			Deps:           deps,
+			Shared:         r.Shared,
 			Predecessor:    &superseded,
 			PredecessorSeq: predSeq,
 			Ledger:         led, LedgerSeq: ledSeq,
@@ -801,19 +825,24 @@ func (jsa *mqttJSA) opAcquireActions(reqs []*mqttAcquireActionRequest) (mqttOpOu
 	}
 	acts := make([]*mqttOutboundAction, 0, len(reqs))
 	toks := make([]mqttTransitionMember, 0, len(reqs))
+	var elections []mqttTransitionMember
 	for _, r := range reqs {
-		a, tok, cerr := jsa.composeAcquisition(auth, r)
+		a, tok, election, cerr := jsa.composeAcquisition(auth, r)
 		if cerr != nil {
 			return mqttOpOutcome{}, nil, cerr
 		}
 		acts = append(acts, a)
 		toks = append(toks, tok)
+		if election != nil {
+			elections = append(elections, *election)
+		}
 	}
 	tr, terr := mqttAcquireActionsTransition(auth, authSeq, r0.Txn, r0.Op, acts)
 	if terr != nil {
 		return mqttOpOutcome{}, nil, terr
 	}
 	tr.Extra = append(tr.Extra, toks...)
+	tr.Elections = elections
 	// THE CERTIFICATE'S CONTEXT IS REGISTERED BEFORE THE BATCH IS SENT (issue #107 8c): from here on
 	// this connection may hold a token, whether or not this call learns that it landed.
 	if rerr := r0.Binding.registerAcquisition(jsa.newCertPersistCtx(r0.ID, r0.Epoch, auth.Gen)); rerr != nil {
@@ -829,32 +858,33 @@ func (jsa *mqttJSA) opAcquireActions(reqs []*mqttAcquireActionRequest) (mqttOpOu
 }
 
 // composeAcquisition judges one acquisition against the standing authority and composes its
-// action record and its register's token member.
+// action record, its register's token member and, for a delivery still open to a hand-over, its
+// ownership member.
 func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcquireActionRequest) (
-	*mqttOutboundAction, mqttTransitionMember, error) {
+	*mqttOutboundAction, mqttTransitionMember, *mqttTransitionMember, error) {
 	var tok mqttTransitionMember
 	if r.Acq == 0 {
-		return nil, tok, fmt.Errorf("acquiring an action for exchange %q requires its acquisition counter", r.Nonce)
+		return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q requires its acquisition counter", r.Nonce)
 	}
 	if r.Register == nil {
-		return nil, tok, fmt.Errorf("acquiring an action for exchange %q requires the register its "+
+		return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q requires the register its "+
 			"output-custody token is installed on: an action record alone excludes no second acquisition", r.Nonce)
 	}
 	x, _, lerr := jsa.loadOutboundExchange(r.ID, r.Epoch, auth.Gen, r.Nonce)
 	if lerr != nil {
-		return nil, tok, lerr
+		return nil, tok, nil, lerr
 	}
 	// WHICH PACKET THIS EXCHANGE MAY EMIT is decided from its stored phase, through the one
 	// function that states that relation: a PUBLISH only while the delivery is unanswered, a
 	// PUBREL only once a successful PUBREC transferred ownership.
 	if perr := mqttActionPermittedAtPhase(x.QoS, x.Phase, r.Kind); perr != nil {
-		return nil, tok, fmt.Errorf("exchange %q may not acquire a %q: %w", r.Nonce, r.Kind, perr)
+		return nil, tok, nil, fmt.Errorf("exchange %q may not acquire a %q: %w", r.Nonce, r.Kind, perr)
 	}
 	// NO OUTPUT OVER A CONTRADICTORY PAIR: a shared register whose exchange does not name exactly
 	// its acquisition (or any register whose exchange names one it may not) is a shape this broker
 	// does not write, refused BEFORE any action exists.
 	if perr := mqttCheckSharedAcqPair(r.Register, x); perr != nil {
-		return nil, tok, fmt.Errorf("exchange %q may not acquire a %q: %w", r.Nonce, r.Kind, perr)
+		return nil, tok, nil, fmt.Errorf("exchange %q may not acquire a %q: %w", r.Nonce, r.Kind, perr)
 	}
 	// AND WHETHER IT MAY BE ACQUIRED NOW is the completion rules' question, asked as
 	// ACQUIRING MORE OUTPUT for BOTH packets.
@@ -869,10 +899,10 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 		Op: mqttOpAcquireMore, Auth: auth, Exchange: x, Outstanding: r.Outstanding,
 	})
 	if verr != nil {
-		return nil, tok, verr
+		return nil, tok, nil, verr
 	}
 	if v != mqttCompletionProceed {
-		return nil, tok, fmt.Errorf("exchange %q at phase %d may not acquire a %q now (verdict %d)",
+		return nil, tok, nil, fmt.Errorf("exchange %q at phase %d may not acquire a %q now (verdict %d)",
 			r.Nonce, x.Phase, r.Kind, v)
 	}
 	a := &mqttOutboundAction{
@@ -888,12 +918,12 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 		// describe the SAME acquisition, so their exchange identity, identifier and counter agree
 		// — an action record acquired beside a token for a different slot is refused.
 		if r.Register.ActionToken != _EMPTY_ {
-			return nil, tok, fmt.Errorf("acquiring an action for exchange %q: the register on "+
+			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: the register on "+
 				"identifier %d already carries a live token, so a second acquisition may not overwrite it",
 				r.Nonce, r.Register.PI)
 		}
 		if r.Register.Lin != r.Nonce || r.Register.PI != x.PI || r.Register.Acq+1 != r.Acq {
-			return nil, tok, fmt.Errorf("acquiring an action for exchange %q at acquisition %d: its "+
+			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q at acquisition %d: its "+
 				"token member names obligation %q/identifier %d at counter %d, which is not the same "+
 				"acquisition", r.Nonce, r.Acq, r.Register.Lin, r.Register.PI, r.Register.Acq+1)
 		}
@@ -908,7 +938,7 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 		// standing marker is a genuine cancellation and the acquisition is refused there.
 		if r.Register.CancelOrigin == mqttCancelOriginPendingCreate {
 			// A pending fence is never acquired: it is not an exchange's identity carrier (issue #90).
-			return nil, tok, fmt.Errorf("acquiring an action for exchange %q: the register is a "+
+			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: the register is a "+
 				"pending cancellation fence, which no acquisition may take", r.Nonce)
 		}
 		if r.Register.State == mqttInflightPublish && r.Register.Cancelled && !r.Register.Retired {
@@ -920,7 +950,7 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 			if r.Kind != mqttActionPubRel || r.Register.State != mqttInflightPubRelIntended ||
 				r.Rebind.Durable == _EMPTY_ || r.Rebind.StreamSeq == 0 ||
 				(r.Register.PubRelDurable != _EMPTY_ && r.Register.PubRelDurable != r.Rebind.Durable) {
-				return nil, tok, fmt.Errorf("acquiring a %q action for exchange %q: a canonical "+
+				return nil, tok, nil, fmt.Errorf("acquiring a %q action for exchange %q: a canonical "+
 					"rebind is the PUBREL direct arrow from an owed slot, and slot %q naming %q may not "+
 					"take %s/%d", r.Kind, r.Nonce, string(r.Register.State), r.Register.PubRelDurable,
 					r.Rebind.Durable, r.Rebind.StreamSeq)
@@ -930,15 +960,15 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 			next.PubRelStreamSeq = r.Rebind.StreamSeq
 		}
 		if kerr := mqttActionKindRegisterState(r.Kind, r.Register.State, next.State); kerr != nil {
-			return nil, tok, fmt.Errorf("acquiring an action for exchange %q: %w", r.Nonce, kerr)
+			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: %w", r.Nonce, kerr)
 		}
 		if verr := mqttValidateInflightShape(&next); verr != nil {
-			return nil, tok, fmt.Errorf("acquiring an action for exchange %q: its token member is an "+
+			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: its token member is an "+
 				"unsupported register shape: %w", r.Nonce, verr)
 		}
 		body, merr := json.Marshal(&next)
 		if merr != nil {
-			return nil, tok, merr
+			return nil, tok, nil, merr
 		}
 		tok = mqttTransitionMember{
 			subj:   mqttInflightSubject(getHash(r.ID), auth.Gen, r.Register.PI),
@@ -946,7 +976,11 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 			body:   body,
 		}
 	}
-	return a, tok, nil
+	election, eerr := jsa.acquisitionElection(r, x)
+	if eerr != nil {
+		return nil, tok, nil, eerr
+	}
+	return a, tok, election, nil
 }
 
 // errMQTTEntitlementEnded marks an acquisition refused because the standing authority's tenure is

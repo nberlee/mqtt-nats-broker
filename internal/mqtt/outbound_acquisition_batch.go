@@ -104,6 +104,8 @@ func (sess *mqttSession) sendAdmittedPublishes(live []*mqttCollectedDelivery, li
 		sec := secs[0]
 		if sess.acquirePublishAction(sec.cc, sec.pi, &sec.tok) {
 			sess.transmitAcquired(sec)
+		} else {
+			sess.withdrawDisplaced(sec)
 		}
 		sec.end()
 		return
@@ -124,6 +126,8 @@ func (sess *mqttSession) sendAdmittedPublishes(live []*mqttCollectedDelivery, li
 		case parts[i].fellOut:
 			if sess.acquirePublishAction(sec.cc, sec.pi, &sec.tok) {
 				sess.transmitAcquired(sec)
+			} else {
+				sess.withdrawDisplaced(sec)
 			}
 		case parts[i].acquired:
 			sess.transmitAcquired(sec)

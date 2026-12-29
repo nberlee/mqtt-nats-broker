@@ -281,7 +281,7 @@ func (jsa *mqttJSA) retainedRegisterAgrees(a *mqttTransitionAttempt, m *mqttReta
 		}
 		return refuse("its register is gone or another allocation's")
 	}
-	agrees, reason, verr := jsa.retainedPairVerdict(a.ID, a.Epoch, m.Gen, reg, x, mqttCanonicalRequired)
+	agrees, _, reason, verr := jsa.retainedPairVerdict(a.ID, a.Epoch, m.Gen, reg, x, mqttCanonicalRequired)
 	if verr != nil {
 		return fmt.Errorf("transition %q closes manifest %q while the canonical PUBREL of exchange %q cannot be read (%v)",
 			a.Txn, m.Payload, m.Admitted, verr)
