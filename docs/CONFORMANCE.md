@@ -546,8 +546,11 @@ evidence stands. Limits:
   - **The floor trails the history.** It advances only past provably finished positions,
     per broker, a few dozen positions per dispatcher unit once the span exceeds 256, on an
     ending, a resident ledger read or a 30-second re-arm, yielding to foreground work; an
-    unreadable position stops it. `[Lo, Hi]` is outstanding work plus up to a few hundred
-    finished positions plus what is carried, and resume latency grows with that.
+    unreadable position stops it. At rest `[Lo, Hi]` comes down to outstanding work, up to
+    a few hundred finished positions and what is carried. While deliveries to the session
+    follow each other without a pause it can stand still, so every finished one adds to it
+    ([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)). The cost of
+    an admission and of a resume grows with it.
   - **A discarded generation's exchanges and duties stay** (the 7d residual below): the
     floor moves only in an OPEN ledger; a seal freezes it, though deletions already
     authorized below it finish before the recovery root retires.

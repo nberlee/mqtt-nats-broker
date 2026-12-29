@@ -95,16 +95,22 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 
 	testFloorDeliver(t, o, sub, "f112/t15", n)
 
-	// One periodic re-arm of the floor fits inside the deadline: the floor yields to deliveries, so
-	// what is left at the burst's end is retired at rest, after at most one tick (+20% jitter).
-	deadline := time.Now().Add(mqttFloorTick*6/5 + 30*time.Second)
+	// The floor yields to deliveries, so what is left at the burst's end, which can be all of it, is
+	// retired at rest and at the machine's pace. What fails is a floor that stands still: longer than
+	// one periodic re-arm (one tick, +20% jitter) and the work of a step.
+	const stalled = mqttFloorTick*6/5 + 30*time.Second
 	var led *mqttGenLedger
-	for time.Now().Before(deadline) {
-		led = testSessLedger(t, sub.sess)
-		if led != nil && led.Lo > n-mqttFloorSlack && led.Del == led.Lo {
+	var lo, del uint64
+	for moved := time.Now(); time.Since(moved) < stalled; time.Sleep(100 * time.Millisecond) {
+		if led = testSessLedger(t, sub.sess); led == nil {
+			continue
+		}
+		if led.Lo > n-mqttFloorSlack && led.Del == led.Lo {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		if led.Lo != lo || led.Del != del {
+			lo, del, moved = led.Lo, led.Del, time.Now()
+		}
 	}
 	if led == nil || led.Lo <= n-mqttFloorSlack || led.Del != led.Lo {
 		t.Fatalf("after %d completed deliveries the floor did not advance and delete on its own: %+v", n, led)
