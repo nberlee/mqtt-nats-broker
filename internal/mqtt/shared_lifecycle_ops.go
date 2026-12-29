@@ -560,15 +560,21 @@ func (jsa *mqttJSA) deleteSharedIncarnationConsumer(qkey string, inc uint64) mqt
 // the purge with its error. Nil in production.
 var mqttTestOwnershipPurgeHook = new(mqttKnob[func(qkey string, inc uint64) error])
 
-// purgeSharedOwnerships removes every ownership of an incarnation that is retiring or retired. By subject
-// and without a cutoff: an ordinal is issued once, so nothing under it is ever needed again.
+// purgeSharedOwnerships removes every ownership and every floor of an incarnation that is retiring or
+// retired. By subject and without a cutoff: an ordinal is issued once, so nothing under it is ever
+// needed again.
 func (jsa *mqttJSA) purgeSharedOwnerships(qkey string, inc uint64) error {
 	if h := mqttTestOwnershipPurgeHook.Get(); h != nil {
 		if err := h(qkey, inc); err != nil {
 			return err
 		}
 	}
-	return jsa.purgeStream(mqttSessStreamName, mqttSharedOwnershipIncFilter(qkey, inc), 0, false)
+	for _, filter := range mqttSharedIncElectionFilters(qkey, inc) {
+		if err := jsa.purgeStream(mqttSessStreamName, filter, 0, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // retireSharedIncarnation is L2: delete the incarnation's consumer, classify, purge its ownerships, and

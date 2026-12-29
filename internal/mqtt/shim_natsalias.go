@@ -86,6 +86,7 @@ const (
 	JSConsumerOfflineErr      = server.JSConsumerOfflineErr
 	JSConsumerAlreadyExists   = server.JSConsumerAlreadyExists
 	JSExpectedLastSubjSeq     = server.JSExpectedLastSubjSeq
+	JSExpectedLastSubjSeqSubj = server.JSExpectedLastSubjSeqSubj
 	JSMessageTTL              = server.JSMessageTTL
 	JSMaxSubjectDetails       = server.JSMaxSubjectDetails
 	JSMsgId                   = server.JSMsgId

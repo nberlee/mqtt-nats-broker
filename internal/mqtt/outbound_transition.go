@@ -408,6 +408,9 @@ type mqttTransitionMember struct {
 	subj   string
 	expect uint64
 	body   []byte
+	// fence replaces this member's create-only expectation at the store. Only the exchange a first
+	// shared election creates carries one (mqttElectionFence).
+	fence mqttElectionFence
 }
 
 // mqttAuthorityTransition is one attempted transition, assembled by its caller and
@@ -831,6 +834,11 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 			msgs = append(msgs, mqttBatchMsg{subj: subj, hdr: h, msg: m})
 			seq++
 		}
+		addFenced := func(e mqttTransitionMember) {
+			m, h := mqttFrameFencedWrite(e.fence, e.body, batchID, seq, false)
+			msgs = append(msgs, mqttBatchMsg{subj: e.subj, hdr: h, msg: m})
+			seq++
+		}
 		if t.Registry != nil {
 			add(t.Registry.subj, t.Registry.expect, t.Registry.body, false)
 		}
@@ -847,6 +855,10 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 			}
 		} else {
 			for _, e := range t.Extra {
+				if e.fence.subj != _EMPTY_ {
+					addFenced(e)
+					continue
+				}
 				add(e.subj, e.expect, e.body, false)
 			}
 			if t.Checkpoint != nil {

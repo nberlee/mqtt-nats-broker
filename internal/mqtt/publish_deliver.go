@@ -647,7 +647,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		case mqttElectionUndecided:
 			dur := sub.mqtt.jsDur
 			col.unlockAndFlush(sess)
-			cc.Warnf("MQTT: withholding source %s/%d for client %q: who it was elected for could not be read: %v",
+			cc.Warnf("MQTT: withholding source %s/%d for client %q: who it was elected for is not known: %v",
 				dur, src.seq, sess.id, read.err)
 			return
 		case mqttElectionFinal:
@@ -655,7 +655,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 			_, _ = sess.submitSourceAck(reply, false, nil)
 			return
 		}
-		election = &mqttSharedElection{Seq: src.seq, TS: src.ts, Expect: read.seq}
+		election = &mqttSharedElection{Seq: src.seq, TS: src.ts, Expect: read.seq, Floor: read.floor}
 	}
 
 	if sharedQoS0 {
@@ -701,7 +701,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		}
 		if election != nil {
 			src, _ := mqttElectionSourceOf(q0dur, reply)
-			if err := sess.electAtQoS0(src, election.Expect); err != nil {
+			if err := sess.electAtQoS0(src, election); err != nil {
 				cc.Debugf("MQTT: not sending source %s/%d to client %q at QoS 0: its election did not land: %v",
 					q0dur, src.seq, sess.id, err)
 				return

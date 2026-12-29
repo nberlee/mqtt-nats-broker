@@ -43,6 +43,10 @@ func TestSharedElectionsReplicated(t *testing.T) {
 		{"stalled first send", TestStalledFirstSendLosesToAHandOver},
 		{"release", TestPausedElectionCannotFollowItsRelease},
 		{"late ownership", TestLateOwnershipOfARetiredIncarnationIsSwept},
+		{"stalled admission below a floor", TestAStalledAdmissionLosesAfterItsOwnershipWasRemoved},
+		{"stalled QoS 0 sender below a floor", TestAStalledQoS0SenderLosesAfterTheOwnershipWasRemoved},
+		{"electors against a sweep", TestConcurrentElectorsNeverShareASettledSource},
+		{"one batch on one floor", TestElectionsOfOneBatchShareAFloor},
 		{"resume order", TestSharedQoS2ResumeKeepsTheOrder},
 		{"broker loss", testSharedQoS2SurvivesItsBroker},
 	} {

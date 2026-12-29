@@ -241,6 +241,9 @@ type mqttAccountSessionManager struct {
 	// sharedProbeAt is, per group key, the retired incarnation the next group sweep probes for late
 	// ownerships (retiredToProbe). Guarded by mu.
 	sharedProbeAt map[string]uint64
+	// sharedAckFloorRead is, per group key, the ack floor an earlier group sweep read and has not acted on
+	// yet (sweepSettledOwnerships). Guarded by mu.
+	sharedAckFloorRead map[string]mqttSharedAckFloorRead
 
 	// testPublishWill, when non-nil, replaces the delayed-Will publication for
 	// THIS account manager only (instance-scoped, so parallel tests stay

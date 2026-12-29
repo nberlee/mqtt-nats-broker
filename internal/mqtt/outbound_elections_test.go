@@ -424,3 +424,129 @@ func TestAReplacedUnsentExchangeTakesItsOwnershipAlong(t *testing.T) {
 		t.Fatalf("the replacing exchange's first send: member %v, %v", m, err)
 	}
 }
+
+// raiseFloor stores the floor of source seq's shard at through and returns its sequence.
+func (r *testSharedAdmitRig) raiseFloor(t *testing.T, seq, through, expect uint64) uint64 {
+	t.Helper()
+	shard := mqttSharedFloorShardOf(seq)
+	body, err := json.Marshal(&mqttSharedFloor{Epoch: r.e.asm.sessStreamEpoch, Group: r.acq.Group, Inc: r.acq.Inc, Shard: shard, Through: through})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, hdr := mqttFrameRecordWrite(expect, body)
+	resp, err := r.e.sess.jsa.storeMsg(mqttSharedFloorSubject(r.acq.Group, r.acq.Inc, shard), hdr, msg)
+	if err != nil {
+		t.Fatalf("raising a floor: %v", err)
+	}
+	return resp.Sequence
+}
+
+// A first election is fenced on exactly its source's floor, whose value leaves the source open. Nothing
+// else is fenced.
+func TestTheBoundaryRequiresTheFenceOfAFirstElection(t *testing.T) {
+	t.Parallel()
+	r := newTestSharedAdmitRig(t, "election-fence")
+	at := func(tr *mqttAuthorityTransition) *mqttTransitionMember {
+		for i := range tr.Extra {
+			if tr.Extra[i].fence.subj != _EMPTY_ {
+				return &tr.Extra[i]
+			}
+		}
+		t.Fatal("the composed admission carries no fence")
+		return nil
+	}
+	floor := r.raiseFloor(t, r.sseq, mqttSharedOwnershipWindow-1, 0)
+	for _, tc := range []struct {
+		name   string
+		pubQoS byte
+		damage func(tr *mqttAuthorityTransition)
+		want   string
+	}{
+		{"no fence", 2, func(tr *mqttAuthorityTransition) { at(tr).fence = mqttElectionFence{} }, "fenced on"},
+		{"the floor of another shard", 2, func(tr *mqttAuthorityTransition) {
+			at(tr).fence.subj = mqttSharedFloorSubject(r.acq.Group, r.acq.Inc, mqttSharedFloorShardOf(r.sseq+1))
+		}, "fenced on"},
+		{"the floor of another incarnation", 2, func(tr *mqttAuthorityTransition) {
+			at(tr).fence.subj = mqttSharedFloorSubject(r.acq.Group, r.acq.Inc+1, mqttSharedFloorShardOf(r.sseq))
+		}, "fenced on"},
+		{"a floor that covers the source", 2, func(tr *mqttAuthorityTransition) { at(tr).fence.seq = floor }, "whose floor stands at"},
+		{"a floor at another sequence", 2, func(tr *mqttAuthorityTransition) { at(tr).fence.seq = floor + 1 }, "but it stands at"},
+		{"a fence on the register", 2, func(tr *mqttAuthorityTransition) { tr.Extra[0].fence = at(tr).fence }, "only the exchange"},
+		{"a fence on the election", 2, func(tr *mqttAuthorityTransition) { tr.Elections[0].fence = at(tr).fence }, "only the exchange"},
+		{"a fence without an election", 1, func(tr *mqttAuthorityTransition) {
+			for i := range tr.Extra {
+				if cls, ok := mqttOutboundObligationClass(tr.Extra[i].subj); ok && cls == mqttExchangeClassTk {
+					tr.Extra[i].fence = mqttFirstElectionFence(r.acq.Group, r.acq.Inc, r.sseq, 0)
+				}
+			}
+		}, "elects it for nothing"},
+		{"a fence beside a hand-over", 2, func(tr *mqttAuthorityTransition) { tr.Elections[0].expect = r.elect(t, r.sseq, 1) }, "fenced on"},
+	} {
+		tr, _ := r.compose(t, 61, 1, tc.pubQoS, 0)
+		tc.damage(tr)
+		_, err := r.e.sess.jsa.commitAuthorityTransition(tr)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: got %v, want a refusal saying %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// An admission composed before its source was settled is refused by the store once the floor passed it,
+// although no ownership stands any more. One whose floor moved and stayed below its source is admitted.
+func TestAnElectionOvertakenByItsFloorIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, open := range []bool{false, true} {
+		r := newTestSharedAdmitRig(t, fmt.Sprintf("election-overtaken-%v", open))
+		if open {
+			r.sseq = mqttSharedOwnershipWindow + 3
+		}
+		it := r.fresh(t, r.sseq, 0)
+		moved := false
+		hook := func(tr *mqttAuthorityTransition) {
+			if len(tr.Elections) > 0 && !moved {
+				moved = true
+				r.raiseFloor(t, r.sseq, mqttSharedOwnershipWindow-1, 0)
+			}
+		}
+		r.e.sess.jsa.testTransitionPresend.Store(&hook)
+		landed := r.e.sess.admitSharedInflightPublish(r.e.c, it.pi, 1, it.jsDur, it.sseq, it.nonce, it.shared, nil)
+		if !moved || landed != open {
+			t.Fatalf("the floor moved=%v under source %d and its election landed=%v, want %v", moved, r.sseq, landed, open)
+		}
+		if owned := r.ownerOf(t, r.sseq) == it.nonce; owned != open {
+			t.Fatalf("source %d is owned by the overtaken delivery=%v, want %v", r.sseq, owned, open)
+		}
+	}
+}
+
+// What an offer below its group's floor may do. Without an ownership nothing is known, because it may have
+// been removed. One that still stands decides, whatever the floor says.
+func TestAFloorWithholdsOnlySourcesWithoutAnOwnership(t *testing.T) {
+	t.Parallel()
+	r := newTestSharedAdmitRig(t, "election-below-floor")
+	r.raiseFloor(t, 1, mqttSharedOwnershipWindow-1, 0)
+	r.raiseFloor(t, 2, mqttSharedOwnershipWindow-1, 0)
+	r.raiseFloor(t, 3, mqttSharedOwnershipWindow-1, 0)
+	r.elect(t, 2, 2)
+	r.elect(t, 3, 2)
+	read := func(seq uint64, ts int64) mqttElectionVerdict {
+		return r.e.sess.jsa.loadSharedElections(r.e.asm.sessStreamEpoch,
+			[]mqttElectionSource{{group: r.acq.Group, inc: r.acq.Inc, seq: seq, ts: ts}})[0].verdict()
+	}
+	for _, tc := range []struct {
+		name string
+		seq  uint64
+		ts   int64
+		want mqttElectionVerdict
+	}{
+		{"no ownership below the floor", 1, testElectionTS, mqttElectionUndecided},
+		{"its own ownership below the floor", 2, testElectionTS, mqttElectionFinal},
+		{"the ownership of another message at its sequence", 3, testElectionTS + 1, mqttElectionUndecided},
+		{"above the floor", mqttSharedOwnershipWindow + 1, testElectionTS, mqttElectionOpen},
+		{"no floor", 4, testElectionTS, mqttElectionOpen},
+	} {
+		if got := read(tc.seq, tc.ts); got != tc.want {
+			t.Errorf("%s: verdict %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

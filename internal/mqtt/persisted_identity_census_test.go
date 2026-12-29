@@ -624,6 +624,13 @@ func censusManifest() map[string]map[string]censusDisposition {
 		"Acquired": {kind: notAnIdentity, encoding: encJSON, reason: "whether the QoS 1 owner took its first output action"},
 		"Owner":    {kind: embeddedType, embeds: "mqttSharedOwner", encoding: encJSON, reason: "the exchange elected, dispositioned under mqttSharedOwner; absent at QoS 0, which has no exchange"},
 	}
+	m["mqttSharedFloor"] = map[string]censusDisposition{
+		"Epoch":   {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the account recovery epoch this record is stamped with; a reader of another epoch refuses it"},
+		"Group":   {kind: identityLocal, encoding: encJSON, reason: "the group key, as mqttSharedGroupRecord.Group; the record's own subject carries it and this member agrees with it"},
+		"Inc":     {kind: identityLocal, encoding: encJSON, reason: "the group incarnation whose sources are settled, allocated by the group record's Next; carried by the subject too"},
+		"Shard":   {kind: notAnIdentity, encoding: encJSON, reason: "which residue of the source sequences the floor covers; carried by the subject too"},
+		"Through": {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the last settled source sequence. A recreated or truncated $MQTT_msgs issues it again, so a source at or below it is never read as settled: without an ownership of its own, which names it by timestamp, it is withheld"},
+	}
 	m["mqttSharedOwner"] = map[string]censusDisposition{
 		"IDHash": {kind: identityLocal, encoding: encJSON, reason: "the hash of the elected member's client ID, part of the exchange's address"},
 		"Gen":    {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the elected session's generation, part of the exchange's address"},
@@ -1013,6 +1020,7 @@ func censusRoots() map[string]any {
 		"mqttSharedGroupRecord": mqttSharedGroupRecord{},
 		"mqttSharedLedger":      mqttSharedLedger{},
 		"mqttSharedOwnership":   mqttSharedOwnership{},
+		"mqttSharedFloor":       mqttSharedFloor{},
 		// The message stored with a shared QoS 2 delivery, on $MQTT.inflight.ob.body.
 		"mqttDeliveryBody": mqttDeliveryBody{},
 	}

@@ -201,6 +201,12 @@ prove the store whole. What a client can meet:
   3.1.1), which discards its session. If that is refused, the first case applies.
 - **A session resumes and its connection is soon closed**, with `its owed retained replayed
   PUBLISH` ... `could not be settled` in the log. The same Clean Start ends it.
+- **One message of a shared subscription reaches nobody**, and the broker logs `withholding
+  source $MQTT_SHARED_...` and `settled every source up to` for it again and again. The
+  store lost so much that the message has a number the group had already finished with
+  ([Conformance](CONFORMANCE.md#supported-alpha-boundary-for-shared-subscriptions)). It is
+  dropped when the group's last member unsubscribes or its session ends; the group then
+  starts anew, without the other messages it still had waiting.
 
 The cases are in
 [Conformance](CONFORMANCE.md#a-power-loss-can-leave-an-r1-batch-partially-applied--upstream),

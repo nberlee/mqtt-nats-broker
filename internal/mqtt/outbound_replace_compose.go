@@ -237,6 +237,7 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 			subj:   mqttExchangeSubject(idHash, r.Exchange.Gen, r.Exchange.Nonce),
 			expect: 0,
 			body:   xchBody,
+			fence:  r.Shared.electionFence(),
 		})
 		if r.Shared != nil && r.Shared.Election != nil {
 			el, eerr := mqttElectionMember(r.Auth.Epoch, idHash, r.Shared, r.Exchange)

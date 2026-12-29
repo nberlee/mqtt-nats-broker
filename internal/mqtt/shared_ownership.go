@@ -32,16 +32,23 @@ import (
 //   - At QoS 1 it is rewritten by a hand-over to another member, and by its owner's own first
 //     acquisition (Acquired), each at the sequence its writer read. The two contend here.
 //
-// The record is never proof that anything was sent, only of who may send.
+// The record is never proof that anything was sent, only of who may send. It is removed once the source
+// is settled for the group, which is what the floors in shared_floor.go make safe.
 
 // mqttSharedOwnershipClassTk is the ownership's record class in the shared subject space.
 const mqttSharedOwnershipClassTk = "own"
+
+// mqttSharedOwnershipWindow is how many consecutive source sequences share one window token of the
+// ownership's subject. The token lets a purge name exactly a range of sources. Part of the persisted
+// format.
+const mqttSharedOwnershipWindow = 16384
 
 // mqttSharedOwnershipSubject is the ownership of source sequence seq in incarnation inc of group
 // qkey. A sequence identifies one message within one incarnation's stream epoch, and the record's
 // TS says whether it is still that message.
 func mqttSharedOwnershipSubject(qkey string, inc, seq uint64) string {
-	return mqttSharedOwnershipPrefix(qkey, inc) + strconv.FormatUint(seq, 10)
+	return mqttSharedOwnershipPrefix(qkey, inc) + strconv.FormatUint(seq/mqttSharedOwnershipWindow, 10) + "." +
+		strconv.FormatUint(seq, 10)
 }
 
 func mqttSharedOwnershipPrefix(qkey string, inc uint64) string {
@@ -51,7 +58,12 @@ func mqttSharedOwnershipPrefix(qkey string, inc uint64) string {
 
 // mqttSharedOwnershipIncFilter names every ownership of one incarnation: what its retirement purges.
 func mqttSharedOwnershipIncFilter(qkey string, inc uint64) string {
-	return mqttSharedOwnershipPrefix(qkey, inc) + "*"
+	return mqttSharedOwnershipPrefix(qkey, inc) + "*.*"
+}
+
+// mqttSharedOwnershipWindowFilter names every ownership of one window of one incarnation.
+func mqttSharedOwnershipWindowFilter(qkey string, inc, window uint64) string {
+	return mqttSharedOwnershipPrefix(qkey, inc) + strconv.FormatUint(window, 10) + ".*"
 }
 
 // mqttSharedOwner names the exchange a source was elected for. The nonce is the identity; the hash

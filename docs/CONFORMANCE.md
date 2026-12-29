@@ -46,12 +46,41 @@ What that leaves:
   an error in the log. A Will's size is not checked when its CONNECT is accepted; a PUBLISH
   of that size is refused. The same drop meets a PUBLISH when the NATS servers do not have
   one `max_payload`, which they must, and the member's broker has the smaller one.
+- **A message published at QoS 2 can be lost for the group at a member granted QoS 0.** Its
+  election is final before the PUBLISH is written. When the broker stops between the two,
+  or cannot confirm the election, nothing is sent and no other member gets the message,
+  also not one granted QoS 2. MQTT allows that at QoS 0.
 - **The election inherits [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112).**
   A server that cannot read an ownership record admits a second one over it, and the message
   then has two owners. That is an upstream defect the broker does not compensate for.
-- **Ownership records accumulate.** Each message published at QoS 2 to a group leaves one
-  small record until the group's last member leaves
-  ([issue #314](https://github.com/nberlee/mqtt-nats-broker/issues/314)).
+- **The election inherits MAXMSGSPER-REVIVAL too** (`docs/known-upstream-issues.md`). In a
+  group with a member granted QoS 1, a NATS server that recovers its store can bring back
+  the ownership that member had, after the message went to another member and the record
+  was removed. A member that was paused all that time, or one the message is offered to
+  again, can then be elected as well, also at QoS 2. A group whose members are all granted
+  QoS 2 is not affected.
+- **Ownership records stay for a while.** Each message published at QoS 2 to a group leaves
+  one record of about 431 bytes on disk. The broker removes the records of settled messages
+  every 15 minutes, in windows of 16384 sequences of all stored messages
+  ([issue #314](https://github.com/nberlee/mqtt-nats-broker/issues/314)). A group therefore
+  keeps the records of about its last 30 minutes (7.8 MB at 10 messages per second, 390 MB
+  at 500), those of a window that is not complete yet, and up to 1023 more. A pass that
+  fails adds its share to the next one, so this is no hard limit in time. While a member
+  leaves one message unacknowledged, every record above it stays. The records cost little
+  at a restart: a stream with 400,000 of them opened in 1.1 seconds, and in 1.2 without its
+  index file.
+- **After a power loss a message can be withheld from a group.** If `$MQTT_msgs` lost more
+  than its last 15 minutes, or the group's consumer did, a message can be offered under a
+  sequence the group had already settled. The broker cannot tell a new message from an old
+  one there. It delivers it to nobody and does not acknowledge it, logs a warning that names
+  the group's consumer, and is offered it again every AckWait. Each such message holds one
+  of the consumer's `max_ack_pending` places until the group's last member leaves, which
+  ends it. When so many were lost that they fill those places, the group receives nothing
+  until then.
+- **A power loss can give a message two QoS 2 owners** where the store kept the removal of
+  its ownership and lost the floor that was raised before it. The message must then also be
+  offered again. This has the cause and the remedy of "A power loss can leave an R1 batch
+  partially applied".
 
 ## vibesrc/mqttconformance (primary) ✅
 
@@ -870,9 +899,11 @@ SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported p
 
 `sweepSharedGroupRetirements` (`$MQTT.shared.`) is not a suffix enumeration: it lists the
 group records by subject, defers the pass on an incomplete listing, and point-reads each,
-so a failed read skips that group until the next pass. It lists the ownership records of up
-to two retired incarnations per group and removes them; a failed listing is repeated when
-the pass comes round to that incarnation again.
+so a failed read skips that group until the next pass. It lists the ownership and floor
+records of up to two retired incarnations per group and removes them; a failed listing is
+repeated when the pass comes round to that incarnation again. It lists the ownership records
+of the serving incarnation too, only to find the windows it purges, so a record that a
+failed read hides stays until a later pass.
 
 The duty traversal (`traverseGenerationInventory`) reads named ordinals at exact
 addresses, so its exposure is
@@ -5211,8 +5242,9 @@ unconditionally.
 
 **Storage accepted, stated.** One group record per logical group ever created in the
 recovery epoch, never deleted within it; one ownership record per message published at QoS
-2 to a group, until the group's incarnation retires; one acquisition ledger per session generation
-that acquired, purged when that generation retires
+2 to a group, until the message is settled and swept, and up to 1024 floor records, until
+the group's incarnation retires; one acquisition ledger per session generation that
+acquired, purged when that generation retires
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)); and one
 `$MQTT.shared.` installation on the critical path of an accepted CONNECT whose
 generation's ledger stands.

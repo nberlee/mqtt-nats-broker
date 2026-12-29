@@ -30,6 +30,9 @@ import (
 //     and a hand-over to another member contend on one record.
 //
 // Nothing else may write an ownership from a batch. A QoS 0 election has no exchange and no batch.
+//
+// A FIRST election is also fenced on its source's floor (shared_floor.go), by the member of the exchange
+// it creates.
 
 // mqttElectionKind reports whether a kind may carry elections.
 func mqttElectionKind(k mqttTransitionKind) bool {
@@ -49,6 +52,13 @@ func (t *mqttAuthorityTransition) trailingMembers() uint64 {
 // mqttCheckElectionSlot is the slot's rule about the transition alone: its kind, the slots it may not
 // stand beside, and that every member is a well-formed ownership of this epoch.
 func mqttCheckElectionSlot(t *mqttAuthorityTransition) error {
+	for _, m := range mqttFencedMembers(t) {
+		cls, ok := mqttOutboundObligationClass(m.subj)
+		if t.Attempt.Kind != mqttTransitionAdmitExchange || !ok || cls != mqttExchangeClassTk || m.expect != 0 {
+			return fmt.Errorf("transition %q fences member %q on %q: only the exchange a first election creates carries a fence",
+				t.Attempt.Txn, m.subj, m.fence.subj)
+		}
+	}
 	if len(t.Elections) == 0 {
 		return nil
 	}
@@ -73,6 +83,28 @@ func mqttCheckElectionSlot(t *mqttAuthorityTransition) error {
 	return nil
 }
 
+// mqttFencedMembers is every caller-supplied member of t that carries a fence.
+func mqttFencedMembers(t *mqttAuthorityTransition) []mqttTransitionMember {
+	var fenced []mqttTransitionMember
+	add := func(m mqttTransitionMember) {
+		if m.fence != (mqttElectionFence{}) {
+			fenced = append(fenced, m)
+		}
+	}
+	for _, m := range t.Extra {
+		add(m)
+	}
+	for _, m := range t.Elections {
+		add(m)
+	}
+	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
+		if slot != nil {
+			add(*slot)
+		}
+	}
+	return fenced
+}
+
 // checkElections binds the batch's elections to its exchanges, in both directions.
 func (jsa *mqttJSA) checkElections(t *mqttAuthorityTransition) error {
 	switch t.Attempt.Kind {
@@ -90,6 +122,7 @@ func (jsa *mqttJSA) checkAdmissionElections(t *mqttAuthorityTransition) error {
 	a := t.Attempt
 	idHash := getHash(a.ID)
 	created := map[string]*mqttOutboundExchange{}
+	fences := map[string]mqttElectionFence{}
 	regs := map[string]*mqttInflightRecord{}
 	bodies := map[string]mqttTransitionMember{}
 	for _, e := range t.Extra {
@@ -117,9 +150,9 @@ func (jsa *mqttJSA) checkAdmissionElections(t *mqttAuthorityTransition) error {
 		if derr != nil {
 			return fmt.Errorf("transition %q carries an unsupported exchange on %q: %w", a.Txn, e.subj, derr)
 		}
-		created[x.Nonce] = x
+		created[x.Nonce], fences[x.Nonce] = x, e.fence
 	}
-	elected := map[string]*mqttSharedOwnership{}
+	elected, expects := map[string]*mqttSharedOwnership{}, map[string]uint64{}
 	for _, e := range t.Elections {
 		o, err := mqttDecodeSharedOwnership(e.subj, e.body, a.Epoch)
 		if err != nil {
@@ -137,7 +170,7 @@ func (jsa *mqttJSA) checkAdmissionElections(t *mqttAuthorityTransition) error {
 		if err := jsa.checkElectionOverwrites(a, e, o); err != nil {
 			return err
 		}
-		elected[o.Owner.Nonce] = o
+		elected[o.Owner.Nonce], expects[o.Owner.Nonce] = o, e.expect
 	}
 	for nonce, x := range created {
 		reg, o := regs[nonce], elected[nonce]
@@ -158,6 +191,9 @@ func (jsa *mqttJSA) checkAdmissionElections(t *mqttAuthorityTransition) error {
 		}
 		delete(bodies, nonce)
 		if o == nil {
+			if f := fences[nonce]; f != (mqttElectionFence{}) {
+				return fmt.Errorf("transition %q fences exchange %q on %q and elects it for nothing", a.Txn, nonce, f.subj)
+			}
 			continue
 		}
 		if o.QoS != x.QoS {
@@ -165,6 +201,9 @@ func (jsa *mqttJSA) checkAdmissionElections(t *mqttAuthorityTransition) error {
 		}
 		if err := mqttCheckElectedSource(a, idHash, o, x, reg, body); err != nil {
 			return fmt.Errorf("transition %q elects exchange %q: %w", a.Txn, nonce, err)
+		}
+		if err := jsa.checkElectionFence(a, o, expects[nonce], fences[nonce]); err != nil {
+			return err
 		}
 	}
 	for nonce := range bodies {
