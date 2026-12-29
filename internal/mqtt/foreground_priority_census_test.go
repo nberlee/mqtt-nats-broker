@@ -38,13 +38,13 @@ var fgCensusAdmissions = map[string]string{
 	"outbound_floor_unit.go:(mqttSession).runFloorUnit":                     "custody dispatcher (floor unit)",
 	"outbound_retained_abandon.go:(mqttSession).stepRetainedAbandonment":    "retained continuations",
 	"outbound_retained_reclaim.go:(mqttSession).runRetainedReclaim":         "reclaimer (retained reclaim, source retirement)",
-	"outbound_retained_replay.go:(mqttSession).stepRetainedOwed":            "retained continuations",
 	"outbound_retained_replay_emit.go:(mqttSession).admitRetainedCopyOnce":  "retained driver",
 	"outbound_retained_replay_emit.go:(mqttSession).closeAbandonedMaterial": "retained driver",
 	"outbound_retained_replay_emit.go:(mqttSession).runRetainedStep":        "retained driver",
 	"outbound_retained_replay_emit.go:(mqttSession).settleRetainedHandle":   "retained driver",
 	"outbound_retained_replay_emit.go:(mqttSession).transmitRetained":       "retained driver, retained continuations",
 	"outbound_retained_withdraw.go:(mqttSession).withdrawRetainedOnce":      "retained driver, retained continuations",
+	"outbound_send_order.go:(mqttSession).resendOwedPubRel":                 "retained continuations",
 }
 
 // fgCensusRoots are the counted writers' goroutine roots, with the field that is each one's

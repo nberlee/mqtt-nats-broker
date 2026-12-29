@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -54,7 +55,7 @@ import (
 // Retirement of an incarnation is derived from ONE record's contents under the validator's
 // state machine (k < next, k not live, k not retiring), never from a consumer not being found.
 // Settlement of a release is the ledger, read after the writer's own batch or its refusal, no
-// longer listing the acquisition. Neither record is ever deleted within the recovery epoch: a
+// longer listing the acquisition. No release deletes the group record or the ledger: a
 // sealed ledger is the permanent fence that excludes a stale actor's late write, on the same
 // ground the issue #107 closure records rest on (docs/ARCHITECTURE.md, "Storage this mechanism
 // accepts").
@@ -326,6 +327,28 @@ func (g *mqttSharedGroupRecord) classifyInc(inc uint64) mqttSharedIncDisposition
 	default:
 		return mqttSharedIncRetired
 	}
+}
+
+// retiredToProbe names the retired incarnations one sweep pass looks at: the newest, and the one at the
+// group's cursor. next is the cursor of the following pass; it goes DOWN to the first incarnation and
+// starts again at the newest, so incarnations issued meanwhile cannot keep it from reaching an old one.
+func (g *mqttSharedGroupRecord) retiredToProbe(at uint64) (incs []uint64, next uint64) {
+	for inc := g.Next - 1; inc > 0; inc-- {
+		if g.classifyInc(inc) == mqttSharedIncRetired {
+			incs = append(incs, inc)
+			break
+		}
+	}
+	if g.Next <= 1 {
+		return incs, 0
+	}
+	if at == 0 || at >= g.Next {
+		at = g.Next - 1
+	}
+	if g.classifyInc(at) == mqttSharedIncRetired && !slices.Contains(incs, at) {
+		incs = append(incs, at)
+	}
+	return incs, at - 1
 }
 
 // ---------------------------------------------------------------------------

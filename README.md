@@ -56,7 +56,7 @@ flowchart LR
     natsapps <-->|"MQTT topic a/b = NATS subject a.b"| js
 ```
 
-The brokers hold no durable state of their own. Seven broker-owned streams carry it,
+The brokers hold no durable state of their own. Six broker-owned streams carry it,
 replicated by JetStream (`-stream-replicas`, normally 3), and MQTT topics map onto
 NATS subjects so core NATS applications can publish to and subscribe from MQTT clients
 directly. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the mechanism in full.
@@ -187,7 +187,7 @@ behavior, are in [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 | QoS 0 / 1 / 2 | ✅ | ✅ |
 | Retained messages | ✅ | ✅ |
 | Persistent sessions (JetStream) | ✅ | ✅ |
-| Shared subscriptions | — | ✅ QoS 0/1; QoS 2 is granted QoS 1 |
+| Shared subscriptions | — | ✅ QoS 0 / 1 / 2 |
 | Will (+ delay) | ✅ | ✅ (delay) |
 | Message / session expiry, reason codes, properties | — | ✅ |
 | TLS / mTLS, live certificate rollover | ✅ | ✅ |
@@ -195,9 +195,8 @@ behavior, are in [docs/CONFORMANCE.md](docs/CONFORMANCE.md).
 | HA cross-instance session takeover | ✅ | ✅ |
 | MQTT over WebSocket / secure WebSocket | ✅ | ✅ |
 
-MQTT 5 is always enabled. A shared subscription requesting QoS 2 is granted QoS 1,
-while non-shared QoS 2 is unchanged; shared QoS 2 is
-[issue #313](https://github.com/nberlee/mqtt-nats-broker/issues/313).
+MQTT 5 is always enabled. A message a shared group receives at QoS 2 belongs to the one
+member it was stored for, across disconnects and brokers.
 
 ## Security in one minute
 

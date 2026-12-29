@@ -115,7 +115,7 @@ func (sess *mqttSession) withdrawRetainedOnce(c *client, snap *mqttPending, back
 	}
 	sess.mu.Unlock()
 	sess.settleRecoveryDropExclusion(&slot, snap.regNonce, snap.jsDur, snap.sseq)
-	sess.wakeRetainedReclaim(snap.ev.gen, snap.retainedInc)
+	sess.releaseReplaySource(snap)
 	return true
 }
 

@@ -67,8 +67,8 @@ In order; a failure stops the process with `fatal: <reason>` on stderr and exit 
    these refusals is waited on. `connected to NATS backend` reports `server_version` and
    `jetstream_api_level`.
 7. The MQTT listener starts. With auth passthrough, the broker first asks NATS which
-   account its own service identity belongs to; it then checks the seven broker-owned
-   streams ([below](#the-seven-streams)), waiting up to 30 s on a partial set, and creates
+   account its own service identity belongs to; it then checks the six broker-owned
+   streams ([below](#the-six-streams)), waiting up to 30 s on a partial set, and creates
    any that do not exist yet. An initialization JetStream does not answer yet is retried
    with no overall timeout.
 8. TLS reloading starts, the broker starts observing JetStream, and `/readyz` turns
@@ -123,11 +123,11 @@ broker is alive when it falls due ([details](ARCHITECTURE.md#high-availability))
 Each instance needs a unique node name: the host name, or `-nats-name` where the host
 name is empty. Pods and containers have unique host names by default.
 
-## The seven streams
+## The six streams
 
-The broker keeps its state in seven JetStream streams in the account its service
+The broker keeps its state in six JetStream streams in the account its service
 identity belongs to: `$MQTT_sess`, `$MQTT_willq`, `$MQTT_msgs`, `$MQTT_qos2in`,
-`$MQTT_qos2assign`, `$MQTT_out` and `$MQTT_rmsgs`. They are created by
+`$MQTT_out` and `$MQTT_rmsgs`. They are created by
 the first broker to start and are **one unit**: they are created, checked, recreated,
 backed up and restored together ([details](ARCHITECTURE.md#stream-prerequisites)).
 `$MQTT_sess` also carries the in-flight and shared-group records, which had streams of
@@ -135,9 +135,10 @@ their own (`$MQTT_inflight`, `$MQTT_shared`) before 2026-11-09. `$MQTT_teardown`
 held the generation-retirement watermark, is retired too: the authority's lifecycle now
 records it ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)). An
 account that still holds any of the three is refused at start: delete them together with
-the unit.
+the unit. `$MQTT_qos2assign` belonged to format 4 and is refused too, but nothing in the
+unit refers to it: with every broker stopped, delete that one stream and keep the rest.
 
-At every start the broker checks the unit before it serves: all seven present, or none
+At every start the broker checks the unit before it serves: all six present, or none
 (it then creates them); and each one's configuration as the broker requires it. A
 partial set is waited on for up to 30 s, since another broker may be creating it, and
 then refused. Nothing is repaired in place: a stream that does not conform refuses the
@@ -155,21 +156,21 @@ Do not:
   ([Configuration](CONFIGURATION.md#stream-replicas)).
 
 **Recreating the unit** is the one supported repair, and the way to change the replica
-count: stop every broker for the account, delete all seven streams, start the brokers.
+count: stop every broker for the account, delete all six streams, start the brokers.
 It discards every session, retained message and in-flight QoS state.
 
-**Backup and restore** take all seven together, with every broker stopped
+**Backup and restore** take all six together, with every broker stopped
 ([below](#backup-and-restore)).
 
 ## Backup and restore
 
-A backup is all seven streams, taken while **every broker for the account is stopped**. A
+A backup is all six streams, taken while **every broker for the account is stopped**. A
 running broker writes records on each stream that name state on the others, so streams
 captured one after another while brokers run are not one moment, and nothing at start
 detects the difference. With every broker stopped nothing writes those records: JetStream
 still expires messages and, on a `$MQTT_rmsgs` with `Sources`, ingests (see below), which
 the brokers meet at start exactly as after an outage
-([details](ARCHITECTURE.md#the-seven-streams-are-one-recreation-unit)).
+([details](ARCHITECTURE.md#the-six-streams-are-one-recreation-unit)).
 
 Two procedures; which one a deployment uses follows from where its NATS servers run:
 
@@ -188,7 +189,7 @@ Back up:
 
 1. Stop every broker for the account, and whatever restarts them (scale the Deployment
    to 0).
-2. For each of the seven streams:
+2. For each of the six streams:
    `nats backup stream '$MQTT_sess' <dir>/sess` and then
    `nats backup validate <dir>/sess`. Consumers are part of the backup, which is the
    command's default; do not pass `--no-consumers`. A member that fails either command
@@ -197,21 +198,21 @@ Back up:
 
 Restore, from ONE backup set, never members of two:
 
-1. Validate all seven members, and check the destination: the same NATS account as the
+1. Validate all six members, and check the destination: the same NATS account as the
    brokers' service identity, the same JetStream domain (`-js-domain` is part of every
    session's subject), the brokers' permissions
    ([details](ARCHITECTURE.md#recommended-nats-permissions)), and limits that admit the
-   seven. A restore keeps each stream's configuration, its replica count included, which
+   six. A restore keeps each stream's configuration, its replica count included, which
    must equal the brokers' `-stream-replicas`; `--replicas` and `--config` are not part of
    this procedure.
 2. Stop every broker, and whatever restarts them.
-3. Delete whichever of the seven exist (`nats stream rm '$MQTT_sess' -f`, ...).
-4. `nats backup restore stream <dir>/sess` for each of the seven. **Every one must report
-   success.** On any failure, timeout or interruption, delete all seven again and restore
-   all seven again, however many are present: a failed restore can leave its stream in
+3. Delete whichever of the six exist (`nats stream rm '$MQTT_sess' -f`, ...).
+4. `nats backup restore stream <dir>/sess` for each of the six. **Every one must report
+   success.** On any failure, timeout or interruption, delete all six again and restore
+   all six again, however many are present: a failed restore can leave its stream in
    place, configured and stamped like a complete one but missing records, and nothing at
    start detects that.
-5. On a JetStream cluster, wait until every consumer of the seven reports a leader
+5. On a JetStream cluster, wait until every consumer of the six reports a leader
    (`nats consumer report '$MQTT_sess'`, ...); a single server's consumers report none and
    need no wait. Then start the brokers. Until a clustered consumer has a leader, its
    information request goes unanswered and a client whose session needs it is refused at
@@ -237,7 +238,7 @@ each to the server it came from (the same server names, cluster name and routes:
 server's identity and its replication state are in its store), kept away from any cluster
 still running on the originals. Start the servers, wait until every stream reports a
 leader and current replicas (`nats stream info`) and, on a cluster, every consumer of the
-seven a leader (`nats consumer report`; a single server's consumers report none and need
+six a leader (`nats consumer report`; a single server's consumers report none and need
 no wait), then start the brokers. On a cluster each consumer elects its own leader after
 the servers start, and a client whose session needs one without it is refused at
 CONNECT.
@@ -290,7 +291,8 @@ those streams ([Troubleshooting](TROUBLESHOOTING.md#the-broker-does-not-start)).
   older one.
 - **Another format: offline, and the MQTT state does not carry over.** No release
   converts one format into another. Take a backup (the rollback point), then reset:
-  external, stop every broker, delete the seven, deploy the new release; embedded, see
+  external, stop every broker, delete the six, and from format 4 or earlier
+  `$MQTT_qos2assign` too, deploy the new release; embedded, see
   [Kubernetes](KUBERNETES.md#backups-and-upgrades). A rollback removes what the new
   release created, restores the backup and deploys the previous release; everything since
   the upgrade is lost. Rolled out by mistake as a rolling update, the new brokers refuse

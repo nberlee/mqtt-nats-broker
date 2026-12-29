@@ -357,7 +357,12 @@ type mqttInflightRecord struct {
 	// believed by every reader that asks a consumer about a sequence (outbound_source_union.go).
 	Payload string `json:"payload,omitempty"`
 	Digest  string `json:"digest,omitempty"`
-	// RelSubj and RelID are a retained QoS 2 exchange's CANONICAL PUBREL: the in-flight arm of
+	// Body is the BODY arm: the digest of the delivery body stored beside this register, at the
+	// subject its lineage names (outbound_body.go). A shared QoS 2 delivery carries its message with
+	// it, so it names no consumer: the source was acknowledged when the delivery was stored.
+	// Exclusive with both other arms.
+	Body string `json:"body,omitempty"`
+	// RelSubj and RelID are a self-contained QoS 2 exchange's CANONICAL PUBREL: the in-flight arm of
 	// the canonical reference, an exchange-specific record in the $MQTT.inflight. space written in the same
 	// batch as the PUBREC advance. The identity is carried beside the subject because a subject
 	// locates an address and only the identity says the record there is this exchange's. They
@@ -374,8 +379,15 @@ func (r *mqttInflightRecord) retainedSource() bool {
 	return r != nil && (r.Payload != _EMPTY_ || r.Digest != _EMPTY_)
 }
 
-// source is the register's source as the union this design reasons in. Both arms carry what
-// they carry and nothing of the other's, so a reader branching on Kind cannot be handed a
+// bodySource reports whether the register's source is the BODY arm.
+func (r *mqttInflightRecord) bodySource() bool { return r != nil && r.Body != _EMPTY_ }
+
+// selfContained reports whether the exchange owes nothing to a source consumer: its message is
+// stored for it, as a retained copy or as a body, and its canonical PUBREL is the in-flight arm.
+func (r *mqttInflightRecord) selfContained() bool { return r.retainedSource() || r.bodySource() }
+
+// source is the register's source as the union this design reasons in. Every arm carries what
+// it carries and nothing of the other's, so a reader branching on Kind cannot be handed a
 // fabricated coordinate.
 func (r *mqttInflightRecord) source() *mqttObligationSource {
 	if r == nil {
@@ -383,6 +395,9 @@ func (r *mqttInflightRecord) source() *mqttObligationSource {
 	}
 	if r.retainedSource() {
 		return &mqttObligationSource{Kind: mqttSourceRetained, Payload: r.Payload, Digest: r.Digest}
+	}
+	if r.bodySource() {
+		return &mqttObligationSource{Kind: mqttSourceBody, Digest: r.Body}
 	}
 	return &mqttObligationSource{Kind: mqttSourceOrdinary, Stream: mqttStreamName,
 		Dur: r.Dur, Seq: r.Seq}
@@ -522,8 +537,9 @@ func mqttInflightRecordIdentityOK(r *mqttInflightRecord) bool {
 	// EXACTLY ONE SOURCE ARM (issue #107 7c). An ordinary register names its delivery (Dur/Seq); a
 	// retained one names its materialization (Payload/Digest) and NO delivery coordinate. A record
 	// carrying both describes a source no reader can act on; one carrying neither names nothing.
-	if r.retainedSource() {
-		if r.Dur != _EMPTY_ || r.Seq != 0 {
+	// The body arm names its stored message and neither of the others' members.
+	if r.selfContained() {
+		if r.Dur != _EMPTY_ || r.Seq != 0 || (r.retainedSource() && r.bodySource()) {
 			return false
 		}
 		if mqttValidateObligationSource(r.source()) != nil {
@@ -533,10 +549,6 @@ func mqttInflightRecordIdentityOK(r *mqttInflightRecord) bool {
 		return false
 	}
 	if r.QoS != 1 && r.QoS != 2 {
-		return false
-	}
-	// A source durable of the removed shared QoS 2 experiment names a consumer no code serves.
-	if mqttDurIsRetiredAffine(r.Dur) {
 		return false
 	}
 	return mqttValidInflightNonce(r.Nonce)
@@ -1736,7 +1748,7 @@ func (as *mqttAccountSessionManager) reapIncarnationRegisters(c *client, idHash,
 					"%d, which that subject does not: remove or repair that record",
 					subject, smsg.Sequence, rec.PI)
 			}
-			if spareRetained && rec.retainedSource() {
+			if spareRetained && rec.selfContained() {
 				continue // its exchange's discard cleanup deletes it, after its canonical PUBREL
 			}
 			doomed = append(doomed, smsg.Sequence)
@@ -2425,6 +2437,10 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 	reapSnap := sess.survivorSnapshotLocked(rec.PI, watch)
 	sess.mu.Unlock()
 	defer sess.releaseMintWatch(rec.PI, watch)
+	// The stored message goes first: this register is the last record a running session finds it by.
+	if rec.bodySource() && sess.jsa.deleteDeliveryBody(sess.idHash, ref.name.gen, rec.Lin) != nil {
+		return false
+	}
 	// No licence: a terminal register is completion evidence and never an unsent obligation.
 	reaped, other := sess.reapRegisterGatedOutcome(seq, true, ref, mqttSlotDeletePublishTerminal, mqttDestroyLicence{}, nil)
 	switch reaped {
@@ -3815,7 +3831,7 @@ func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply st
 func (sess *mqttSession) settleAbandonedDeliveryLocked(ev mqttDenyEvidence, rec *mqttInflightRecord) bool {
 	if sess.gen != ev.Gen || sess.asm == nil || rec == nil ||
 		rec.PI != ev.PI || rec.Nonce != ev.Nonce || rec.Lin != ev.Lin ||
-		rec.Dur != ev.Dur || rec.Seq != ev.Seq || rec.Payload != ev.Payload {
+		rec.Dur != ev.Dur || rec.Seq != ev.Seq || rec.Payload != ev.Payload || rec.Body != ev.Body {
 		return false
 	}
 	if cur := sess.pendingPublish[ev.PI]; cur != nil &&
@@ -3840,8 +3856,8 @@ func (sess *mqttSession) settleAbandonedDeliveryLocked(ev mqttDenyEvidence, rec 
 	// A SHARED source is handed back, never retired (7a): retirement is the suppression that
 	// ACKs every re-offer away, which for a group message consumes it on behalf of the members who
 	// are allowed it. The held binding is what stands in its place (outbound_source_ack_gate.go).
-	// A RETAINED delivery has no source to retire (issue #107 7c).
-	if ev.Payload == _EMPTY_ && !mqttIsSharedDurable(ev.Dur) {
+	// A SELF-CONTAINED delivery has no source to retire (issue #107 7c).
+	if !ev.selfContained() && !mqttIsSharedDurable(ev.Dur) {
 		sess.retireSourceLocked(ev.Dur, ev.Seq, &mqttRetiredSource{pi: ev.PI, nonce: ev.Nonce, durable: true})
 	}
 	return true
@@ -5750,6 +5766,12 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		}
+		// AND SO DOES A MESSAGE ANOTHER MEMBER WAS ELECTED FOR while this ladder ran: every attempt
+		// before was proven not to have landed (shared_election.go).
+		if errors.Is(err, errMQTTElectionEnded) {
+			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
+			return false
+		}
 		landedRegisterOnly := registerOnly
 		regExpect, markerExpect, registerOnly = 0, 0, false
 		// THE LINEAGE FOLLOWS THE WRITE MODE, so it is reset with the mode and not once per
@@ -7351,6 +7373,8 @@ type mqttSendToken struct {
 	// it has ended no further acquisition attempt starts and nothing is transmitted. Nil for every
 	// other section (retained replay and restore).
 	life *mqttDeliveryLifecycle
+	// displaced: the acquisition found its message elected for another exchange (withdrawDisplaced).
+	displaced bool
 	// dup is the DUP flag this transmission carries: the entry's transmitted bit as it
 	// stood when the section opened.
 	dup bool
@@ -7565,6 +7589,12 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 		if aqerr == nil {
 			acquired = act
 			break
+		}
+		// SO IS A MESSAGE THAT IS ANOTHER EXCHANGE'S NOW: the section withdraws this one.
+		if errors.Is(aqerr, errMQTTElectionEnded) {
+			sess.resolveUnacquiredPublishAction(c, tok, expectAcq, cur.Claim, cur.ClaimSeq)
+			tok.displaced = true
+			return false
 		}
 		// AN ENDED ENTITLEMENT IS TERMINAL: re-attempting can only ask again under a tenure
 		// that is not this connection's. Whatever an ambiguous earlier attempt left is the
@@ -9559,11 +9589,11 @@ func (sess *mqttSession) recoverInflightRegisters(c *client) (staged []mqttStage
 // retainedObligationsUnexcluded is the walk's answer to a success that installed nothing: the
 // conservative success (the identifier space withheld, an exhausted reclassification) is sound
 // for source-backed deliveries, whose consumer re-offers them, but installs nothing — so if a
-// RETAINED exchange may be outstanding, nothing would own it on an accepted connection (issue #107 7c,
-// consult 106), and the resume is refused before CONNACK instead. One may be outstanding unless this resume's inventory
-// is complete and certain, no live exchange carries the retained abandonment fact (an ACK-only
-// exchange whose copy is reclaimed), and every resource it names is readable and not a retained
-// copy still standing — an admitted copy closes only once its exchange ended or was abandoned.
+// SELF-CONTAINED exchange may be outstanding, nothing would own it on an accepted connection (issue #107
+// 7c, consult 106), and the resume is refused before CONNACK instead. One may be outstanding unless this
+// resume's inventory is complete and certain, no live exchange names a stored message or carries the
+// retained abandonment fact (an ACK-only exchange whose copy is reclaimed), and every resource it names
+// is readable and not a retained copy still standing — an admitted copy closes only once its exchange ended or was abandoned.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) retainedObligationsUnexcluded(census *mqttCustodyCensus, why string) error {
@@ -9576,7 +9606,7 @@ func (sess *mqttSession) retainedObligationsUnexcluded(census *mqttCustodyCensus
 		return refuse
 	}
 	for _, x := range census.live {
-		if x != nil && x.Abandoned.retained() {
+		if x != nil && (x.Body != _EMPTY_ || x.Abandoned.retained()) {
 			return refuse
 		}
 	}
@@ -9987,11 +10017,11 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// handed off to its PUBREL, or already past PUBREC. A grouping assembled from the routes'
 		// own lists missed each route nobody listed, and a missed duplicate let a drain finalize
 		// over a register it cannot release (issue #71). Only three are not exchanges a drained
-		// delivery could be duplicated by: the fence above, a retained register (no ordinary
+		// delivery could be duplicated by: the fence above, a self-contained register (no ordinary
 		// source coordinates; issue #107 7c), and a terminal PUBLISH, an ended exchange whose
 		// own continuation owns its delete — counting it would withhold the very finalize that
 		// cleanup is waiting for.
-		if !rec.retainedSource() && rec.State != mqttInflightPublishTerminal {
+		if !rec.selfContained() && rec.State != mqttInflightPublishTerminal {
 			drainCensus = append(drainCensus, mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence})
 		}
 		// AN UNSUPPORTED SHARED SHAPE IS REFUSED BEFORE ANYTHING INTERPRETS IT (7a). A shared
@@ -10030,9 +10060,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			quarantinedPairs[name.pi] = true
 			continue
 		}
-		// A RETAINED REGISTER LEAVES HERE, before every ordinary-source route (issue #107 7c): the
+		// A SELF-CONTAINED REGISTER LEAVES HERE, before every ordinary-source route (issue #107 7c): the
 		// source cache, the source and drain groupings and the source mappings never see it.
-		if rec.retainedSource() {
+		if rec.selfContained() {
 			rr, rerr := sess.classifyRecoveredRetained(as, gen, smsg.Subject, smsg.Sequence, rec)
 			var q *mqttRetainedQuarantineError
 			if errors.As(rerr, &q) {
@@ -10043,8 +10073,8 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 				return nil, rerr
 			}
 			if rr == nil {
-				c.Warnf("MQTT: reserving packet identifier %d for client %q: the retained in-flight register on %q at "+
-					"sequence %d cannot be restored from its copy or canonical, so nothing acts on it",
+				c.Warnf("MQTT: reserving packet identifier %d for client %q: the self-contained in-flight register on %q at "+
+					"sequence %d cannot be restored from its stored message or canonical PUBREL, so nothing acts on it",
 					name.pi, sess.id, smsg.Subject, smsg.Sequence)
 				opaque = append(opaque, mqttRecoveredInflightReg{rec: &mqttInflightRecord{PI: name.pi}, seq: smsg.Sequence})
 				quarantinedPairs[name.pi] = true
@@ -10095,7 +10125,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// There is no legacy population to serve: pre-alpha, no releases anywhere, so an
 		// unsupported persisted shape is REFUSED rather than migrated or tolerated. A
 		// developer stream carrying older records resets, which is the documented boundary
-		// (the seven broker-owned streams are one recreation unit, issue #70).
+		// (the six broker-owned streams are one recreation unit, issue #70).
 		if !mqttInflightStateKnown(rec.State) {
 			// A state this broker genuinely does not write. Opaque: the identifier is
 			// reserved, nothing acts on the record, and the identifier space is
@@ -11408,7 +11438,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// no new identifier can be issued safely. The session completes what it already has
 	// and accepts nothing new; QoS 0 is unaffected. It is loud rather than silent, and
 	// an operator removing the corrupt record lifts it on the next resume. Recreating
-	// the stream is NOT an alternative: the seven broker-owned streams are one
+	// the stream is NOT an alternative: the six broker-owned streams are one
 	// recreation unit, so the only other route is a whole-bundle reset (issue #70, and
 	// the compatibility boundary in docs/ARCHITECTURE.md).
 	//

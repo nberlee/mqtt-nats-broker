@@ -2015,7 +2015,7 @@ func TestDrainRecoveryRefusesAPubRelForAnotherIdentifier(t *testing.T) {
 // EVERY stored record with the decoder's verdict attached, and each caller applies its own
 // disposition. Dropping an unsupported record inside the scan would leave a caller that must
 // account for the whole subject reading it as empty. The records are ones the builder refuses to
-// write: no exchange owner, and a reference of the retired shared QoS 2 implementation.
+// write: no exchange owner, and two source durables.
 func TestPubRelScanReturnsEveryRecordWithItsVerdict(t *testing.T) {
 	t.Parallel()
 	const owner = "xxxxxxxxxxxxxxxxxxxxxx"
@@ -2030,8 +2030,8 @@ func TestPubRelScanReturnsEveryRecordWithItsVerdict(t *testing.T) {
 			}
 			return bytes.Replace(msg, ownerHdr, nil, 1), hdrLen - len(ownerHdr)
 		}},
-		{"a retired shared QoS 2 reference", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
-			return testAddRecordHeader(t, msg, hdrLen, mqttPubRelRetiredAffCopyHeader, "$MQTT.out.q2.x")
+		{"a second source durable", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
+			return testAddRecordHeader(t, msg, hdrLen, mqttPubRelSrcDurHeader, "another")
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

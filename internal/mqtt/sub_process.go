@@ -661,10 +661,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				continue
 			}
 		}
-		if f.shared && f.qos == 2 {
-			c.Warnf("Downgrading shared subscription QoS2 to QoS1 for %q: a shared subscription is granted at most QoS 1", f.filter)
-			f.qos = 1
-		}
 
 		// Deny the whole reserved "$MQTT.>" namespace, not just the delivery
 		// subjects. Upstream rejected only $MQTT.sub., $MQTT.deliver.pubrel. and

@@ -69,9 +69,8 @@ func testMQTTSubV5NoSubAck(t *testing.T, c net.Conn, pi uint16, subID int, filte
 // group durable was live, and no sweep reclaims a $MQTT_msgs group durable.
 //
 // Every fixture here is MQTT 5: in 3.1.1 "$share/..." is a literal plain filter and no
-// group durable exists at all. Shared QoS 1, never 2 — a shared QoS 2 request is
-// downgraded to 1 without the experimental flag, so a "QoS 2" fixture would silently
-// test QoS 1.
+// group durable exists at all. Shared QoS 1: its deliveries stay on that durable, which is what
+// these tests look at.
 //
 // Every packet carries a PLAIN filter as well. The final save runs only when
 // `needUpdate || convert()` holds: needUpdate is false for the shared filter because the

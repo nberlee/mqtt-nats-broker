@@ -161,8 +161,18 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 	// AND PAST IT, while every attempt has lost only to a stale expectation: abandoning the offer
 	// would let its re-offer reach the client behind later messages (outbound_admission_contention.go).
 	ext := newDeliveryContentionExtension(sess, c, life)
+	attempted := false
 	return sess.runInflightAdmission(c, pi, qos, jsDur, sseq, nonce, fg.budget(mqttForegroundAcquireAttempts),
 		func(regExpect, markerExpect uint64, registerOnly bool, cur, rec *mqttInflightRecord, subject string) (uint64, bool, error) {
+			// A REFUSED ATTEMPT MAY HAVE LOST TO ANOTHER MEMBER, so an elected delivery reads its
+			// message's ownership again before it is composed again.
+			if attempted && !registerOnly && shared != nil && shared.Election != nil {
+				if v := sess.redecide([]*mqttAdmitShared{shared})[0]; v != mqttElectionOpen {
+					shared.Election.undecided = v == mqttElectionUndecided
+					return 0, false, errMQTTElectionEnded
+				}
+			}
+			attempted = true
 			if regExpect == 0 && !registerOnly {
 				// CREATE: the authority-carrying admission. opAdmitPublish compares the captured
 				// entitlement with the standing authority and refuses a delivery whose

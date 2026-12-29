@@ -26,7 +26,7 @@
 //  2. A `json:` TAG IS NOT THE TEST OF PERSISTENCE. mqttRetainedMsg carries NO json tags
 //     at all: since issue #60 removed the legacy reader it is persisted as headers, its
 //     `expires` field is persisted and UNEXPORTED, and two of its exported fields are not
-//     persisted at all. A tag-driven walk sees one of the eight streams as having no fields
+//     persisted at all. A tag-driven walk sees one of the six streams as having no fields
 //     whatsoever. So the walk covers unexported fields and records each field's ENCODING.
 //
 //  3. A CONTAINER MAY NOT BE A LEAF. Go reflection does not recurse into identities
@@ -348,6 +348,9 @@ func censusManifest() map[string]map[string]censusDisposition {
 			reason: "the copy's content digest, a BINDING check rather than a name: the admission requires it " +
 				"to equal the READY manifest's, and recovery verifies the chunks against it before any " +
 				"acquisition. It selects nothing"},
+		"Body": {kind: notAnIdentity, encoding: encJSON,
+			reason: "the digest of the message stored with a shared QoS 2 delivery, at the subject this " +
+				"record's Lin names. It checks that message and marks the source arm; it names nothing by itself"},
 		"RelSubj": {kind: identityLocal, encoding: encJSON,
 			reason: "the retained QoS 2 exchange's CANONICAL PUBREL subject, f105.rel.<hash>.<gen>.<nonce> on " +
 				"this SAME stream, created atomically with the PUBREC advance that writes it; derived from the " +
@@ -610,6 +613,38 @@ func censusManifest() map[string]map[string]censusDisposition {
 	m["mqttSharedTenure"] = map[string]censusDisposition{
 		"Seq": {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the $MQTT_sess sequence at which this CONNECT's accept save landed, on the same stream as this ledger; the ordered tenure that decides which resume of a generation may acquire"},
 		"ID":  {kind: identityLocal, encoding: encJSON, reason: "a nonce minted with the CONNECT attempt, so two attempts at one accept sequence are still distinguishable"},
+	}
+	m["mqttSharedOwnership"] = map[string]censusDisposition{
+		"Epoch":    {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the account recovery epoch this record is stamped with; a reader of another epoch refuses it"},
+		"Group":    {kind: identityLocal, encoding: encJSON, reason: "the group key, as mqttSharedGroupRecord.Group; the record's own subject carries it and this member agrees with it"},
+		"Inc":      {kind: identityLocal, encoding: encJSON, reason: "the group incarnation the message was elected in, allocated by the group record's Next; carried by the subject too"},
+		"Seq":      {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the elected message's sequence, carried by the subject too. Alone it does not name a message: a recreated $MQTT_msgs issues it again, which is why TS stands beside it"},
+		"TS":       {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the elected message's store timestamp: the evidence that Seq still names the message elected, so a record about another message is an error and never an answer (sameSource)"},
+		"QoS":      {kind: notAnIdentity, encoding: encJSON, reason: "the QoS the message was elected at; it decides whether the election is final"},
+		"Acquired": {kind: notAnIdentity, encoding: encJSON, reason: "whether the QoS 1 owner took its first output action"},
+		"Owner":    {kind: embeddedType, embeds: "mqttSharedOwner", encoding: encJSON, reason: "the exchange elected, dispositioned under mqttSharedOwner; absent at QoS 0, which has no exchange"},
+	}
+	m["mqttSharedOwner"] = map[string]censusDisposition{
+		"IDHash": {kind: identityLocal, encoding: encJSON, reason: "the hash of the elected member's client ID, part of the exchange's address"},
+		"Gen":    {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the elected session's generation, part of the exchange's address"},
+		"Nonce":  {kind: identityLocal, encoding: encJSON, reason: "the elected exchange's lineage nonce: the identity the hash and the generation are the address of (owns)"},
+	}
+	m["mqttDeliveryBody"] = map[string]censusDisposition{
+		"Epoch":   {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the account recovery epoch this record is stamped with"},
+		"IDHash":  {kind: identityLocal, encoding: encJSON, reason: "the hash of the client ID; the body's subject carries it and this member agrees with it"},
+		"Gen":     {kind: identityLocal, lifecycle: "$MQTT_sess, which holds both this record and the record that issues the value since the 2026-11-09 merge, so only a recreation of that one stream, which takes this record with it, invalidates it", encoding: encJSON, reason: "the session generation; carried by the subject too"},
+		"Nonce":   {kind: identityLocal, encoding: encJSON, reason: "the lineage nonce of the exchange the body belongs to; carried by the subject too"},
+		"PI":      {kind: identityLocal, encoding: encJSON, reason: "the packet identifier the delivery was admitted at"},
+		"Seq":     {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the source message's sequence: history only, because the body carries the message and no reader asks $MQTT_msgs for it"},
+		"TS":      {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the source message's store timestamp, which the message expiry interval is measured from"},
+		"Group":   {kind: identityLocal, encoding: encJSON, reason: "the group the delivery was elected in, which a later authorization check needs as the queue"},
+		"Inc":     {kind: identityLocal, encoding: encJSON, reason: "the group incarnation the delivery was elected in; history only"},
+		"Subject": {kind: opaquePayload, encoding: encJSON, reason: "the NATS subject the message was published to, as bytes so that no encoding alters it; the topic is derived from it"},
+		"Props":   {kind: structuredBlob, decoder: "mqttForwardExpiry", encoding: encJSON, reason: "the publisher's MQTT 5 properties block, whose expiry interval is judged against TS at each send"},
+		"SubID":   {kind: notAnIdentity, encoding: encJSON, reason: "the Subscription Identifier this delivery carries; a client-chosen number that names nothing stored here"},
+		"Retain":  {kind: notAnIdentity, encoding: encJSON, reason: "the RETAIN flag this delivery carries"},
+		"Bytes":   {kind: notAnIdentity, encoding: encJSON, reason: "the payload's length"},
+		"Payload": {kind: opaquePayload, encoding: encRawBody, reason: "the application message, appended to the JSON part as raw bytes and never interpreted"},
 	}
 
 	// mqttRetainedMsg is the counterexample that makes property 2 concrete: no json
@@ -977,6 +1012,9 @@ func censusRoots() map[string]any {
 		// record (one per logical group) and the acquisition ledger (one per generation).
 		"mqttSharedGroupRecord": mqttSharedGroupRecord{},
 		"mqttSharedLedger":      mqttSharedLedger{},
+		"mqttSharedOwnership":   mqttSharedOwnership{},
+		// The message stored with a shared QoS 2 delivery, on $MQTT.inflight.ob.body.
+		"mqttDeliveryBody": mqttDeliveryBody{},
 	}
 }
 

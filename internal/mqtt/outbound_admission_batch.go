@@ -195,7 +195,7 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	if len(ready) == 0 {
 		return
 	}
-	sess.runAdmissionBatch(c, gen, epoch, auth, deps, ready, abandon, life, fg)
+	_ = sess.runAdmissionBatch(c, gen, epoch, auth, deps, ready, abandon, life, fg)
 }
 
 // admissionBatchPreamble is runInflightAdmission's preamble for each delivery: the allocation must
@@ -259,30 +259,44 @@ func (sess *mqttSession) admissionBatchPreamble(c *client, items []*mqttBatchAdm
 // ladder of its own. Neither starts once life has ended; what is left is abandoned as on
 // exhaustion (abandon skips what is already settled).
 //
+// It reports whether an elected delivery whose ownership could not be read stopped it. Everything
+// behind that delivery, in an enclosing split included, is abandoned rather than admitted past it;
+// the barrier ends with the flush (shared_election.go).
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
 	deps []mqttAdmitDependency, items []*mqttBatchAdmission, abandon func([]*mqttBatchAdmission),
-	life *mqttDeliveryLifecycle, fg mqttForegroundHandle) {
+	life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (blocked bool) {
 
 	for len(items) > 0 {
 		if life.over() {
 			abandon(items)
-			return
+			return false
 		}
 		if len(items) == 1 {
-			sess.admitBatchDeliverySingly(c, gen, items[0], life)
-			return
+			return !sess.admitBatchDeliverySingly(c, gen, items[0], life)
 		}
-		rest, single := sess.attemptAdmissionBatch(c, gen, epoch, auth, deps, items, abandon, life, fg)
+		rest, single, blocked := sess.attemptAdmissionBatch(c, gen, epoch, auth, deps, items, abandon, life, fg)
 		if single != nil {
 			if life.over() {
 				abandon(append([]*mqttBatchAdmission{single}, rest...))
-				return
+				return blocked
 			}
-			sess.admitBatchDeliverySingly(c, gen, single, life)
+			if !sess.admitBatchDeliverySingly(c, gen, single, life) {
+				abandon(rest)
+				return true
+			}
+		}
+		if blocked {
+			// Nothing behind the undecided delivery is in rest: the attempt abandoned it.
+			if len(rest) > 0 {
+				_ = sess.runAdmissionBatch(c, gen, epoch, auth, deps, rest, abandon, life, fg)
+			}
+			return true
 		}
 		items = rest
 	}
+	return false
 }
 
 // attemptAdmissionBatch runs one batch to its conclusion: landed (each delivery settled), abandoned,
@@ -292,7 +306,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 // Session lock NOT held on entry.
 func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
 	deps []mqttAdmitDependency, items []*mqttBatchAdmission,
-	abandon func([]*mqttBatchAdmission), life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (rest []*mqttBatchAdmission, single *mqttBatchAdmission) {
+	abandon func([]*mqttBatchAdmission), life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (rest []*mqttBatchAdmission, single *mqttBatchAdmission, blocked bool) {
 
 	ext := newDeliveryContentionExtension(sess, c, life)
 	budget := fg.budget(mqttForegroundAcquireAttempts)
@@ -308,7 +322,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		// attempt loops, which is the state the spent budget gives up in.
 		if attempt > 0 && life.over() {
 			abandon(items)
-			return nil, nil
+			return nil, nil, blocked
 		}
 		nonces := make([]string, len(items))
 		entries := make([]mqttAdmitPublishesEntry, len(items))
@@ -336,10 +350,10 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		switch verdict {
 		case mqttTransitionLanded, mqttTransitionSuperseded:
 			sess.settleLandedBatch(c, gen, items, life)
-			return nil, nil
+			return nil, nil, blocked
 		case mqttTransitionRetired:
 			// The generation retired: never a landed batch, never a resumed ladder.
-			return nil, nil
+			return nil, nil, blocked
 		case mqttTransitionUnresolved:
 			// NOTHING CAN BE CONCLUDED, so nothing may be retried or split: a re-attempt of a batch
 			// that landed would meet its own registers, and a split would re-admit its deliveries.
@@ -354,7 +368,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 					it.done = true
 				}
 			}
-			return nil, nil
+			return nil, nil, blocked
 		}
 		// POSITIVELY NEVER LANDED, or refused before it was submitted.
 		// A SPENT RECEIPT BUDGET is the session's, not one delivery's: every participant is released
@@ -364,17 +378,26 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 			for _, it := range items {
 				sess.releaseUnsubmittedAllocation(mqttLicenceOf(c), gen, it.subject, it.pi, it.jsDur, it.sseq, it.nonce)
 			}
-			return nil, nil
+			return nil, nil, blocked
 		}
 		lastErr = err
 		ext.noteWrite(err)
 		if !mqttIsStaleExpectation(err) {
 			// A refusal that is not contention: the first delivery takes the single ladder, whose
 			// classifier decides what its slot holds, and the rest are attempted again after it.
-			return items[1:], items[0]
+			kept, stop := sess.redecideBatch(c, items, abandon)
+			if blocked = blocked || stop; len(kept) == 0 {
+				return nil, nil, blocked
+			}
+			return kept[1:], kept[0], blocked
 		}
 		if out.Handle != nil && attempt+1 < budget {
 			sess.authorityContentionWait()
+		}
+		// WHOSE EACH MESSAGE IS NOW, before any of them is composed again.
+		kept, stop := sess.redecideBatch(c, items, abandon)
+		if items, blocked = kept, blocked || stop; len(items) == 0 {
+			return nil, nil, blocked
 		}
 		// WHICH SLOT, if any, made it stale: the store's create-only rejection cannot say, so each
 		// register subject is read, after the wait, in order.
@@ -384,11 +407,14 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 				continue
 			}
 			if k == 0 {
-				return items[1:], items[0]
+				return items[1:], items[0], blocked
 			}
 			// The deliveries before k are admitted first, as a batch of their own; k follows singly.
-			sess.runAdmissionBatch(c, gen, epoch, auth, deps, items[:k], abandon, life, fg)
-			return items[k+1:], items[k]
+			if sess.runAdmissionBatch(c, gen, epoch, auth, deps, items[:k], abandon, life, fg) {
+				abandon(items[k:])
+				return nil, nil, true
+			}
+			return items[k+1:], items[k], blocked
 		}
 	}
 	if lastErr == nil {
@@ -396,22 +422,24 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 	}
 	c.Errorf("MQTT: unable to admit %d deliveries for client %q: %v", len(items), sess.id, lastErr)
 	abandon(items)
-	return nil, nil
+	return nil, nil, blocked
 }
 
 // admitBatchDeliverySingly runs the single ladder for one delivery of a batch, under the custody
-// reservation the batch opened for it.
+// reservation the batch opened for it. It reports whether later deliveries may be admitted after it,
+// which an ownership that could not be read forbids.
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) admitBatchDeliverySingly(c *client, gen string, it *mqttBatchAdmission, life *mqttDeliveryLifecycle) {
+func (sess *mqttSession) admitBatchDeliverySingly(c *client, gen string, it *mqttBatchAdmission, life *mqttDeliveryLifecycle) bool {
 	if it.done {
-		return
+		return true
 	}
 	if h := mqttTestAdmissionBatchSingleHook.Get(); h != nil {
 		h(sess, it.nonce)
 	}
 	it.stored = sess.admitUnderReservation(c, gen, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
 	it.done = true
+	return it.shared == nil || it.shared.Election == nil || !it.shared.Election.undecided
 }
 
 // settleBatchAttempt records one batch attempt on every participant's reservation and settles it

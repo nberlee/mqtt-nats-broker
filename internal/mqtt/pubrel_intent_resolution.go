@@ -99,7 +99,7 @@ func (r *mqttIntentResolution) attempt(final bool) bool {
 	case mqttPubRelIntentUnresolved, mqttPubRelIntentStillOwed:
 		return false
 	case mqttPubRelIntentConfirmed:
-		if b := r.ack.slot.abandonedAck; b != nil && b.payload != _EMPTY_ {
+		if r.ack.slot.abandonedAck.selfContained() {
 			// An ABANDONED RETAINED exchange (issue #107 7c): no materializer owns its PUBREL — its
 			// advance created the canonical — so the confirmation installs and emits it here.
 			sess.continueAbandonedRetainedPubRel(r.c, r.key.name.pi, &r.ack)

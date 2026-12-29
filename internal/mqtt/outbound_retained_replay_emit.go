@@ -200,19 +200,18 @@ func (sess *mqttSession) replayDurableItem(c *client, r *mqttRetainedReplay, f m
 	// identifier whose register subject still holds another record is RE-ALLOCATED (consult 102):
 	// only once every attempt of the old allocation is proven never landed, under sess.mu, keeping
 	// the occupant's exclusions, bounded; the conflicting register is never reaped.
-	var l mqttLandedRegister
-	admitted := false
+	var first *mqttFirstSend
 	for collision := 0; collision < mqttRetainedCollisionAttempts; collision++ {
 		var occupied bool
 		var committed bool
-		l, admitted, occupied, committed = sess.admitRetainedCopy(c, r, f, m, seq)
+		first, occupied, committed = sess.admitRetainedCopy(c, r, f, m, seq)
 		if committed {
 			// LANDED BUT NOT PROMOTED: the exchange stands durably, so no pre-admission disposition
 			// applies. The connection is closed and the reconnect's resume restores it.
 			sess.oweRetainedClose(c, f.pi, f.nonce, "admitted PUBLISH")
 			return
 		}
-		if admitted || !occupied {
+		if first != nil || !occupied {
 			break
 		}
 		nf, ok := sess.reallocateRetained(c, f)
@@ -225,7 +224,7 @@ func (sess *mqttSession) replayDurableItem(c *client, r *mqttRetainedReplay, f m
 			break
 		}
 	}
-	if !admitted {
+	if first == nil {
 		unfinished(mqttRetainedStepRefused)
 		return
 	}
@@ -243,28 +242,15 @@ func (sess *mqttSession) replayDurableItem(c *client, r *mqttRetainedReplay, f m
 		sess.withdrawDepartedRetained(c, f.pi, f.nonce)
 		return
 	}
-	// 5. TRANSMIT, re-attempted while this connection still serves the subscription: a copy that
-	// could not be acquired has no source redelivery to retry it. Exhausted, the connection is
-	// closed and the reconnect's resume replays the exchange.
-	for attempt := 0; ; attempt++ {
-		if sess.transmitRetained(c, r, f, m, l, true) {
-			return
-		}
-		if attempt+1 >= mqttRetainedOwedAttempts {
-			sess.oweRetainedClose(c, f.pi, f.nonce, "PUBLISH")
-			return
-		}
-		time.Sleep(mqttRetainedStepBackoff(attempt))
-		sess.mu.Lock()
-		current := sess.c == c
-		sess.mu.Unlock()
-		if !current || c.isClosed() {
-			return
-		}
-		if c.retainedReplayDeparted(r) {
-			sess.withdrawDepartedRetained(c, f.pi, f.nonce)
-			return
-		}
+	// 5. TRANSMIT, at the copy's place in the connection's send order. A copy that could not be sent
+	// has no source redelivery to retry it: the continuation worker owes it, and exhausted closes the
+	// connection, whose resume replays the exchange. The driver waits, because its next item and the
+	// live QoS 0 deliveries behind this replay follow this one.
+	sess.sendFirstSends(c, true, nil)
+	select {
+	case <-first.done:
+	case <-r.depart:
+		sess.withdrawDepartedRetained(c, f.pi, f.nonce)
 	}
 }
 
@@ -285,18 +271,18 @@ func (sess *mqttSession) closeAbandonedMaterial(c *client, m *mqttRetainedManife
 	}
 }
 
-// admitRetainedCopy admits the copy and promotes the allocation. It returns the landed register.
+// admitRetainedCopy admits the copy, promotes the allocation and returns its place in the send order.
 func (sess *mqttSession) admitRetainedCopy(c *client, r *mqttRetainedReplay, f mqttRetainedFrame,
-	m *mqttRetainedManifest, mSeq uint64) (l mqttLandedRegister, admitted, occupied, committed bool) {
+	m *mqttRetainedManifest, mSeq uint64) (first *mqttFirstSend, occupied, committed bool) {
 
-	l, admitted, committed = sess.admitRetainedCopyOnce(c, r, f, m, mSeq)
-	if admitted || committed || c.retainedReplayDeparted(r) {
-		return l, admitted, false, committed
+	first, committed = sess.admitRetainedCopyOnce(c, r, f, m, mSeq)
+	if first != nil || committed || c.retainedReplayDeparted(r) {
+		return first, false, committed
 	}
 	// Every attempt was proven never landed (an unresolved one was settled before giving up), so
 	// a record standing on the subject that is not this allocation's is an occupant.
 	cur, smsg, lerr := sess.asm.loadInflightRecord(mqttInflightSubject(sess.idHash, f.ent.Gen, f.pi))
-	return l, false, lerr == nil && smsg != nil && (cur == nil || cur.Nonce != f.nonce), false
+	return nil, lerr == nil && smsg != nil && (cur == nil || cur.Nonce != f.nonce), false
 }
 
 // mqttRetainedCollisionAttempts bounds re-allocations for one retained item.
@@ -335,14 +321,14 @@ func (sess *mqttSession) reallocateRetained(c *client, f mqttRetainedFrame) (mqt
 // back to promote the allocation: it is never an unadmitted copy, so its caller must not take any
 // pre-admission disposition over it.
 func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay, f mqttRetainedFrame,
-	m *mqttRetainedManifest, mSeq uint64) (l mqttLandedRegister, admitted, committed bool) {
+	m *mqttRetainedManifest, mSeq uint64) (first *mqttFirstSend, committed bool) {
 
 	sess.mu.Lock()
 	gen, regClaim, regClaimSeq := sess.gen, sess.regClaim, sess.seq
 	opened := gen == f.ent.Gen && sess.openAdmissionCustodyLocked(gen, f.pi, f.nonce)
 	sess.mu.Unlock()
 	if !opened {
-		return mqttLandedRegister{}, false, false
+		return nil, false
 	}
 	defer sess.finishAdmissionCustody(gen, f.nonce)
 	reg := &mqttInflightRecord{
@@ -351,13 +337,30 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 	}
 	subject := mqttInflightSubject(sess.idHash, gen, f.pi)
 	landed := false
+	// THE ORDER IS HELD from a submission to the placement, and let go only once the attempt is proven
+	// never landed (mqttSendOrder.admit).
+	held := false
+	submit := func() {
+		if !held {
+			c.mqtt.order.admit.Lock()
+			held = true
+		}
+	}
+	unsubmitted := func() {
+		if held {
+			c.mqtt.order.admit.Unlock()
+			held = false
+		}
+	}
+	defer unsubmitted()
 	for attempt := 0; attempt < mqttRetainedStepAttempts && !landed; attempt++ {
 		if c.retainedReplayDeparted(r) {
-			return mqttLandedRegister{}, false, false
+			return nil, false
 		}
 		if !sess.admitBackgroundAuthority() {
-			return mqttLandedRegister{}, false, false
+			return nil, false
 		}
+		submit()
 		out, err := sess.jsa.opAdmitRetained(&mqttAdmitRetainedRequest{
 			ID: sess.id, Epoch: sess.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-admit-retained",
 			Gen: f.ent.Gen, Tenure: f.ent.Tenure, Register: reg, Manifest: m, ManifestSeq: mSeq,
@@ -367,7 +370,7 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 			break
 		}
 		if errors.Is(err, errMQTTEntitlementEnded) && out.Handle == nil {
-			return mqttLandedRegister{}, false, false
+			return nil, false
 		}
 		// EVERY VERDICT IS CLASSIFIED: only a positively never-landed attempt may be re-submitted or
 		// lead to a pre-admission disposition. A landing the custody settlement could not see is
@@ -387,16 +390,17 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 			}
 			if v == mqttTransitionUnresolved {
 				// Still unresolved past the bound: possibly landed, so never unadmitted.
-				return mqttLandedRegister{}, false, true
+				return nil, true
 			}
 			if v == mqttTransitionRetired {
 				// The generation retired: nothing is re-admitted or unadmitted for it.
 				sess.mu.Lock()
 				sess.custody.attemptRetired(gen, f.nonce, out.Handle)
 				sess.mu.Unlock()
-				return mqttLandedRegister{}, false, true
+				return nil, true
 			}
 		}
+		unsubmitted()
 		time.Sleep(mqttRetainedStepBackoff(attempt))
 		// The copy may have moved (another admission is impossible; a close is not): re-read. A
 		// copy naming THIS exchange as admitted is the durable proof that an attempt landed.
@@ -410,15 +414,15 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 		}
 		if lerr != nil {
 			// Unreadable is not "not admitted": an earlier attempt may have landed.
-			return mqttLandedRegister{}, false, true
+			return nil, true
 		}
 		if !mqttManifestAdmits(cur) || cur.Admitted != _EMPTY_ {
-			return mqttLandedRegister{}, false, false
+			return nil, false
 		}
 		m, mSeq = cur, seq
 	}
 	if !landed {
-		return mqttLandedRegister{}, false, false
+		return nil, false
 	}
 	// LANDED: the readback that promotes the allocation is re-attempted, never read as "not
 	// admitted" — a failed read here says nothing about the durable exchange, which stands.
@@ -430,7 +434,7 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 		if lerr != nil || smsg == nil || cur == nil || cur.Nonce != f.nonce {
 			continue
 		}
-		l = mqttLandedRegister{gen: gen, pi: f.pi, regSeq: smsg.Sequence, nonce: f.nonce, lin: reg.Lin, qos: f.qos}
+		l := mqttLandedRegister{gen: gen, pi: f.pi, regSeq: smsg.Sequence, nonce: f.nonce, lin: reg.Lin, qos: f.qos}
 		load := sess.asm.loadInflightMarker(mqttMarkerCallerStore, subject)
 		if load.kind != mqttInflightResponsePresent || load.marker == nil || load.marker.Nonce != f.nonce {
 			continue
@@ -444,13 +448,16 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 		ok := prev != nil && prev.regPending && prev.regNonce == f.nonce &&
 			sess.setPendingLocked(mqttPendingPublishMap, f.pi, mqttExpectExactly(prev),
 				mqttPromoteRetainedLanded(prev, l, load.seq, *slot, m.Inc))
+		if ok {
+			first = c.queueFirstSendLocked(f, &mqttReplayMaterial{m: m, data: f.mat.Data}, r)
+		}
 		sess.mu.Unlock()
-		return l, ok, !ok
+		return first, !ok
 	}
-	return l, false, true
+	return nil, true
 }
 
-// transmitRetained puts the admitted copy on the wire through the ordinary send section: the
+// transmitRetained puts an admitted self-contained PUBLISH on the wire through the ordinary send section: the
 // section, the durable action, the marker's confirmed delete as intent, then the authorized write.
 //
 // It reports whether the PUBLISH is SETTLED for this connection: written, handed to its
@@ -460,26 +467,32 @@ func (sess *mqttSession) admitRetainedCopyOnce(c *client, r *mqttRetainedReplay,
 // source redelivery to retry it. background marks the driver's own sections
 // (outbound_foreground_priority.go).
 func (sess *mqttSession) transmitRetained(c *client, r *mqttRetainedReplay, f mqttRetainedFrame,
-	m *mqttRetainedManifest, l mqttLandedRegister, background bool) bool {
+	mat *mqttReplayMaterial, background bool) bool {
 
 	// JUDGED BEFORE THE SEND SECTION: an acquisition under this connection's tenure would make the
 	// delivery this connection's quota, which no abandonment may then release (outbound_retained_abandon.go).
-	verdict, reason := c.retainedReplayVerdict(f, m)
+	verdict, reason := c.retainedReplayVerdict(f.pi, f.qos, mat)
 	if h := sess.testRetainedVerdict.Load(); h != nil {
 		verdict, reason = (*h)(verdict, reason)
 	}
 	sess.mu.Lock()
 	// NOT THIS ALLOCATION'S ANY MORE (answered, withdrawn, abandoned, replaced): settled here, so a
 	// refusal below can be treated as retryable without retrying an exchange that moved on.
-	if p := sess.pendingPublish[f.pi]; p == nil || p.regNonce != f.nonce ||
-		(p.kind != mqttPendingRetained && !p.regPending) {
+	p := sess.pendingPublish[f.pi]
+	if p == nil || p.regNonce != f.nonce || (p.kind != mqttPendingRetained && !p.regPending) {
 		sess.mu.Unlock()
 		return true
 	}
+	expired := verdict == mqttRetainedReplayServable && !p.transmitted && mat.expired()
 	// THE RESERVATION IS HANDED FROM THE SNAPSHOT'S RETAINED HOLD TO THE SEND SECTION in one
 	// critical section: the retained hold would make the section refuse, and dropping it first
 	// would leave the identifier unreserved in between.
 	sess.handRetainedHoldToSectionLocked(f.pi)
+	if expired {
+		sess.mu.Unlock()
+		sess.withdrawRetainedUnsent(c, f.pi, f.nonce, background)
+		return true
+	}
 	if verdict != mqttRetainedReplayServable {
 		if verdict != mqttRetainedReplayRefused {
 			// INDETERMINATE decides nothing: the hold goes back and the PUBLISH stays owed.
@@ -488,7 +501,7 @@ func (sess *mqttSession) transmitRetained(c *client, r *mqttRetainedReplay, f mq
 			return false
 		}
 		sess.mu.Unlock()
-		sess.disposeUnservableRetained(c, f.pi, f.nonce, m, reason, background)
+		sess.disposeUnservableRetained(c, f.pi, f.nonce, mat, reason, background)
 		return true
 	}
 	sendTok, sendOK := sess.beginSendLocked(c, f.pi, _EMPTY_, 0)
@@ -512,7 +525,7 @@ func (sess *mqttSession) transmitRetained(c *client, r *mqttRetainedReplay, f mq
 	if !sess.acquirePublishAction(c, f.pi, &sendTok) {
 		return false
 	}
-	prep, fits := c.mqttPrepareRetainedPublish(f, m, sendTok.dup)
+	prep, fits := c.mqttPrepareReplay(f.pi, f.qos, mat, sendTok.dup)
 	if !fits {
 		return false // judged before the section, so unreachable; nothing written, still owed
 	}
@@ -534,7 +547,9 @@ func (sess *mqttSession) transmitRetained(c *client, r *mqttRetainedReplay, f mq
 // and the snapshot's bytes: RETAIN set, full topic (never an alias), the remaining Message Expiry
 // Interval from the absolute deadline, the delivery's own Subscription Identifier, and the Maximum
 // Packet Size checked on the frame as built.
-func (cc *client) mqttPrepareRetainedPublish(f mqttRetainedFrame, m *mqttRetainedManifest, dup bool) (mqttPreparedPublish, bool) {
+func (cc *client) mqttPrepareRetainedPublish(pi uint16, qos byte, m *mqttRetainedManifest, data []byte,
+	dup bool) (mqttPreparedPublish, bool) {
+
 	v5 := cc.mqtt.proto == mqttProtoLevel5
 	var props []byte
 	if v5 {
@@ -550,9 +565,9 @@ func (cc *client) mqttPrepareRetainedPublish(f mqttRetainedFrame, m *mqttRetaine
 			props = mqttInjectSubID(props, int(m.SubID))
 		}
 	}
-	prep := mqttPreparedPublish{pi: f.pi, qos: f.qos, dup: dup, retain: true, v5: v5,
-		topic: []byte(m.Topic), msg: f.mat.Data, props: props}
-	prep.flags, prep.header = mqttMakePublishHeader(f.pi, f.qos, dup, true, v5, prep.topic, props, len(prep.msg))
+	prep := mqttPreparedPublish{pi: pi, qos: qos, dup: dup, retain: true, v5: v5,
+		topic: []byte(m.Topic), msg: data, props: props}
+	prep.flags, prep.header = mqttMakePublishHeader(pi, qos, dup, true, v5, prep.topic, props, len(prep.msg))
 	if mp := cc.mqtt.maxPacketSize; mp != 0 && len(prep.header)+len(prep.msg) > int(mp) {
 		return prep, false
 	}
@@ -576,7 +591,7 @@ func (sess *mqttSession) continueAbandonedRetainedPubRel(c *client, pi uint16, a
 	installed, owned := sess.installAbandonedRetainedPubRel(c, pi, ack)
 	switch {
 	case installed:
-		sess.emitRetainedPubRel(c, pi)
+		sess.queuePubRel(c, pi)
 	case owned:
 		snap := *ack
 		sess.oweRetained(&mqttRetainedOwed{c: c, pi: pi, nonce: ack.regNonce, kind: mqttRetainedOwedInstall, snap: &snap})
@@ -611,27 +626,13 @@ func (sess *mqttSession) installAbandonedRetainedPubRel(c *client, pi uint16, ac
 	return false, true
 }
 
-// emitRetainedPubRel transmits a retained exchange's PUBREL DIRECTLY, after its PUBREC advance
-// created the canonical record in the $MQTT.inflight. space (issue #107 7c): there is no $MQTT_out delivery to
-// carry it, so this is the delivery callback's acquire, bind, enter and write, from the register.
-// An emission that could not complete is OWNED by the continuation worker while this connection
-// lives; an ended entitlement writes nothing, and the successor's resume replays the PUBREL from
-// the canonical.
+// emitRetainedPubRelOnce transmits a self-contained exchange's PUBREL DIRECTLY, after its PUBREC advance
+// created the canonical record in the $MQTT.inflight. space (issue #107 7c): there is no $MQTT_out
+// delivery to carry it, so this is the delivery callback's acquire, bind, enter and write, from the
+// register. Its callers keep the connection's PUBRELs in order (outbound_send_order.go); an ended
+// entitlement writes nothing, and the successor's resume replays the PUBREL from the canonical.
 //
-// No lock held on entry.
-func (sess *mqttSession) emitRetainedPubRel(c *client, pi uint16) {
-	sess.mu.Lock()
-	var nonce string
-	if rel := sess.pendingPubRel[pi]; rel != nil {
-		nonce = rel.regNonce
-	}
-	sess.mu.Unlock()
-	if !sess.emitRetainedPubRelOnce(c, pi, nonce, nil) {
-		sess.ownRetainedOwed(c, pi, nonce, mqttRetainedOwedPubRel)
-	}
-}
-
-// emitRetainedPubRelOnce makes one emission and reports whether the PUBREL is SETTLED for this
+// It makes one emission and reports whether the PUBREL is SETTLED for this
 // connection: written, owed by nobody here (no retained PUBREL entry of this allocation, a register
 // past or not at pubrel_ready), or owed to a successor (the entitlement ended). Every other exit —
 // an unreadable register, an unattributable one, an action not acquired, a live section, a refused
@@ -650,12 +651,15 @@ func (sess *mqttSession) emitRetainedPubRelOnce(c *client, pi uint16, nonce stri
 	if rel == nil || rel.kind != mqttPendingRetained || rel.ev.gen == _EMPTY_ || rel.regNonce != nonce {
 		return true // not this allocation's PUBREL entry: its PUBCOMP or its replacement owns it
 	}
+	if h := mqttTestRetainedPubRelRefusedHook.Get(); h != nil && h(sess, pi) {
+		return false
+	}
 	subject := mqttInflightSubject(sess.idHash, rel.ev.gen, pi)
 	cur, smsg, lerr := as.loadInflightRecord(subject)
 	if lerr != nil {
 		return false
 	}
-	if smsg == nil || cur == nil || !cur.retainedSource() || cur.State != mqttInflightPubRelReady ||
+	if smsg == nil || cur == nil || !cur.selfContained() || cur.State != mqttInflightPubRelReady ||
 		cur.Lin != rel.ev.lin {
 		return true
 	}
@@ -703,6 +707,10 @@ func (sess *mqttSession) emitRetainedPubRelOnce(c *client, pi uint16, nonce stri
 	}
 	return true
 }
+
+// mqttTestRetainedPubRelRefusedHook, when it returns true, fails an emission before it acquires
+// anything. Nil in production.
+var mqttTestRetainedPubRelRefusedHook = new(mqttKnob[func(sess *mqttSession, pi uint16) bool])
 
 // mqttTestRetainedPubRelEnteredV runs on a retained PUBREL after its write entry succeeded and its
 // relinquish is armed, before the authorized write, so a test can capture the exact holder that

@@ -122,7 +122,7 @@ func (sess *mqttSession) intendPubRelSlot(c *client, ack *mqttPending) (out mqtt
 		if cur.State == mqttInflightDeliveryAbandoned && !sess.bindAbandonedAckOrigin(ack, cur) {
 			return mqttPubRelIntentOther
 		}
-		if retained = cur.retainedSource(); retained && relID == _EMPTY_ {
+		if retained = cur.selfContained(); retained && relID == _EMPTY_ {
 			relID = mqttNewInflightNonce()
 		}
 		x, ok := sess.ackExchangeFor(cur, ack.slot.name.gen)
@@ -380,6 +380,12 @@ func (sess *mqttSession) scheduleIntentResolution(c *client, pi uint16, removed 
 		srv.owedIntents = make(map[mqttIntentResolutionKey]*mqttIntentResolution)
 	}
 	r := srv.owedIntents[key]
+	if r != nil && r.c != c && removed.slot.abandonedAck.selfContained() {
+		// Another connection brought the PUBREC again. The earlier one's resolver would confirm the intent and
+		// end without a PUBREL, because it installs for its own connection only. It is replaced, and stops at
+		// its next look at the map.
+		r = nil
+	}
 	if r == nil {
 		r = &mqttIntentResolution{key: key, srv: srv, c: c, ack: *removed}
 		// The exact placeholder, if any, is the only one rollback may remove.
@@ -2007,10 +2013,13 @@ func (sess *mqttSession) finalizeTerminalSlotObserved(ref mqttInflightSlotRef) (
 	// finished that exchange. Here PUBCOMP already supplies that proof, and Lost's positive
 	// meaning is that nothing can ever re-offer this source. This is the completed-drain
 	// case: its claim was durably removed and its consumer was then deleted before PUBCOMP.
-	// A RETAINED exchange has no source to re-offer and no $MQTT_out record (issue #107 7c): its
+	// A SELF-CONTAINED exchange has no source to re-offer and no $MQTT_out record (issue #107 7c): its
 	// canonical PUBREL is the in-flight record its PUBREC created, removed by exact identity.
-	retainedSlot := cur.retainedSource()
+	retainedSlot := cur.selfContained()
 	if retainedSlot && !sess.disposeRetainedRel(cur) {
+		return mqttTerminalIndeterminate, _EMPTY_
+	}
+	if cur.bodySource() && sess.jsa.deleteDeliveryBody(getHash(sess.id), ref.name.gen, cur.Lin) != nil {
 		return mqttTerminalIndeterminate, _EMPTY_
 	}
 	if !retainedSlot && mqttInflightSourceMayReoffer(sess.asm.inflightSourceState(cur)) {

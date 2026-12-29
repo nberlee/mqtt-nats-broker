@@ -57,6 +57,8 @@ const (
 	// goldenFastPI is the identifier the fast delivery goes out under: the session's first
 	// allocation.
 	goldenFastPI = 1
+	// goldenSharedPI is the identifier of the shared QoS 2 delivery, for the same reason.
+	goldenSharedPI = 1
 )
 
 // storeFormatStartNATS starts an embedded nats-server on dir.
@@ -170,11 +172,18 @@ func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 
 	// 5. A shared-group member. MQTT 5: 3.1.1 parses "$share/..." as a literal filter.
 	sc, sr, _ := storeFormatConnectShared(t, o)
-	codes := testMQTTSubV5(t, sc, sr, 1, []mqttV5SubFilter{{topic: "$share/" + goldenGroup + "/golden/s", opts: 1}})
-	if len(codes) != 1 || codes[0] != 1 {
-		t.Fatalf("shared SUBACK %v, want [1]", codes)
+	codes := testMQTTSubV5(t, sc, sr, 1, []mqttV5SubFilter{{topic: "$share/" + goldenGroup + "/golden/s", opts: 1},
+		{topic: "$share/" + goldenGroup + "/golden/s2", opts: 2}})
+	if len(codes) != 2 || codes[0] != 1 || codes[1] != 2 {
+		t.Fatalf("shared SUBACK %v, want [1 2]", codes)
 	}
 	testMQTTFlush(t, sc, nil, sr)
+	//    A shared QoS 2 delivery it received and did not answer: the store holds the message and the
+	//    record that this member owns it.
+	testMQTTPublish(t, pc, pr, 2, false, false, "golden/s2", 5, []byte(goldenPayload))
+	if qos, spi := testMQTTReadPublishV5(t, sr, "golden/s2", []byte(goldenPayload)); qos != 2 || spi != goldenSharedPI {
+		t.Fatalf("%s: the shared delivery went out at QoS %d under %d, want QoS 2 under %d", goldenShared, qos, spi, goldenSharedPI)
+	}
 	testMQTTDisconnect(t, sc, nil)
 	sc.Close()
 
@@ -209,8 +218,8 @@ func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 }
 
 // storeFormatScenarioStreams are the streams the scenario must leave non-empty, with
-// the minimum record count each. $MQTT_willq and $MQTT_qos2assign stay empty: a
-// delayed Will needs a session-expiry clock, and nothing writes the assignment stream.
+// the minimum record count each. $MQTT_willq stays empty: a delayed Will needs a
+// session-expiry clock.
 // $MQTT_sess carries three record families, so its count alone would not show each
 // was exercised; storeFormatScenarioSubjects pins them one by one.
 var storeFormatScenarioStreams = map[string]uint64{
@@ -523,6 +532,13 @@ func storeFormatReadBack(t *testing.T, s *Server, o *Options) {
 	if !present {
 		t.Fatalf("%s: the never-expiring session was not restored", goldenShared)
 	}
+	//    The unanswered QoS 2 delivery comes first, from its stored message, and completes.
+	if qos, spi := testMQTTReadPublishV5(t, sr, "golden/s2", []byte(goldenPayload)); qos != 2 || spi != goldenSharedPI {
+		t.Fatalf("%s: the stored delivery came at QoS %d under %d, want QoS 2 under %d", goldenShared, qos, spi, goldenSharedPI)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, sc, goldenSharedPI)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, sr, goldenSharedPI)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, sc, goldenSharedPI)
 	testMQTTPublish(t, pc, pr, 1, false, false, "golden/s", 2, []byte(goldenPayload))
 	qos, spi := testMQTTReadPublishV5(t, sr, "golden/s", []byte(goldenPayload))
 	if qos != 1 {

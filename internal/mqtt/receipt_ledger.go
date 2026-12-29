@@ -299,9 +299,9 @@ func (l *mqttReceiptLedger) register(rec *mqttReceiptAttempt, exp uint64) error 
 }
 
 // returned records what one registered submission's own return established. commit says whether it
-// was the attempt's commit (else its abort); exp is its expectation, ackSeq the sequence of an
-// acknowledged batch.
-func (l *mqttReceiptLedger) returned(rec *mqttReceiptAttempt, commit bool, res mqttSubmissionResult, exp, ackSeq uint64) {
+// was the attempt's commit (else its abort); exp is its expectation, authSeq the authority's sequence
+// in an acknowledged batch, which is not the acknowledged one when members follow the authority.
+func (l *mqttReceiptLedger) returned(rec *mqttReceiptAttempt, commit bool, res mqttSubmissionResult, exp, authSeq uint64) {
 	l.mu.Lock()
 	rec.active--
 	switch res {
@@ -311,7 +311,7 @@ func (l *mqttReceiptLedger) returned(rec *mqttReceiptAttempt, commit bool, res m
 		} else {
 			l.decideLocked(rec, mqttTransitionNeverLanded)
 		}
-		rec.evidence = max(rec.evidence, ackSeq)
+		rec.evidence = max(rec.evidence, authSeq)
 	case mqttSubmissionRefused:
 		// A refused COMMIT never lands; the attempt never landed only if no other copy of it can.
 		if commit && !rec.commitAmbiguous && rec.active == 0 {

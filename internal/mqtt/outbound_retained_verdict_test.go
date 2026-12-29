@@ -42,7 +42,7 @@ func TestRetainedReplayVerdict(t *testing.T) {
 	}
 	e.c.mqtt.proto = mqttProtoLevel5
 	m := &mqttRetainedManifest{Topic: "rv/t"}
-	f := mqttRetainedFrame{pi: 1, qos: 1, mat: &mqttRetainedMaterial{Topic: "rv/t", QoS: 1, Data: []byte(strings.Repeat("x", 100))}}
+	mat := &mqttReplayMaterial{m: m, data: []byte(strings.Repeat("x", 100))}
 	for _, tc := range []struct {
 		name    string
 		valid   bool
@@ -61,7 +61,7 @@ func TestRetainedReplayVerdict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setPerms(tc.valid, tc.deny...)
 			e.c.mqtt.maxPacketSize = tc.mps
-			v, reason := e.c.retainedReplayVerdict(f, m)
+			v, reason := e.c.retainedReplayVerdict(1, 1, mat)
 			if v != tc.verdict || reason != tc.reason {
 				t.Fatalf("verdict %v reason %q, want %v %q", v, reason, tc.verdict, tc.reason)
 			}
@@ -97,8 +97,8 @@ func TestRetainedReplayVerdict(t *testing.T) {
 			if subj, err := mqttTopicToNATSPubSubject([]byte(m.Topic)); err != nil || string(subj) == tc.subject {
 				t.Fatalf("topic %q rebuilds %q (%v): the fixture no longer models a lost subject", m.Topic, subj, err)
 			}
-			f := mqttRetainedFrame{pi: 1, qos: 1, mat: &mqttRetainedMaterial{Topic: m.Topic, QoS: 1, Data: []byte("x")}}
-			if v, reason := e.c.retainedReplayVerdict(f, m); v != tc.verdict {
+			mat := &mqttReplayMaterial{m: m, data: []byte("x")}
+			if v, reason := e.c.retainedReplayVerdict(1, 1, mat); v != tc.verdict {
 				t.Fatalf("verdict %v reason %q, want %v", v, reason, tc.verdict)
 			}
 		})

@@ -32,7 +32,8 @@ import (
 //     carries no incarnation and is an unsupported persisted shape.
 //   - sweepSharedGroupRetirements walks the group records and finishes every retiring entry
 //     whose leaver crashed inside L2: the consumer's deletion classified (a consumer already
-//     gone is `gone`) and the entry removed.
+//     gone is `gone`) and the entry removed. It also removes the ownerships that a writer paused
+//     across a retirement stored after its purge.
 //   - sweepAcqReleaseVerdicts is a pass OF ITS OWN over the session records that EXECUTES
 //     committed release verdicts, connected or not — the verdict is the release authority,
 //     and a hard crash leaves DisconnectedAt at zero on a record nothing else revisits when its
@@ -44,7 +45,8 @@ import (
 //     owner.
 //
 // Every arm acts only on records it READ. Exhaustion of any walk authorizes nothing, and
-// neither record class in the $MQTT.shared. space is ever deleted.
+// none deletes a group record or a ledger. removeLateOwnerships deletes the ownership records of
+// retired incarnations only.
 
 // mqttSharedConsumerDisposition is what the consumer sweep decided about one shared consumer.
 type mqttSharedConsumerDisposition uint8
@@ -175,7 +177,39 @@ func (as *mqttAccountSessionManager) sweepSharedGroupRetirements(s *Server) {
 				s.Debugf("MQTT shared group sweep: finishing the retirement of incarnation %d of %q: %v", inc, g.Group, err)
 			}
 		}
+		for _, inc := range as.lateOwnershipProbes(g) {
+			if err := as.jsa.removeLateOwnerships(g.Group, inc); err != nil {
+				s.Debugf("MQTT shared group sweep: removing late ownerships of incarnation %d of %q: %v", inc, g.Group, err)
+			}
+		}
 	}
+}
+
+// lateOwnershipProbes is what this pass probes of a group (retiredToProbe), and moves its cursor. Group
+// records are never deleted, so neither is a cursor.
+func (as *mqttAccountSessionManager) lateOwnershipProbes(g *mqttSharedGroupRecord) []uint64 {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	if as.sharedProbeAt == nil {
+		as.sharedProbeAt = make(map[string]uint64)
+	}
+	incs, next := g.retiredToProbe(as.sharedProbeAt[g.Group])
+	as.sharedProbeAt[g.Group] = next
+	return incs
+}
+
+// removeLateOwnerships removes the ownerships stored under a retired incarnation after its purge. A first
+// election at QoS 0 carries no authority the retirement moved and expects no record the purge removed, so
+// one paused across it can still land. It elects nobody, because the incarnation's consumer is gone; it only takes up space.
+//
+// NO MARK SAYS THAT AN INCARNATION IS CLEAN: a writer can be paused for longer than any mark waits. The
+// listing comes first because an empty purge is still a write on every replica.
+func (jsa *mqttJSA) removeLateOwnerships(qkey string, inc uint64) error {
+	subs, _, err := jsa.streamSubjects(mqttSessStreamName, mqttSharedOwnershipIncFilter(qkey, inc))
+	if err != nil || len(subs) == 0 {
+		return err
+	}
+	return jsa.purgeSharedOwnerships(qkey, inc)
 }
 
 // mqttSharedVerdictObservation is one pass's reading of a record's verdicts, keyed by the

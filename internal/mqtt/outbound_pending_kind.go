@@ -451,6 +451,15 @@ func mqttPromoteRetainedLanded(prev *mqttPending, l mqttLandedRegister, markerSe
 	return &next
 }
 
+// mqttPromoteBodyLanded is mqttPromoteRetainedLanded for a delivery stored with its message, named by
+// the message's digest.
+func mqttPromoteBodyLanded(prev *mqttPending, l mqttLandedRegister, markerSeq uint64, slot mqttInflightSlotRef,
+	digest string) *mqttPending {
+	next := mqttPromoteRetainedLanded(prev, l, markerSeq, slot, _EMPTY_)
+	next.body = digest
+	return next
+}
+
 // mqttNewPubRelSuccessor is the PUBREL-phase entry that follows a PUBREC or a redelivery. It
 // inherits its predecessor's kind and evidence and never mints authority: the PUBREL
 // predecessor first, else the PUBLISH entry, else a Hold. The exchange's durable identity (slot,
@@ -464,6 +473,7 @@ func mqttNewPubRelSuccessor(rel, pub *mqttPending, jsDur string, sseq uint64, re
 	if src != nil {
 		next.kind, next.ev = src.kind, src.ev
 		next.slot, next.regSeq, next.regNonce, next.custody = src.slot, src.regSeq, src.regNonce, src.custody
+		next.body = src.body
 	}
 	return next
 }
@@ -483,13 +493,10 @@ func mqttPromotePubRelAction(act *mqttSendAction, jsDur string, sseq uint64, rep
 // the ledger to hold its lineage.
 func mqttRecoveredRetainedPending(gen string, rr *mqttRecoveredRetained, slot mqttInflightSlotRef) *mqttPending {
 	next := &mqttPending{kind: mqttPendingRetained, ev: mqttEvidenceFromRecord(gen, rr.rec), qos: rr.rec.QoS,
-		regSeq: rr.seq, regNonce: rr.rec.Nonce, slot: slot, custody: true}
+		regSeq: rr.seq, regNonce: rr.rec.Nonce, slot: slot, custody: true, body: rr.rec.Body, streamOrder: rr.order}
 	if rr.kind == mqttRecoveredRetainedPublish {
 		next.markerSeq, next.transmitted = rr.markerSeq, rr.transmitted
-		next.retainedReplay = &mqttRetainedReplayMaterial{m: rr.m, data: rr.data}
-		if rr.m != nil {
-			next.retainedInc = rr.m.Inc
-		}
+		next.retainedReplay, next.retainedInc = rr.mat, rr.mat.inc()
 	}
 	return next
 }
@@ -499,7 +506,7 @@ func mqttRecoveredRetainedPending(gen string, rr *mqttRecoveredRetained, slot mq
 func mqttWithRetainedReplay(prev *mqttPending, rr *mqttRecoveredRetained) *mqttPending {
 	next := *prev
 	next.markerSeq, next.transmitted = rr.markerSeq, rr.transmitted
-	next.retainedReplay = &mqttRetainedReplayMaterial{m: rr.m, data: rr.data}
+	next.retainedReplay, next.streamOrder = rr.mat, rr.order
 	return &next
 }
 

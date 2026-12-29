@@ -35,7 +35,6 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			entry  func(r *testSharedAdmitRig) (sid string, cc map[string]any)
-			member string // one more top-level member of the record, instead of a Cons entry
 			refuse bool
 		}{
 			// Each refused row carries exactly one of the three marks.
@@ -51,9 +50,6 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 				entry: func(r *testSharedAdmitRig) (string, map[string]any) {
 					return "plain/topic", map[string]any{"durable_name": r.dur}
 				}},
-			// The state of the removed shared QoS 2 experiment is refused by the same decode, and
-			// its references-only reading (mqttRetiredSessionReferences) must not reach an executor.
-			{name: "a member of the removed shared QoS 2 experiment", refuse: true, member: "q2affgen"},
 			{name: "control: the record as saved"},
 		} {
 			t.Run(exec.name+"/"+tc.name, func(t *testing.T) {
@@ -81,9 +77,6 @@ func TestReleaseVerdictsAreNotExecutedFromAnUnsupportedRecord(t *testing.T) {
 				if tc.entry != nil {
 					sid, cc := tc.entry(r)
 					testRewriteSessionRecordCons(t, r.e, sess.id, sid, cc)
-				}
-				if tc.member != _EMPTY_ {
-					testRewriteSessionRecord(t, r.e, sess.id, func(m map[string]any) { m[tc.member] = "x" })
 				}
 
 				exec.run(r, gen)

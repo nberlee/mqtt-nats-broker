@@ -1489,13 +1489,13 @@ func TestMQTTv5SharedSubscriptionMixedQoS(t *testing.T) {
 	testMQTTExpectNothing(t, r1)
 }
 
-func TestMQTTv5SharedSubscriptionQoS2ProductionCeiling(t *testing.T) {
+func TestMQTTv5SharedSubscriptionIsGrantedQoS2(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptionsV5()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	const clientID = "q2share-capped"
+	const clientID = "q2share"
 	ci := &mqttV5ConnInfo{clientID: clientID, props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	sp, reason, props := testMQTTReadConnAckV5(t, r)
@@ -1512,58 +1512,42 @@ func TestMQTTv5SharedSubscriptionQoS2ProductionCeiling(t *testing.T) {
 		{topic: "$share/g/foo", opts: 2},
 		{topic: "ordinary", opts: 2},
 	})
-	if len(codes) != 2 || codes[0] != 1 || codes[1] != 2 {
-		t.Fatalf("Expected shared QoS2 to be capped while ordinary QoS2 remains available, got %v", codes)
+	if len(codes) != 2 || codes[0] != 2 || codes[1] != 2 {
+		t.Fatalf("Expected QoS 2 on the shared and the ordinary subscription, got %v", codes)
 	}
 
 	ps, _, ok := testMQTTLoadSessionRecord(t, s, clientID, clientID)
 	if !ok {
 		t.Fatal("Expected the persistent session record")
 	}
-	if got := ps.SharedSubs["$share/g/foo"]; got.QoS != 1 {
-		t.Fatalf("Persisted shared QoS = %v, want 1", got.QoS)
+	if got := ps.SharedSubs["$share/g/foo"]; got.QoS != 2 {
+		t.Fatalf("Persisted shared QoS = %v, want 2", got.QoS)
 	}
 	if got := ps.Subs["ordinary"]; got != 2 {
 		t.Fatalf("Persisted ordinary QoS = %v, want 2", got)
 	}
 
 	// Leave the persistent member offline, then publish at QoS 2. The group
-	// consumer retains the message at the granted QoS 1 boundary.
+	// consumer keeps the message for it.
 	testMQTTDisconnect(t, c, nil)
 	c.Close()
-	pubc, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "q2share-capped-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	pubc, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "q2share-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pubc.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pubc, pubr, 2, false, false, "foo", 1, []byte("capped"))
+	testMQTTPublish(t, pubc, pubr, 2, false, false, "foo", 1, []byte("m"))
 
 	c, r = testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	if sp, _, _ := testMQTTReadConnAckV5(t, r); !sp {
-		t.Fatal("Expected the capped shared subscription to survive session resume")
+		t.Fatal("Expected the shared subscription to survive session resume")
 	}
-	qos, pi := testMQTTReadPublishV5(t, r, "foo", []byte("capped"))
-	if qos != 1 {
-		t.Fatalf("QoS2 publication reached the capped shared member at QoS %v, want 1", qos)
+	qos, pi := testMQTTReadPublishV5(t, r, "foo", []byte("m"))
+	if qos != 2 {
+		t.Fatalf("QoS2 publication reached the shared member at QoS %v, want 2", qos)
 	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
-
-	asm := testMQTTGetClient(t, s, clientID).mqtt.asm
-	consumers, err := asm.jsa.consumerList(mqttOutStreamName)
-	if err != nil {
-		t.Fatalf("Listing the outbound consumers: %v", err)
-	}
-	for _, consumer := range consumers {
-		if mqttDurIsRetiredAffine(consumer.Name) {
-			t.Fatalf("The ceiling provisioned a shared QoS 2 consumer %q", consumer.Name)
-		}
-	}
-	si, err := asm.jsa.lookupStream(mqttQoS2AssignStreamName)
-	if err != nil {
-		t.Fatalf("Reading the assignment stream: %v", err)
-	}
-	if si.State.Msgs != 0 {
-		t.Fatalf("The ceiling wrote %d assignment record(s)", si.State.Msgs)
-	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 }
 
 // A shared subscription with a multi-level wildcard ("$share/g/foo/#") receives

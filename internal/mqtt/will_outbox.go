@@ -1557,7 +1557,7 @@ func validateWillQStream(si *StreamInfo, domainTk string, wantReplicas int, bund
 		return fmt.Errorf("subject_delete_marker_ttl is %v (want 0): marker messages on outbox subjects would be parsed as Will records", cfg.SubjectDeleteMarkerTTL)
 	}
 	// The bundle stamp: this stream carries the account's recovery epoch, which is
-	// what makes the seven broker-owned streams one recreation unit rather than seven
+	// what makes the six broker-owned streams one recreation unit rather than six
 	// independently recoverable stores (issue #70).
 	if err := validateBundleEpochStamp(&cfg, bundleEpoch); err != nil {
 		return err

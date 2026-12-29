@@ -112,7 +112,8 @@ func mqttCheckRetainedRelMember(a *mqttTransitionAttempt, idHash string, e mqttT
 // checkRetainedRelMembers binds the batch's canonical PUBRELs to its retained PUBREC arrows, in
 // BOTH directions: every arrow into pubrel_ready creates exactly its record, and every record is
 // created by exactly such an arrow, agreeing on generation, exchange, identifier and identity. The
-// Publish-origin arrow additionally carries its copy's manifest (the fence closure arbitrates on);
+// Publish-origin arrow of a retained copy additionally carries the copy's manifest (the fence closure
+// arbitrates on), while a body's is fenced by its exchange alone;
 // the abandoned-origin arrow needs no material, and is fenced instead by the generation's closure —
 // a generation closed with Discard takes no new canonical (an unreadable closure refuses) — read
 // under the authority CAS its batch carries.
@@ -143,7 +144,7 @@ func (jsa *mqttJSA) checkRetainedRelMembers(a *mqttTransitionAttempt, extra []mq
 			continue
 		}
 		rec, derr := mqttDecodeInflightRecord(e.body)
-		if derr != nil || !rec.retainedSource() || rec.State != mqttInflightPubRelReady {
+		if derr != nil || !rec.selfContained() || rec.State != mqttInflightPubRelReady {
 			continue
 		}
 		cur, smsg, lerr := jsa.loadInflightRecord(e.subj)
@@ -172,7 +173,7 @@ func (jsa *mqttJSA) checkRetainedRelMembers(a *mqttTransitionAttempt, extra []mq
 		used[want] = true
 		switch cur.State {
 		case mqttInflightPublish:
-			if !mqttBatchCarriesManifest(extra, idHash, name.gen, rec.Payload) {
+			if !rec.bodySource() && !mqttBatchCarriesManifest(extra, idHash, name.gen, rec.Payload) {
 				return fmt.Errorf("transition %q advances retained slot %q past PUBREC without fencing on its "+
 					"copy's manifest", a.Txn, e.subj)
 			}

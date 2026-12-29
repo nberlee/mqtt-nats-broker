@@ -476,16 +476,21 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 		piArg    int    // index into call.Args of the packet identifier
 		begin    string // the reservation this class must open
 		wantSkip bool   // whether a literal-zero identifier is a legitimate skip here
+		// written: only a function that also writes the frame is a site. The others ask whether some
+		// framing fits the client and drop the frame.
+		written bool
 	}
 	classes := []siteClass{
 		// ADMISSION is the identifier-bearing landmark: mqttPreparePublishMsgTo(cc, pi, ...)
 		// frames the PUBLISH, and the write that follows it (mqttEnqueuePreparedPublishMsgTo,
 		// which carries the identifier inside the prepared frame) is bound to it below. The
 		// QoS 0 entry point passes the literal zero and has no identifier parameter at all.
-		{"a QoS 1/2 PUBLISH", "mqttPreparePublishMsgTo", 1, "beginSendLocked", true},
+		{"a QoS 1/2 PUBLISH", "mqttPreparePublishMsgTo", 1, "beginSendLocked", true, false},
+		// mqttPrepareReplay frames the PUBLISH of a self-contained exchange, for its caller to write.
+		{"a self-contained PUBLISH", "mqttPrepareReplay", 0, "beginSendLocked", false, true},
 		// Every PUBREL is written by the one authorized writer. The other acknowledgements
 		// (PUBACK, PUBREC, PUBCOMP) answer an identifier the CLIENT owns and reserve nothing.
-		{"a PUBREL", "mqttWriteAuthorizedPubRel", 0, "beginPubRelSendLocked", false},
+		{"a PUBREL", "mqttWriteAuthorizedPubRel", 0, "beginPubRelSendLocked", false, false},
 	}
 	found := map[string]int{}
 	skipped := 0
@@ -538,7 +543,17 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 				cl   siteClass
 			}
 			var sites []enqueueSite
+			_, writes := beginPos["mqttEnqueuePreparedPublishMsgTo"]
+			if fn.Name.Name == "mqttPrepareReplay" {
+				if writes {
+					t.Errorf("%s: mqttPrepareReplay writes the frame it builds", fset.Position(fn.Pos()))
+				}
+				continue // its callers that write are the sites
+			}
 			for _, cl := range classes {
+				if cl.written && !writes {
+					continue
+				}
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					call, _ := n.(*ast.CallExpr)
 					if call == nil || testCalleeName(call) != cl.callee || len(call.Args) <= cl.piArg {
@@ -580,7 +595,7 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 			// from: a transmission positioned before its own admission — or before the
 			// section's landmarks, which admission is bound to below — would frame an
 			// identifier the reservation does not yet cover.
-			if cl.callee == "mqttPreparePublishMsgTo" {
+			if cl.begin == "beginSendLocked" {
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					if call, _ := n.(*ast.CallExpr); call != nil && testCalleeName(call) == "mqttEnqueuePreparedPublishMsgTo" && call.Pos() < site.Pos() {
 						t.Errorf("%s: the PUBLISH is transmitted before its admission at %s", fset.Position(call.Pos()), fset.Position(site.Pos()))
@@ -608,7 +623,7 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 		}
 	}
 
-	for _, what := range []string{"a QoS 1/2 PUBLISH", "a PUBREL"} {
+	for _, what := range []string{"a QoS 1/2 PUBLISH", "a self-contained PUBLISH", "a PUBREL"} {
 		if found[what] == 0 {
 			t.Errorf("no identifier-bearing %s enqueue was found, so this guard checks nothing for that class", what)
 		}

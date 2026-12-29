@@ -54,31 +54,48 @@ const mqttAbandonReasonACLDeny = "acl-deny"
 // completed sending that Application Message". Never valid on the ordinary arm.
 const mqttAbandonReasonPacketTooLarge = "packet-too-large"
 
+// mqttAbandonReasonMessageLost is the stored message's own reason (outbound_body.go): it is gone or
+// damaged, so a possibly sent delivery cannot be resent. Never valid for another arm; a retained copy that
+// does not verify is quarantined instead.
+const mqttAbandonReasonMessageLost = "message-lost"
+
 // mqttValidAbandonReason is the closed set of ORDINARY abandonment reasons.
 func mqttValidAbandonReason(r string) bool {
 	return r == mqttAbandonReasonACLDeny
 }
 
-// mqttValidRetainedAbandonReason is the closed set of RETAINED abandonment reasons.
-func mqttValidRetainedAbandonReason(r string) bool {
-	return r == mqttAbandonReasonACLDeny || r == mqttAbandonReasonPacketTooLarge
+// mqttValidSelfContainedAbandonReason is the closed set of the reasons a delivery is abandoned for whose
+// message is stored for it: a retained copy, or (body) a stored message.
+func mqttValidSelfContainedAbandonReason(r string, body bool) bool {
+	return r == mqttAbandonReasonACLDeny || r == mqttAbandonReasonPacketTooLarge || (body && r == mqttAbandonReasonMessageLost)
 }
 
-// mqttValidateRetainedAbandonment is the retained arm's closed schema: the reason in its set,
-// tenure and allocation well formed, the payload a material identity, and NO source coordinate.
-func mqttValidateRetainedAbandonment(f *mqttExchangeAbandonment) error {
+// abandonsFor reports whether reason is one this register's delivery is abandoned for.
+func (r *mqttInflightRecord) abandonsFor(reason string) bool {
+	if r.selfContained() {
+		return mqttValidSelfContainedAbandonReason(reason, r.bodySource())
+	}
+	return mqttValidAbandonReason(reason)
+}
+
+// mqttValidateSelfContainedAbandonment is the closed schema of the arms whose message is stored for
+// the delivery: the reason in its set, tenure and allocation well formed, exactly one of the payload
+// identity (retained) and the body's digest, and NO source coordinate.
+func mqttValidateSelfContainedAbandonment(f *mqttExchangeAbandonment) error {
 	switch {
-	case !mqttValidRetainedAbandonReason(f.Reason):
-		return fmt.Errorf("the retained abandonment fact carries reason %q, which this broker does not abandon for", f.Reason)
+	case !mqttValidSelfContainedAbandonReason(f.Reason, f.Body != _EMPTY_):
+		return fmt.Errorf("the self-contained abandonment fact carries reason %q, which this broker does not abandon for", f.Reason)
 	case !mqttOutboundIdentTk(f.Tenure):
 		return fmt.Errorf("the abandonment fact carries a malformed tenure %q", f.Tenure)
 	case !mqttOutboundIdentTk(f.Alloc):
 		return fmt.Errorf("the abandonment fact carries a malformed allocation %q", f.Alloc)
-	case !mqttOutboundIdentTk(f.Payload):
+	case f.Payload != _EMPTY_ && f.Body != _EMPTY_:
+		return fmt.Errorf("the abandonment fact names both payload %q and body %q", f.Payload, f.Body)
+	case f.Body == _EMPTY_ && !mqttOutboundIdentTk(f.Payload):
 		return fmt.Errorf("the retained abandonment fact names payload %q, which is not a material identity", f.Payload)
 	case f.Dur != _EMPTY_ || f.Seq != 0 || f.Reply != _EMPTY_:
-		return fmt.Errorf("the retained abandonment fact carries source coordinates %q/%d: a retained "+
-			"delivery was never a source delivery", f.Dur, f.Seq)
+		return fmt.Errorf("the self-contained abandonment fact carries source coordinates %q/%d: "+
+			"a retained delivery was never a source delivery, and a stored one has none left to settle", f.Dur, f.Seq)
 	}
 	return nil
 }
@@ -113,16 +130,21 @@ type mqttDenyEvidence struct {
 	Reply string
 	// Payload is set on the RETAINED arm instead of Dur, Seq and Reply (issue #107 7c): a retained
 	// delivery was never a source delivery, so its decision names the copy it would have sent.
+	// Body is the same for a delivery that carries its own message: the body's digest.
 	Payload string
+	Body    string
 }
+
+// selfContained reports whether the decision is about a delivery whose message is stored for it.
+func (ev *mqttDenyEvidence) selfContained() bool { return ev.Payload != _EMPTY_ || ev.Body != _EMPTY_ }
 
 func (ev *mqttDenyEvidence) complete() bool {
 	if ev == nil || ev.Gen == _EMPTY_ || ev.Tenure == _EMPTY_ || ev.Subject == _EMPTY_ ||
 		ev.Nonce == _EMPTY_ || ev.Lin == _EMPTY_ || ev.PI == 0 {
 		return false
 	}
-	if ev.Payload != _EMPTY_ {
-		return mqttValidRetainedAbandonReason(ev.Reason) && ev.Dur == _EMPTY_ && ev.Seq == 0 && ev.Reply == _EMPTY_
+	if ev.selfContained() {
+		return (ev.Payload == _EMPTY_ || ev.Body == _EMPTY_) && mqttValidSelfContainedAbandonReason(ev.Reason, ev.Body != _EMPTY_) && ev.Dur == _EMPTY_ && ev.Seq == 0 && ev.Reply == _EMPTY_
 	}
 	return ev.Dur != _EMPTY_ && ev.Seq != 0 && mqttValidAbandonReason(ev.Reason) &&
 		mqttSourceAckReplyBinds(ev.Reply, mqttStreamName, ev.Dur, ev.Seq)
@@ -172,11 +194,11 @@ func (jsa *mqttJSA) opAbandonDeniedDelivery(r *mqttAbandonDeliveryRequest) (mqtt
 	if rerr != nil {
 		return mqttOpOutcome{}, rerr
 	}
-	retained := ev.Payload != _EMPTY_
+	stored := ev.selfContained()
 	if rmsg == nil || reg == nil || reg.State != mqttInflightPublish || reg.ActionToken != _EMPTY_ ||
-		reg.Nonce != ev.Nonce || reg.Lin != ev.Lin || reg.PI != ev.PI || reg.retainedSource() != retained ||
-		(retained && reg.Payload != ev.Payload) ||
-		(!retained && (reg.Dur != ev.Dur || reg.Seq != ev.Seq)) {
+		reg.Nonce != ev.Nonce || reg.Lin != ev.Lin || reg.PI != ev.PI || reg.selfContained() != stored ||
+		reg.Payload != ev.Payload || reg.Body != ev.Body ||
+		(!stored && (reg.Dur != ev.Dur || reg.Seq != ev.Seq)) {
 		return mqttOpOutcome{}, errMQTTAbandonNoEvidence
 	}
 	x, xSeq, xerr := jsa.loadOutboundExchange(r.ID, r.Epoch, ev.Gen, reg.Lin)
@@ -230,14 +252,15 @@ func mqttAbandonDeliveryTransition(prev *mqttOutboundAuthority, prevSeq uint64, 
 	ended.Phase = mqttExchangeDeliveryAbandoned
 	// THE HISTORICAL FACT, bound to exactly the register this batch rewrites: its allocation,
 	// its acquisition, and its source and the reply the denied offer carried — or, on the
-	// retained arm, the copy it would have sent.
+	// self-contained arms, the copy or the body it would have sent.
 	ended.Abandoned = &mqttExchangeAbandonment{
 		Reason: ev.Reason, Tenure: ev.Tenure, Alloc: reg.Nonce, Acq: reg.Acq,
 		Dur: reg.Dur, Seq: reg.Seq, Reply: ev.Reply,
 	}
-	if reg.retainedSource() {
+	if reg.selfContained() {
 		ended.Abandoned = &mqttExchangeAbandonment{
 			Reason: ev.Reason, Tenure: ev.Tenure, Alloc: reg.Nonce, Acq: reg.Acq, Payload: reg.Payload,
+			Body: reg.Body,
 		}
 	}
 	if verr := mqttValidateExchangeAbandonment(ended.Abandoned); verr != nil {
@@ -273,8 +296,8 @@ func mqttAbandonDeliveryTransition(prev *mqttOutboundAuthority, prevSeq uint64, 
 //
 // Its contract is the BINDING, not the authorization policy: the boundary cannot re-evaluate a
 // delivery-time ACL decision from a bare register. What it proves is that this exact delivery —
-// a tokenless ordinary or retained PUBLISH register, paired with its own exchange's abandonment of
-// the same arm (a retained one naming the same copy) — is
+// a tokenless PUBLISH register, paired with its own exchange's abandonment of the same arm (naming
+// the same copy or body) — is
 // abandoned under the tenure the batch itself is committed under, and that nothing else about the
 // register changes.
 func (jsa *mqttJSA) checkAbandonmentRegister(a *mqttTransitionAttempt, extra []mqttTransitionMember,
@@ -288,7 +311,7 @@ func (jsa *mqttJSA) checkAbandonmentRegister(a *mqttTransitionAttempt, extra []m
 		return fmt.Errorf("transition %q abandons the register on %q while output token %q stands: "+
 			"a holder may be writing its PUBLISH right now", a.Txn, subj, cur.ActionToken)
 	}
-	retained := cur.retainedSource()
+	stored := cur.selfContained()
 	paired := false
 	for _, x := range extra {
 		if cls, ok := mqttOutboundObligationClass(x.subj); !ok || cls != mqttExchangeClassTk {
@@ -308,7 +331,7 @@ func (jsa *mqttJSA) checkAbandonmentRegister(a *mqttTransitionAttempt, extra []m
 		if f := xb.Abandoned; xb.Phase == mqttExchangeDeliveryAbandoned && xb.Nonce == cur.Lin &&
 			xb.PI == cur.PI && xb.QoS == cur.QoS && f != nil && f.Reason == rec.AbandonReason &&
 			f.Tenure == a.Tenure && f.Alloc == cur.Nonce && f.Acq == cur.Acq && f.Dur == cur.Dur &&
-			f.Seq == cur.Seq && f.Payload == cur.Payload && f.retained() == retained {
+			f.Seq == cur.Seq && f.Payload == cur.Payload && f.Body == cur.Body && f.selfContained() == stored {
 			paired = true
 		}
 	}
@@ -316,11 +339,7 @@ func (jsa *mqttJSA) checkAbandonmentRegister(a *mqttTransitionAttempt, extra []m
 		return fmt.Errorf("transition %q abandons the register on %q without the abandonment of its "+
 			"obligation %q beside it", a.Txn, subj, cur.Lin)
 	}
-	validReason := mqttValidAbandonReason
-	if retained {
-		validReason = mqttValidRetainedAbandonReason
-	}
-	if !validReason(rec.AbandonReason) {
+	if !cur.abandonsFor(rec.AbandonReason) {
 		return fmt.Errorf("transition %q abandons the register on %q for reason %q, which this broker "+
 			"does not abandon for", a.Txn, subj, rec.AbandonReason)
 	}

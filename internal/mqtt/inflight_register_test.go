@@ -3640,7 +3640,7 @@ func TestMQTTInflightSharedPurgeReachesRestoredSession(t *testing.T) {
 	// this session's own, it resumes under its own identifier, and nothing else holds it.
 	plainDur := e.sess.idHash + "_" + nuid.Next()
 
-	// QoS 1 on the group durables: shared subscriptions are granted at most QoS 1, so a QoS 2
+	// QoS 1 on the group durables: a shared QoS 2 delivery stores its message, so a QoS 2
 	// register under a group durable is not a shape the broker produces.
 	mainSseq := e.publishSourceGroup(t, mainDur, group, mainFilter, "foo.bar")
 	lvlSseq := e.publishSourceGroup(t, lvlDur, group, lvlFilter, lvlFilter)

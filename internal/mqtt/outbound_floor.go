@@ -734,7 +734,8 @@ func (jsa *mqttJSA) deleteReclaimedActions(id, gen, nonce string, budget int) (b
 	return true, nil
 }
 
-// deleteReclaimedExchange removes one reclaimed exchange record by the exact sequence it stands at.
+// deleteReclaimedExchange removes one reclaimed exchange record by the exact sequence it stands at, and
+// before it the message stored for its delivery, which only this record still names.
 func (jsa *mqttJSA) deleteReclaimedExchange(id, epoch, gen, nonce string) error {
 	xsubj := mqttExchangeSubject(getHash(id), gen, nonce)
 	smsg, err := jsa.loadLastMsgFor(mqttSessStreamName, xsubj)
@@ -743,6 +744,11 @@ func (jsa *mqttJSA) deleteReclaimedExchange(id, epoch, gen, nonce string) error 
 			return fmt.Errorf("reading reclaimed exchange %q of generation %q: %w", nonce, gen, err)
 		}
 		return nil
+	}
+	if x, derr := mqttDecodeOutboundExchange(smsg.Data, id, epoch, gen, nonce); derr != nil || x.Body != _EMPTY_ {
+		if berr := jsa.deleteDeliveryBody(getHash(id), gen, nonce); berr != nil {
+			return fmt.Errorf("deleting the stored message of reclaimed exchange %q of generation %q: %w", nonce, gen, berr)
+		}
 	}
 	if derr := jsa.deleteMsg(mqttSessStreamName, smsg.Sequence, true); derr != nil {
 		again, aerr := jsa.loadLastMsgFor(mqttSessStreamName, xsubj)

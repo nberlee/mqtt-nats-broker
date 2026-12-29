@@ -572,6 +572,48 @@ func TestOrphanSweepAdoptionValidatesEveryDeletionTarget(t *testing.T) {
 	}
 }
 
+// Nothing ever removes a refused record, so a walk of every session record must not end at one. Its
+// own generation stays protected, and another session's orphaned inbound hold is still reclaimed.
+func TestARefusedRecordDoesNotStopTheOrphanedQoS2Sweep(t *testing.T) {
+	e := testNewOrphanEnv(t, "refused-record-holds")
+	e.setGraces(t, 0, 0)
+	hold := e.hold(t, 1, nuid.Next(), "payload")
+	e.forget(t)
+
+	const refusedID = "refused-membership"
+	refusedHash, refusedGen := getHash(refusedID), mqttNewSessGen()
+	key := (&mqttFilter{shared: true, group: "g", filter: "refused/topic"}).sessionKey()
+	m := testSharedMembership(key, 1)
+	m.Main.Acq = "not-an-acquisition"
+	body := testMustJSON(t, &mqttPersistedSession{ID: refusedID, Gen: refusedGen, ExpiryInterval: mqttSessionNeverExpire,
+		SharedSubs: map[string]mqttSharedMembership{key: m}})
+	subject := mqttSessStreamSubjectPrefix + e.asm.domainTk + refusedHash
+	if _, err := e.asm.jsa.storeMsg(subject, 0, body); err != nil {
+		t.Fatal(err)
+	}
+	refs, refused, err := e.asm.buildSessionRefs()
+	if err != nil || refs == nil {
+		t.Fatalf("a refused record ended the walk: %v", err)
+	}
+	if refused == nil || !strings.Contains(refused.Error(), "unsupported shared membership") {
+		t.Fatalf("the walk reported %v, want the refusal", refused)
+	}
+	if _, ok := refs.inbound[mqttSessRefKey(refusedHash, refusedGen)]; !ok {
+		t.Fatal("the refused record's own generation is not protected")
+	}
+	// The inbound half needs its quarantine pass first.
+	for i := 0; i < 3; i++ {
+		e.asm.sweepOrphanedQoS2State(e.s)
+	}
+	if e.holdPresent(t, hold) {
+		t.Fatal("another session's orphaned hold stopped being reclaimed because of a refused record")
+	}
+	smsg, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subject)
+	if err != nil || smsg == nil || string(smsg.Data) != string(body) {
+		t.Fatalf("the sweep changed the refused record: %+v (%v)", smsg, err)
+	}
+}
+
 // TestOrphanSweepNoStoredTimestampDecidesEligibility is the regression guard for the
 // bug this rule replaced.
 //

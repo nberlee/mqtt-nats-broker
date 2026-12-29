@@ -46,12 +46,12 @@ import "sync/atomic"
 var mqttRetainedAtOrdinarySink atomic.Int64
 
 // mqttRefuseSourcelessRecordAtOrdinarySink reports whether r names no ordinary source — the
-// retained arm, or empty coordinates in any shape — counting the arrival.
+// self-contained arms, or empty coordinates in any shape — counting the arrival.
 func mqttRefuseSourcelessRecordAtOrdinarySink(r *mqttInflightRecord) bool {
 	if r == nil {
 		return false
 	}
-	if r.retainedSource() {
+	if r.selfContained() {
 		mqttRetainedAtOrdinarySink.Add(1)
 		return true
 	}

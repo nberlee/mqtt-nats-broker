@@ -580,9 +580,8 @@ func (r *mqttSessRefs) hasInbound(idHash, gen string) bool {
 // resource.
 //
 // REFUSED, returned as the non-fatal second value (the first such record, nil when every
-// record is one this broker serves): a record carrying state of the removed shared QoS 2
-// experiment (errMQTTSessRecordRetiredSharedQoS2), or shared memberships whose acquisition
-// references do not validate. Its `Gen` and id hash are sound, so the references it
+// record is one this broker serves): a record whose shared memberships carry acquisition
+// references that do not validate. Its `Gen` and id hash are sound, so the references it
 // contributes are complete, and they are honored: that only protects resources from
 // deletion and authorizes nothing. Failing the walk instead would disable every class
 // account-wide, forever, on one record that nothing ever removes, because expiry refuses
@@ -620,13 +619,7 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, ref
 				errMQTTSessRecordUninterpretable, smsg.Subject, perr)
 		}
 		ps := &mqttPersistedSession{}
-		uerr := json.Unmarshal(smsg.Data, ps)
-		var notServed error
-		if errors.Is(uerr, errMQTTSessRecordRetiredSharedQoS2) {
-			notServed = uerr
-			ps, uerr = mqttRetiredSessionReferences(smsg.Data)
-		}
-		if uerr != nil {
+		if uerr := json.Unmarshal(smsg.Data, ps); uerr != nil {
 			return fmt.Errorf("%w: session record on %q at sequence %d is undecodable: %w",
 				errMQTTSessRecordUninterpretable, smsg.Subject, smsg.Sequence, uerr)
 		}
@@ -639,10 +632,7 @@ func (as *mqttAccountSessionManager) buildSessionRefs() (refs *mqttSessRefs, ref
 				errMQTTSessRecordUninterpretable, smsg.Subject, gerr)
 		}
 		refs.inbound[mqttSessRefKey(idHash, ps.Gen)] = struct{}{}
-		if notServed == nil {
-			notServed = mqttValidateRecordSharedMemberships(ps)
-		}
-		if notServed != nil && refused == nil {
+		if notServed := mqttValidateRecordSharedMemberships(ps); notServed != nil && refused == nil {
 			refused = fmt.Errorf("session record on %q: %w", smsg.Subject, notServed)
 		}
 		return nil

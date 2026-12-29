@@ -340,9 +340,9 @@ func TestPubRelIndexKeepsARefusedRecordAsABarrier(t *testing.T) {
 		{"source mismatch", func(e testPubRelIndexEnv, t *testing.T, s *mqttInflightRecord) uint64 {
 			return e.store(t, s, s.Seq+1)
 		}},
-		{"a retired shared QoS 2 reference", func(e testPubRelIndexEnv, t *testing.T, s *mqttInflightRecord) uint64 {
+		{"a second source durable", func(e testPubRelIndexEnv, t *testing.T, s *mqttInflightRecord) uint64 {
 			msg, hdr := mqttNewCorrelatedPubRel(s.PI, s.Nonce, testPubRelIndexSrcDur, s.Seq, _EMPTY_)
-			msg, hdr = testAddRecordHeader(t, msg, hdr, mqttPubRelRetiredAffClaimHeader, "claim")
+			msg, hdr = testAddRecordHeader(t, msg, hdr, mqttPubRelSrcDurHeader, "another")
 			return e.storeRaw(t, hdr, msg)
 		}},
 	} {

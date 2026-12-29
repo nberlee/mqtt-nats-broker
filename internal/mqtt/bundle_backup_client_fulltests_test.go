@@ -90,7 +90,7 @@ func testSnapshotStream(t testing.TB, nc *nats.Conn, name string, noConsumers bo
 	}
 }
 
-// testSnapshotBundle snapshots all seven broker-owned streams, in the provisioning
+// testSnapshotBundle snapshots all six broker-owned streams, in the provisioning
 // order, with their consumers.
 func testSnapshotBundle(t testing.TB, nc *nats.Conn) map[string]testStreamArchive {
 	t.Helper()
@@ -151,7 +151,7 @@ func testJSAPIResponseError(data []byte) error {
 }
 
 // testRestoreBundle restores every archive of one set and requires each to succeed:
-// the procedure's rule that a restore is complete only when all seven reported success.
+// the procedure's rule that a restore is complete only when all six reported success.
 func testRestoreBundle(t testing.TB, nc *nats.Conn, set map[string]testStreamArchive, names ...string) {
 	t.Helper()
 	if len(names) == 0 {
@@ -168,7 +168,7 @@ func testRestoreBundle(t testing.TB, nc *nats.Conn, set map[string]testStreamArc
 	}
 }
 
-// testDeleteBundle deletes whichever of the seven exist, as the restore procedure's
+// testDeleteBundle deletes whichever of the six exist, as the restore procedure's
 // step before restoring does.
 func testDeleteBundle(t testing.TB, nc *nats.Conn) {
 	t.Helper()

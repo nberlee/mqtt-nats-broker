@@ -228,6 +228,10 @@ const (
 	mqttRetiredSharedStreamName   = "$MQTT_shared"
 	mqttRetiredTeardownStreamName = "$MQTT_teardown"
 
+	// mqttRetiredQoS2AssignStreamName is the stream format 4 reserved for shared-subscription
+	// QoS 2 and format 5 dropped. See mqttRefuseLeftoverQoS2AssignStream.
+	mqttRetiredQoS2AssignStreamName = "$MQTT_qos2assign"
+
 	// Reserved $MQTT_sess metadata key holding the generated stream-incarnation
 	// epoch, and the only valid epoch form: "nuid:<22-character NUID>". The epoch
 	// is an identity token (equality only), so a session sequence is comparable to
@@ -238,7 +242,7 @@ const (
 
 	// Reserved stream metadata key naming the persisted format every broker-owned
 	// stream was written in, and the one format this build writes and reads. The
-	// format is everything the broker writes into the seven streams and every rule a
+	// format is everything the broker writes into the six streams and every rule a
 	// reader applies to it (docs/ARCHITECTURE.md, "The persisted format"). It is a
 	// separate fact from the recovery epoch: a reset changes the incarnation and
 	// keeps the format, and a migration would change the format and keep the
@@ -248,7 +252,7 @@ const (
 	// apply to each other's records, the live publication's Nmqtt-* envelope and the
 	// names peers derive (docs/ARCHITECTURE.md, "The broker-to-broker protocol").
 	mqttStoreFormatMetaKey = "mqtt_nats_broker_format"
-	mqttStoreFormat        = "4"
+	mqttStoreFormat        = "5"
 
 	// Stream name and subject for incoming MQTT QoS2 messages
 	mqttQoS2IncomingMsgsStreamName          = "$MQTT_qos2in"
@@ -260,13 +264,6 @@ const (
 	mqttPubRelSubjectPrefix         = mqttPrefix + "out.pubrel."
 	mqttPubRelDeliverySubjectPrefix = mqttPrefix + "deliver.pubrel."
 	mqttPubRelConsumerDurablePrefix = "$MQTT_PUBREL_"
-
-	// Stream name and subject prefix of the shared-subscription QoS 2 assignments. Format 4
-	// creates the stream, and nothing writes to it since the experiment that did was removed:
-	// it stays until a format break drops it (issue #313), and startup refuses one that holds
-	// a record (refuseQoS2AssignRecords).
-	mqttQoS2AssignStreamName          = "$MQTT_qos2assign"
-	mqttQoS2AssignStreamSubjectPrefix = mqttPrefix + "qos2.assign."
 
 	// Subject space for OUTBOUND in-flight registers and the issue #107 outbound
 	// records, on the session stream ($MQTT_sess): one tiny record per started QoS
@@ -711,6 +708,10 @@ type mqtt struct {
 	// 0 => the server sends no aliases. Set once during CONNECT, read lock-free
 	// on delivery goroutines like maxPacketSize. Spec5 [3.1.2.11.2], [3.3.2.3.4].
 	outTopicAliasMax uint16
+
+	// order is the order of this connection's first sends of self-contained packets
+	// (outbound_send_order.go). Zero at the connection's start.
+	order mqttSendOrder
 
 	// outTopicAliases maps a full MQTT topic to the outbound alias the server
 	// bound it to on this connection. Guarded by the client lock (c.mu): deliveries

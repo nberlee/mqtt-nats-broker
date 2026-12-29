@@ -294,7 +294,7 @@ func TestARestoredSuccessorReofferedPastAGoneSourceLeavesNoOrderBehind(t *testin
 		if _, ok := sess.deferredNaked[mqttDeferredKey{jsDur: h.dur, sseq: y}]; !ok {
 			t.Fatal("fixture: Y's re-offer is not marked as on its way")
 		}
-		if pi, _ := sess.trackPublishAs(h.dur, testInflightAckSubject(h.dur, y, 3), mqttOfferOrigin{}, true); pi != h.pis[2] {
+		if pi, _ := sess.trackPublishAs(h.dur, testInflightAckSubject(h.dur, y, 3), mqttOfferOrigin{}, mqttRouteFast); pi != h.pis[2] {
 			t.Fatalf("fixture: Y's re-offer did not reach its exchange at %d: got %d", h.pis[2], pi)
 		}
 		if _, ok := sess.deferredNaked[mqttDeferredKey{jsDur: h.dur, sseq: y}]; ok {
@@ -402,7 +402,7 @@ func TestADeniedNakedReofferReoffersWhatWaitedBehindIt(t *testing.T) {
 	zSubj := testInflightAckSubject(h.dur, z, 1)
 	h.locked(func(sess *mqttSession) {
 		sess.noteDeferredNakedLocked(mqttDeferredKey{jsDur: h.dur, sseq: y})
-		if pi, _ := sess.trackPublishAs(h.dur, zSubj, mqttOfferOrigin{}, true); pi != 0 {
+		if pi, _ := sess.trackPublishAs(h.dur, zSubj, mqttOfferOrigin{}, mqttRouteFast); pi != 0 {
 			t.Fatalf("fixture: Z was allocated at %d ahead of Y's re-offer", pi)
 		}
 		if _, ok := sess.deferred[mqttDeferredKey{jsDur: h.dur, sseq: z}]; !ok {
@@ -426,7 +426,7 @@ func TestAnAcknowledgedNakedReofferReoffersWhatWaitedBehindIt(t *testing.T) {
 	z := y + 1
 	h.locked(func(sess *mqttSession) {
 		sess.noteDeferredNakedLocked(mqttDeferredKey{jsDur: h.dur, sseq: y})
-		if pi, _ := sess.trackPublishAs(h.dur, testInflightAckSubject(h.dur, z, 1), mqttOfferOrigin{}, true); pi != 0 {
+		if pi, _ := sess.trackPublishAs(h.dur, testInflightAckSubject(h.dur, z, 1), mqttOfferOrigin{}, mqttRouteFast); pi != 0 {
 			t.Fatalf("fixture: Z was allocated at %d ahead of Y's re-offer", pi)
 		}
 		sess.submitSourceAckLocked(testInflightAckSubject(h.dur, y, 2), nil)

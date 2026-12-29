@@ -43,8 +43,8 @@
 //	    reach a drained consumer through cons — which would otherwise create a
 //	    second durable on the same filter and double-deliver every new message.
 //
-// Scope: PLAIN consumers only. A shared subscription is granted at most QoS 1, and its redistribution
-// to another member is permitted and stays documented.
+// Scope: PLAIN consumers only. A shared QoS 1 delivery may be redistributed to another member, and a
+// shared QoS 2 one has no consumer to drain: its message is stored with it.
 
 package mqtt
 

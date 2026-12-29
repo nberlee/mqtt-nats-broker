@@ -43,6 +43,10 @@ type mqttCollectedDelivery struct {
 	topic       []byte
 	msg         []byte
 	props       []byte
+	// body is set for a shared QoS 2 delivery: the message its admission stores, from which it is sent
+	// (outbound_body_delivery.go); stored is its encoding. topic, msg and props are then unset.
+	body   *mqttDeliveryBody
+	stored []byte
 }
 
 // mqttDeliveryCollector carries one run's collected deliveries until they are admitted and sent.
@@ -58,6 +62,8 @@ type mqttDeliveryCollector struct {
 	// reached counts the offers whose processing passed the delivery-done seam's point, so the
 	// callback fires the seam for each once it has flushed (mqttDeliverQoS12Offer).
 	reached int
+	// elections are the ownerships read for this callback's shared offers (readElections).
+	elections map[mqttElectionSource]mqttOwnershipRead
 }
 
 // mqttTestHeldOffersHook observes a subscription's held offers each time one is held. Nil in
@@ -102,7 +108,7 @@ var mqttTestDeliveryCallbackDoneHook = new(mqttKnob[func(sub *subscription, col 
 // a refused callback's is, and every later step it would have reached gives up as that step's own
 // refusal or exhaustion does.
 func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, reply string, rmsg []byte) {
-	if mqttDeliveryHoldable(sub) && mqttMoreQueued(sub) && len(sub.held) < mqttAdmissionBatchMax-1 {
+	if mqttDeliveryHoldable(sub) && mqttMoreQueued(sub) && len(sub.held) < mqttAdmissionBatchMax-1 && mqttHeldFits(sub, rmsg) {
 		// A RE-OFFER OF AN OFFER ALREADY HELD is dropped; the held one keeps its position and
 		// acknowledges the same stream sequence.
 		if !mqttHeldOfferListed(sub.held, reply) {
@@ -118,6 +124,7 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 	sess := sub.client.mqtt.sess
 	col := &mqttDeliveryCollector{sess: sess, life: newDeliveryLifecycle(sess, sub.client)}
 	own := pc.pa.hdr
+	col.readElections(sub, append(held[:len(held):len(held)], mqttHeldOffer{subject: subject, reply: reply, rmsg: rmsg, hdr: own}))
 	for _, h := range held {
 		if col.life.over() {
 			sess.recordWithheldStopped(col.life, sub, h.reply)
@@ -155,8 +162,8 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 }
 
 // mqttDeliveryHoldable reports whether this subscription's offers may be held: a non-shared QoS 1/2
-// subscription, or a shared one granted QoS 1. Its collected offers are the fresh register-backed
-// deliveries (publish_deliver.go's batchable: a non-shared QoS 2 one, a shared QoS 1 one with its
+// subscription, or a shared one granted QoS 1 or 2. Its collected offers are the fresh register-backed
+// deliveries (publish_deliver.go's batchable: a non-shared QoS 2 one, a shared one with its
 // acquisition); a shared QoS 0 delivery and a hand-back flush what was collected before acting.
 func mqttDeliveryHoldable(sub *subscription) bool {
 	cc := sub.client
@@ -165,7 +172,7 @@ func mqttDeliveryHoldable(sub *subscription) bool {
 	}
 	sess := cc.mqtt.sess
 	sess.mu.Lock()
-	ok := sub.mqtt != nil && (!sub.mqtt.shared || sub.mqtt.qos == 1)
+	ok := sub.mqtt != nil && (!sub.mqtt.shared || sub.mqtt.qos > 0)
 	sess.mu.Unlock()
 	return ok
 }
@@ -194,6 +201,21 @@ func mqttMoreQueued(sub *subscription) bool {
 	return f != nil && f() > 1
 }
 
+// mqttStoredBatchMaxBytes bounds the messages that one admission batch stores, in bytes. The server keeps
+// a batch in memory until its commit and replicates it as one entry. One message is always allowed,
+// whatever its size: max_payload already bounds it.
+const mqttStoredBatchMaxBytes = 4 << 20
+
+// mqttHeldFits reports whether a shared subscription may hold another offer: its batch stores the
+// messages. A non-shared delivery's batch does not.
+func mqttHeldFits(sub *subscription, rmsg []byte) bool {
+	n := len(rmsg)
+	for _, h := range sub.held {
+		n += len(h.rmsg)
+	}
+	return !sub.mqtt.shared || n <= mqttStoredBatchMaxBytes
+}
+
 // mqttHeldOfferListed reports whether an offer of reply's stream sequence is already held.
 func mqttHeldOfferListed(held []mqttHeldOffer, reply string) bool {
 	seq, _, _, _, _ := ackReplyInfo(reply)
@@ -208,8 +230,12 @@ func mqttHeldOfferListed(held []mqttHeldOffer, reply string) bool {
 	return false
 }
 
-// collect adds one fresh delivery, flushing when the batch is full.
+// collect adds one fresh delivery, flushing when the batch is full. A batch holds deliveries of one
+// kind: with a stored message, or with a source.
 func (col *mqttDeliveryCollector) collect(d *mqttCollectedDelivery) {
+	if n := len(col.items); n > 0 && (col.items[n-1].body == nil) != (d.body == nil) {
+		col.flush()
+	}
 	col.items = append(col.items, d)
 	if len(col.items) >= mqttAdmissionBatchMax {
 		col.flush()
@@ -254,6 +280,10 @@ func (col *mqttDeliveryCollector) flush() {
 	sess := col.sess
 	if h := mqttTestDeliveryFlushHook.Get(); h != nil {
 		h(sess, len(items))
+	}
+	if items[0].body != nil {
+		col.flushBodies(items)
+		return
 	}
 	// MESSAGE EXPIRY, judged here and only here for a collected delivery: one reduction of the
 	// ORIGINAL interval by the time the message waited in the server. Only a delivery proven never
