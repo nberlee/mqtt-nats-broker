@@ -132,6 +132,7 @@ type mqttCensusRow struct {
 var mqttProtectedSinks = map[string][]string{
 	"durable-read": {
 		"loadInflightRecord",
+		"loadInflightRecordIn",
 		"loadInflightRecordsMulti",
 		"scanPubRelRecords",
 		"walkSuffixLocked",
@@ -139,6 +140,7 @@ var mqttProtectedSinks = map[string][]string{
 	"durable-write": {
 		"storeInflightCAS",
 		"casInflightSlot",
+		"casInflightSlotIn",
 	},
 	"durable-delete": {
 		"deleteInflightRegister",
@@ -406,7 +408,7 @@ var mqttCensusManifest = []mqttCensusRow{
 	// census already spoke about (see the scoping note in this file's header).
 	{
 		id: "C29a4", kind: censusEdge, fn: "phaseSlotToPubRelReady",
-		sink: "casInflightSlot", status: censusLive,
+		sink: "casInflightSlotIn", status: censusLive,
 		test:     "TestMQTTLivePubRecAdvancesOwnerSlotToPubRelReady",
 		mutation: "M-phase", oracle: "the durable slot's state and canonical tuple after a live PUBREC",
 		why: "the PUBREC handoff's `publish -> pubrel_ready` arrow, which REPLACED the register " +
@@ -510,7 +512,7 @@ var mqttCensusManifest = []mqttCensusRow{
 			"the holder, and an arrow chosen earlier then fails forever",
 	},
 	{
-		id: "C35d", kind: censusEdge, fn: "finalizeTerminalSlotObserved",
+		id: "C35d", kind: censusEdge, fn: "finalizeObservedTerminalSlot",
 		sink: "reapRegisterWithVerdictGated", status: censusLive,
 		test:     "TestTerminalReleaseFreesTheIdentifier",
 		mutation: "M2", oracle: "slot presence",
@@ -594,7 +596,7 @@ var mqttCensusManifest = []mqttCensusRow{
 	},
 	{
 		id: "C35ar", kind: censusEdge, fn: "mqttTerminalizeOnPubComp",
-		sink: "loadInflightRecord", status: censusLive,
+		sink: "loadInflightRecordIn", status: censusLive,
 		test:     "TestTerminalReleaseFreesTheIdentifier",
 		mutation: "N21-C35ar", oracle: "the arrow taken for each observed state",
 		why: "the read that classifies the observed phase for PUBCOMP, and whose indeterminate " +
@@ -619,7 +621,7 @@ var mqttCensusManifest = []mqttCensusRow{
 			"continuation preserves the record",
 	},
 	{
-		id: "C35dr2", kind: censusEdge, fn: "finalizeTerminalSlotObserved",
+		id: "C35dr2", kind: censusEdge, fn: "finalizeObservedTerminalSlot",
 		sink: "loadInflightRecord", status: censusLive,
 		test:     "TestTerminalFinalizationRereadsTheFreshnessFence",
 		mutation: "N21-C35dr2", oracle: "slot presence after a rewrite during duplicate disposal",
@@ -627,7 +629,7 @@ var mqttCensusManifest = []mqttCensusRow{
 			"while the complete PUBREL scan is running preserves the re-targeted slot",
 	},
 	{
-		id: "C35dr3", kind: censusEdge, fn: "finalizeTerminalSlotObserved",
+		id: "C35dr3", kind: censusEdge, fn: "finalizeObservedTerminalSlot",
 		sink: "loadInflightRecord", status: censusLive,
 		test:     "TestTerminalReleaseFreesTheIdentifier",
 		mutation: "N21-C35dr3", oracle: "the slot subject is absent before the local reservation is released",

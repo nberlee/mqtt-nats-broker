@@ -215,7 +215,7 @@ func TestCancellationRegisterProducersAreFrozen(t *testing.T) {
 		})
 		return found
 	}
-	for _, fn := range []string{"storeInflightCAS", "casInflightSlot"} {
+	for _, fn := range []string{"storeInflightCAS", "casInflightSlotIn"} {
 		if !refuses(fn, "mqttRefuseGenericFenceWrite") {
 			t.Errorf("%s does not refuse a pending-fence body: a generic sink could mint the provenance", fn)
 		}

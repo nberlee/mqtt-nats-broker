@@ -615,6 +615,7 @@ var mqttLineageWriteSinks = map[string][]string{
 	"register-write": {
 		"storeInflightCAS",
 		"casInflightSlot",
+		"casInflightSlotIn",
 	},
 	// THE BOUNDED BYPASS FAMILY. The three wrappers above are the supported way to persist a
 	// register, but nothing stops a new function from framing a body itself and going
@@ -677,12 +678,13 @@ var mqttLineageSiteCounts = map[mqttLineageSite]int{
 	{fn: "commitSharedLifecycleBatch", sink: "newAtomicBatchRequest"}: 1,
 
 	// Whole-record rebuilds.
-	{fn: "casInflightSlot", sink: "storeInflightCAS"}:              1,
+	{fn: "casInflightSlotIn", sink: "storeInflightCAS"}:            1,
+	{fn: "casInflightSlot", sink: "casInflightSlotIn"}:             1,
 	{fn: "markInflightRegisterRetired", sink: "casInflightSlot"}:   1,
 	{fn: "startActionDrain", sink: "casInflightSlot"}:              1,
 	{fn: "drainPublishAction", sink: "casInflightSlot"}:            1,
 	{fn: "advanceFinishedSlotToTerminal", sink: "casInflightSlot"}: 1,
-	{fn: "phaseSlotToPubRelReady", sink: "casInflightSlot"}:        1,
+	{fn: "phaseSlotToPubRelReady", sink: "casInflightSlotIn"}:      1,
 	// The canonical rebind from pubrel_intended after recordRecoveredPubRec has recorded the
 	// PUBREC through the one arrow (issue #107 PUBCOMP arm, consult 25). It carries the loaded
 	// record forward through casInflightSlot, so it preserves its lineage.
@@ -741,9 +743,10 @@ var mqttLineageWriterManifest = map[string]string{
 	// Every row below was DISCOVERED by this scan rather than recalled. The first draft of
 	// this manifest listed five writers from memory and the census named seven more, which
 	// is the entire reason it is a scan and not a list.
-	"casInflightSlot":                  "preserves: copies the loaded record before mutating selected fields",
+	"casInflightSlot":                  "preserves: casInflightSlotIn over the store",
+	"casInflightSlotIn":                "preserves: copies the loaded record before mutating selected fields",
 	"advanceFinishedSlotToTerminal":    "preserves: terminal transition through casInflightSlot",
-	"phaseSlotToPubRelReady":           "preserves: phase CAS through casInflightSlot",
+	"phaseSlotToPubRelReady":           "preserves: phase CAS through casInflightSlotIn",
 	"phaseRecoveredPublishSlotToReady": "preserves: canonical rebind through casInflightSlot",
 	"markInflightRegisterRetired":      "preserves: whole-record rebuild, sets only Retired",
 	"startActionDrain":                 "preserves: action drain through casInflightSlot",

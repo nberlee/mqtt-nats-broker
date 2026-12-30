@@ -977,7 +977,7 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 		if cur == nil || smsg == nil {
 			t.Fatal("the acknowledged PUBLISH must have its admitted register")
 		}
-		if _, err := e.sess.advanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+		if _, err := e.sess.advanceExchangeAck(e.sess.jsa, &mqttAdvanceExchangeAckRequest{
 			ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Gen: e.sess.gen,
 			Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
 			Nonce: cur.Lin, To: mqttExchangeRejected, Acq: cur.Acq,

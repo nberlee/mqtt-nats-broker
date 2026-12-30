@@ -480,6 +480,9 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 	if t == nil || t.Attempt == nil {
 		return 0, fmt.Errorf("unreachable: an authority transition with no attempt")
 	}
+	// WHAT THE TRANSITION WAS COMPOSED FROM ANSWERS NOTHING HERE: the comparisons below exist to see
+	// a record that moved since (read_round.go).
+	jsa = jsa.withoutPrefetch()
 	a := t.Attempt
 	if verr := mqttValidateTransitionAttempt(a); verr != nil {
 		return 0, fmt.Errorf("refusing to commit an unsupported transition attempt: %w", verr)

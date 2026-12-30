@@ -1,10 +1,10 @@
 // The message-GET transport surface: every point read this broker makes enters through
-// one of five mqttJSA methods and leaves through one decode arm.
+// one of six mqttJSA methods and leaves through one decode arm.
 //
-// The persisted-identity ingress census enumerates call sites of those five methods by
+// The persisted-identity ingress census enumerates call sites of those six methods by
 // name. That enumeration is only complete if there is no other way to read a message: a
 // point read built through a new request kind, a second decoder, or a direct-get route
-// would be invisible to it. These tests are what keep the five methods the whole of the
+// would be invisible to it. These tests are what keep the six methods the whole of the
 // route. They survived the retirement of issue #111's point-read absence census because they
 // state a fact about the broker's transport, not about that census's bookkeeping.
 //
@@ -16,20 +16,21 @@ package mqtt
 
 import "testing"
 
-// jsaMsgGetMethods are the five mqttJSA methods that construct a message-GET request.
+// jsaMsgGetMethods are the six mqttJSA methods that construct a message-GET request.
 var jsaMsgGetMethods = map[string]string{
 	"loadLastMsgFor":      "per-subject read",
 	"loadLastMsgForMulti": "batched per-subject read",
 	"loadMsg":             "fixed-sequence read",
 	"loadMsgsMulti":       "batched fixed-sequence read",
 	"loadNextMsgFromSeq":  "forward search over a filter",
+	"withReads":           "a step's round of the reads above, answered through their loaders",
 }
 
 // jsaMsgGetDecodeArm is the single reply-dispatch arm that decodes a *JSApiMsgGetResponse.
 const jsaMsgGetDecodeArm = "processJSAPIReplies"
 
-// TestJSAMsgGetRequestKindIsConfined: the request kind is named by the five constructors and
-// the one decode arm, and constructed exactly once in each constructor. A sixth function
+// TestJSAMsgGetRequestKindIsConfined: the request kind is named by the six constructors and
+// the one decode arm, and constructed exactly once in each constructor. A seventh function
 // naming it -- a new constructor or a second decoder -- fails by name.
 func TestJSAMsgGetRequestKindIsConfined(t *testing.T) {
 	t.Parallel()
@@ -45,7 +46,7 @@ func TestJSAMsgGetRequestKindIsConfined(t *testing.T) {
 	for name := range got {
 		if _, ok := jsaMsgGetMethods[name]; !ok && name != jsaMsgGetDecodeArm {
 			t.Errorf("%s constructs or decodes an mqttJSAMsgLoad request and is not one of the "+
-				"five message-GET methods or the decode arm: a new point-read route", name)
+				"six message-GET methods or the decode arm: a new point-read route", name)
 		}
 	}
 	for name, what := range jsaMsgGetMethods {
@@ -61,7 +62,7 @@ func TestJSAMsgGetRequestKindIsConfined(t *testing.T) {
 	// leaves the function set unchanged.
 	constructions := 0
 	for _, c := range sc.Calls {
-		if c.Callee != "newRequest" && c.Callee != "newRequestExMulti" {
+		if c.Callee != "newRequest" && c.Callee != "newRequestExMulti" && c.Callee != "mqttNewJSARequest" {
 			continue
 		}
 		if len(c.Args) > 0 && c.Args[0] == "mqttJSAMsgLoad" {
@@ -76,8 +77,8 @@ func TestJSAMsgGetRequestKindIsConfined(t *testing.T) {
 }
 
 // TestJSAMsgGetHasNoAlternateRoute: the message-GET request type and subject template are
-// named only inside the five methods, and no direct-get route exists. This catches a raw
-// request route that leaves the five constructions alone. Consumers of the DECODED response
+// named only inside the six methods, and no direct-get route exists. This catches a raw
+// request route that leaves the six constructions alone. Consumers of the DECODED response
 // are not routes and are deliberately not policed here.
 func TestJSAMsgGetHasNoAlternateRoute(t *testing.T) {
 	t.Parallel()
@@ -89,12 +90,12 @@ func TestJSAMsgGetHasNoAlternateRoute(t *testing.T) {
 		}
 		for fn := range fns {
 			if _, ok := jsaMsgGetMethods[fn.Name]; !ok {
-				t.Errorf("%s references %s and is not one of the five message-GET methods: a "+
+				t.Errorf("%s references %s and is not one of the six message-GET methods: a "+
 					"new point-read route", fn.String(), ident)
 			}
 		}
 	}
-	// A direct-get route would be a sixth entry point, with server-side error mapping that
+	// A direct-get route would be a seventh entry point, with server-side error mapping that
 	// differs from the message-GET handler's.
 	for _, ident := range []string{"JSDirectMsgGetT", "JSApiDirectMsgGet", "getDirectRequest"} {
 		for fn := range sc.FunctionsReferencing(ident) {
@@ -104,15 +105,13 @@ func TestJSAMsgGetHasNoAlternateRoute(t *testing.T) {
 }
 
 // jsaMsgGetResponseHolders are the functions that name the decoded message-GET response type in
-// their bodies: the five methods, the decode arm, and the inventory traversal, which holds the
+// their bodies: the six methods, the decode arm, and the inventory traversal, which holds the
 // responses loadInflightRecordsMulti and loadMsgsMulti already decoded.
 var jsaMsgGetResponseHolders = map[string]string{
 	jsaMsgGetDecodeArm:          "decodes the reply",
 	"mqttTraverseInventoryOnce": "holds batched responses a message-GET method decoded",
 	"loadElectionRecords":       "holds the ownership and floor responses loadLastMsgForMulti decoded",
 	"loadSharedFloors":          "holds the floor responses loadLastMsgForMulti decoded",
-	"withBoundaryPrefetch":      "holds the write boundary's prefetched responses, which loadLastMsgForMulti decoded",
-	"withFloorPrefetch":         "holds the floor's prefetched responses, which loadLastMsgForMulti decoded",
 }
 
 // TestJSAMsgGetHasNoSecondDecoder: the decoded response type is named only by the message-GET

@@ -121,7 +121,7 @@ func (idx *mqttPubRelIndex) holds(seq uint64) bool {
 }
 
 func (e testPubRelIndexEnv) dispose(slot *mqttInflightRecord) bool {
-	return e.sess.disposeTerminalPubRelRecords(slot)
+	return e.sess.disposeTerminalPubRelRecords(e.sess.jsa, slot)
 }
 
 // A record stored after the index last walked is read by the next disposal's walk, after a

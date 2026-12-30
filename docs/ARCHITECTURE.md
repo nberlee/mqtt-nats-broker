@@ -8304,9 +8304,11 @@ walk per PUBCOMP made a burst of N QoS 2 deliveries cost O(N²) store requests o
 subscriber's read loop, where a PINGREQ waits behind them. The index belongs to one
 generation, records and cursor drop together when it passes its cap (that disposal walks
 afresh), and only a confirmed delete or a point read answering "no message" forgets a
-record. The terminal phase does not close record creation: the writers check the slot's
-phase and then store, so a writer paused across another broker's terminal cleanup can
-store a same-exchange record no later disposal finds (`docs/CONFORMANCE.md`). It also
+record. The walk's first read is requested together with the source's consumer state and is
+used only if the cursor has not moved since. The terminal phase does not close record
+creation: the writers check the slot's phase and then store, so a writer paused across
+another broker's terminal cleanup can store a same-exchange record no later disposal finds
+(`docs/CONFORMANCE.md`). It also
 requires the named source to be non-reofferable for every terminal slot, not only one
 whose `Retired` bit is already set. The phase itself is durable evidence that the payload
 is past PUBREC; a crash may have landed that phase but not the later retirement mark, and
@@ -8318,10 +8320,12 @@ source, incomplete scan or failed disposal keeps `pubrel_terminal`.
 
 **Every mutation of a slot goes through one gated path.** `casInflightSlot` loads the
 record, proves the occupant is still this exchange, applies the phase gate, mutates
-only the caller's own fields and CASes at the sequence the load returned. Rebuilding a
-record from remembered arguments would silently drop every field the rebuilder did not
-know about, and once a register carries a phase and a canonical record identity that is a
-defect rather than a shortcut.
+only the caller's own fields and CASes at the sequence the load returned. The PUBREC
+handoff's first load is answered by the round that also read the PUBREL record ("A PUBREC
+and a PUBCOMP read what each step needs together"); a retry loads from the store.
+Rebuilding a record from remembered arguments would silently drop every field the rebuilder
+did not know about, and once a register carries a phase and a canonical record identity
+that is a defect rather than a shortcut.
 
 The destructive gate is phase-aware. `Retired` remains what the schema says it is: a fact
 about source suppression, not a second encoding of the slot phase. An exact stored PUBREL
@@ -11762,7 +11766,54 @@ token, each at its read sequence), and the prefetch leaves that untouched. A sub
 request got no reply is read from the store; a batch that timed out partway keeps the
 replies it received; a prefetch with no reply installs no view. The read fault seam
 (`mqttTestLoadLastMsgHookV`) still runs before every answer. The view lives for one call
-of the comparisons and is never shared between transitions.
+of the comparisons and is never shared between transitions. An assistant that answers from
+the round a transition was composed from (the next section) loses those answers on entry to
+`commitAuthorityTransition`: no comparison is answered by what it is there to check.
+
+### A PUBREC and a PUBCOMP read what each step needs together
+
+A subscriber's PUBREC and PUBCOMP are handled on its read loop, so every round trip one of
+them waits for delays the next packet
+([issue #323](https://github.com/nberlee/mqtt-nats-broker/issues/323)). Reads of one step
+that do not depend on each other are requested together: `withReads` (`read_round.go`) sends
+them pipelined and returns a view of the assistant whose ordinary loaders answer each of
+them from its reply, after the read fault seams. The rounds are:
+
+| Step | Read together |
+|---|---|
+| one attempt of either packet's advance (`ackAttemptReads`) | the slot, its exchange, the authority |
+| the PUBREC's handoff to `pubrel_ready` (`phaseSlotToPubRelReady`) | the stored PUBREL record, the slot |
+| a terminal slot's cleanup (`terminalCleanupReads`) | the source's consumer, the first read of the PUBREL index's walk |
+
+- **The key is the request.** A loader is answered only when it asks for exactly what the
+  round asked for. A slot that names another exchange than the caller expected (an inherited
+  lineage) and a walk whose cursor another disposal moved read the store.
+- **One answer per read.** The next read of the same record goes to the store. The exchange
+  of an attempt is the exception: the acknowledgement gate and the operation judge the same
+  one.
+- **A round belongs to one attempt**, and is taken after that attempt's contention wait. A
+  re-attempt exists to see what moved, so it requests everything again.
+- **The reads of a round are not ordered**, so its exchange can be older than its slot. An
+  acceptance over an older exchange loses its CAS, or is refused before the send, and is
+  re-attempted. A refusal would end the answer (a PUBREC rolled back, its connection closed),
+  so a refused exchange is read again from the store, after the slot, and the operation then
+  composes from the store too. The exchange beside a slot already `pubrel_terminal` is always
+  read from the store.
+- **A read without a reply is indeterminate**, never an absence. It carries the round's error
+  and the round does not send it again, so an outage costs a step one request timeout.
+
+**What a later writer meets is unchanged.** The slot and the exchange are both members of
+the advance's batch at the sequences the round read, and the boundary re-reads them; the
+abandoned retained delivery's advance is also fenced on the authority it read. The handoff
+CASes at the slot sequence its round read. The cleanup's walk read decides nothing unless
+the source lookup allows the cleanup.
+
+**These stay serial**, because each looks for a change since an earlier read or proves the
+state an irreversible step rests on: the boundary's own reads, the slot read after the
+PUBCOMP's advance, the freshness fence before the slot's delete, the reap's own read, and
+the absence proof after it. The slot's sequence is not refreshed after an ordinary PUBREC's
+batch: the handoff's CAS supplies it. The advance that recovery makes for an earlier PUBREC
+(`recordRecoveredPubRec`) also reads serially, as no packet waits for it on a read loop.
 
 ### Admission readiness reads the name ownership once
 
@@ -11805,9 +11856,11 @@ A batched admission ("A subscription's fresh deliveries are admitted in batches"
 these rows once per QoS present in the batch, not per delivery. A refused admission is
 re-offered on AckWait, so a persistent misconfiguration pays its row on every re-offer.
 `TestReadinessRefusalCosts` pins each row. These reads, and the composition reads of
-`opAdmitPublish`, `opAcquireAction` and `opAdvanceExchangeAck` likewise, are not issued in
-rounds ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132), "JetStream
-path benchmark"): every operation's reads are serial and stop at its refusal.
+`opAdmitPublish` and `opAcquireAction`, are not issued in rounds
+([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132), "JetStream path
+benchmark"): each operation's reads are serial and stop at its refusal. The composition reads
+of a PUBREC's and a PUBCOMP's `opAdvanceExchangeAck` are the exception (the previous
+section).
 
 ### An admission defeated only by contention keeps the subscription's order
 

@@ -55,8 +55,8 @@ type mqttJSA struct {
 	// queued; a closed gate refuses that request with nothing sent (withRequestGate, issue #121). Nil
 	// on every view but a background caller's that owes per-request admission and accounting.
 	gate func() bool
-	// prefetched, when set, answers the first read of each subject a transition's write boundary
-	// prefetched (outbound_boundary_prefetch.go). Nil on every other view.
+	// prefetched, when set, answers reads requested ahead of their loaders: a step's read round
+	// (read_round.go) or a write boundary's prefetch. Nil on every other view.
 	prefetched *mqttPrefetchedReads
 	// tally, when set, counts every request this view waited on (the CONNECT's ownership
 	// budget's views, connect_timeline.go). Nil on every other view.
@@ -338,21 +338,43 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 		return nil, fmt.Errorf("unreachable: invalid number of messages (%d), subjects (%d) or header offsets (%d)",
 			len(msgs), len(subjects), len(hdrs))
 	}
+	reqs := make([]mqttJSARequest, len(msgs))
+	for i := range reqs {
+		reqs[i] = mqttJSARequest{kind: kind, subject: subjects[i], hdr: hdrs[i], msg: msgs[i]}
+	}
+	return jsa.requestAll(reqs)
+}
+
+// mqttJSARequest is one request of a pipelined batch. Its kind selects how its reply is decoded.
+type mqttJSARequest struct {
+	kind    string
+	subject string
+	hdr     int
+	msg     []byte
+}
+
+// mqttNewJSARequest is a request without headers.
+func mqttNewJSARequest(kind, subject string, body []byte) mqttJSARequest {
+	return mqttJSARequest{kind: kind, subject: subject, msg: body}
+}
+
+// requestAll is the pipelined request itself: every request is queued before the first reply is
+// awaited, each with its own kind and subject. Semantics as newRequestExMulti's.
+func (jsa *mqttJSA) requestAll(reqs []mqttJSARequest) ([]*mqttJSAResponse, error) {
 	wait, derr := jsa.requestWait()
 	if derr != nil {
 		return nil, derr
 	}
-	if gerr := jsa.admitRequests(len(msgs)); gerr != nil {
+	if gerr := jsa.admitRequests(len(reqs)); gerr != nil {
 		return nil, gerr
 	}
-	responseCh := make(chan *mqttJSAResponse, len(msgs))
+	responseCh := make(chan *mqttJSAResponse, len(reqs))
 
 	// Generate and queue all outgoing requests, have all results reported to
 	// responseCh, and store a map of reply subjects to the original subjects'
 	// indices.
 	r2i := map[string]int{}
-	for i, msg := range msgs {
-		hdr := hdrs[i]
+	for i, req := range reqs {
 		var sb strings.Builder
 		// Either we use nuid.Next() which uses a global lock, or our own nuid object, but
 		// then it needs to be "write" protected. This approach will reduce across account
@@ -362,7 +384,7 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 		sb.WriteString(jsa.rplyr)
 		jsa.mu.Unlock()
 
-		sb.WriteString(kind)
+		sb.WriteString(req.kind)
 		sb.WriteByte(btsep)
 		sb.WriteString(uid)
 		reply := sb.String()
@@ -372,7 +394,7 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 		// response.
 		jsa.replies.Store(reply, responseCh)
 
-		jsa.queueRequest(subjects[i], reply, hdr, msg)
+		jsa.queueRequest(req.subject, reply, req.hdr, req.msg)
 		r2i[reply] = i
 	}
 
@@ -381,7 +403,7 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 	// timer can't be stopped and will need to expire to then be garbage
 	// collected.
 	c := 0
-	responses := make([]*mqttJSAResponse, len(msgs))
+	responses := make([]*mqttJSAResponse, len(reqs))
 	start := time.Now()
 	waitFrom := jsa.tally.clock() // the diagnostic tally's clock, apart from the deadline's
 	defer func() { jsa.tally.record(false, jsa.tally.clock().Sub(waitFrom)) }()
@@ -394,7 +416,7 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 			i := r2i[r.reply]
 			responses[i] = r
 			c++
-			if c == len(msgs) {
+			if c == len(reqs) {
 				return responses, nil
 			}
 
@@ -414,14 +436,14 @@ func (jsa *mqttJSA) newRequestExMultiSubjects(kind string, subjects []string, hd
 				jsa.replies.Delete(reply)
 			}
 
-			var first string
-			if len(subjects) > 0 {
-				first = subjects[0]
+			var first mqttJSARequest
+			if len(reqs) > 0 {
+				first = reqs[0]
 			}
-			if len(msgs) == 1 {
-				return responses, jsa.requestTimeout(fmt.Errorf("timeout after %v: request type %q on %q (reply=%q)", now.Sub(start), kind, first, reply))
+			if len(reqs) == 1 {
+				return responses, jsa.requestTimeout(fmt.Errorf("timeout after %v: request type %q on %q (reply=%q)", now.Sub(start), first.kind, first.subject, reply))
 			} else {
-				return responses, jsa.requestTimeout(fmt.Errorf("timeout after %v: request type %q on %q: got %d out of %d", now.Sub(start), kind, first, c, len(msgs)))
+				return responses, jsa.requestTimeout(fmt.Errorf("timeout after %v: request type %q on %q: got %d out of %d", now.Sub(start), first.kind, first.subject, c, len(reqs)))
 			}
 		}
 	}
@@ -849,11 +871,19 @@ func (jsa *mqttJSA) purgeStream(streamName, filter string, upToSeq uint64, noWai
 // the callers that need to tell "gone" from "could not tell"; every other error
 // is indeterminate.
 func (jsa *mqttJSA) lookupConsumer(streamName, consName string) (*ConsumerInfo, error) {
-	cii, err := jsa.newRequest(mqttJSAConsumerLookup, fmt.Sprintf(JSApiConsumerInfoT, streamName, consName), 0, nil)
-	if err != nil {
-		return nil, err
+	var cir *JSApiConsumerInfoResponse
+	if a, ok := jsa.prefetched.take(mqttReadConsumer(streamName, consName)); ok {
+		if a.err != nil {
+			return nil, a.err
+		}
+		cir = a.cons
+	} else {
+		cii, err := jsa.newRequest(mqttJSAConsumerLookup, fmt.Sprintf(JSApiConsumerInfoT, streamName, consName), 0, nil)
+		if err != nil {
+			return nil, err
+		}
+		cir = cii.(*JSApiConsumerInfoResponse)
 	}
-	cir := cii.(*JSApiConsumerInfoResponse)
 	if err := cir.ToError(); err != nil {
 		return nil, err
 	}
@@ -1044,8 +1074,11 @@ func (jsa *mqttJSA) loadLastMsgFor(streamName string, subject string) (*StoredMs
 			return nil, err
 		}
 	}
-	if r, ok := jsa.prefetched.take(streamName, subject); ok {
-		return mqttLastMsgReply(r.Message, r.ToError())
+	if a, ok := jsa.prefetched.take(mqttReadLast(streamName, subject)); ok {
+		if a.err != nil {
+			return nil, a.err
+		}
+		return mqttLastMsgReply(a.msg.Message, a.msg.ToError())
 	}
 	mreq := &JSApiMsgGetRequest{LastFor: subject}
 	req, err := json.Marshal(mreq)
@@ -1138,6 +1171,12 @@ func (jsa *mqttJSA) loadNextMsgFromSeq(streamName, subject string, seq uint64) (
 			return nil, err
 		}
 	}
+	if a, ok := jsa.prefetched.take(mqttReadNext(streamName, subject, seq)); ok {
+		if a.err != nil {
+			return nil, a.err
+		}
+		return a.msg.Message, a.msg.ToError()
+	}
 	mreq := &JSApiMsgGetRequest{Seq: seq, NextFor: subject}
 	req, err := json.Marshal(mreq)
 	if err != nil {
@@ -1156,6 +1195,12 @@ func (jsa *mqttJSA) loadMsg(streamName string, seq uint64) (*StoredMsg, error) {
 		if err := (*h)(streamName, seq); err != nil {
 			return nil, err
 		}
+	}
+	if a, ok := jsa.prefetched.take(mqttReadSeq(streamName, seq)); ok {
+		if a.err != nil {
+			return nil, a.err
+		}
+		return a.msg.Message, a.msg.ToError()
 	}
 	mreq := &JSApiMsgGetRequest{Seq: seq}
 	req, err := json.Marshal(mreq)

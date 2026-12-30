@@ -22,7 +22,7 @@ func testUnitCTerminalSource(t *testing.T, qos byte, abandoned bool) (*testAband
 	if qos == 2 {
 		to = mqttExchangeRejected
 	}
-	if _, err := f.e.sess.advanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+	if _, err := f.e.sess.advanceExchangeAck(f.e.sess.jsa, &mqttAdvanceExchangeAckRequest{
 		ID: f.e.sess.id, Epoch: f.e.asm.sessStreamEpoch, Gen: f.gen,
 		Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
 		Nonce: r.Lin, To: to, Acq: r.Acq, Register: r, RegisterSeq: seq,

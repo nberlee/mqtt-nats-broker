@@ -13,10 +13,7 @@
 
 package mqtt
 
-import (
-	"strings"
-	"sync"
-)
+import "strings"
 
 // THE WRITE BOUNDARY READS WHAT IT RE-READS IN ONE PIPELINED REQUEST.
 //
@@ -25,39 +22,13 @@ import (
 // known from the transition alone before the first comparison runs, and each read was already a
 // read taken after the transition was composed and before it is submitted. So they are requested
 // together, pipelined, at the start of that window, and the comparisons, unchanged, are answered
-// from a view of the assistant.
+// from a view of the assistant (read_round.go).
 //
 // ONE ANSWER PER SUBJECT. The view answers only the FIRST read of a prefetched subject; every later
 // read of it goes to the store. A comparison that re-reads to observe progress (the inventory
 // traversal's re-read of the ledger after it finds a position crossed) therefore still observes it.
 // The writes are fenced at submission by their own expectations exactly as before. The one exception
 // is the resources a run of floor positions shares (withFloorPrefetch), which says why.
-
-// mqttPrefetchedReads holds one view's prefetched responses, each given out once unless its key is
-// in repeat.
-type mqttPrefetchedReads struct {
-	mu     sync.Mutex
-	resp   map[string]*JSApiMsgGetResponse
-	repeat map[string]struct{}
-}
-
-func mqttPrefetchKey(stream, subject string) string { return stream + "\x00" + subject }
-
-// take returns the prefetched response for subject and forgets it, so the subject's next read
-// reaches the store; a repeat subject's response is kept.
-func (p *mqttPrefetchedReads) take(stream, subject string) (*JSApiMsgGetResponse, bool) {
-	if p == nil {
-		return nil, false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	key := mqttPrefetchKey(stream, subject)
-	r, ok := p.resp[key]
-	if _, kept := p.repeat[key]; ok && !kept {
-		delete(p.resp, key)
-	}
-	return r, ok
-}
 
 // mqttBoundaryPrefetchSet is the subjects a transition's comparisons will read before any other
 // read decides them: every member carried at a nonzero expectation (the comparison re-reads what
@@ -116,13 +87,13 @@ func (jsa *mqttJSA) withBoundaryPrefetch(id string, extra []mqttTransitionMember
 		return jsa
 	}
 	resps, _ := jsa.loadLastMsgForMulti(mqttSessStreamName, set)
-	p := &mqttPrefetchedReads{resp: make(map[string]*JSApiMsgGetResponse, len(set))}
+	p := newMQTTPrefetchedReads(len(set))
 	for i, r := range resps {
 		if i < len(set) && r != nil {
-			p.resp[mqttPrefetchKey(mqttSessStreamName, set[i])] = r
+			p.answers[mqttReadLast(mqttSessStreamName, set[i])] = mqttReadAnswer{msg: r}
 		}
 	}
-	if len(p.resp) == 0 {
+	if len(p.answers) == 0 {
 		return jsa
 	}
 	v := *jsa
