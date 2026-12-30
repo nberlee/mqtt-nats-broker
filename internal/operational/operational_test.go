@@ -160,7 +160,7 @@ var producers = map[string][]string{
 	"EmbeddedNATSReady":               {"cmd/mqtt-nats-broker.startEmbeddedNATS"},
 	"WaitingForJetStream":             {"internal/backend.waitJetStream"},
 	"ConnectedToNATS":                 {"internal/backend.Connect"},
-	"MQTTInitializationRetry":         {"internal/mqtt.(*Server).initializeWithRetries"},
+	"MQTTInitializationRetry":         {"internal/mqtt.(*Server).initializeWithRetries", "internal/mqtt.(mqttPlacingStreamAPI).createStream"},
 	"StartupStopped":                  {"cmd/mqtt-nats-broker.startupOutcome"},
 	"MQTTListenerStarted":             {"cmd/mqtt-nats-broker.serveMQTT"},
 	"WebSocketListenerStarted":        {"cmd/mqtt-nats-broker.serveMQTT"},

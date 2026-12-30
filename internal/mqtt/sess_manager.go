@@ -1269,11 +1269,12 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// until that call and a rollback from inside the loop would have nothing to
 	// remove.
 	created := mqttEphemeralCreated{}
+	placing := mqttPlacingStreamAPI{mqttJSA: jsa, as: as, abandon: abandon}
 	for _, spec := range specs {
 		if mqttAbandoned(abandon) {
 			return nil, ErrStartupCancelled
 		}
-		si, err := ensureBrokerStream(jsa, spec.cfg, spec.validate, spec.preCreate, spec.observe)
+		si, err := ensureBrokerStream(placing, spec.cfg, spec.validate, spec.preCreate, spec.observe)
 		if err != nil {
 			return nil, fmt.Errorf("MQTT %s stream: %w", spec.txt, err)
 		}

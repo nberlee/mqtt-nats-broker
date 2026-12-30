@@ -2640,6 +2640,22 @@ as at its limit. Every refusal — a nonconforming stream, the partial-bundle re
 a timed-out first creation can leave behind; whole-attempt retry does not get past it),
 `JSConsumerAlreadyExists` from another run, an unsafe Will timing — ends startup.
 
+**A placement that awaits a peer** is waited out at the stream's CREATE, not by another
+attempt (`mqttPlacingStreamAPI`). A cluster that is still forming, or that runs with a
+server down, refuses a replicated stream with 10005, and nats-server v2.15.4 states its
+reasons only in the text: "peer offline" is a peer that has not reported its resources, or
+too few peers online for a quorum; "miscellaneous issue" is a peer the leader knows only
+from the meta group. A 10005 with either is asked again, without a budget, with the
+retries' backoff, warning and cancellation, and with the attempt's permission verdict
+applied each round; any other (storage, tags, too few peers) ends startup. The refusal is
+definite, so nothing was created, and the streams of the bundle already created stay this
+attempt's: a new attempt would meet them as a partial bundle and refuse. The wait holds the
+manager lock, as the bundle preflight's does, so a CONNECT meanwhile waits with it. The
+second text also covers a peer at its `max_ha_assets`; `docs/CONFORMANCE.md`, "Broker-owned
+stream prerequisites", states what that costs. Witnesses:
+`TestStartWaitsOutARefusedPlacementOfAnyStream`,
+`TestStartupWaitsForAPeerTheClusterHasNotHeardFrom`.
+
 **Retry-safe ordering.** A failed attempt joins its JSA sender before it returns, so
 nothing it queued is published after the next attempt began. A CREATE the server accepted
 can still APPLY after the next attempt's definite delete; the observer's next CREATE then
@@ -2656,7 +2672,9 @@ delete that follows stays unconditional by stream and name, as above.
 window — `Start`'s and a CONNECT's — because a manager can only be created inside it; the
 window opens before the listener accepts anything, so a CONNECT that drives an attempt
 before the eager initialization begins observes it too. It is closed when `Start`'s
-context ends, and when any attempt in the window — `Start`'s or a CONNECT's — meets a
+context ends, when `BeginShutdown` is called (a waiting attempt holds the manager lock the
+phased drain needs, and `quitCh` closes only at the drain's end), and when any attempt in
+the window — `Start`'s or a CONNECT's — meets a
 refusal or a permission failure: that attempt records the failure on the window and
 cancels before it releases the manager lock, so `Start` returns it and no further attempt
 begins. Every reply wait of an attempt's JSA assistant, the bundle preflight, the steps
