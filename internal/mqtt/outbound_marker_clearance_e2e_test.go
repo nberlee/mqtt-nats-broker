@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -224,6 +225,18 @@ func TestHolderWritesNothingOnAMarkerSomebodyElseConsumed(t *testing.T) {
 			t.Errorf("identifier %d, whose marker was consumed elsewhere, was first written without DUP (written %v)", pi, ok)
 		}
 	}
+	// A frame reaches the client before its writer's hook counts it, and a victim's can be the last
+	// one read above.
+	checkFor(t, 10*time.Second, 5*time.Millisecond, func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, pi := range *victims {
+			if writes[pi] == 0 {
+				return fmt.Errorf("identifier %d was read but its write was never counted", pi)
+			}
+		}
+		return nil
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	for _, pi := range *victims {
