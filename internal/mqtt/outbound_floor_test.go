@@ -366,7 +366,7 @@ func TestFloorAdvanceBoundaryRefusesUnprovenRetirement(t *testing.T) {
 func testCommitFloorMembers(t *testing.T, e *testOutboundEnv, members []mqttTransitionMember) error {
 	t.Helper()
 	jsa := &e.asm.jsa
-	auth, authSeq, err := jsa.requireAuthority(e.id, e.epoch)
+	auth, _, err := jsa.requireAuthority(e.id, e.epoch)
 	if err != nil || auth == nil {
 		t.Fatalf("no authority: %v", err)
 	}
@@ -374,14 +374,8 @@ func testCommitFloorMembers(t *testing.T, e *testOutboundEnv, members []mqttTran
 	_, cerr := jsa.commitAuthorityTransition(&mqttAuthorityTransition{
 		Attempt: &mqttTransitionAttempt{
 			ID: e.id, Epoch: e.epoch, Txn: txn, Scope: auth.Gen, Op: "op-" + txn,
-			Kind: mqttTransitionAdvanceFloor, PrevTxn: auth.OwnerTxn, Rev: auth.Rev + 1,
-			Gen: auth.Gen, Tenure: auth.Tenure, OwnerTxn: auth.OwnerTxn,
-		},
-		Prev: auth, PrevSeq: authSeq,
-		Auth: &mqttOutboundAuthority{
-			ID: auth.ID, Epoch: auth.Epoch, Gen: auth.Gen, Tenure: auth.Tenure,
-			State: auth.State, Rev: auth.Rev + 1, Txn: txn, OwnerTxn: auth.OwnerTxn,
-			Life: mqttLifeOf(auth),
+			Kind: mqttTransitionAdvanceFloor,
+			Gen:  auth.Gen, Tenure: auth.Tenure, OwnerTxn: auth.OwnerTxn,
 		},
 		Extra: members,
 	})

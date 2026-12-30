@@ -20,16 +20,16 @@ import (
 
 // FOREGROUND PRIORITY over this broker's background authority writers (issue #107 7c, consult 105).
 //
-// Every outbound authority transition of a client but the authority-free completions
-// (mqttAttemptAuthorityFree) CASes the one authority record, so this broker's own writers
-// serialize on it by construction. A completion contends only on the records it writes
-// (exchange, register, resources), which the same background writers may also write, so it stays
-// announced. The retained driver (materialization, admission, acquisition, withdrawal,
-// abandonment), the reclaimer (one transition per reclamation step) and the account's recovery
-// of a previous generation (one transition per duty step) produce BURSTS of such writes — after a
-// SUBSCRIBE, after every retained acknowledgement, withdrawal and abandonment, and after every
-// close of a generation whose retirement recovery performs; a foreground operation whose bounded
-// re-attempts all land inside such a burst fails although nothing contradicted it.
+// Every outbound authority transition of a client but the authority-free ones
+// (mqttAttemptAuthorityFree: completions, hold releases, floor advances) CASes the one authority
+// record, so this broker's own writers serialize on it by construction. A completion contends only
+// on the records it writes (exchange, register, resources), which the same background writers may
+// also write, so it stays announced. The retained driver (materialization, admission, acquisition,
+// withdrawal, abandonment), the reclaimer (one transition per reclamation step) and the account's
+// recovery of a previous generation (one transition per duty step) produce BURSTS of such writes —
+// after a SUBSCRIBE, after every retained acknowledgement, withdrawal and abandonment, and after
+// every close of a generation whose retirement recovery performs; a foreground operation whose
+// bounded re-attempts all land inside such a burst fails although nothing contradicted it.
 //
 // ONE COORDINATOR PER CLIENT AUTHORITY. The authority record is per client identifier, so the
 // handshake is too: the account manager holds one coordinator per client identifier
@@ -64,11 +64,12 @@ import (
 //
 // RECOVERY NEVER WAITS. A visit checks its client's coordinator at its entry, before any cursor,
 // roll, conclusion or duty, and does no root work at all while an announcement stands; past entry
-// every authority attempt it makes — each duty step, each floor advancement in its conclusion —
-// admits with the non-waiting form before its reads, and a refused attempt marks the visit
-// REFUSED to its end. A refused visit is resumed, not charged: the prompt drive requeues it behind
-// a backoff (outbound_recovery_kick.go), the periodic pass kicks a refused root into the prompt
-// drive and otherwise revisits it on its next cycle.
+// every authority attempt it makes, each duty step, admits with the non-waiting form before its
+// reads, and so does the floor advancement in its conclusion, which writes no authority but ends
+// the visit's work under an announcement; a refused attempt marks the visit REFUSED to its end. A
+// refused visit is resumed, not charged: the prompt drive requeues it behind a backoff
+// (outbound_recovery_kick.go), the periodic pass kicks a refused root into the prompt drive and
+// otherwise revisits it on its next cycle.
 //
 // BUDGETS ARE DERIVED FROM THE ALLOWANCE. An announced loop on mqttForegroundAcquireAttempts or
 // mqttSubscribeClaimAttempts runs handle.budget(base) = max(base, allowance + base -
@@ -77,13 +78,12 @@ import (
 // classifies every loop on either budget.
 //
 // Foreground since issue #114: the ordinary and shared delivery admission ladder
-// (admitThroughAuthority), against the floor unit's background writes as well as the retained
-// ones (issue #116). The attempts the ladder spends classifying and cleaning up an occupied identifier
-// are not covered (docs/CONFORMANCE.md). Foreground too: a delivery's send-section acquisition
-// (acquirePublishAction), unless the section is the retained driver's own; and, with the same
-// budget and the contention wait after an attempt whose batch reached its commit (a handle): the
-// acknowledgement's terminal release, the PUBCOMP terminalization, the recovered PUBREC, the
-// cancellation's withdrawal or tombstone (markInflightRegisterCancelled) and the PUBREL
+// (admitThroughAuthority, issue #116). The attempts the ladder spends classifying and cleaning up
+// an occupied identifier are not covered (docs/CONFORMANCE.md). Foreground too: a delivery's
+// send-section acquisition (acquirePublishAction), unless the section is the retained driver's own;
+// and, with the same budget and the contention wait after an attempt whose batch reached its commit
+// (a handle): the acknowledgement's terminal release, the PUBCOMP terminalization, the recovered
+// PUBREC, the cancellation's withdrawal or tombstone (markInflightRegisterCancelled) and the PUBREL
 // acquisition, the last two only when their caller passes no admission — an admitting caller is
 // background and would wait on its own announcement. The PUBREL callback's redispatch
 // (admitStoredPubRel) is announced across its whole loop, not only inside each write it reaches.
@@ -94,26 +94,30 @@ import (
 // exclusion, the adopted teardown's completion (finishAdoptedTeardown's settlement and close);
 // writes background code makes WITHOUT an admission (the retained PUBREL action drain's completion,
 // the denied delivery's disposal timer step, abandonOwnProposal's asynchronous settlement,
-// record-driven expiry's clear through settleDiscardAuthority, the custody dispatcher's units
-// other than the floor unit); foreground operations of the same
-// client contending with each other; and store failures. Background waits, and recovery is refused,
-// for as long as any foreground operation of its client is announced, so continuous foreground
-// traffic on one client delays that client's background work and cleanup without bound; a
-// foreground operation that never returns keeps them waiting (it is never cleared on a timer while
-// it could still write). A waiter exits on server shutdown without being granted an attempt.
+// record-driven expiry's clear through settleDiscardAuthority, and every unit of the custody
+// dispatcher: one that waited would hold all the others, and the hold releaser and the floor unit
+// (issue #319), which run while deliveries do not pause, write no authority and contend on the
+// source resource and the generation ledger alone); foreground operations of the same client
+// contending with each other; and store failures. Background waits, and recovery is refused, for as
+// long as any foreground operation of its client is announced, so continuous foreground traffic on
+// one client delays that client's background work and cleanup without bound; a foreground operation
+// that never returns keeps them waiting (it is never cleared on a timer while it could still
+// write). A waiter exits on server shutdown without being granted an attempt.
 //
 // The foreground side never waits on the background side, and neither side holds fgMu across a
 // read, a commit, a sleep or any other lock.
 
 // mqttBackgroundAuthorityWriters is how many single-flight session workers a client's session
-// object runs, each admitting one attempt at a time: the retained driver (runRetainedDriver), the
-// retained continuations (runRetainedContinuations), the reclaimer (runRetainedReclaim, which also
-// steps the source retirement owner), the custody dispatcher (runCustodyDispatcher, which runs the
-// floor unit) and exclusion reclaim (runExclusionReclaim). It is no longer the bound itself — the
-// announcement's allowance is, counting every registered actor of every session object and every
-// recovery visit of the client — but the base budgets were cut against it, so each budget's margin
-// is its base minus this. foreground_priority_census_test.go pins that every admission belongs to
-// a registered actor and that each worker is launched only behind its single-flight guard.
+// object runs, one attempt at a time: the retained driver (runRetainedDriver), the retained
+// continuations (runRetainedContinuations), the reclaimer (runRetainedReclaim, which also steps the
+// source retirement owner), exclusion reclaim (runExclusionReclaim) and the custody dispatcher
+// (runCustodyDispatcher). The first four admit each attempt. The dispatcher's units admit none, so
+// the attempt every budget keeps for it is margin and bounds nothing. It is no longer the bound
+// itself — the announcement's allowance is, counting every registered actor of every session object
+// and every recovery visit of the client — but the base budgets were cut against it, so each
+// budget's margin is its base minus this. foreground_priority_census_test.go pins that every
+// admission belongs to a registered actor and that each worker is launched only behind its
+// single-flight guard.
 const mqttBackgroundAuthorityWriters = 5
 
 // mqttForegroundAcquireAttempts is an announced foreground authority loop's base budget: one
@@ -357,37 +361,6 @@ func (sess *mqttSession) registerForegroundActor() (deregister func()) {
 		return func() {}
 	}
 	return sess.asm.registerForegroundActor(sess.id)
-}
-
-// tryAdmitBackgroundAuthority admits ONE background authority-transition attempt only if no
-// foreground operation is announced now, and never waits. It is the admission of a unit that runs
-// on the session's shared custody dispatcher: waiting there would hold every other custody unit
-// (hints, owed withdrawals, the hold releaser) behind the foreground for as long as it lasts. A
-// refused unit backs off and is retried by the dispatcher instead. False also on server shutdown.
-//
-// No lock held on entry; the caller holds no session, client, account or worker lock.
-func (sess *mqttSession) tryAdmitBackgroundAuthority() bool {
-	if s := sess.serverFor(nil); s != nil {
-		select {
-		case <-s.quitCh:
-			return false
-		default:
-		}
-	}
-	if sess.asm == nil {
-		return true
-	}
-	_, stamp, idle := sess.asm.admitForegroundOrIdle(sess.id)
-	if idle != nil {
-		if h := sess.testBackgroundWait.Load(); h != nil {
-			(*h)()
-		}
-		return false
-	}
-	if h := sess.testBackgroundAdmit.Load(); h != nil {
-		(*h)(stamp)
-	}
-	return true
 }
 
 // admitBackgroundAuthority admits ONE background authority-transition attempt, waiting while any

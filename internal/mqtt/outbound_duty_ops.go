@@ -117,69 +117,24 @@ func (jsa *mqttJSA) opResolveDuty(root *mqttRecoveryRoot, d mqttSweptDuty, txn s
 	return cerr
 }
 
-// opResolveDuties continues several duty entries to terminal in ONE batch (issue #114: the floor unit
-// resolves a live generation's ended exchange duties in bulk, so its writes stay a small fraction
-// of the deliveries it trails). Each member is judged by the same boundary as opResolveDuty's
-// single one; one unearned ending refuses the whole batch, and the release composer leaves out
-// what it cannot earn rather than sending it.
+// opResolveDuties continues several EXCHANGE duties to terminal in ONE authority-free batch, beside
+// the hold releases each still owes (issue #114: the floor unit resolves a live generation's ended
+// duties in bulk, so its writes stay a small fraction of the deliveries it trails). Each member is
+// judged by the same boundary as opResolveDuty's single one; the release composer leaves out what it
+// cannot earn rather than sending it. A resource's duty is refused: resolving it writes the
+// authority, and the floor unit asks no admission (issue #319).
 func (jsa *mqttJSA) opResolveDuties(root *mqttRecoveryRoot, ds []mqttSweptDuty, txn string) error {
 	if len(ds) == 0 {
 		return nil
 	}
-	// EXCHANGE DUTIES ARE RESOLVED BESIDE THEIR HOLD RELEASES (opResolveDuty), all in one
-	// authority-free batch; a mixed set keeps the authority-written path, which refuses an
-	// exchange duty whose holds are still listed.
-	exchanges := true
 	for _, d := range ds {
 		if d.Entry == nil || d.Entry.Kind != mqttDutyExchange {
-			exchanges = false
-			break
+			return fmt.Errorf("duty %d of generation %q is not an exchange duty: only those are resolved in bulk",
+				d.Ord, root.Gen)
 		}
 	}
-	if exchanges {
-		_, err := jsa.opReleaseHolds(root.ID, root.Epoch, root.Gen, nil, ds, txn, mqttSweptExchanges(ds))
-		return err
-	}
-	auth, authSeq, err := jsa.requireAuthority(root.ID, root.Epoch)
-	if err != nil {
-		return err
-	}
-	if auth == nil {
-		return fmt.Errorf("client %q has no outbound authority, so no duty of its may be resolved",
-			root.ID)
-	}
-	members := make([]mqttTransitionMember, 0, len(ds))
-	for _, d := range ds {
-		cur, curSeq, lerr := jsa.loadDutyEntryAt(root.ID, root.Epoch, root.Gen, d.Ord)
-		if lerr != nil {
-			return lerr
-		}
-		if cur == nil {
-			return fmt.Errorf("duty %d of generation %q no longer stands", d.Ord, root.Gen)
-		}
-		body, berr := mqttResolvedDutyBody(cur, mqttDutyOutcomeResolved)
-		if berr != nil {
-			return berr
-		}
-		members = append(members, mqttTransitionMember{
-			subj: mqttDutySubject(getHash(root.ID), root.Gen, d.Ord), expect: curSeq, body: body,
-		})
-	}
-	_, cerr := jsa.commitOp(&mqttAuthorityTransition{
-		Attempt: &mqttTransitionAttempt{
-			ID: root.ID, Epoch: root.Epoch, Txn: txn, Scope: root.Gen, Op: "op-" + txn,
-			Kind: mqttTransitionDisposeResource, PrevTxn: auth.OwnerTxn, Rev: auth.Rev + 1,
-			Gen: auth.Gen, Tenure: auth.Tenure, OwnerTxn: auth.OwnerTxn,
-		},
-		Prev: auth, PrevSeq: authSeq,
-		Auth: &mqttOutboundAuthority{
-			ID: auth.ID, Epoch: auth.Epoch, Gen: auth.Gen, Tenure: auth.Tenure,
-			State: auth.State, Rev: auth.Rev + 1, Txn: txn, OwnerTxn: auth.OwnerTxn,
-			Life: auth.Life,
-		},
-		Extra: members,
-	})
-	return cerr
+	_, err := jsa.opReleaseHolds(root.ID, root.Epoch, root.Gen, nil, ds, txn, mqttSweptExchanges(ds))
+	return err
 }
 
 // completeCleanupAndResolve records the classified physical outcome AND ends the duty, in ONE

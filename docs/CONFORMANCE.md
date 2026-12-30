@@ -544,13 +544,19 @@ evidence stands. Limits:
     most half as many writes as positions reclaimed (a horizon runs only once it reclaims
     at least `max(32, 2 x relocations)`).
   - **The floor trails the history.** It advances only past provably finished positions,
-    per broker, a few dozen positions per dispatcher unit once the span exceeds 256, on an
-    ending, a resident ledger read or a 30-second re-arm, yielding to foreground work; an
-    unreadable position stops it. At rest `[Lo, Hi]` comes down to outstanding work, up to
-    a few hundred finished positions and what is carried. While deliveries to the session
-    follow each other without a pause it can stand still, so every finished one adds to it
-    ([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)). The cost of
-    an admission and of a resume grows with it.
+    per broker, at most 32 per dispatcher unit once the span exceeds 32, on endings, a
+    resident ledger read or a 30-second re-arm; an unreadable position stops it. It keeps
+    advancing while deliveries follow each other without a pause
+    ([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)), and `[Lo, Hi]`
+    then holds the outstanding work, what is carried and the finished positions the next
+    advance waits for (it reclaims at least `max(32, 2 x relocations)`). No bound is
+    claimed for a broker whose deliveries end faster than its store takes the floor's
+    batches. The cost of an admission and of a resume grows with it.
+  - **A finished delivery's duty can stay Pending after its ending**, and its source
+    holds listed with it when the releaser has not run: the floor resolves ended duties in
+    batches, once a scan fills one or on a 30-second re-arm. The re-arm is an opportunity
+    to resolve them, not a completion bound. Nothing is re-delivered for it: the
+    exchange's ending decides that.
   - **A discarded generation's exchanges and duties stay** (the 7d residual below): the
     floor moves only in an OPEN ledger; a seal freezes it, though deletions already
     authorized below it finish before the recovery root retires.
@@ -1215,16 +1221,17 @@ leaves:
   the subscription: another broker, the adopted teardown's completion (the one recovery
   exclusion), background writes made without an admission (the retained PUBREL action
   drain's completion, the denied delivery's disposal timer step, `abandonOwnProposal`'s
-  settlement, record-driven expiry's clear, the custody dispatcher's units other than the
-  floor unit), the same client's foreground operations contending with each other, and
-  store failures; the spacing adds 70-175 ms then and bounds no latency. Background work
-  waits, and recovery of the client's roots is refused, while any foreground operation of
-  that client is announced, so continuous foreground traffic on one client, or a
-  foreground operation that never returns, delays its background work and its previous
-  generations' cleanup without bound. A refused root of a discarded generation is retried
-  by the prompt drive behind a 50 ms to 1 s backoff, uncharged; one of a non-discarded
-  generation waits for the periodic pass's next cycle. Nothing is delayed for any other
-  client.
+  settlement, record-driven expiry's clear, the custody dispatcher's units; among those
+  the floor unit contends on the ledger and the source resource, several times in a row
+  while it drains a long backlog), the same client's foreground operations contending with
+  each other, and store failures; the spacing adds 70-175 ms then and bounds no latency.
+  Background authority work waits, and recovery of the client's roots is refused, while
+  any foreground operation of that client is announced, so continuous foreground traffic
+  on one client, or a foreground operation that never returns, delays its background work
+  and its previous generations' cleanup without bound. A refused root of a discarded
+  generation is retried by the prompt drive behind a 50 ms to 1 s backoff, uncharged; one
+  of a non-discarded generation waits for the periodic pass's next cycle. Nothing is
+  delayed for any other client.
 - **The other bounded re-attempt loops are unchanged.** Sixteen further loops
   re-attempt an authority or register write with `mqttInflightStoreAttempts` (3) and no
   spacing; each is classified, with its disposition, in `bounded_reattempt_census_test.go`

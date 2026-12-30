@@ -51,9 +51,9 @@ import (
 
 // mqttTransitionAdvanceFloor retires inventory positions behind the floor and records physical
 // deletion behind the watermark (issue #114). It carries the generation ledger and duty members and
-// nothing else. Like dispose-resource it is permitted under any authority state and moves no
-// ownership: retiring finished history is justified entirely by absorbing, record-bound evidence,
-// so it decides nothing for the session and needs no entitlement.
+// nothing else. It is permitted under any authority state and writes none: retiring finished history
+// is justified entirely by absorbing, record-bound evidence, so it decides nothing for the session
+// and needs no entitlement.
 const mqttTransitionAdvanceFloor mqttTransitionKind = "advance-floor"
 
 // The floor's bounds. One batch retires at most mqttFloorBatchPositions positions and relocates
@@ -296,26 +296,31 @@ func mqttComposeFloorMembers(f *mqttFloorAdvance) ([]mqttTransitionMember, error
 // including) end: the longest contiguous run of decided positions, at most mqttFloorBatchPositions
 // of them and at most mqttFloorBatchCarry relocations, stopping before the first undecided one. A
 // nil advance means the ledger is absent or sealed; an advance with no positions means the floor's
-// first position is undecided now.
+// first position is undecided now, or the floor moved under the reads.
+//
+// THE LEDGER IS READ AGAIN LAST (issue #319), and the batch is composed against that reading alone:
+// every admission moves the ledger, so one read before the positions is stale by the time the batch
+// is sent. Only the ledger is refreshed. A reclaimed position stays reclaimable, and a carried
+// duty's body travels with the sequence it was read at, so a continuation of it since then still
+// defeats the batch.
 func (jsa *mqttJSA) composeFloorBatch(id, epoch, gen string, end uint64) (*mqttFloorAdvance, error) {
-	if h := mqttTestFloorComposeHook.Get(); h != nil {
-		h(id)
-	}
-	led, ledSeq, lerr := jsa.loadGenLedger(id, epoch, gen)
+	led, _, lerr := jsa.loadGenLedger(id, epoch, gen)
 	if lerr != nil {
 		return nil, lerr
 	}
 	if led == nil || led.State != mqttGenLedgerOpen {
 		return nil, nil
 	}
-	f := &mqttFloorAdvance{ID: id, Epoch: epoch, Gen: gen, Ledger: led, LedgerSeq: ledSeq}
+	f := &mqttFloorAdvance{ID: id, Epoch: epoch, Gen: gen}
+	end = min(end, led.Hi+1, led.Lo+mqttFloorBatchPositions)
+	reads := jsa.withFloorPrefetch(id, epoch, gen, led.Lo, end)
 	carried := 0
-	for ord := led.Lo; ord < end && ord <= led.Hi && len(f.Positions) < mqttFloorBatchPositions; ord++ {
-		d, dseq, derr := jsa.loadDutyEntryAt(id, epoch, gen, ord)
+	for ord := led.Lo; ord < end; ord++ {
+		d, dseq, derr := reads.loadDutyEntryAt(id, epoch, gen, ord)
 		if derr != nil || d == nil {
 			break
 		}
-		cls, _ := jsa.classifyFloorPosition(id, epoch, gen, d)
+		cls, _ := reads.classifyFloorPosition(id, epoch, gen, d)
 		if cls == mqttFloorUndecided {
 			break
 		}
@@ -327,16 +332,36 @@ func (jsa *mqttJSA) composeFloorBatch(id, epoch, gen string, end uint64) (*mqttF
 		}
 		f.Positions = append(f.Positions, mqttFloorPosition{Ord: ord, Entry: d, Seq: dseq, Class: cls})
 	}
+	if h := mqttTestFloorLedgerRereadHook.Get(); h != nil {
+		h(id)
+	}
+	if f.Ledger, f.LedgerSeq, lerr = jsa.loadGenLedger(id, epoch, gen); lerr != nil {
+		return nil, lerr
+	}
+	if f.Ledger == nil || f.Ledger.State != mqttGenLedgerOpen {
+		return nil, nil
+	}
+	if f.Ledger.Lo != led.Lo {
+		f.Positions = nil
+	}
 	return f, nil
 }
 
-// mqttTestFloorComposeHook sees a floor batch composition begin. Nil in production.
-var mqttTestFloorComposeHook = new(mqttKnob[func(id string)])
+// mqttTestFloorLedgerRereadHook runs between a floor batch's reads (a composition's positions, a
+// step's deletes) and its second ledger read. Nil in production.
+var mqttTestFloorLedgerRereadHook = new(mqttKnob[func(id string)])
 
-// opAdvanceFloor commits one floor advance under the standing authority, moving nothing on it but
-// its revision.
+// opAdvanceFloor commits one floor advance, authority-free.
+//
+// THE LEDGER IS ITS ARBITER AND ITS FENCE (issue #319). Admissions, allocating claims, a peer's
+// advance and the seal all CAS the ledger, so of two that read it at one sequence one lands. Nothing
+// lands late either: the generation closes only by sealing the ledger, and its root retires only from
+// a ledger SEALED WITH Del == Lo. The batch that reached that state consumed every sequence an earlier
+// one expects, and from it no advance is legal (checkFloorAdvance). After a purge the ledger's
+// nonzero expectation is refused on the empty subject. A carried duty is ordered by its marker's
+// own CAS.
 func (jsa *mqttJSA) opAdvanceFloor(f *mqttFloorAdvance, txn string) error {
-	auth, authSeq, err := jsa.requireAuthority(f.ID, f.Epoch)
+	auth, _, err := jsa.requireAuthority(f.ID, f.Epoch)
 	if err != nil {
 		return err
 	}
@@ -350,25 +375,22 @@ func (jsa *mqttJSA) opAdvanceFloor(f *mqttFloorAdvance, txn string) error {
 	_, cerr := jsa.commitOp(&mqttAuthorityTransition{
 		Attempt: &mqttTransitionAttempt{
 			ID: f.ID, Epoch: f.Epoch, Txn: txn, Scope: f.Gen, Op: "op-" + txn,
-			Kind: mqttTransitionAdvanceFloor, PrevTxn: auth.OwnerTxn, Rev: auth.Rev + 1,
-			Gen: auth.Gen, Tenure: auth.Tenure, OwnerTxn: auth.OwnerTxn,
-		},
-		Prev: auth, PrevSeq: authSeq,
-		Auth: &mqttOutboundAuthority{
-			ID: auth.ID, Epoch: auth.Epoch, Gen: auth.Gen, Tenure: auth.Tenure,
-			State: auth.State, Rev: auth.Rev + 1, Txn: txn, OwnerTxn: auth.OwnerTxn,
-			Life: auth.Life,
+			Kind: mqttTransitionAdvanceFloor,
+			Gen:  auth.Gen, Tenure: auth.Tenure, OwnerTxn: auth.OwnerTxn,
 		},
 		Extra: members,
 	})
 	return cerr
 }
 
-// mqttCheckAdvanceFloorKind is the kind rule: preserve the authority exactly, carry exactly one
-// ledger member and nothing but duty members beside it.
+// mqttCheckAdvanceFloorKind is the kind rule: no authority at all, exactly one ledger member, and
+// nothing but duty members beside it.
 func mqttCheckAdvanceFloorKind(t *mqttAuthorityTransition) error {
-	if err := mqttCheckEndingPreservesAuthority(t, "an advance-floor"); err != nil {
-		return err
+	if t.Auth != nil || t.Prev != nil || t.Attempt.Rev != 0 || t.Attempt.PrevTxn != _EMPTY_ {
+		return fmt.Errorf("an advance-floor transition carries an authority: it writes none")
+	}
+	if t.Closure != nil {
+		return fmt.Errorf("an advance-floor transition writes a generation closure")
 	}
 	ledgers := 0
 	for _, e := range t.Extra {
@@ -510,7 +532,8 @@ func (jsa *mqttJSA) checkFloorAdvance(a *mqttTransitionAttempt, extra []mqttTran
 		}
 	}
 
-	// EVERY RETIRED POSITION, re-decided against the store.
+	// EVERY RETIRED POSITION, re-decided against the store by this boundary's own reads.
+	reads := jsa.withFloorPrefetch(a.ID, a.Epoch, gen, cur.Lo, next.Lo)
 	for ord := cur.Lo; ord < next.Lo; ord++ {
 		subj := mqttDutySubject(idHash, gen, ord)
 		mk, carried := markers[ord]
@@ -519,13 +542,13 @@ func (jsa *mqttJSA) checkFloorAdvance(a *mqttTransitionAttempt, extra []mqttTran
 		if carried {
 			// A CARRIED MARKER CASes the position, so where it stands is compared first
 			// (errMQTTStaleExpectation).
-			smsg, rerr = jsa.readAtExpectation(subj, mk.expect,
+			smsg, rerr = reads.readAtExpectation(subj, mk.expect,
 				fmt.Sprintf("transition %q relocates position %d", a.Txn, ord))
 			if rerr != nil {
 				return rerr
 			}
 		} else {
-			smsg, rerr = jsa.loadLastMsgFor(mqttSessStreamName, subj)
+			smsg, rerr = reads.loadLastMsgFor(mqttSessStreamName, subj)
 		}
 		if rerr != nil || smsg == nil {
 			return fmt.Errorf("transition %q retires position %d of generation %q, which could not be "+
@@ -562,7 +585,7 @@ func (jsa *mqttJSA) checkFloorAdvance(a *mqttTransitionAttempt, extra []mqttTran
 			delete(markers, ord)
 			continue
 		}
-		cls, cerr := jsa.classifyFloorPosition(a.ID, a.Epoch, gen, standing)
+		cls, cerr := reads.classifyFloorPosition(a.ID, a.Epoch, gen, standing)
 		if cls != mqttFloorReclaim {
 			return fmt.Errorf("transition %q retires position %d of generation %q without carrying its "+
 				"duty, but that position is not reclaimable (%v): a duty that still has work or "+
@@ -613,9 +636,13 @@ func mqttDutyEntryEqual(a, b *mqttDutyEntry) bool {
 // and a delete that removes nothing is classified by a re-read rather than assumed: the subjects
 // carry the generation and the nonce or ordinal, so a late delete can only name what is gone.
 //
-// admit, when set, admits the watermark's authority attempt immediately before it, after the
-// deletes; a refusal records nothing and reports errMQTTForegroundRefused. Nil when the caller's own
-// admission already covers the whole step (the floor unit's).
+// admit, when set, is asked after the deletes and immediately before the watermark is composed; a
+// refusal records nothing and reports errMQTTForegroundRefused. The watermark's batch carries no
+// authority, so this arbitrates nothing: it stops a recovery visit under an announced foreground
+// operation, and the next visit repeats the deletes as already gone.
+//
+// THE LEDGER IS READ AGAIN AFTER THE DELETES: they take long enough for an admission to move it, and
+// the interval they completed stays completed. A watermark a peer already recorded is left alone.
 func (jsa *mqttJSA) deleteRetiredPositionsStep(id, epoch, gen string, admit func() bool) (bool, error) {
 	return jsa.deleteRetiredPositionsUpTo(id, epoch, gen, mqttFloorBatchPositions, admit)
 }
@@ -624,13 +651,13 @@ func (jsa *mqttJSA) deleteRetiredPositionsStep(id, epoch, gen string, admit func
 // watermark's admission: the seam between the two. Nil in production.
 var mqttTestFloorAdvanceAdmitV atomic.Pointer[func(id, gen string)]
 
-// errMQTTForegroundRefused reports an authority attempt its client's foreground coordinator
-// refused: nothing was attempted.
+// errMQTTForegroundRefused reports a step its client's foreground coordinator refused: nothing was
+// attempted.
 var errMQTTForegroundRefused = errors.New("refused: a foreground authority operation of this client is announced")
 
 // deleteRetiredPositionsUpTo is deleteRetiredPositionsStep bounded to at most limit positions.
 func (jsa *mqttJSA) deleteRetiredPositionsUpTo(id, epoch, gen string, limit uint64, admit func() bool) (bool, error) {
-	led, ledSeq, lerr := jsa.loadGenLedger(id, epoch, gen)
+	led, _, lerr := jsa.loadGenLedger(id, epoch, gen)
 	if lerr != nil {
 		return false, lerr
 	}
@@ -680,11 +707,24 @@ func (jsa *mqttJSA) deleteRetiredPositionsUpTo(id, epoch, gen string, limit uint
 	if admit != nil && !admit() {
 		return true, errMQTTForegroundRefused
 	}
-	f := &mqttFloorAdvance{ID: id, Epoch: epoch, Gen: gen, Ledger: led, LedgerSeq: ledSeq, DelTo: end}
+	if h := mqttTestFloorLedgerRereadHook.Get(); h != nil {
+		h(id)
+	}
+	now, nowSeq, nerr := jsa.loadGenLedger(id, epoch, gen)
+	if nerr != nil {
+		return true, nerr
+	}
+	if now == nil {
+		return false, nil
+	}
+	if now.Del >= end {
+		return now.Del < now.Lo, nil
+	}
+	f := &mqttFloorAdvance{ID: id, Epoch: epoch, Gen: gen, Ledger: now, LedgerSeq: nowSeq, DelTo: end}
 	if err := jsa.opAdvanceFloor(f, mqttNewInflightNonce()); err != nil {
 		return true, err
 	}
-	return end < led.Lo, nil
+	return end < now.Lo, nil
 }
 
 // deleteReclaimedActions removes the action records of one reclaimed exchange, at most budget of

@@ -116,9 +116,8 @@ func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, j
 func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16, qos byte, jsDur string, sseq uint64,
 	nonce string, shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
 	// A FOREGROUND AUTHORITY OPERATION for the whole ladder (outbound_foreground_priority.go): its
-	// bounded attempts are what a burst of background authority writes — the retained workers' and
-	// the issue #114 floor unit's resolutions, advances and watermark updates — would otherwise exhaust,
-	// abandoning a valid delivery for a re-offer.
+	// bounded attempts are what a burst of the retained workers' background authority writes would
+	// otherwise exhaust, abandoning a valid delivery for a re-offer.
 	fg := sess.announceForegroundAuthority()
 	defer fg.release()
 	if as := sess.asm; as != nil {

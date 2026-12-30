@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -334,16 +333,14 @@ func TestTheRecoverySweepJumpsTheRetiredPrefix(t *testing.T) {
 // matching Released(S). The test asserts, for this fixture and client:
 //
 //  1. The coordinator records a refusal for the blocking probe inside the interval.
-//  2. The floor unit's non-waiting admission (tryAdmitBackgroundAuthority) returns false inside
-//     the interval.
-//  3. Every target op-admit-publish presend falls inside the interval, and at least one follows
+//  2. Every target op-admit-publish presend falls inside the interval, and at least one follows
 //     the probe's refusal.
-//  4. The ladder's testAdmitReserved callback falls inside the interval.
-//  5. The coordinator records Released(S) on the goroutine that announced S. When the synchronous
+//  3. The ladder's testAdmitReserved callback falls inside the interval.
+//  4. The coordinator records Released(S) on the goroutine that announced S. When the synchronous
 //     release hook for S reads sess.pendingPublish under sess.mu, it finds the target delivery
 //     promoted.
-//  6. Every observed coordinator grant for the client carries N == 0.
-//  7. The coordinator grants the probe after Released(S), and the probe then returns true.
+//  5. Every observed coordinator grant for the client carries N == 0.
+//  6. The coordinator grants the probe after Released(S), and the probe then returns true.
 //
 // Order is read from ONE log, never from a flag sampled in the release hook: that hook runs after
 // the coordinator released, so a probe the release woke may already be admitted by then (issue
@@ -352,7 +349,7 @@ func TestTheRecoverySweepJumpsTheRetiredPrefix(t *testing.T) {
 //
 // Not parallel: the coordinator event seam is package-global, and every other installer is a
 // sequential test.
-func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
+func TestAnAdmissionHoldsBackgroundAuthorityAttemptsBack(t *testing.T) {
 	f := testWithdrawAdmitted(t, "f112-fg", 2)
 	sess := f.e.sess
 	id := sess.id
@@ -370,11 +367,8 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		stamp    uint64
 		probeG   uint64
 		promoted bool
-		// nonWaiting is what the floor unit's non-waiting admission answered inside the
-		// announcement; called is whether it was asked at all.
-		nonWaiting, called bool
-		refused            = make(chan struct{})
-		done               = make(chan struct{})
+		refused  = make(chan struct{})
+		done     = make(chan struct{})
 	)
 	add := func(e entry) {
 		mu.Lock()
@@ -404,7 +398,7 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		}
 	}
 	sess.testBackgroundWait.Store(&waitHook)
-	// Claim 4: the ladder's testAdmitReserved callback.
+	// Claim 3: the ladder's testAdmitReserved callback.
 	var reservedOnce sync.Once
 	f.e.asm.mu.Lock()
 	prevReserved := f.e.asm.testAdmitReserved
@@ -423,7 +417,7 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		ours := !on && stamp != 0 && st == stamp
 		mu.Unlock()
 		if ours {
-			// Claim 5's second half: the target's pending entry as this hook reads it under sess.mu.
+			// Claim 4's second half: the target's pending entry as this hook reads it under sess.mu.
 			sess.mu.Lock()
 			for _, p := range sess.pendingPublish {
 				if p.jsDur == testRealPubRelSrcDur && p.sseq == targetSeq {
@@ -437,11 +431,6 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		if !first {
 			return
 		}
-		// Claim 2: the floor unit's admission form, on the announcing goroutine inside the interval.
-		nw := sess.tryAdmitBackgroundAuthority()
-		mu.Lock()
-		nonWaiting, called = nw, true
-		mu.Unlock()
 		started := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -523,10 +512,6 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 		t.Errorf("the admission ladder's testAdmitReserved callback ran at %d, outside its announcement %d..%d",
 			reserved, announced, released)
 	}
-	if !called || nonWaiting {
-		t.Errorf("the floor unit's non-waiting admission was granted (asked %v) while the admission's "+
-			"announcement stood", called)
-	}
 	if len(presends) == 0 {
 		t.Fatal("fixture: the admission made no admission write, so its ladder was not observed")
 	}
@@ -559,68 +544,311 @@ func TestAnAdmissionHoldsTheFloorsAuthorityAttemptsBack(t *testing.T) {
 	}
 }
 
-// TestFloorComposesNoBatchItCannotCommit: a floor unit ready to execute composes its batch (every
-// position's duty, exchange and register read) only when background authority may commit it now:
-// under an announced foreground operation it yields before reading anything for the batch, and once
-// the foreground is gone it composes and advances.
-func TestFloorComposesNoBatchItCannotCommit(t *testing.T) {
-	f := testWithdrawAdmitted(t, "floor-compose-yield", 2)
-	e := f.e
-	sess := e.sess
-	jsa := &e.asm.jsa
-	epoch := e.asm.sessStreamEpoch
-	gen := f.gen
+// testSessionFloorEnded admits one QoS 1 obligation on the session's generation and ends it, its slot
+// cleared and its duty left Pending.
+func testSessionFloorEnded(t *testing.T, f *testWithdrawFix, pi uint16) {
+	t.Helper()
+	jsa := &f.e.asm.jsa
+	nonce := testSessionFloorLive(t, f, pi)
+	if _, err := testAdvanceLive(t, jsa, f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen, nonce, mqttExchangeTerminal); err != nil {
+		t.Fatalf("ending: %v", err)
+	}
+	testDropEndedSlot(t, jsa, f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen, nonce)
+}
+
+// testSessionFloorLive admits one QoS 1 obligation on the session's generation and leaves it live.
+func testSessionFloorLive(t *testing.T, f *testWithdrawFix, pi uint16) string {
+	t.Helper()
+	jsa, sess, epoch := &f.e.asm.jsa, f.e.sess, f.e.asm.sessStreamEpoch
+	al := jsa.loadOutboundAuthority(sess.id, epoch)
+	txn := mqttNewInflightNonce()
+	x := &mqttOutboundExchange{ID: sess.id, Epoch: epoch, Gen: f.gen, Nonce: mqttNewInflightNonce(),
+		PI: pi, QoS: 1, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure}
+	tr, err := testAdmitPublishTr(t, jsa, al.rec, al.seq, txn, "op-"+txn, x)
+	if err != nil {
+		t.Fatalf("composing: %v", err)
+	}
+	if _, err := jsa.commitAuthorityTransition(tr); err != nil {
+		t.Fatalf("admitting: %v", err)
+	}
+	return x.Nonce
+}
+
+func testSessionFloorLedger(t *testing.T, f *testWithdrawFix) *mqttGenLedger {
+	t.Helper()
+	led, _, err := f.e.asm.jsa.loadGenLedger(f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen)
+	if err != nil || led == nil {
+		t.Fatalf("reading the ledger: %+v (%v)", led, err)
+	}
+	return led
+}
+
+// testFloorExecuting drives the floor's scan until it qualified an advance.
+func testFloorExecuting(t *testing.T, f *testWithdrawFix) {
+	t.Helper()
+	for step := 0; step < 64; step++ {
+		if testFloorHorizonExecutes(f.e.sess) {
+			return
+		}
+		f.e.sess.floorHorizonStep(f.gen, f.e.asm.sessStreamEpoch, testSessionFloorLedger(t, f))
+	}
+	t.Fatal("fixture: the floor never qualified a batch to execute")
+}
+
+func testFloorHorizonExecutes(sess *mqttSession) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.floorHorizon != nil && sess.floorHorizon.executing
+}
+
+// THE FLOOR DOES NOT YIELD: with a foreground operation of its client announced, as one always is
+// while deliveries do not pause, a floor ready to execute composes its batch and advances.
+//
+// Mutation: the step asks for admission -> nothing is composed and the floor stands.
+func TestTheFloorAdvancesUnderAnAnnouncedForeground(t *testing.T) {
+	f := testWithdrawAdmitted(t, "floor-announced", 2)
+	sess := f.e.sess
 	for i := 0; i < 40; i++ {
-		al := jsa.loadOutboundAuthority(sess.id, epoch)
-		txn := mqttNewInflightNonce()
-		x := &mqttOutboundExchange{ID: sess.id, Epoch: epoch, Gen: gen, Nonce: mqttNewInflightNonce(),
-			PI: 1700 + uint16(i), QoS: 1, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure}
-		tr, err := testAdmitPublishTr(t, jsa, al.rec, al.seq, txn, "op-"+txn, x)
-		if err != nil {
-			t.Fatalf("composing: %v", err)
-		}
-		if _, err := jsa.commitAuthorityTransition(tr); err != nil {
-			t.Fatalf("admitting: %v", err)
-		}
-		if _, err := testAdvanceLive(t, jsa, sess.id, epoch, gen, x.Nonce, mqttExchangeTerminal); err != nil {
-			t.Fatalf("ending: %v", err)
-		}
-		testDropEndedSlot(t, jsa, sess.id, epoch, gen, x.Nonce)
+		testSessionFloorEnded(t, f, 1700+uint16(i))
 	}
-	executing := func() bool {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		return sess.floorHorizon != nil && sess.floorHorizon.executing
-	}
-	for step := 0; step < 64 && !executing(); step++ {
-		led, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
-		sess.floorHorizonStep(gen, epoch, led)
-	}
-	if !executing() {
-		t.Fatal("fixture: the floor never qualified a batch to execute")
-	}
-	var composed atomic.Int32
-	mqttTestFloorComposeHook.Set(func(id string) {
-		if id == sess.id {
-			composed.Add(1)
-		}
-	})
-	t.Cleanup(func() { mqttTestFloorComposeHook.Set(nil) })
 	fg := sess.announceForegroundAuthority()
-	before, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
-	progressed, more := sess.floorHorizonStep(gen, epoch, before)
-	fg.release()
-	if progressed || !more {
-		t.Fatalf("a refused floor step reported progress %v, more %v; want no progress and a retry", progressed, more)
+	defer fg.release()
+	testFloorExecuting(t, f)
+	before := testSessionFloorLedger(t, f)
+	if progressed, _ := sess.floorHorizonStep(f.gen, f.e.asm.sessStreamEpoch, before); !progressed {
+		t.Fatal("the floor's step made no progress under an announced foreground operation")
 	}
-	if n := composed.Load(); n != 0 {
-		t.Fatalf("the floor composed %d batch(es) it could not commit under a foreground operation", n)
+	if after := testSessionFloorLedger(t, f); after.Lo <= before.Lo {
+		t.Fatalf("the floor stands at %d under an announced foreground operation", after.Lo)
 	}
-	if after, _, _ := jsa.loadGenLedger(sess.id, epoch, gen); after.Lo != before.Lo {
-		t.Fatalf("the floor advanced from %d to %d under a foreground operation", before.Lo, after.Lo)
+}
+
+// A LOST LEDGER KEEPS THE HORIZON: an admission that lands after the advance's last read defeats it,
+// and the next step composes again and lands without measuring the inventory a second time.
+//
+// Mutation: every failed advance discards the horizon -> the next step only scans.
+func TestALostFloorAdvanceKeepsItsHorizon(t *testing.T) {
+	f := testWithdrawAdmitted(t, "floor-keeps-horizon", 2)
+	sess, jsa, epoch := f.e.sess, &f.e.asm.jsa, f.e.asm.sessStreamEpoch
+	for i := 0; i < 40; i++ {
+		testSessionFloorEnded(t, f, 1700+uint16(i))
 	}
-	led, _, _ := jsa.loadGenLedger(sess.id, epoch, gen)
-	if progressed, _ := sess.floorHorizonStep(gen, epoch, led); !progressed || composed.Load() == 0 {
-		t.Fatal("with the foreground gone the floor did not compose and advance")
+	testFloorExecuting(t, f)
+	before := testSessionFloorLedger(t, f)
+	testAtFloorPresend(t, jsa, func() { testSessionFloorLive(t, f, 1900) })
+	if progressed, more := sess.floorHorizonStep(f.gen, epoch, before); progressed || !more {
+		t.Fatalf("an advance that lost the ledger reported progress %v, more %v", progressed, more)
 	}
+	lost := testSessionFloorLedger(t, f)
+	if lost.Lo != before.Lo || lost.Hi != before.Hi+1 {
+		t.Fatalf("fixture: the admission did not defeat the advance: %+v after %+v", lost, before)
+	}
+	if !testFloorHorizonExecutes(sess) {
+		t.Fatal("the lost advance discarded the horizon")
+	}
+	if progressed, _ := sess.floorHorizonStep(f.gen, epoch, lost); !progressed {
+		t.Fatal("the next step did not advance")
+	}
+	if after := testSessionFloorLedger(t, f); after.Lo <= lost.Lo {
+		t.Fatalf("the next step left the floor at %d", after.Lo)
+	}
+}
+
+// testFloorDriven drives the floor unit by hand as its dispatcher does, on a session whose endings
+// reach the inventory without being observed. resolved is how many duties each resolving batch held.
+type testFloorDriven struct {
+	f        *testWithdrawFix
+	pi       uint16
+	resolved []int
+}
+
+func testFloorDrive(t *testing.T, cid string) *testFloorDriven {
+	t.Helper()
+	d := &testFloorDriven{f: testWithdrawAdmitted(t, cid, 2), pi: 1000}
+	note := func(tr *mqttAuthorityTransition) {
+		if tr.Attempt.Kind != mqttTransitionReleaseHolds {
+			return
+		}
+		n := 0
+		for _, e := range tr.Extra {
+			if mqttIsDutySubject(e.subj) {
+				n++
+			}
+		}
+		if n > 0 {
+			d.resolved = append(d.resolved, n)
+		}
+	}
+	jsa := &d.f.e.asm.jsa
+	jsa.testTransitionPresend.Store(&note)
+	t.Cleanup(func() { jsa.testTransitionPresend.Store(nil) })
+	return d
+}
+
+func (d *testFloorDriven) ended(t *testing.T) {
+	t.Helper()
+	d.pi++
+	testSessionFloorEnded(t, d.f, d.pi)
+}
+
+// due reports whether the unit would be taken now.
+func (d *testFloorDriven) due() bool {
+	d.f.e.sess.mu.Lock()
+	defer d.f.e.sess.mu.Unlock()
+	return d.f.e.sess.floorDueLocked(time.Now())
+}
+
+// run runs the unit until it schedules itself for later, as one tick or one arm does.
+func (d *testFloorDriven) run(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 64; i++ {
+		d.f.e.sess.runFloorUnit(d.f.gen, d.f.e.asm.sessStreamEpoch)
+		if !d.due() {
+			return
+		}
+	}
+	t.Fatal("the floor unit never came to rest")
+}
+
+func (d *testFloorDriven) awaits() uint64 {
+	d.f.e.sess.mu.Lock()
+	defer d.f.e.sess.mu.Unlock()
+	return d.f.e.sess.floorAwaits
+}
+
+func (d *testFloorDriven) arm(n int) {
+	d.f.e.sess.mu.Lock()
+	defer d.f.e.sess.mu.Unlock()
+	d.f.e.sess.armFloorForEndingsLocked(d.f.gen, n)
+}
+
+// pendingEnded counts the duties inside the inventory whose obligation ended and which are not
+// resolved.
+func (d *testFloorDriven) pendingEnded(t *testing.T) int {
+	t.Helper()
+	jsa, id, epoch := &d.f.e.asm.jsa, d.f.e.sess.id, d.f.e.asm.sessStreamEpoch
+	led, n := testSessionFloorLedger(t, d.f), 0
+	for ord := led.Lo; ord <= led.Hi; ord++ {
+		e, _, err := jsa.loadDutyEntryAt(id, epoch, d.f.gen, ord)
+		if err != nil || e == nil {
+			t.Fatalf("reading duty %d: %v", ord, err)
+		}
+		if e.Kind != mqttDutyExchange || e.State != mqttDutyPending {
+			continue
+		}
+		if x, _, xerr := jsa.loadOutboundExchange(id, epoch, d.f.gen, e.Ref); xerr != nil {
+			t.Fatalf("reading exchange %q: %v", e.Ref, xerr)
+		} else if mqttExchangeDeliveryDutyEnded(x.Phase) {
+			n++
+		}
+	}
+	return n
+}
+
+// THE FLOOR RUNS WHEN ENOUGH HAS ENDED. With endings arriving one by one no resolving batch is sent
+// for a single one, and the floor still follows the history.
+//
+// Mutations: resolved at every scan, or every ending arms the unit -> batches of one duty.
+func TestTheFloorResolvesInBatchesUnderEndingsThatArriveSingly(t *testing.T) {
+	d := testFloorDrive(t, "floor-paced")
+	const endings = 100
+	for i := 0; i < endings; i++ {
+		d.ended(t)
+		d.arm(1)
+		if d.due() {
+			d.run(t)
+		}
+	}
+	if len(d.resolved) == 0 {
+		t.Fatalf("%d endings and no resolving batch", endings)
+	}
+	for _, n := range d.resolved {
+		if n < 2 {
+			t.Fatalf("a batch resolved a single duty; the batches of %d endings: %v", endings, d.resolved)
+		}
+	}
+	if led := testSessionFloorLedger(t, d.f); led.Hi-led.Lo > 3*mqttFloorMinReclaim {
+		t.Fatalf("the floor fell behind: %+v", led)
+	}
+}
+
+// AN UNSPENT COUNT MEANS THE ENDINGS DID NOT COME: a scan short of an advance leaves its ended duties
+// Pending and counts what it awaits; endings below the count do not arm the unit; and the run that
+// finds the count standing resolves them, while one that finds none does not.
+//
+// Mutation: the unspent count ignored -> an idle session's ended duties stay Pending for good.
+func TestAnIdleFloorResolvesWhatItsScanFellShortWith(t *testing.T) {
+	d := testFloorDrive(t, "floor-unspent")
+	for testSpan := uint64(0); testSpan <= mqttFloorSlack; {
+		testSessionFloorLive(t, d.f, 2000+uint16(testSpan))
+		testSpan = mqttLedgerSpan(testSessionFloorLedger(t, d.f))
+	}
+	d.ended(t)
+	d.ended(t)
+	d.arm(1)
+	d.run(t)
+	if n, k := d.pendingEnded(t), d.awaits(); n != 2 || k < 2 {
+		t.Fatalf("fixture: %d ended duties pending and %d endings awaited after a first run", n, k)
+	}
+	awaited := d.awaits()
+	d.arm(1)
+	if d.due() || d.awaits() != awaited-1 {
+		t.Fatalf("an ending below the count: due %v, awaiting %d of %d", d.due(), d.awaits(), awaited)
+	}
+	d.f.e.sess.mu.Lock()
+	d.f.e.sess.floorAwaits = 0
+	d.f.e.sess.mu.Unlock()
+	d.run(t)
+	if n := d.pendingEnded(t); n != 2 {
+		t.Fatalf("a run on a spent count resolved early: %d pending, want 2", n)
+	}
+	// THE TICK, on a count that stands. The ended duties lie behind more live ones than one step
+	// scans, so the permission has to last for the whole scan.
+	if led := testSessionFloorLedger(t, d.f); led.Hi-led.Lo < mqttFloorUnitPositions {
+		t.Fatalf("fixture: one step scans the whole inventory: %+v", led)
+	}
+	if d.awaits() == 0 {
+		t.Fatal("fixture: the run left no count")
+	}
+	d.run(t)
+	if n := d.pendingEnded(t); n != 0 {
+		t.Fatalf("%d ended duties are still pending after the tick of an idle session", n)
+	}
+	// AN ARM NEVER SHORTENS A BACKOFF, the ending that spends the count included.
+	far := time.Now().Add(time.Hour)
+	d.f.e.sess.mu.Lock()
+	d.f.e.sess.floorWanted, d.f.e.sess.floorAwaits = true, 1
+	d.f.e.sess.floorDelay, d.f.e.sess.floorDueAt = time.Second, far
+	d.f.e.sess.mu.Unlock()
+	d.arm(1)
+	if d.due() {
+		t.Fatal("an ending pulled a unit that is backing off forward")
+	}
+}
+
+// THE COUNT WITHHOLDS NOTHING BUT ENDINGS: with one standing, the dispatcher still runs the unit at its
+// scheduled time, and a ledger observation still makes it due at once.
+func TestTheFloorsTickRunsOnAStandingCount(t *testing.T) {
+	d := testFloorDrive(t, "floor-count-tick")
+	sess := d.f.e.sess
+	for i := 0; mqttLedgerSpan(testSessionFloorLedger(t, d.f)) <= mqttFloorSlack; i++ {
+		testSessionFloorLive(t, d.f, 2000+uint16(i))
+	}
+	d.ended(t)
+	sess.mu.Lock()
+	sess.floorWanted, sess.floorAwaits, sess.floorDueAt = true, 1000, time.Now().Add(200*time.Millisecond)
+	sess.mu.Unlock()
+	go sess.startCustodyDispatcher()
+	testDriverWait(t, "the scheduled run resolves on a standing count", 10*time.Second, func() bool {
+		return d.pendingEnded(t) == 0
+	})
+	led := testSessionFloorLedger(t, d.f)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.floorWanted, sess.floorAwaits, sess.floorDelay, sess.floorDueAt = true, 1000, 0, time.Now().Add(time.Hour)
+	sess.noteLedgerObservationLocked(d.f.gen, led)
+	if !sess.floorDueLocked(time.Now()) {
+		t.Fatal("a ledger observation did not make the unit due on a standing count")
+	}
+	sess.floorWanted, sess.floorAwaits, sess.floorDueAt = false, 0, time.Time{}
 }

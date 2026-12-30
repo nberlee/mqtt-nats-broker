@@ -95,9 +95,9 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 
 	testFloorDeliver(t, o, sub, "f112/t15", n)
 
-	// The floor yields to deliveries, so what is left at the burst's end, which can be all of it, is
-	// retired at rest and at the machine's pace. What fails is a floor that stands still: longer than
-	// one periodic re-arm (one tick, +20% jitter) and the work of a step.
+	// The floor follows the deliveries, and what is left at the burst's end is retired at rest and at the
+	// machine's pace, the last of it by the periodic re-arm. What fails is a floor that stands still:
+	// longer than one re-arm (one tick, +20% jitter) and the work of a step.
 	const stalled = mqttFloorTick*6/5 + 30*time.Second
 	var led *mqttGenLedger
 	var lo, del uint64

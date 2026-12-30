@@ -28,14 +28,12 @@ import (
 	"testing"
 )
 
-// fgCensusAdmissions maps every production function that references admitBackgroundAuthority (or
-// tryAdmitBackgroundAuthority) to the counted writers that reach it. One function may serve several: transmitRetained is the
-// retained driver's and the continuations' send, and the foreground resume path calls it WITHOUT
-// the admission.
+// fgCensusAdmissions maps every production function that references admitBackgroundAuthority to the
+// counted writers that reach it. One function may serve several: transmitRetained is the retained
+// driver's and the continuations' send, and the foreground resume path calls it WITHOUT the
+// admission.
 var fgCensusAdmissions = map[string]string{
 	"exclusion_reclaim.go:(mqttSession).runExclusionReclaim":                "exclusion reclaim",
-	"outbound_floor_unit.go:(mqttSession).floorHorizonStep":                 "custody dispatcher (floor unit)",
-	"outbound_floor_unit.go:(mqttSession).runFloorUnit":                     "custody dispatcher (floor unit)",
 	"outbound_retained_abandon.go:(mqttSession).stepRetainedAbandonment":    "retained continuations",
 	"outbound_retained_reclaim.go:(mqttSession).runRetainedReclaim":         "reclaimer (retained reclaim, source retirement)",
 	"outbound_retained_replay_emit.go:(mqttSession).admitRetainedCopyOnce":  "retained driver",
@@ -314,16 +312,12 @@ func TestForegroundCensusCountsTheWriters(t *testing.T) {
 	}
 }
 
-// TestForegroundCensusEveryAdmissionIsAWriters: every reference to admitBackgroundAuthority or
-// its non-waiting form tryAdmitBackgroundAuthority (the dispatcher units' admission) is in a
+// TestForegroundCensusEveryAdmissionIsAWriters: every reference to admitBackgroundAuthority is in a
 // function the census attributes to a counted writer, and every attributed function still has one.
 func TestForegroundCensusEveryAdmissionIsAWriters(t *testing.T) {
 	t.Parallel()
 	sc := censusScanPackage(t)
 	got := sc.FunctionsReferencing("admitBackgroundAuthority")
-	for k, v := range sc.FunctionsReferencing("tryAdmitBackgroundAuthority") {
-		got[k] = v
-	}
 	var unclassified, stale []string
 	for k := range got {
 		if _, ok := fgCensusAdmissions[k.String()]; !ok {
@@ -542,7 +536,7 @@ var fgCensusAuthorityWriters = map[string]string{
 	"generation_boundary.go:(mqttJSA).createFencedGenRecordOnce":             "ADMITTED: one attempt of createFencedGenRecord, whose admit is asked before it in its loop",
 	"shared_lifecycle_ops.go:(mqttJSA).sealSharedLedger":                     "ADMITTED: by the closing's cw.admits before every seal attempt",
 	"shared_lifecycle_ops.go:(mqttJSA).executeSharedRelease":                 "ADMITTED: by the closing's cw.admits before every close and release attempt",
-	"outbound_floor.go:(mqttJSA).opAdvanceFloor":                             "ADMITTED: one advancement of deleteRetiredPositionsUpTo, whose admit is asked before it",
+	"outbound_floor.go:(mqttJSA).opAdvanceFloor":                             "NO CLIENT AUTHORITY: the authority-free floor advance (mqttTransitionAdvanceFloor), arbitrated by its ledger",
 	"outbound_discard.go:(mqttJSA).opDiscardExchange":                        "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt",
 	"outbound_duty_ops.go:(mqttJSA).completeCleanupAndResolve":               "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt (also the reclamation's step)",
 	"outbound_duty_ops.go:(mqttJSA).opResolveDuty":                           "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt; its exchange arm is the authority-free hold release",
@@ -577,7 +571,6 @@ var fgCensusAuthorityWriters = map[string]string{
 	"outbound_withdraw_unsent.go:(mqttJSA).opTombstoneRegister":               "SESSION WORKER: admitted by the withdrawal licence's admit",
 	"outbound_withdraw_unsent.go:(mqttJSA).opWithdrawUnsent":                  "SESSION WORKER: admitted by the withdrawal licence's admit",
 	"pending_fence_disposal.go:(mqttSession).fenceBeforePendingFenceDisposal": "SESSION WORKER: the register reap's fence, on the session's own reap path",
-	"outbound_duty_ops.go:(mqttJSA).opResolveDuties":                          "SESSION WORKER: the custody dispatcher's floor unit, admitted by tryAdmitBackgroundAuthority (fgCensusAdmissions)",
 	"outbound_retained_ops.go:(mqttJSA).opAdmitRetained":                      "SESSION WORKER: the retained driver, admitted by admitBackgroundAuthority (fgCensusAdmissions)",
 	"outbound_retained_ops.go:(mqttJSA).opReserveRetainedPayload":             "SESSION WORKER: the retained driver, admitted by admitBackgroundAuthority (fgCensusAdmissions)",
 	"outbound_retained_ops.go:(mqttJSA).opSealRetainedPayload":                "SESSION WORKER: the retained driver, admitted by admitBackgroundAuthority (fgCensusAdmissions)",
@@ -637,7 +630,6 @@ var fgCensusBackgroundAdmissions = map[string]fgCensusAdmissionSite{
 var fgCensusAdmissionPrimitives = map[string]string{
 	"outbound_foreground_priority.go:(mqttAccountSessionManager).admitRecoveryAttempt":  "the recovery visit's non-waiting admission",
 	"outbound_foreground_priority.go:(mqttSession).admitBackgroundAuthority":            "the session workers' admission",
-	"outbound_foreground_priority.go:(mqttSession).tryAdmitBackgroundAuthority":         "the session workers' non-waiting admission",
 	"outbound_foreground_priority.go:(mqttAccountSessionManager).admitForegroundOrWait": "a registered background actor's waiting admission (the verdict kick)",
 }
 
@@ -704,7 +696,7 @@ var fgCensusUnadmittedCalls = map[string]string{
 	"will_disposition.go:(Server).mqttHandleWill -> runAnchorTransition":                   "FOREGROUND: the closing connection owes its own Will's anchor",
 	"sess_uncertain.go:(Server).dischargeDeferredWill -> runAnchorTransition":              "FOREGROUND: the deferred disconnect owes its own Will's anchor, on its session's resolution",
 	"sess_teardown.go:(mqttSession).releaseTeardown -> releaseTeardownEntry":               "FOREGROUND: the teardown's own release; the adopted teardown is the stated exclusion",
-	"outbound_floor_unit.go:(mqttSession).runFloorUnit -> deleteRetiredPositionsUpTo":      "SESSION WORKER: the floor unit, admitted by tryAdmitBackgroundAuthority immediately before",
+	"outbound_floor_unit.go:(mqttSession).runFloorUnit -> deleteRetiredPositionsUpTo":      "SESSION WORKER: the floor unit, whose advance writes no client authority and does not yield",
 	"shared_lifecycle_ops.go:(mqttSession).executeOwnVerdicts -> executeSharedRelease":     "FOREGROUND: a connection's own release verdicts, on its own path",
 	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> sealSharedLedger":          "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",
 	"shared_lifecycle_ops.go:(mqttJSA).closeSharedGeneration -> releaseSealedAcquisitions": "FOREGROUND: the teardown's inline shared closing, with its own contention allowance",

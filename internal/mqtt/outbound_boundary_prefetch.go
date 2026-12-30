@@ -30,18 +30,21 @@ import (
 // ONE ANSWER PER SUBJECT. The view answers only the FIRST read of a prefetched subject; every later
 // read of it goes to the store. A comparison that re-reads to observe progress (the inventory
 // traversal's re-read of the ledger after it finds a position crossed) therefore still observes it.
-// The writes are fenced at submission by their own expectations exactly as before.
+// The writes are fenced at submission by their own expectations exactly as before. The one exception
+// is the resources a run of floor positions shares (withFloorPrefetch), which says why.
 
-// mqttPrefetchedReads holds one transition's prefetched responses, each given out once.
+// mqttPrefetchedReads holds one view's prefetched responses, each given out once unless its key is
+// in repeat.
 type mqttPrefetchedReads struct {
-	mu   sync.Mutex
-	resp map[string]*JSApiMsgGetResponse
+	mu     sync.Mutex
+	resp   map[string]*JSApiMsgGetResponse
+	repeat map[string]struct{}
 }
 
 func mqttPrefetchKey(stream, subject string) string { return stream + "\x00" + subject }
 
 // take returns the prefetched response for subject and forgets it, so the subject's next read
-// reaches the store.
+// reaches the store; a repeat subject's response is kept.
 func (p *mqttPrefetchedReads) take(stream, subject string) (*JSApiMsgGetResponse, bool) {
 	if p == nil {
 		return nil, false
@@ -50,7 +53,7 @@ func (p *mqttPrefetchedReads) take(stream, subject string) (*JSApiMsgGetResponse
 	defer p.mu.Unlock()
 	key := mqttPrefetchKey(stream, subject)
 	r, ok := p.resp[key]
-	if ok {
+	if _, kept := p.repeat[key]; ok && !kept {
 		delete(p.resp, key)
 	}
 	return r, ok

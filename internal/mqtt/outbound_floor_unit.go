@@ -24,7 +24,8 @@ import (
 // It is ONE more dispatcher queue, not a worker of its own, so it inherits the dispatcher's
 // lifetime, lease, close-cycle stop, captured-identity checks and tick. Its demand is a LATCH:
 //
-//   - armed by an accepted ENDED observation, by any resident ledger read that finds deletion owed
+//   - armed by an accepted ENDED observation (by the one that spends floorAwaits, while an exhausted
+//     scan's count stands), by any resident ledger read that finds deletion owed
 //     (Del < Lo) or a span worth advancing, and by its own periodic re-arm while the inventory
 //     holds a span or retired positions it may later act on — which is what discovers a PEER's
 //     completions and reclamations on a healthy, continuously connected session;
@@ -54,10 +55,28 @@ type mqttFloorHorizon struct {
 	next uint64
 	// reclaim and relocate count the classified positions in [base, next).
 	reclaim, relocate uint64
+	// resolveAll lets every step of this scan resolve the ended duties it finds, however few.
+	resolveAll bool
 	// executing is set once [base, next) qualified: the unit then advances the floor in bounded
 	// batches up to end.
 	executing bool
 	end       uint64
+}
+
+// armFloorForEndingsLocked arms the floor for n deliveries that ended. While an exhausted scan's count
+// stands (floorAwaits), they are taken off it and only the one that spends it arms the unit: a run per
+// ending would resolve one duty at a time, each batch contending with every admission for the source
+// resource. The count withholds nothing else. It reports whether the latch was newly set.
+//
+// Lock held on entry.
+func (sess *mqttSession) armFloorForEndingsLocked(gen string, n int) bool {
+	if gen == sess.gen && sess.floorWanted && sess.floorAwaits > 0 {
+		sess.floorAwaits -= min(uint64(n), sess.floorAwaits)
+		if sess.floorAwaits > 0 {
+			return false
+		}
+	}
+	return sess.armFloorLocked(gen, time.Time{})
 }
 
 // armFloorLocked latches floor demand due at at (zero: now). An existing deadline is never
@@ -105,6 +124,11 @@ func (sess *mqttSession) floorDueLocked(now time.Time) bool {
 // else extend or execute the horizon; then one bounded prune of the ended-lineage veto. It
 // reschedules itself from what it found, and clears the latch only when it found nothing to do.
 //
+// IT DOES NOT YIELD TO FOREGROUND OPERATIONS (issue #319), as the hold releaser does not: a client
+// whose deliveries do not pause always has one announced, and its inventory would grow for as long.
+// No batch of the unit writes the authority. What an announced operation can lose to it is a CAS on
+// the ledger or on a source resource (docs/ARCHITECTURE.md, "The floor unit").
+//
 // Session lock NOT held on entry.
 func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {
 	if s := sess.custodyDriverSeams(); s.floorHeld != nil && s.floorHeld(gen) {
@@ -125,14 +149,6 @@ func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {
 		more = true
 	case led == nil:
 	case led.Del < led.Lo:
-		// EVERY AUTHORITY ATTEMPT OF THE FLOOR IS BACKGROUND (outbound_foreground_priority.go): it
-		// yields to announced foreground operations, so the floor trails the traffic it reclaims
-		// rather than competing with it. It yields WITHOUT WAITING (tryAdmitBackgroundAuthority):
-		// the unit runs on the shared custody dispatcher, and a refused step backs off instead.
-		if !sess.tryAdmitBackgroundAuthority() {
-			more = true
-			break
-		}
 		_, derr := jsa.deleteRetiredPositionsUpTo(id, epoch, gen, mqttFloorUnitPositions, nil)
 		progress, more = derr == nil, true
 	case led.State == mqttGenLedgerOpen && mqttLedgerSpan(led) > mqttFloorSlack:
@@ -153,9 +169,11 @@ func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {
 	switch {
 	case progress && (more || pruneMore):
 		// MORE TO DO NOW: due at once, backoff reset.
+		sess.floorAwaits = 0
 		sess.floorDelay, sess.floorDueAt = 0, time.Time{}
 	case more || pruneMore:
 		// BLOCKED: back off.
+		sess.floorAwaits = 0
 		base, capd := sess.custodyDelaysLocked()
 		sess.floorDelay = mqttCustodyNextDelay(sess.floorDelay, base, capd)
 		sess.floorDueAt = now.Add(mqttCustodyJitter(sess.floorDelay))
@@ -171,7 +189,7 @@ func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {
 		if owed {
 			sess.floorDueAt = now.Add(mqttCustodyJitter(mqttFloorTick))
 		} else {
-			sess.floorWanted, sess.floorDueAt, sess.floorHorizon = false, time.Time{}, nil
+			sess.floorWanted, sess.floorDueAt, sess.floorHorizon, sess.floorAwaits = false, time.Time{}, nil, 0
 		}
 	}
 	return false
@@ -179,6 +197,14 @@ func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {
 
 // floorHorizonStep extends the horizon by one bounded scan, or executes one bounded advance once
 // it qualifies. It reports progress, and whether more remains to do now.
+//
+// AN ENDED DUTY IS RESOLVED ONLY WHEN THAT CAN MATTER (issue #319). The scan counts it as
+// reclaimable, and the resolving batch is sent when the scan had its full width, when the count
+// qualifies the horizon, or when an undecided position ends the scan. Otherwise the scan is
+// exhausted, and floorAwaits says how many more endings it waits for (mqttFloorEndingsShort). A scan that starts with
+// the count of an earlier one UNSPENT resolves whatever it finds, through all its steps
+// (resolveAll): those endings did not come, and nothing else would fill the batch. The horizon
+// itself never passes an unresolved ended duty.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger) (bool, bool) {
@@ -192,6 +218,10 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 		// A FLOOR THAT MOVED (a peer advanced it) invalidates the horizon measured from the old one.
 		h = mqttFloorHorizon{base: led.Lo, next: led.Lo}
 	}
+	if sess.floorAwaits > 0 {
+		h.resolveAll = true
+	}
+	sess.floorAwaits = 0
 	sess.mu.Unlock()
 	save := func(nh *mqttFloorHorizon) {
 		sess.mu.Lock()
@@ -203,10 +233,13 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 
 	if !h.executing {
 		end := min(led.Hi+1, h.next+mqttFloorUnitPositions)
+		full := end-h.next == mqttFloorUnitPositions
+		reads := jsa.withFloorPrefetch(id, epoch, gen, h.next, end)
 		scanned, blocked := false, false
 		var resolve []mqttSweptDuty
+		reclaim, relocate := h.reclaim, h.relocate
 		for ord := h.next; ord < end; ord++ {
-			d, _, derr := jsa.loadDutyEntryAt(id, epoch, gen, ord)
+			d, _, derr := reads.loadDutyEntryAt(id, epoch, gen, ord)
 			if derr != nil || d == nil {
 				blocked = true // undecided: the horizon cannot pass it now
 				break
@@ -217,36 +250,29 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 				// process ever held the exchange — a fresh process after a crash between the
 				// completion and the resolution included. In BULK, one batch per scan, and the
 				// horizon resumes at the first resolved position so it is classified resolved.
-				if x, _, xerr := jsa.loadOutboundExchange(id, epoch, gen, d.Ref); xerr == nil && x != nil &&
+				if x, _, xerr := reads.loadOutboundExchange(id, epoch, gen, d.Ref); xerr == nil && x != nil &&
 					mqttExchangeDeliveryDutyEnded(x.Phase) {
 					resolve = append(resolve, mqttSweptDuty{Ord: ord, Entry: d, Exchange: x})
-					if len(resolve) == mqttFloorBatchCarry {
-						break
-					}
+					reclaim++
 					continue
 				}
 			}
-			if len(resolve) > 0 {
-				continue // the horizon stops counting at the first position it resolves
-			}
-			cls, _ := jsa.classifyFloorPosition(id, epoch, gen, d)
+			cls, _ := reads.classifyFloorPosition(id, epoch, gen, d)
 			if cls == mqttFloorUndecided {
 				blocked = true
 				break
 			}
 			if cls == mqttFloorReclaim {
-				h.reclaim++
+				reclaim++
 			} else {
-				h.relocate++
+				relocate++
 			}
-			h.next = ord + 1
-			scanned = true
+			if len(resolve) == 0 { // the horizon stops at the first position it resolves
+				h.reclaim, h.relocate, h.next = reclaim, relocate, ord+1
+				scanned = true
+			}
 		}
-		if len(resolve) > 0 {
-			if !sess.tryAdmitBackgroundAuthority() {
-				save(&h)
-				return scanned, true // yielded: back off and look again
-			}
+		if len(resolve) > 0 && (full || blocked || h.resolveAll || mqttFloorEndingsShort(reclaim, relocate) == 0) {
 			root := &mqttRecoveryRoot{ID: id, Epoch: epoch, Gen: gen}
 			if rerr := jsa.opResolveDuties(root, resolve, mqttNewInflightNonce()); rerr != nil {
 				save(&h)
@@ -255,7 +281,7 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 			save(&h)
 			return true, true
 		}
-		if h.reclaim >= max(uint64(mqttFloorMinReclaim), 2*h.relocate) {
+		if mqttFloorEndingsShort(h.reclaim, h.relocate) == 0 {
 			h.executing, h.end = true, h.next
 			save(&h)
 			return true, true
@@ -265,22 +291,22 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 			save(&h)
 			return scanned, true
 		}
-		if h.next > led.Hi {
-			// EXHAUSTED WITHOUT QUALIFYING: nothing to advance now; the periodic re-arm looks again.
+		if end > led.Hi {
+			// EXHAUSTED WITHOUT QUALIFYING: nothing to advance now. The endings it is short of, or
+			// the periodic re-arm, look again.
 			save(nil)
+			sess.mu.Lock()
+			if sess.gen == gen {
+				sess.floorAwaits = mqttFloorEndingsShort(reclaim, relocate)
+			}
+			sess.mu.Unlock()
 			return scanned, false
 		}
 		save(&h)
 		return scanned, true
 	}
 
-	// EXECUTING: one bounded batch from the floor, composed only when it may be committed now.
-	// Composition reads every position of the batch; under foreground load the admission below
-	// refused it after those reads, and the next step composed again. Asking first reserves nothing
-	// (a point-in-time check), so it is asked again immediately before the commit.
-	if !sess.tryAdmitBackgroundAuthority() {
-		return false, true // yielded before composing: back off and look again
-	}
+	// EXECUTING: one bounded batch from the floor.
 	f, ferr := jsa.composeFloorBatch(id, epoch, gen, min(h.end, led.Lo+mqttFloorUnitPositions))
 	if ferr != nil || f == nil || f.Ledger.Lo != led.Lo {
 		save(nil)
@@ -290,13 +316,13 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 		save(nil)
 		return false, true
 	}
-	if !sess.tryAdmitBackgroundAuthority() {
-		return false, true // yielded: back off and look again
-	}
 	if err := jsa.opAdvanceFloor(f, mqttNewInflightNonce()); err != nil {
 		// LOST THE LEDGER OR AN ENTRY CAS (an admission, a peer's advance, a continuation of a
-		// relocated duty), or refused: re-read and recompute on the next step.
-		save(nil)
+		// relocated duty): the next step composes again from the store, and the horizon stands unless
+		// Lo moved, which that step sees. Anything else measures again from the floor.
+		if !mqttIsStaleExpectation(err) {
+			save(nil)
+		}
 		return false, true
 	}
 	ledNow := f.Ledger
@@ -309,6 +335,15 @@ func (sess *mqttSession) floorHorizonStep(gen, epoch string, led *mqttGenLedger)
 		save(&nh)
 	}
 	return true, true
+}
+
+// mqttFloorEndingsShort is how many further endings qualify a horizon of reclaim reclaimable and
+// relocate carried positions while as many deliveries stay outstanding, zero when it qualifies: an
+// advance reclaims at least mqttFloorMinReclaim positions and twice what it carries. Where the
+// outstanding ones end and none replaces them, fewer would do, and the periodic run finds that.
+func mqttFloorEndingsShort(reclaim, relocate uint64) uint64 {
+	need := max(mqttFloorMinReclaim, 2*relocate)
+	return need - min(need, reclaim)
 }
 
 // pruneEndedLineagesStep is the ended-lineage veto's EXIT (issue #114), at most mqttFloorPruneBatch

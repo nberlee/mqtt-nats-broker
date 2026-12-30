@@ -10713,8 +10713,8 @@ until the generation's purge, about 180k records a day for one production subscr
 are arbitrated by a mandatory member's CAS (the exchange; the changed resource or duty;
 the ledger), no caller resolves or aborts them, so their batch carries no outcome member,
 their operation returns no handle (`mqttOpOutcome.Sent` is the contention signal a caller
-spaces on), and `abortTransition` refuses them. The two authority-free kinds are among
-them, so **every receipted generation attempt writes the authority at a nonzero
+spaces on), and `abortTransition` refuses them. They are also the only kinds that may run
+authority-free, so **every receipted generation attempt writes the authority at a nonzero
 expectation**, and so does every abort (`createBesideAuthority`): once the authority's
 sequence stands past a submission's expectation, that submission can never land.
 
@@ -10800,11 +10800,14 @@ kinds that remember them:
   in the same batch. A preserving close is unrepresentable, and the closure and the
   retirement request carry no discard disposition.
 
-The two authority-free kinds (`advance-exchange`, `release-holds`) write no authority and
-are fenced by terminal state instead: each of their batches carries a mandatory member at
-a nonzero expectation on a record of the generation that retirement leaves terminal or
-deleted (the exchange; the changed live resource or unresolved duty), and none can be
-composed fresh from a terminal exchange, an ended resource or a terminal duty.
+The three authority-free kinds (`advance-exchange`, `release-holds`, `advance-floor`) write
+no authority and are fenced by terminal state instead: each of their batches carries a
+mandatory member at a nonzero expectation on a record of the generation that retirement
+leaves terminal or deleted (the exchange; the changed live resource or unresolved duty; the
+generation ledger), and none can be composed fresh from a terminal exchange, an ended
+resource, a terminal duty or a ledger that is sealed with `Del == Lo`. A generation retires
+only from such a ledger (`mqttRootRetires`), so a floor advance that lands late finds its
+ledger moved or gone.
 
 **A generation's own evidence record is fenced the same way.** The completion
 certificate `done` (while the generation is outstanding at `open`) is created by
@@ -11718,6 +11721,10 @@ read from the start of the window, the second a read from the store. A record an
 writer moves between the two reads is therefore seen moved only by the second, which is why
 every comparison of a member's expectation, first read or second, is marked by the same rule
 ("An admission defeated only by contention keeps the subscription's order").
+
+**A floor advance's boundary reads its positions the same way** (`withFloorPrefetch`, "The
+floor unit" below): its judgments read, per position, records the batch does not name, so
+it takes a prefetch of its own at the start of its comparison, never the composition's.
 
 **Why reading earlier is the same read.** A member the batch writes is fenced at
 submission by its own expectation, exactly as before. A read-only judgment (an action's
@@ -13645,10 +13652,12 @@ creates, plus for each relocated position a create-only representative and a CAS
 old entry to its marker. The boundary re-reads the ledger and every retired position,
 re-decides each one, and refuses a position retired without its representative, a
 representative that differs from the standing entry in anything but its ordinal and
-provenance, and any other member. Like dispose-resource it is permitted under any
-authority state and moves no ownership: retiring finished history is justified entirely by
-absorbing, record-bound evidence. The ledger CAS orders it against every admission and
-every other advance; the marker's entry CAS orders it against a continuation of the duty
+provenance, and any other member. **It carries no authority**
+([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)): it is permitted
+under any authority state and moves no ownership, because retiring finished history is
+justified entirely by absorbing, record-bound evidence, and a batch that names an
+authority is refused. The ledger CAS orders it against every admission, every other
+advance and the seal; the marker's entry CAS orders it against a continuation of the duty
 it moves, whose loser re-finds the representative. Only this kind moves `Lo` or `Del`, and
 only this kind writes a marker or a representative. On a SEALED ledger the floor is frozen
 (the seal carries `Lo` and `Del` unchanged) and only `Del` may move.
@@ -13656,12 +13665,13 @@ only this kind writes a marker or a representative. On a SEALED ledger the floor
 **Physical deletion follows the watermark.** For each position in `[Del, Lo)`: a reclaimed
 exchange duty's action records first, then its exchange record, then the duty entry (a
 marker names no exchange), each by the exact sequence just read and each "removed nothing"
-classified by a re-read; then an `advance-floor` batch moves `Del`, which the boundary
-admits only over positions whose entries are gone and only up to the floor the ledger was
-read at. A crash anywhere leaves records in `[Del, Lo)` that no reader consults: while the
-duty stands it names what is left to delete, and once it is gone so is everything it named.
-Recovery finishes the deletions of a sealed generation before its root may retire
-(`mqttRootRetires` requires `Del == Lo`).
+classified by a re-read; then an `advance-floor` batch, composed from a ledger read again
+after the deletes, moves `Del`, which the boundary admits only over positions whose
+entries are gone and only up to the floor that ledger states. A crash anywhere leaves
+records in `[Del, Lo)` that no reader consults: while the duty stands it names what is
+left to delete, and once it is gone so is everything it named. Recovery finishes the
+deletions of a sealed generation before its root may retire (`mqttRootRetires` requires
+`Del == Lo`).
 
 **An exchange's actions go in one listing per step** (`deleteReclaimedActions`,
 [issue #192](https://github.com/nberlee/mqtt-nats-broker/issues/192),
@@ -13774,20 +13784,62 @@ a span over `mqttFloorSlack` (32), and by its own periodic re-arm (`mqttFloorTic
 deleted — which is what discovers a peer's completions and reclamations on a healthy,
 continuously connected session. It is cleared only by a run that found nothing to do,
 never by a timer, a refused start or a quit; it is part of `rearmCustodyAfterReopen`'s
-owed work and goes with the generation. One unit — bounded to a few dozen store reads,
-since it runs inline beside the cheap custody units — deletes retired positions if any are
-owed (`Del < Lo`), else extends or executes this broker's horizon, then makes one bounded
-prune of the ended-lineage veto. Every authority attempt it makes is a BACKGROUND one
-(`admitBackgroundAuthority`, the foreground-priority handshake): it yields to announced
-foreground operations, so the floor trails the traffic it reclaims instead of competing
-with it. The horizon resolves, from the inventory and independently of custody, every
-Pending exchange duty whose obligation reached a delivery-duty ending — in bulk, up to 64
-per batch (`opResolveDuties`), so its writes stay a small fraction of the deliveries it
-trails — which is what lets a fresh process, after a crash between a completion and its
-resolution, resolve it; and it executes only once the scanned span reclaims at least
-`max(32, 2 x relocations)`: relocation writes are then at most half the reclaimed
-positions, amortized, and a prefix of long-lived duties is crossed as soon as enough
-history lies behind it rather than rewritten for nothing.
+owed work and goes with the generation. One unit — bounded to 32 positions
+(`mqttFloorUnitPositions`), since it runs inline beside the cheap custody units — deletes
+retired positions if any are owed (`Del < Lo`), else extends or executes this broker's
+horizon, then makes one bounded prune of the ended-lineage veto. The horizon executes only
+once the scanned span reclaims at least `max(32, 2 x relocations)`: relocation writes are
+then at most half the reclaimed positions, amortized, and a prefix of long-lived duties is
+crossed as soon as enough history lies behind it rather than rewritten for nothing.
+
+**The floor unit does not yield to foreground operations**
+([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)). A client whose
+deliveries do not pause has one announced at nearly every moment, so a floor that waits
+for none advances only when the traffic stops, and the inventory grows until then. It can
+run beside them because no batch it writes carries the authority: the advances and the
+watermark contend on the ledger, the resolutions on the source resource. What an announced
+operation loses to it is a CAS on one of those two, recomposed inside that operation's own
+budget. That loss has no hard bound: the floor unit is in no announcement's allowance, and
+while it drains a long backlog a delivery admission or a SUBSCRIBE claim can lose several
+in a row to it. The unit asks nothing and waits for nothing, so the other custody units
+(hints, owed withdrawals, the hold releaser) are never held behind the foreground by it.
+
+**It reads a run of positions in three pipelined requests** (`withFloorPrefetch`,
+`outbound_floor_reads.go`): the duties, the exchanges those name, and the registers and
+resources those name. A position is decided from about five records, and a batch composed
+from single reads stood open long enough for an admission to move the ledger inside it
+nearly every time. The order of the requests is the order of the single reads, which is
+what the verdicts rest on: a register or resource is read after the exchange naming it,
+and an exchange after its duty. Each response answers the first read of its subject,
+except that a resource is answered from its one read however many positions name it: that
+read is after every duty of the run, and a hold edge is written only by the batch that
+admits its exchange, so an edge the response does not list never appears for any of them.
+The prefetch decides nothing: the ordinary loaders decode each response, and a record
+without one is read singly, so a lost reply is never an absence. The scan, the composition
+and the write boundary each take reads of their own.
+
+**The ledger is read again last** (`composeFloorBatch`): the batch is composed from that
+second reading when its `Lo` is still the one the positions were read from, so an
+admission that landed meanwhile only moves `Hi`, which is where the representatives go.
+Nothing else is refreshed: each position keeps the body and sequence it was judged at, and
+an entry that moved since is refused by its own CAS. An advance refused as a stale
+expectation keeps the horizon, and the next step composes again; any other failure
+measures again from the floor.
+
+**It resolves in batches, and counts what it waits for.** The horizon finds, from the
+inventory and independently of custody, every Pending exchange duty whose obligation
+reached a delivery-duty ending, which is what lets a fresh process, after a crash between
+a completion and its resolution, resolve it. It counts them as reclaimable and resolves
+them in one authority-free batch (`opResolveDuties`), sent when the scan had its full 32
+positions, when the count qualifies the horizon, or when an undecided position ended the
+scan. A smaller batch would be sent for every ending or two, and each contends with every
+admission for the source resource. A scan that reaches `Hi` without qualifying leaves the
+count of further endings that qualify it while as many deliveries stay outstanding
+(`floorAwaits`): each ending takes one off, and the one that spends it arms the unit. If
+they do not come, the periodic re-arm runs with the count unspent, and that scan resolves
+whatever it finds through all its steps (`resolveAll`). So an ended duty can stand Pending
+until a scan fills a batch or until the tick: each tick is an opportunity to resolve it,
+not a bound on when it is resolved.
 
 **The ended-lineage veto has an exit.** `endedLineages` records each ended lineage with
 the identifier its exchange held. An entry is pruned, under the session lock after the
@@ -13801,24 +13853,14 @@ the entries it had and goes quiescent. Memory is bounded by the ended lineages w
 register still stood, or that the object still projected, at the last floor run.
 
 **Cost.** A resume, a census, an exclusivity check and a shared release fence read `[Lo,
-Hi]`: O(outstanding work plus what has not yet been reclaimed), not O(history). "Not yet
-reclaimed" is not small: the floor is a background writer that yields to every
-foreground delivery, so during a burst it does not advance and the span grows with the
-burst, however long that lasts
-([issue #319](https://github.com/nberlee/mqtt-nats-broker/issues/319)); at rest it
-retires history down to `mqttFloorSlack` (32). It yields WITHOUT
-WAITING (`tryAdmitBackgroundAuthority`): the floor unit runs on the session's shared
-custody dispatcher, where a waiting admission would hold every other custody unit —
-hints, owed withdrawals, the hold releaser — behind the foreground for the burst's whole
-length, so a refused step backs off and is retried by the dispatcher instead. An executing
-step asks for that admission BEFORE composing its batch (which reads every position's duty,
-exchange and register) and again before committing it: under foreground load a refused step
-reads nothing, instead of composing a batch it then discards (issue #244 stage 2: about 15
-requests per shared delivery on a serial backlog). Every
-admission reads every duty in the span
-(overlapped through the multi-read) and, since the duty carries the identifier, only the
-exchanges that could collide. What stays permanent is stated in "Storage this mechanism
-accepts".
+Hi]`: O(outstanding work plus what has not yet been reclaimed), not O(history). What is
+not yet reclaimed is the span the next advance is waiting to qualify, a few multiples of
+the 32-position batch while the floor keeps up with the deliveries, and `mqttFloorSlack`
+(32) at rest; it is larger while a backlog is drained, and where a position cannot be
+decided or too many are carried (`docs/CONFORMANCE.md`). Every admission reads every duty
+in the span (overlapped through the multi-read) and, since the duty carries the
+identifier, only the exchanges that could collide. What stays permanent is stated in
+"Storage this mechanism accepts".
 
 ### Resume restores from the inventory, and ownership is the entitlement's (issue #107 7b)
 
@@ -14811,20 +14853,21 @@ a moved pair re-runs the pass. The pass re-checks the entitlement before its exh
 fallback, for both arms.
 
 **Foreground priority over the background authority writers.** Every outbound authority
-transition of a client but the authority-free completions (`mqttAttemptAuthorityFree`)
-CASes its one authority record, so this broker's own writers
-serialize on it, and the background writers produce bursts of such writes: the retained
-workers (replay, continuation, reclaimer) right after a SUBSCRIBE and after every retained
-acknowledgement, and the account's recovery of a previous generation after every close
-whose retirement it performs. A foreground operation (the SUBSCRIBE's name claims, the
-PUBREC, PUBACK and PUBCOMP advances, the ordinary and shared delivery admission
-ladder, [issue #114](https://github.com/nberlee/mqtt-nats-broker/issues/114), and the
-CONNECT's acceptance and its bind, which a generation's retirement would otherwise outrun
-on every attempt, and the connection's own teardown claim,
-[issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)) ANNOUNCES
-itself before its first relevant read and stays announced across every attempt; every
-background authority-transition ATTEMPT is admitted on its own and is granted only while
-nothing is announced (`outbound_foreground_priority.go`).
+transition of a client but the authority-free ones (`mqttAttemptAuthorityFree`: the
+completions, the hold releases and the floor advances) CASes its one authority record, so
+this broker's own writers serialize on it, and the background writers produce bursts of
+such writes: the retained workers (replay, continuation, reclaimer) right after a
+SUBSCRIBE and after every retained acknowledgement, and the account's recovery of a
+previous generation after every close whose retirement it performs. A foreground operation
+(the SUBSCRIBE's name claims, the PUBREC, PUBACK and PUBCOMP advances, the ordinary and
+shared delivery admission ladder,
+[issue #114](https://github.com/nberlee/mqtt-nats-broker/issues/114), and the CONNECT's
+acceptance and its bind, which a generation's retirement would otherwise outrun on every
+attempt, and the connection's own teardown claim,
+[issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)) ANNOUNCES itself
+before its first relevant read and stays announced across every attempt; every background
+authority-transition ATTEMPT is admitted on its own and is granted only while nothing is
+announced (`outbound_foreground_priority.go`).
 
 The handshake is the CLIENT's, not a session object's. The authority record is per client
 identifier, and a clean-session reuse builds a fresh session object while the previous
@@ -14839,33 +14882,33 @@ from the deleted one whichever object last touched it.
 
 Background ACTORS register with their client's coordinator for their lifetime: the five
 single-flight session workers (the retained driver, the retained continuations, the
-reclaimer, which also steps the source retirement owner, the custody dispatcher, which runs
-the [issue #114](https://github.com/nberlee/mqtt-nats-broker/issues/114) floor
-unit, and exclusion reclaim) at their entry, each recovery visit of a root, kicked or
-periodic, for the visit, the lifecycle sweep and the shared-verdict sweep for each client
-they visit, the verdict kick for its pass (it waits for an announcement to clear rather than
-being refused, since the PUBACK that ends a dependant both announces and kicks it), and each
-background Will-anchor transition (the removal loop, the outbox scan's discharge, shutdown's
-last removal) for the transition, and the kicked lifecycle drive for its pass (issue #133).
-An announcement snapshots the registered actors as
-its ALLOWANCE and returns a handle carrying it. An attempt admitted just before an
-announcement may still commit, each actor is single-flight and holds at most one admitted
-attempt, and an actor registering after the snapshot is not admitted while it stands, so a
-continuously announced foreground operation loses at most `allowance` attempts to admitted
-background work, however many session objects or recovery visits of the client are
-running. `foreground_priority_census_test.go` pins it against the source: every admission
-belongs to a registered actor, each worker registers as its first statement and each
-launch site runs its single-flight guard, rendered and compared. Every production function
-that writes the client's authority (a transition, a shared-ledger batch, which carries the
-authority as its fence, or a record created beside it) is classified, and every one a
-background root reaches (the recovery visit, the lifecycle sweep, the anchor removal loop,
-the outbox scan, the delayed-Will passes, the shared-verdict sweep and kick; a name-based
+reclaimer, which also steps the source retirement owner, the custody dispatcher and
+exclusion reclaim) at their entry (the dispatcher's units ask for no admission, so the
+attempt an allowance holds for it is margin and bounds nothing), each recovery visit of a
+root, kicked or periodic, for the visit, the lifecycle sweep and the shared-verdict sweep
+for each client they visit, the verdict kick for its pass (it waits for an announcement to
+clear rather than being refused, since the PUBACK that ends a dependant both announces and
+kicks it), and each background Will-anchor transition (the removal loop, the outbox scan's
+discharge, shutdown's last removal) for the transition, and the kicked lifecycle drive for
+its pass (issue #133). An announcement snapshots the registered actors as its ALLOWANCE
+and returns a handle carrying it. An attempt admitted just before an announcement may
+still commit, each actor is single-flight and holds at most one admitted attempt, and an
+actor registering after the snapshot is not admitted while it stands, so a continuously
+announced foreground operation loses at most `allowance` attempts to admitted background
+work, however many session objects or recovery visits of the client are running.
+`foreground_priority_census_test.go` pins it against the source: every admission belongs
+to a registered actor, each worker registers as its first statement and each launch site
+runs its single-flight guard, rendered and compared. Every production function that writes
+the client's authority (a transition, a shared-ledger batch, which carries the authority
+as its fence, or a record created beside it) is classified, and every one a background
+root reaches (the recovery visit, the lifecycle sweep, the anchor removal loop, the outbox
+scan, the delayed-Will passes, the shared-verdict sweep and kick; a name-based
 over-approximation of their call graphs) must be admitted per attempt or write no client
 authority: the admission dominates every attempt inside its loop, the registration spans
 it, and every call of a helper that takes an admission passes one at a background site and
-nil only at a listed foreground or excluded site; no
-function that builds a transient session object outside CONNECT (the adopted teardown,
-record-driven expiry) reaches an admission except through a registered actor.
+nil only at a listed foreground or excluded site; no function that builds a transient
+session object outside CONNECT (the adopted teardown, record-driven expiry) reaches an
+admission except through a registered actor.
 
 Budgets are DERIVED from the allowance. Every announced loop on
 `mqttForegroundAcquireAttempts` (6) or `mqttSubscribeClaimAttempts` (8) runs
@@ -14890,9 +14933,10 @@ attempt past it admits on its own with the non-waiting form (`admitRecoveryAttem
 before its reads, once per duty step in `executeRecoveryDuty` (no step performs more than
 one authority attempt, and none re-attempts one; the hold release that `opResolveDuty`
 re-composes is authority-free) and once per floor advancement in `concludeRecoveryRoot`,
-admitted immediately before `opAdvanceFloor`, after the position deletes, so an
-announcement landing between the two refuses it and the next visit repeats the deletes as
-already gone. The shared closing's seal, closes and releases, the completion certificate
+immediately before `opAdvanceFloor` and after the position deletes. The advance writes no
+authority; that admission is scheduling, so that an announcement landing between the two ends
+the visit before it rolls or concludes, and the next visit repeats the deletes as already
+gone. The shared closing's seal, closes and releases, the completion certificate
 and each generation-retirement control are admitted before every attempt, retries
 included, because each rewrites the authority (issue #133). A refused step leaves its duty
 outstanding; a refused floor leaves the root unconcluded and unrolled. A refusal is sticky
@@ -14993,13 +15037,14 @@ settlement and close); background code that writes without an admission, namely 
 retained PUBREL action drain's completion (`startActionDrain`), the ACL-denied delivery's
 disposal timer step (`(*mqttDisposal).step`, from `armDisposalLocked`),
 `abandonOwnProposal`'s asynchronous settlement, record-driven expiry's clear
-(`settleDiscardAuthority`) and the custody dispatcher's units other than the floor unit;
-foreground operations of the same client contending with each other; and store failures.
-Continuous foreground traffic can delay background work without bound. Every loop on
-either budget is classified in ONE table, `bounded_reattempt_census_test.go`: what its
-attempt writes, whether this session's background writers can exhaust it, what exhaustion
-costs, and its disposition. The test pins each listed function's references to the three
-budgets (`mqttInflightStoreAttempts`, `mqttForegroundAcquireAttempts`,
+(`settleDiscardAuthority`) and the custody dispatcher's units, of which the hold releaser
+and the floor unit write no authority and contend on the source resource and the ledger
+alone; foreground operations of the same client contending with each other; and store
+failures. Continuous foreground traffic can delay background work without bound. Every
+loop on either budget is classified in ONE table, `bounded_reattempt_census_test.go`: what
+its attempt writes, whether this session's background writers can exhaust it, what
+exhaustion costs, and its disposition. The test pins each listed function's references to
+the three budgets (`mqttInflightStoreAttempts`, `mqttForegroundAcquireAttempts`,
 `mqttSubscribeClaimAttempts`), its `for` and `range` headers and its budget bindings, and
 each ladder entrance's budget argument, so a new loop on any of them, or a second loop
 inside a listed one, fails until it is classified.
