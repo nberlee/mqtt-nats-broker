@@ -458,6 +458,11 @@ type mqttSession struct {
 	// outside tests.
 	testBackgroundWait atomic.Pointer[func()]
 	testClaimPinned    atomic.Pointer[func()]
+	// testActionTurnWait observes a caller that found an action's turn taken and is about to wait for it
+	// (takeActionTurn); testPubCompDelegating runs between a recorded PUBCOMP and its delegation to the
+	// action that holds the register (settlePubComp). Nil outside tests.
+	testActionTurnWait    atomic.Pointer[func(act *mqttSendAction)]
+	testPubCompDelegating atomic.Pointer[func()]
 	// testRetainedVerdict replaces a retained PUBLISH's verdict before its send section (issue #107 7c).
 	// Nil outside tests.
 	testRetainedVerdict atomic.Pointer[func(mqttRetainedReplayVerdict, string) (mqttRetainedReplayVerdict, string)]

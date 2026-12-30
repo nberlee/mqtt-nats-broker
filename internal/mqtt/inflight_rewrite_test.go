@@ -862,6 +862,9 @@ func TestMQTTInflightSendHoldsAreReadThroughOneAPI(t *testing.T) {
 		// comparison cannot give (issue #107 row 2, holistic review round 1).
 		"mqttSession.registeredActionLocked":   {},
 		"mqttSession.localActionHoldingLocked": {},
+		// Which action's turn a PUBCOMP takes: the live one on its own exchange. It orders two writers
+		// and answers nothing about the identifier's reservation.
+		"mqttSession.localActionOnExchangeLocked": {},
 		// The owner of a live PUBCOMP debt for a PUBREL POSSIBLY EMITTED (issue #118): the lineage
 		// release's question, which discounts an open attempt that has not entered its write. It
 		// is not "is this identifier reserved" — the open unit still reserves it.

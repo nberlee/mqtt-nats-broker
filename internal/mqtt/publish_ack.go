@@ -966,7 +966,7 @@ func (c *client) mqttProcessPubComp(pi uint16) {
 	// Maximum for an exchange the client has already completed — stalling a Receive Maximum
 	// 1 client until the source proves complete. Only an indeterminate cleanup keeps the
 	// reservation and retries.
-	res := sess.mqttTerminalizeOnPubComp(termSlot)
+	res, heldLocally := sess.settlePubComp(termSlot)
 	// Every unsettled cleanup below goes to ONE owner, the completion worker.
 	if !res.recorded {
 		// THE COMPLETION IS UNCONFIRMED, so the canonical PUBREL's JetStream ack is WITHHELD:
@@ -1017,10 +1017,9 @@ func (c *client) mqttProcessPubComp(pi uint16) {
 		// holding EXACTLY the token finalize observed: any live reservation (an exclusion, an
 		// older action whose successor holds the durable token) proves no drain will clear it.
 		//
-		// The delegation also MARKS that action answered before the reservation goes
-		// (answerLocalAction): a redelivery that acquired it and has not bound yet would
+		// The delegation also MARKED that action answered before the reservation goes
+		// (settlePubComp): a redelivery that acquired it and has not bound yet would
 		// otherwise find no reservation and write.
-		heldLocally := sess.answerLocalAction(termSlot.name.pi, res.heldToken)
 		switch {
 		case heldLocally:
 			if terminalReserved {

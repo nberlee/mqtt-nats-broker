@@ -11372,6 +11372,33 @@ its own sequence (the op returns the authority's), and a landed-but-lost batch i
 recognised by the re-read (the token gone from THIS exchange's `pubrel_terminal`) and
 finalized, not dropped.
 
+**A PUBREL's drain and the PUBCOMP that answers it take turns**
+([issue #322](https://github.com/nberlee/mqtt-nats-broker/issues/322)). Both rewrite the
+register, and a fast client's PUBCOMP arrives while the drain is still clearing the token.
+Uncoordinated, the PUBCOMP's first batch then lost its exact-sequence CAS and the
+subscriber's read loop waited out the contention before it read everything again. Within
+one process they now go one after the other, on the action they share
+(`takeActionTurn`, `pubcomp_completion.go`):
+
+- `startActionDrain` holds the turn for its register work: a bounded number of attempts,
+  each a few store requests with a timeout. It ends the turn before the terminal cleanup,
+  whose record scan has no bound.
+- A PUBCOMP (`settlePubComp`: the client's packet, and the completion worker) holds the
+  turn of this process's undrained action on the same register subject and nonce, through
+  its completion and the delegation of the cleanup to that action. Without such an action
+  it takes no turn.
+- Drain first, the PUBCOMP finds no token and records `Terminal`. PUBCOMP first, it finds
+  the token and records `TerminalPendingDrain`, and the drain completes both records. The
+  arrows and the boundary's rules are the ones above.
+- The turn orders and never decides: every write keeps its CAS, which is what arbitrates
+  against a peer's writer and against any other writer in this process.
+- A PUBCOMP never waits for a PUBREL write: an action whose drain has not started holds no
+  turn, and its write may be blocked on the very client that sent the PUBCOMP.
+- A holder waits for nothing but store replies, the contention wait and, in a PUBCOMP's own
+  terminal cleanup, the session's PUBREL index lock. It must never wait for a background
+  admission, the end of an announcement, a lease, a send barrier or another turn, because
+  the read loop may be waiting for it.
+
 **No canonical PUBREL is acknowledged before its completion is recorded.** On
 interest-retained `$MQTT_out` the canonical PUBREL is the one record a retry, a redelivery
 or a restart needs. `mqttTerminalizeOnPubComp` reports whether the completion is durably
@@ -15034,13 +15061,24 @@ PUBCOMP, recovered-PUBREC and PUBREL loops abort nothing, they re-read.
 Writes outside the handshake are not covered by any of these budgets: another broker; the
 one recovery exclusion, the adopted teardown's completion (`finishAdoptedTeardown`'s
 settlement and close); background code that writes without an admission, namely the
-retained PUBREL action drain's completion (`startActionDrain`), the ACL-denied delivery's
+retained PUBREL action drain's completion (`startActionDrain`, which the PUBCOMP of the same
+exchange waits for instead of losing an attempt to it), the ACL-denied delivery's
 disposal timer step (`(*mqttDisposal).step`, from `armDisposalLocked`),
 `abandonOwnProposal`'s asynchronous settlement, record-driven expiry's clear
 (`settleDiscardAuthority`) and the custody dispatcher's units, of which the hold releaser
 and the floor unit write no authority and contend on the source resource and the ledger
 alone; foreground operations of the same client contending with each other; and store
-failures. Continuous foreground traffic can delay background work without bound. Every
+failures. Continuous foreground traffic can delay background work without bound.
+
+The foreground waits for background work in one place only: an announced PUBCOMP step, and
+an announced PUBREL redispatch that drains its own action, may wait for the turn on that
+action ("A PUBREL's drain and the PUBCOMP that answers it take turns"). One drain's turn is
+bounded. The total wait is not: turns have no queue order, and the completion worker holds
+one through a terminal cleanup whose record scan has no bound, which matters only when a
+second PUBCOMP for an exchange already handed to that worker arrives. No holder needs an
+admission, so the wait cannot close a cycle with the announcement the waiter holds.
+
+Every
 loop on either budget is classified in ONE table, `bounded_reattempt_census_test.go`: what
 its attempt writes, whether this session's background writers can exhaust it, what
 exhaustion costs, and its disposition. The test pins each listed function's references to

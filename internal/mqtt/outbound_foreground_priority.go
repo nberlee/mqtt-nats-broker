@@ -104,7 +104,8 @@ import (
 // that never returns keeps them waiting (it is never cleared on a timer while it could still
 // write). A waiter exits on server shutdown without being granted an attempt.
 //
-// The foreground side never waits on the background side, and neither side holds fgMu across a
+// The foreground side waits on the background side in one place, the turn on a PUBREL action
+// (takeActionTurn), whose holders never wait for an admission. Neither side holds fgMu across a
 // read, a commit, a sleep or any other lock.
 
 // mqttBackgroundAuthorityWriters is how many single-flight session workers a client's session
