@@ -1069,6 +1069,10 @@ func (sess *mqttSession) startActionDrain(c *client, act *mqttSendAction) {
 		act.state = mqttSendActionReleased
 	}
 	sess.mu.Unlock()
+	// The turn covers the register alone and ends before the terminal cleanup, whose record scan has no
+	// bound: a PUBCOMP on the read loop may be waiting for it (takeActionTurn).
+	endTurn := sess.takeActionTurn(act)
+	defer endTurn()
 
 	// THE TARGET IS DERIVED FROM THE STATE OBSERVED, not from the state at acquisition,
 	// and that is the correction a fixture forced.
@@ -1121,6 +1125,7 @@ func (sess *mqttSession) startActionDrain(c *client, act *mqttSendAction) {
 				// acquisition resolved ambiguously.
 				ref := act.slot
 				ref.adoptObservation(smsg.Sequence, cur)
+				endTurn()
 				sess.finishActionAndWake(act, sess.settleDrainedTerminal(c, ref))
 				return
 			}
@@ -1183,6 +1188,7 @@ func (sess *mqttSession) startActionDrain(c *client, act *mqttSendAction) {
 				cur2.State == mqttInflightPubRelTerminal && cur2.ActionToken == _EMPTY_:
 				ref.seq = smsg2.Sequence
 				ref.state = mqttInflightPubRelTerminal
+				endTurn()
 				sess.finishActionAndWake(act, sess.settleDrainedTerminal(c, ref))
 			default:
 				// The completion is durable and its cleanup is unsettled: hand it to the owner

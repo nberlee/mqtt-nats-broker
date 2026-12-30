@@ -472,6 +472,9 @@ type mqttSendAction struct {
 	// the cleanup, but a write it has not entered is refused at the bind and at write entry
 	// [MQTT-4.3.3]. A write already entered is the stated retransmission.
 	pubCompAnswered bool
+	// turn is non-nil while this action's drain or the PUBCOMP of its exchange is settling the
+	// register, and closed when that one is done (takeActionTurn). Guarded by sess.mu.
+	turn chan struct{}
 
 	// THE ACQUISITION'S issue #107 IDENTITY (row 2), in two tiers. exec (the acquisition's execution
 	// cell, bound to the ORIGINAL connection) and lin (the obligation lineage, from the fresh read) are fixed when the holder

@@ -1225,6 +1225,11 @@ leaves:
   the floor unit contends on the ledger and the source resource, several times in a row
   while it drains a long backlog), the same client's foreground operations contending with
   each other, and store failures; the spacing adds 70-175 ms then and bounds no latency.
+  A PUBCOMP also WAITS for background work, with its connection's read loop: for the PUBREL
+  drain of its own exchange to finish its register writes, and, when an earlier PUBCOMP of
+  that exchange was handed to the completion worker, for that worker's terminal cleanup,
+  whose record scan has no bound (docs/ARCHITECTURE.md, "A PUBREL's drain and the PUBCOMP
+  that answers it take turns").
   Background authority work waits, and recovery of the client's roots is refused, while
   any foreground operation of that client is announced, so continuous foreground traffic
   on one client, or a foreground operation that never returns, delays its background work

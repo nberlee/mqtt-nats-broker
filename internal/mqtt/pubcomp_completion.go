@@ -13,7 +13,10 @@
 
 package mqtt
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // The PUBCOMP completion worker (issue #107, the PUBCOMP arm).
 //
@@ -165,7 +168,7 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		sess.releaseTerminalReservation(ref)
 		return
 	}
-	res := sess.mqttTerminalizeOnPubComp(ref)
+	res, delegated := sess.settlePubComp(ref)
 	if !res.recorded {
 		sess.schedulePubCompOwed(c, rec)
 		return
@@ -189,7 +192,7 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		// retained slot unexcluded.
 		sess.releaseRetainedTerminalReservation(c, ref)
 	case mqttTerminalHeldByAction:
-		if sess.answerLocalAction(ref.name.pi, res.heldToken) {
+		if delegated {
 			// THIS process's live action holds exactly the observed token, so its drain carries
 			// the cleanup (startActionDrain -> the paired drain completion) and its hold reserves
 			// the identifier.
@@ -258,6 +261,76 @@ func (sess *mqttSession) answerLocalAction(pi uint16, token string) bool {
 	return sess.answerLocalActionLocked(pi, token)
 }
 
+// takeActionTurn waits until no one else is settling act's register, takes the turn and returns the
+// function that ends it, which may be called more than once.
+//
+// THE DRAIN OF A PUBREL AND THE PUBCOMP THAT ANSWERS IT TAKE TURNS (issue #322). Both rewrite the
+// register, the PUBCOMP usually arrives while the drain is still clearing the token, and the one that
+// loses re-reads everything: for the PUBCOMP that was a contention wait on the subscriber's read loop at
+// every delivery. The turn ORDERS the two in this process and decides nothing. Each write keeps its
+// exact-sequence CAS, which alone arbitrates against a peer, so a caller without a turn is only slower.
+//
+// A holder waits for JetStream replies, the contention wait and, in a PUBCOMP's own terminal cleanup,
+// the PUBREL index lock. It never waits for a background admission, an announcement, a lease or another
+// turn: the read loop may be waiting for it, inside an announcement of its own.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) takeActionTurn(act *mqttSendAction) (end func()) {
+	mine := make(chan struct{})
+	sess.mu.Lock()
+	for act.turn != nil {
+		theirs := act.turn
+		sess.mu.Unlock()
+		if h := sess.testActionTurnWait.Load(); h != nil {
+			(*h)(act)
+		}
+		<-theirs
+		sess.mu.Lock()
+	}
+	act.turn = mine
+	sess.mu.Unlock()
+	return sync.OnceFunc(func() {
+		sess.mu.Lock()
+		act.turn = nil
+		sess.mu.Unlock()
+		close(mine)
+	})
+}
+
+// takePubCompTurn takes the turn of this process's live PUBREL action on the exchange that a PUBCOMP
+// completes. Without one there is nothing to wait for. An action whose drain has not started holds no
+// turn, so a PUBCOMP never waits for a PUBREL write, which may be blocked on the client that sent it.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) takePubCompTurn(ref mqttInflightSlotRef) (end func()) {
+	sess.mu.Lock()
+	act := sess.localActionOnExchangeLocked(ref)
+	sess.mu.Unlock()
+	if act == nil {
+		return func() {}
+	}
+	return sess.takeActionTurn(act)
+}
+
+// settlePubComp is a PUBCOMP's durable step in its action's turn: the completion, and, when a live
+// action of this process holds the register, the delegation of the cleanup to that action's drain
+// (answerLocalAction), which delegated reports. One turn covers both. A drain that ended between them
+// would leave the cleanup to the completion worker, which holds the identifier's reservation for its
+// delay.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) settlePubComp(ref mqttInflightSlotRef) (res mqttPubCompResult, delegated bool) {
+	defer sess.takePubCompTurn(ref)()
+	res = sess.mqttTerminalizeOnPubComp(ref)
+	if res.recorded && res.outcome == mqttTerminalHeldByAction {
+		if h := sess.testPubCompDelegating.Load(); h != nil {
+			(*h)()
+		}
+		delegated = sess.answerLocalAction(ref.name.pi, res.heldToken)
+	}
+	return res, delegated
+}
+
 // registeredActionLocked reports whether act — this exact holder object, not merely one carrying
 // its token — is the identifier's registered, undrained PUBREL action. A value copy of a holder
 // shares its token and none of its lifecycle, so only pointer identity says the lifecycle being
@@ -286,6 +359,19 @@ func (sess *mqttSession) localActionHoldingLocked(pi uint16, token string) *mqtt
 		return nil
 	}
 	if h := sess.sendsInFlight[pi]; h != nil && h.action != nil && !h.action.drained && h.action.token == token {
+		return h.action
+	}
+	return nil
+}
+
+// localActionOnExchangeLocked returns this process's live, undrained PUBREL action on exactly ref's
+// exchange (the register subject and the nonce), or nil. It says whose turn a PUBCOMP takes, never who
+// holds the durable token (localActionHoldingLocked) or whether the identifier is reserved.
+//
+// sess.mu must be held.
+func (sess *mqttSession) localActionOnExchangeLocked(ref mqttInflightSlotRef) *mqttSendAction {
+	if h := sess.sendsInFlight[ref.name.pi]; h != nil && h.action != nil && !h.action.drained &&
+		h.action.slot.nonce == ref.nonce && h.action.slot.name.subject == ref.name.subject {
 		return h.action
 	}
 	return nil

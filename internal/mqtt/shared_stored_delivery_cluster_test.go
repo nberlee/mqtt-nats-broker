@@ -35,6 +35,7 @@ func TestSharedElectionsReplicated(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{"exchange", TestSharedQoS2ExchangeCompletes},
+		{"first PUBCOMP attempts", TestSharedQoS2PubCompsLandOnTheirFirstAttempt},
 		{"message stays with its member", TestSharedQoS2MessageStaysWithItsMember},
 		{"one stored fact", TestAnElectionAndItsDeliveryAreOneStoredFact},
 		{"the group's until stored", TestSharedQoS2MessageIsTheGroupsUntilItIsStored},
