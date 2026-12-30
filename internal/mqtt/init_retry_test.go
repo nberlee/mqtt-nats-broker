@@ -1179,6 +1179,163 @@ func TestStartupRetryableClassification(t *testing.T) {
 	}
 }
 
+// noPlacement is nats-server's refusal of a stream it cannot place, for the given reasons.
+func noPlacement(reasons string) error {
+	return &ApiError{Code: 400, ErrCode: 10005, Description: "no suitable peers for placement" + reasons}
+}
+
+// TestPlacementRefusalsAnAbsentPeerExplains: exactly the refusals an absent peer can explain are
+// waited out, and a placement refusal never restarts the whole initialization.
+func TestPlacementRefusalsAnAbsentPeerExplains(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"a peer that has not reported", noPlacement(", peer offline"), true},
+		{"wrapped", fmt.Errorf("create stream: %w", noPlacement(", peer offline")), true},
+		{"a peer that has not reported, among other reasons", noPlacement(", peer offline, insufficient storage"), true},
+		{"a peer known by name only", noPlacement(", miscellaneous issue"), true},
+		{"storage on the peers that reported", noPlacement(", insufficient storage"), false},
+		{"too few peers", noPlacement(""), false},
+		{"another code whose text names an offline peer", &ApiError{Code: 400, ErrCode: 10052, Description: "peer offline"}, false},
+		{"a timeout", &mqttJSATimeoutError{cause: errors.New("timeout after 5s")}, false},
+		{"no error", nil, false},
+	} {
+		if got := mqttJSPlacementAwaitsPeer(tc.err); got != tc.want {
+			t.Errorf("%s: awaits a peer = %v, want %v (%v)", tc.name, got, tc.want, tc.err)
+		}
+		if tc.want && mqttStartupRetryable(tc.err) {
+			t.Errorf("%s: restarts the whole initialization, which refuses the streams already created", tc.name)
+		}
+	}
+}
+
+func setStreamCreateRefusalHook(t *testing.T, v func(stream string) error) {
+	setStartupSeam(t, &mqttTestStreamCreateRefusalHookV, v)
+}
+
+// TestStartWaitsOutARefusedPlacementOfAnyStream: whichever broker-owned stream cannot be placed for
+// want of a peer, the first or one after others were created, Start waits at it and completes the
+// bundle in the same attempt.
+func TestStartWaitsOutARefusedPlacementOfAnyStream(t *testing.T) {
+	for i, stream := range mqttTestBrokerStreamNames {
+		t.Run(stream, func(t *testing.T) {
+			ns := runJetStreamServerHA(t)
+			startupFastBackoff(t)
+			var restarts, refused atomic.Int32
+			setStartupBackoffHook(t, func(int, error) { restarts.Add(1) })
+			reason := []string{", peer offline", ", miscellaneous issue"}[i%2]
+			setStreamCreateRefusalHook(t, func(name string) error {
+				if name == stream && refused.Add(1) <= 3 {
+					return noPlacement(reason)
+				}
+				return nil
+			})
+			s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", nil)
+			if err := startWithin(t, s, context.Background(), 60*time.Second); err != nil {
+				t.Fatalf("Start with %s refused three times: %v", stream, err)
+			}
+			if n := refused.Load(); n != 4 {
+				t.Fatalf("%s was asked for %d times, want 4: three refusals and the create", stream, n)
+			}
+			if n := restarts.Load(); n != 0 {
+				t.Fatalf("the initialization was restarted %d times, want 0: the wait belongs at the create", n)
+			}
+		})
+	}
+}
+
+// TestStartEndsOnAPlacementNoPeerCanFix: a placement refused for the peers that did report ends
+// startup at its first answer.
+func TestStartEndsOnAPlacementNoPeerCanFix(t *testing.T) {
+	ns := runJetStreamServerHA(t)
+	startupFastBackoff(t)
+	var refused atomic.Int32
+	setStreamCreateRefusalHook(t, func(string) error {
+		refused.Add(1)
+		return noPlacement(", insufficient storage")
+	})
+	s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", nil)
+	err := startWithin(t, s, context.Background(), 60*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "insufficient storage") {
+		t.Fatalf("Start = %v, want the placement refusal", err)
+	}
+	if n := refused.Load(); n != 1 {
+		t.Fatalf("the create was asked %d times, want once", n)
+	}
+}
+
+// TestStartIsCancelledWhileAPlacementAwaitsAPeer: a stop signal ends the wait at once, though the
+// backoff it interrupts is longer than the test allows.
+func TestStartIsCancelledWhileAPlacementAwaitsAPeer(t *testing.T) {
+	ns := runJetStreamServerHA(t)
+	setStartupBackoff(t, 10*time.Minute)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setStreamCreateRefusalHook(t, func(string) error {
+		time.AfterFunc(50*time.Millisecond, cancel)
+		return noPlacement(", peer offline")
+	})
+	s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", nil)
+	if err := startWithin(t, s, ctx, 30*time.Second); !errors.Is(err, ErrStartupCancelled) {
+		t.Fatalf("Start = %v, want ErrStartupCancelled", err)
+	}
+}
+
+// TestShutdownEndsAStartupThatIsWaiting: a shutdown begun while Start waits, for a peer at a CREATE or
+// between two attempts, with Start's own context still live, ends Start and completes. The backoff each
+// interrupts is longer than the test allows.
+func TestShutdownEndsAStartupThatIsWaiting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arm  func(t *testing.T, waiting func())
+	}{
+		{"for a peer at a stream's create", func(t *testing.T, waiting func()) {
+			setStreamCreateRefusalHook(t, func(string) error {
+				waiting()
+				return noPlacement(", peer offline")
+			})
+		}},
+		{"between two attempts", func(t *testing.T, waiting func()) {
+			setStreamCreateRefusalHook(t, func(string) error {
+				return &ApiError{Code: 503, ErrCode: 10008, Description: "JetStream system temporarily unavailable"}
+			})
+			setStartupBackoffHook(t, func(int, error) { waiting() })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := runJetStreamServerHA(t)
+			setStartupBackoff(t, 10*time.Minute)
+			waiting := make(chan struct{})
+			var once sync.Once
+			tc.arm(t, func() { once.Do(func() { close(waiting) }) })
+			s := startupTestServer(t, ns.ClientURL(), "node-a", "", "", nil)
+			started := make(chan error, 1)
+			go func() { started <- s.Start(context.Background()) }()
+			select {
+			case <-waiting:
+			case <-time.After(30 * time.Second):
+				t.Fatal("fixture: Start never waited")
+			}
+			done := s.BeginShutdown()
+			select {
+			case err := <-started:
+				if !errors.Is(err, ErrStartupCancelled) || strings.Contains(err.Error(), "%!") {
+					t.Fatalf("Start = %v, want ErrStartupCancelled", err)
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("Start still waits after the shutdown began")
+			}
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the shutdown did not complete")
+			}
+		})
+	}
+}
+
 // TestOnlyARefusalBeforeAnyWriteIsDefinite: the sender ends startup on a publish error only
 // when nats.go refused before writing anything; a write error or a reconnect-buffer
 // overflow is as ambiguous as the timeout it ends in, and leaves startup retrying.

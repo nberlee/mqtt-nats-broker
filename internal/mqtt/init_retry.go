@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -265,6 +266,73 @@ func mqttStartupRetryable(err error) bool {
 	return false
 }
 
+// mqttJSPlacementAwaitsPeer reports a placement refusal that an absent peer can explain: a cluster
+// that is forming, or that runs with a server down. nats-server gives every refused placement the
+// code 10005 and its reasons only as text (v2.15.4, selectPeerGroup): "peer offline" is a peer that
+// has not reported its resources, or too few peers online for a quorum; "miscellaneous issue" is a
+// peer the leader knows only from the meta group. The second text also covers a peer at its
+// max_ha_assets, which nothing the service account can read tells apart (docs/CONFORMANCE.md).
+// Without either reason only peers that reported were judged, and the refusal stands.
+func mqttJSPlacementAwaitsPeer(err error) bool {
+	ae := jsAPIError(err)
+	return ae != nil && IsNatsErr(ae, JSClusterNoPeersErrF) &&
+		(strings.Contains(ae.Description, "peer offline") || strings.Contains(ae.Description, "miscellaneous issue"))
+}
+
+// mqttTestStreamCreateRefusalHookV stands in for the server's refusal of one broker-owned stream's
+// CREATE: a non-nil error is the answer, and nothing is sent. nil in production.
+var mqttTestStreamCreateRefusalHookV atomic.Pointer[func(stream string) error]
+
+// mqttPlacingStreamAPI is the assistant ensureBrokerStream provisions through. Inside Start's window
+// its CREATE waits out a placement refused for an absent peer (mqttJSPlacementAwaitsPeer).
+//
+// It waits at the CREATE instead of failing the attempt, because the next attempt would meet the
+// streams this one already created as a partial bundle and refuse them. The refusal is definite, so
+// nothing was created and asking again is safe; a peer broker that created the stream meanwhile is
+// the create race ensureBrokerStream already converges.
+type mqttPlacingStreamAPI struct {
+	*mqttJSA
+	as      *mqttAccountSessionManager
+	abandon <-chan struct{}
+}
+
+func (p mqttPlacingStreamAPI) createStream(cfg *StreamConfig) (si *StreamInfo, created bool, err error) {
+	wait := mqttStartupBackoffInitial
+	if v := mqttTestStartupBackoffV.Load(); v != nil {
+		wait = *v
+	}
+	var lastLogged time.Time
+	for attempt := 1; ; attempt++ {
+		if h := mqttTestStreamCreateRefusalHookV.Load(); h != nil {
+			err = (*h)(cfg.Name)
+		} else {
+			err = nil
+		}
+		if err == nil {
+			si, created, err = p.mqttJSA.createStream(cfg)
+		}
+		if p.abandon == nil || !mqttJSPlacementAwaitsPeer(err) {
+			return si, created, err
+		}
+		if perr := p.as.startupPermissionViolation(); perr != nil {
+			return nil, false, perr
+		}
+		if now := time.Now(); lastLogged.IsZero() || now.Sub(lastLogged) >= mqttStartupLogEvery {
+			operational.MQTTInitializationRetry.Log(p.c.srv.logger(), operational.Int(int64(attempt)),
+				operational.Err(fmt.Errorf("create stream %q: %w", cfg.Name, err)))
+			lastLogged = now
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-p.abandon:
+			t.Stop()
+			return nil, false, ErrStartupCancelled
+		case <-t.C:
+		}
+		wait = min(wait*2, mqttStartupBackoffMax)
+	}
+}
+
 // mqttJSAPIUnavailable reports a JetStream API reply that is not an answer: the request reached
 // no responder, or the asset it names has no serving leader. The one definition both startup's
 // retries and a SUBSCRIBE's close read (sub_jetstream_unanswered.go).
@@ -374,12 +442,17 @@ func (s *Server) initializeWithRetries(ctx context.Context) (err error) {
 		t := time.NewTimer(backoff)
 		select {
 		case <-abandon:
-			// ctx ended, or an attempt during the backoff met a terminal failure.
+			// ctx ended, the server is shutting down, or an attempt during the backoff met a
+			// terminal failure.
 			t.Stop()
 			if perr := s.startupFailure(); perr != nil {
 				return perr
 			}
-			return fmt.Errorf("%w: %w (last attempt: %v)", ErrStartupCancelled, context.Cause(ctx), err)
+			cause := context.Cause(ctx)
+			if cause == nil {
+				cause = errors.New("the server is shutting down")
+			}
+			return fmt.Errorf("%w: %w (last attempt: %v)", ErrStartupCancelled, cause, err)
 		case <-t.C:
 		}
 		backoff = min(backoff*2, mqttStartupBackoffMax)

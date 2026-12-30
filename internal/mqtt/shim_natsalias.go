@@ -79,9 +79,11 @@ const (
 	JSConsumerCreateErrF  = server.JSConsumerCreateErrF
 	JSConsumerNotFoundErr = server.JSConsumerNotFoundErr
 	// The availability answers a starting broker waits out (init_retry.go): no meta
-	// leader, and a stream or consumer with no serving leader yet. And the refusal of an
-	// ActionCreate whose name is held under a different config.
+	// leader, no placement while a peer has not reported, and a stream or consumer with no
+	// serving leader yet. And the refusal of an ActionCreate whose name is held under a
+	// different config.
 	JSClusterNotAvailErr      = server.JSClusterNotAvailErr
+	JSClusterNoPeersErrF      = server.JSClusterNoPeersErrF
 	JSStreamOfflineErr        = server.JSStreamOfflineErr
 	JSConsumerOfflineErr      = server.JSConsumerOfflineErr
 	JSConsumerAlreadyExists   = server.JSConsumerAlreadyExists

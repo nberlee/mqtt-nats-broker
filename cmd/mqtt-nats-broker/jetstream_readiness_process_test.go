@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -195,9 +196,16 @@ func TestReadinessFollowsTheSessionStreamWhileServing(t *testing.T) {
 	}
 }
 
-// startReadinessTestCluster runs three routed JetStream servers; restart starts the named ones
-// again on their own routes and stores.
-func startReadinessTestCluster(t *testing.T) (nodes []*server.Server, restart func(...int)) {
+// startReadinessTestCluster runs three routed JetStream servers; start starts the named ones again on
+// their own routes and stores.
+func startReadinessTestCluster(t *testing.T) (nodes []*server.Server, start func(...int)) {
+	t.Helper()
+	return startReadinessTestClusterNodes(t, 0, 1, 2)
+}
+
+// startReadinessTestClusterNodes is startReadinessTestCluster with only the named servers of the three
+// started; start starts others, or starts one again. A server not started is nil.
+func startReadinessTestClusterNodes(t *testing.T, first ...int) (nodes []*server.Server, start func(...int)) {
 	t.Helper()
 	routes := []string{reservedAddr(t), reservedAddr(t), reservedAddr(t)}
 	var routeList []string
@@ -210,19 +218,20 @@ func startReadinessTestCluster(t *testing.T) (nodes []*server.Server, restart fu
 			i, routes[i], strings.Join(routeList, ", ")) + jetStreamBlock(stores[i]) + twoUserAccount
 	}
 	nodes = make([]*server.Server, 3)
-	for i := range nodes {
-		nodes[i] = startReadinessTestServer(t, conf(i))
-	}
-	t.Cleanup(func() {
-		for _, n := range nodes {
-			n.Shutdown()
-		}
-	})
-	return nodes, func(which ...int) {
+	start = func(which ...int) {
 		for _, i := range which {
 			nodes[i] = startReadinessTestServer(t, conf(i))
 		}
 	}
+	t.Cleanup(func() {
+		for _, n := range nodes {
+			if n != nil {
+				n.Shutdown()
+			}
+		}
+	})
+	start(first...)
+	return nodes, start
 }
 
 // TestEmbeddedServerHealthAnswersTheMetaReplica: the check reads the server's own meta replica, so
@@ -285,6 +294,46 @@ func TestReadinessFollowsTheMetaLeaderWhileServing(t *testing.T) {
 	if now := connByName(t, nodes[0], "mqtt-nats-broker"); now == nil || now.Cid != service.Cid {
 		t.Fatalf("the service connection was replaced (%v -> %v)", service, now)
 	}
+}
+
+// TestStartupWaitsForAPeerTheClusterHasNotHeardFrom: a broker's first start on a cluster running
+// without one of its servers, where no replicated stream can be placed, stays up and unready, and
+// finishes its startup once that server returns.
+func TestStartupWaitsForAPeerTheClusterHasNotHeardFrom(t *testing.T) {
+	if os.Getenv("MQTTNB_CLUSTER_FAILOVER_TESTS") != "1" {
+		t.Skip("set MQTTNB_CLUSTER_FAILOVER_TESTS=1 to run cluster failover tests")
+	}
+	nodes, start := startReadinessTestCluster(t)
+	leads := func(which ...int) func() bool {
+		return func() bool {
+			return slices.ContainsFunc(which, func(i int) bool { return nodes[i].JetStreamIsLeader() })
+		}
+	}
+	// Formed once, so that the meta group has three members, then restarted without one: what the
+	// leader knows of a server's resources does not survive its restart.
+	waitFor(t, 60*time.Second, leads(0, 1, 2))
+	waitFor(t, 60*time.Second, func() bool {
+		return !slices.ContainsFunc(nodes, func(n *server.Server) bool { return embeddedServerHealth(n) != nil })
+	})
+	for _, n := range nodes {
+		n.Shutdown()
+		n.WaitForShutdown()
+	}
+	start(0, 1)
+	waitFor(t, 60*time.Second, leads(0, 1))
+
+	p := startBrokerProcess(t, readinessServiceEnv, "-nats", nodes[0].ClientURL(), "-stream-replicas", "3")
+	refused, _ := p.waitRecordWhere(t, "MQTT initialization", -1, 60*time.Second, func(r map[string]any) bool {
+		return strings.Contains(fmt.Sprint(r), "no suitable peers for placement")
+	})
+	if refused["level"] != "WARN" {
+		t.Fatalf("the refused placement was recorded as %v, want a WARN", refused)
+	}
+	if c, _ := p.readyzAnswer(); c != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz = %d while no stream can be placed, want 503", c)
+	}
+	start(2)
+	p.waitReadyz(t, 120*time.Second, http.StatusOK, "ready")
 }
 
 // TestReadinessConsultsTheEmbeddedServerHealth: with the embedded server, a meta replica its own

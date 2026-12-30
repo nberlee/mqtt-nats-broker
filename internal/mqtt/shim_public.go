@@ -175,6 +175,10 @@ func (s *Server) Shutdown() {
 func (s *Server) BeginShutdown() <-chan struct{} {
 	s.shutdownOnce.Do(func() {
 		s.running.Store(false)
+		// A startup still waiting for JetStream holds the manager lock the phased drain needs, and
+		// quitCh closes only in the drain's last phase: end the wait here. Nothing after a finished
+		// startup.
+		s.cancelStartup()
 		if s.mqtt.listener != nil {
 			_ = s.mqtt.listener.Close()
 		}

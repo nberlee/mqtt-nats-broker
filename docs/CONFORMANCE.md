@@ -4274,9 +4274,18 @@ is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 drop
     that as fatal with no retry, so recovery is a **restart** by the supervisor. This
     applies after every whole-bundle reset, not only at first install. If the broker that
     admitted zero dies after creating one to five streams, every peer refuses after its
-    budget and the documented reset is required. Concurrent DELETION during the rescans is
+    budget and the documented reset is required. The same holds for a broker that waits
+    longer than the budget for a peer to place one of the later streams (next bullet).
+    Concurrent DELETION during the rescans is
     observable over the whole budget instead of one scan; it still requires violating the
     all-brokers-stopped precondition.
+  - **A first start on a cluster whose servers are at `max_ha_assets` waits instead of
+    exiting.** nats-server v2.15.4 refuses the stream with "no suitable peers for placement,
+    miscellaneous issue", the text it also gives for a server that is down, and nothing the
+    service account can read tells the two apart. The broker waits for both: `/readyz` stays
+    503 and a warning naming the refusal repeats at most every 10 s, until assets are
+    removed, the limit is raised or a server is added. A broker with embedded NATS that
+    exited instead would stop a JetStream peer of a cluster that already misses one.
   - **A concurrent first start against a replicated cluster can fail a stream lookup.**
     Observed once in four runs of three brokers starting together over TCP against a
     three-node R3 cluster (`lookup stream "$MQTT_sess": timeout after 5s`); five
