@@ -2006,7 +2006,17 @@ runs, medians), against the tree before batched admission (6548ed9):
 Remeasured 2026-10-30 after the write boundary began reading what it re-reads in one
 pipelined request (docs/ARCHITECTURE.md, "The boundary reads what it re-reads in one
 request"): QoS 1 burst of 500 at 66.1 msg/s standalone and 109.7 on R3, still far below
-stock nats-server. A QoS 2 delivery's PUBREL acquisition still CASes the authority record
+stock nats-server.
+
+Measured 2026-12-30, before and after a PUBREC and a PUBCOMP began requesting what each step
+reads together (docs/ARCHITECTURE.md, "A PUBREC and a PUBCOMP read what each step needs
+together"; bursts of 200 to one subscriber, interleaved runs). Ordinary QoS 2 on R3, four
+runs each: 32.0-37.8 msg/s before, 41.0-56.3 after. Shared QoS 2 on R3, three runs each:
+19.2-25.5 before, 22.2-37.1 after, which overlap and show no certain gain. Ordinary QoS 2
+standalone, two runs each: 7.6 before, 7.7-7.8 after, unchanged. The reads that prove or
+protect a write stay serial, and so do those of a QoS 2 admission and acquisition.
+
+A QoS 2 delivery's PUBREL acquisition still CASes the authority record
 a flush's acquisition also CASes, so the two still contend
 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
@@ -2060,8 +2070,9 @@ so a writer that pauses after its check while another broker completes the excha
 disposes its records and deletes its terminal slot can then store a same-exchange record
 no later terminal disposal finds, because the slot it would dispose for is gone. The
 freshness fence before the slot delete does not see it: the record is on `$MQTT_out`, not
-on the slot. Terminal disposal is as complete as the store at the moment it reads; it does
-not close record creation, and neither did the fresh walk it replaced
+on the slot. Terminal disposal is as complete as the store at the moment it reads, and the
+first of those reads is requested together with the source lookup before it; it does not
+close record creation, and neither did the fresh walk it replaced
 (docs/ARCHITECTURE.md, the terminal-cleanup paragraph). What becomes of such a record, and
 whether closing the window needs a coordination rule a same-version predecessor would not
 follow, is unresolved.

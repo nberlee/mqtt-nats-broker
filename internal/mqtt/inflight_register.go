@@ -735,12 +735,25 @@ type mqttSlotMutate func(cur *mqttInflightRecord)
 func (sess *mqttSession) casInflightSlot(c *client, ref mqttInflightSlotRef,
 	from mqttInflightState, d mqttInflightDisposition, mut mqttSlotMutate) (uint64, bool) {
 
+	if sess.asm == nil {
+		return 0, false
+	}
+	return sess.casInflightSlotIn(&sess.asm.jsa, c, ref, from, d, mut)
+}
+
+// casInflightSlotIn is casInflightSlot reading through jsa: a view answers the first attempt's read,
+// and a lost CAS re-reads from the store.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) casInflightSlotIn(jsa *mqttJSA, c *client, ref mqttInflightSlotRef,
+	from mqttInflightState, d mqttInflightDisposition, mut mqttSlotMutate) (uint64, bool) {
+
 	as := sess.asm
 	if as == nil || !ref.slotOK() || ref.name.subject == _EMPTY_ || mut == nil {
 		return 0, false
 	}
 	for attempt := 0; attempt < mqttInflightStoreAttempts; attempt++ {
-		cur, smsg, lerr := as.loadInflightRecord(ref.name.subject)
+		cur, smsg, lerr := as.loadInflightRecordIn(jsa, ref.name.subject)
 		switch {
 		case lerr != nil:
 			// Indeterminate, which is not an absence and not a licence to write.
@@ -1116,13 +1129,18 @@ func mqttRecoveredPending(idHash, gen string, pi uint16, rv mqttRecoveredInfligh
 
 // loadInflightRecord reads a register, honoring an instance-scoped test seam.
 func (as *mqttAccountSessionManager) loadInflightRecord(subject string) (*mqttInflightRecord, *StoredMsg, error) {
+	return as.loadInflightRecordIn(&as.jsa, subject)
+}
+
+// loadInflightRecordIn is loadInflightRecord reading through jsa.
+func (as *mqttAccountSessionManager) loadInflightRecordIn(jsa *mqttJSA, subject string) (*mqttInflightRecord, *StoredMsg, error) {
 	as.mu.RLock()
 	hook := as.testInflightLoad
 	as.mu.RUnlock()
 	if hook != nil {
 		return hook(subject)
 	}
-	return as.jsa.loadInflightRecord(subject)
+	return jsa.loadInflightRecord(subject)
 }
 
 // deleteInflightRegister removes one register at its EXACT sequence (R4), honoring
@@ -2795,7 +2813,7 @@ func (sess *mqttSession) attemptTerminalRegisterReleaseOnce(c *client, pi uint16
 		if cur.QoS == 2 {
 			to = mqttExchangeRejected
 		}
-		if _, aerr := sess.advanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+		if _, aerr := sess.advanceExchangeAck(sess.jsa, &mqttAdvanceExchangeAckRequest{
 			ID: sess.id, Epoch: sess.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
 			Gen: ref.name.gen, Nonce: cur.Lin, To: to, Acq: ref.acq,
 			Register: cur, RegisterSeq: smsg.Sequence,
@@ -5542,7 +5560,12 @@ func (sc *mqttInflightSourceCache) state(r *mqttInflightRecord) mqttInflightSour
 // is gone" proves the exchange finished only while the consumer that would have
 // delivered it still exists.
 func (as *mqttAccountSessionManager) inflightSourceState(r *mqttInflightRecord) mqttInflightSourceState {
-	state, _ := as.inflightSourceClass(r)
+	return as.inflightSourceStateIn(&as.jsa, r)
+}
+
+// inflightSourceStateIn is inflightSourceState reading through jsa.
+func (as *mqttAccountSessionManager) inflightSourceStateIn(jsa *mqttJSA, r *mqttInflightRecord) mqttInflightSourceState {
+	state, _ := as.inflightSourceClassIn(jsa, r)
 	return state
 }
 
@@ -5550,6 +5573,11 @@ func (as *mqttAccountSessionManager) inflightSourceState(r *mqttInflightRecord) 
 // absence alone (expiry or removal above the ack floor): that ends this broker's ability to re-offer
 // it, and proves nothing about what the client holds or whether any exchange of it was settled.
 func (as *mqttAccountSessionManager) inflightSourceClass(r *mqttInflightRecord) (mqttInflightSourceState, bool) {
+	return as.inflightSourceClassIn(&as.jsa, r)
+}
+
+// inflightSourceClassIn is inflightSourceClass reading through jsa.
+func (as *mqttAccountSessionManager) inflightSourceClassIn(jsa *mqttJSA, r *mqttInflightRecord) (mqttInflightSourceState, bool) {
 	// UNKNOWN, never Lost: empty coordinates — a retained register's, or a record synthesized from
 	// a sourceless slot — would read as a consumer that is gone, and Lost licenses cleanup.
 	if mqttRefuseSourcelessRecordAtOrdinarySink(r) {
@@ -5562,7 +5590,7 @@ func (as *mqttAccountSessionManager) inflightSourceClass(r *mqttInflightRecord) 
 		return hook(r), false
 	}
 	stream := mqttStreamName
-	ci, err := as.jsa.lookupConsumer(stream, r.Dur)
+	ci, err := jsa.lookupConsumer(stream, r.Dur)
 	if err != nil && isErrorOtherThan(err, JSConsumerNotFoundErr) {
 		return mqttInflightSourceUnknown, false
 	}
@@ -5576,7 +5604,7 @@ func (as *mqttAccountSessionManager) inflightSourceClass(r *mqttInflightRecord) 
 	// Per-message expiry leaves holes ABOVE the ack floor, so the floor is not the
 	// only way a message can be gone. Only an exact lookup that CONFIRMS absence
 	// resolves it; an indeterminate one is Unknown, never Complete.
-	if _, lerr := as.jsa.loadMsg(stream, r.Seq); lerr != nil {
+	if _, lerr := jsa.loadMsg(stream, r.Seq); lerr != nil {
 		if isErrorOtherThan(lerr, JSNoMessageFoundErr) {
 			return mqttInflightSourceUnknown, false
 		}

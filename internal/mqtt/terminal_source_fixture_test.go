@@ -47,7 +47,7 @@ func testAdvanceTerminalPair(t *testing.T, e *testInflightEnv, subject string,
 	if r.QoS == 2 {
 		to = mqttExchangeRejected
 	}
-	if _, err := e.sess.advanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+	if _, err := e.sess.advanceExchangeAck(e.sess.jsa, &mqttAdvanceExchangeAckRequest{
 		ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Gen: name.gen,
 		Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
 		Nonce: r.Lin, To: to, Acq: r.Acq, Register: r, RegisterSeq: seq,

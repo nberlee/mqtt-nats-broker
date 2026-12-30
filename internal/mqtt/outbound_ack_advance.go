@@ -458,10 +458,15 @@ func (jsa *mqttJSA) opAdvanceExchangeAck(r *mqttAdvanceExchangeAckRequest) (mqtt
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) ackExchangeFor(cur *mqttInflightRecord, gen string) (*mqttOutboundExchange, bool) {
+	return sess.ackExchangeIn(sess.jsa, cur, gen)
+}
+
+// ackExchangeIn is ackExchangeFor reading through jsa.
+func (sess *mqttSession) ackExchangeIn(jsa *mqttJSA, cur *mqttInflightRecord, gen string) (*mqttOutboundExchange, bool) {
 	if cur == nil || sess.asm == nil {
 		return nil, false
 	}
-	x, _, err := sess.jsa.loadOutboundExchange(sess.id, sess.asm.sessStreamEpoch, gen, cur.Lin)
+	x, _, err := jsa.loadOutboundExchange(sess.id, sess.asm.sessStreamEpoch, gen, cur.Lin)
 	if err != nil || x == nil || x.Nonce != cur.Lin || x.PI != cur.PI {
 		return nil, false
 	}
@@ -473,19 +478,60 @@ func (sess *mqttSession) ackExchangeFor(cur *mqttInflightRecord, gen string) (*m
 	return x, true
 }
 
-// advanceExchangeAck is the one route both acknowledgement callers take to the atomic advance,
-// honoring an instance-scoped test seam (testAckAdvance) exactly as storeInflightCAS honors the
-// register store seam. Nil hook: the request goes to opAdvanceExchangeAck unchanged.
+// ackAttemptReads requests together what ONE attempt of a PUBREC's or PUBCOMP's advance is composed
+// from: the slot at subject, its exchange, and the authority. The gate and the op judge one exchange,
+// so that read repeats. lin is the caller's knowledge of the exchange's identity; the readers name
+// the exchange by the slot they read, so a wrong one costs a read and decides nothing.
+//
+// Taken once PER ATTEMPT, after any contention wait: a re-attempt exists to see what moved. The slot
+// and the exchange are both members of the batch at the sequences read here, which is what catches a
+// writer after this round.
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) advanceExchangeAck(r *mqttAdvanceExchangeAckRequest) (mqttOpOutcome, error) {
+func (sess *mqttSession) ackAttemptReads(subject, gen, lin string) *mqttJSA {
+	idHash := getHash(sess.id)
+	keys := []mqttReadKey{
+		mqttReadLast(mqttSessStreamName, subject),
+		mqttReadLast(mqttSessStreamName, mqttOutboundAuthoritySubject(idHash)),
+	}
+	if lin == _EMPTY_ {
+		return sess.jsa.withReads(keys)
+	}
+	x := mqttReadLast(mqttSessStreamName, mqttExchangeSubject(idHash, gen, lin))
+	return sess.jsa.withReads(append(keys, x), x)
+}
+
+// ackExchangeOfAttempt is the acknowledgement gate over an attempt's round, with the assistant the
+// rest of the attempt reads through.
+//
+// A REFUSAL IS NEVER THE ROUND'S. Its reads are not ordered, so its exchange can be older than its
+// slot. An acceptance over an older exchange loses its CAS and re-attempts; a refusal would end the
+// answer (a PUBREC rolled back, its connection closed). So a refused exchange is read again, after the
+// slot, and the round is dropped with it: the op must not compose from the answer just refused.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) ackExchangeOfAttempt(reads *mqttJSA, cur *mqttInflightRecord, gen string) (*mqttJSA, *mqttOutboundExchange, bool) {
+	if x, ok := sess.ackExchangeIn(reads, cur, gen); ok {
+		return reads, x, true
+	}
+	x, ok := sess.ackExchangeFor(cur, gen)
+	return sess.jsa, x, ok
+}
+
+// advanceExchangeAck is the one route both acknowledgement callers take to the atomic advance,
+// honoring an instance-scoped test seam (testAckAdvance) exactly as storeInflightCAS honors the
+// register store seam. Nil hook: the request goes to opAdvanceExchangeAck unchanged. The op composes
+// from reads: the attempt's round, or the session's assistant.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) advanceExchangeAck(reads *mqttJSA, r *mqttAdvanceExchangeAckRequest) (mqttOpOutcome, error) {
 	// Whatever the advance's outcome — landed, lost, refused — the exchange MAY have ended, so
 	// its custody is observed. The hint never releases; the exchange's own phase does.
 	defer sess.hintCustody(r.Gen, r.Nonce)
 	// An abandoned delivery's ending releases its holds in its own batch, which is what a
 	// disposed consumer's retirement waits for: a hint, each step re-reads (issue #107 7c-lc).
 	defer sess.wakeSourceRetirements()
-	write := func() (mqttOpOutcome, error) { return sess.jsa.opAdvanceExchangeAck(r) }
+	write := func() (mqttOpOutcome, error) { return reads.opAdvanceExchangeAck(r) }
 	if as := sess.asm; as != nil {
 		as.mu.RLock()
 		hook := as.testAckAdvance

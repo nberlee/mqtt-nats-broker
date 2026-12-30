@@ -36,7 +36,7 @@ func (jsa *mqttJSA) withFloorPrefetch(id, epoch, gen string, from, to uint64) *m
 		return jsa
 	}
 	idHash := getHash(id)
-	p := &mqttPrefetchedReads{resp: map[string]*JSApiMsgGetResponse{}, repeat: map[string]struct{}{}}
+	p := newMQTTPrefetchedReads(int(to - from))
 	// request asks for one stage and hands every message it was answered with to each.
 	request := func(set []string, each func(i int, m *StoredMsg)) bool {
 		if len(set) == 0 {
@@ -47,7 +47,7 @@ func (jsa *mqttJSA) withFloorPrefetch(id, epoch, gen string, from, to uint64) *m
 			if i >= len(set) || r == nil {
 				continue
 			}
-			p.resp[mqttPrefetchKey(mqttSessStreamName, set[i])] = r
+			p.answers[mqttReadLast(mqttSessStreamName, set[i])] = mqttReadAnswer{msg: r}
 			if each != nil && r.Error == nil && r.Message != nil {
 				each(i, r.Message)
 			}
@@ -55,7 +55,7 @@ func (jsa *mqttJSA) withFloorPrefetch(id, epoch, gen string, from, to uint64) *m
 		return err == nil
 	}
 	view := func() *mqttJSA {
-		if len(p.resp) == 0 {
+		if len(p.answers) == 0 {
 			return jsa
 		}
 		v := *jsa
@@ -79,7 +79,7 @@ func (jsa *mqttJSA) withFloorPrefetch(id, epoch, gen string, from, to uint64) *m
 	}
 	resource := func(inc string) {
 		subj := mqttResourceSubject(idHash, gen, inc)
-		p.repeat[mqttPrefetchKey(mqttSessStreamName, subj)] = struct{}{}
+		p.repeat[mqttReadLast(mqttSessStreamName, subj)] = struct{}{}
 		name(&rest, subj)
 	}
 	if !request(duties, func(i int, m *StoredMsg) {

@@ -98,7 +98,7 @@ var reattemptCensus = map[string]reattemptRow{
 		class:     "FG-AUTHORITY: the PUBACK or refused PUBREC terminal advance, announced",
 		exhausted: "the admitted background writers cannot exhaust it; other causes fall back to the continuation at mqttActionReconcileDelay",
 		done:      "CONVERTED (2026-10-16)"},
-	"inflight_register.go:(mqttSession).casInflightSlot": {store: 1, fg: 0, fors: []string{"attempt := 0; attempt < mqttInflightStoreAttempts; attempt++"}, budgets: nil,
+	"inflight_register.go:(mqttSession).casInflightSlotIn": {store: 1, fg: 0, fors: []string{"attempt := 0; attempt < mqttInflightStoreAttempts; attempt++"}, budgets: nil,
 		class:     "REGISTER-CAS: the shared standalone register CAS primitive, foreground and background callers",
 		exhausted: "background authority writers reach it only on a retained delivery's own identifier; exhaustion returns false like a refusal and every caller has its own continuation or recovery owner",
 		done:      "LEFT: not an authority transition"},
