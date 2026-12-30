@@ -227,6 +227,10 @@ func (as *mqttAccountSessionManager) deleteDiscardRecord(seq uint64) error {
 // so a test can observe the resource at the moment of the delete or supply its outcome.
 var mqttTestRecoveryConsumerDeleteHookV atomic.Pointer[func(stream, name string) error]
 
+// mqttTestRecoveryDeleteWaitHookV, when set, runs in a prompt-drive visit whose delete was refused a
+// slot, before it waits for one, so a test knows that the wait has begun.
+var mqttTestRecoveryDeleteWaitHookV atomic.Pointer[func(id, gen string)]
+
 // mqttTestRecoveryDeleteWokeHookV, when set, runs in a prompt-drive visit after each wait for a
 // paced-delete slot, before the delete's checks are re-run, so a test can act in that window.
 var mqttTestRecoveryDeleteWokeHookV atomic.Pointer[func(id, gen string)]
@@ -259,6 +263,9 @@ func (as *mqttAccountSessionManager) deleteRecoveryConsumer(s *Server, root *mqt
 			if !b.awaitDeleteSlot {
 				b.paced = true
 				return _EMPTY_, false, false
+			}
+			if h := mqttTestRecoveryDeleteWaitHookV.Load(); h != nil {
+				(*h)(root.ID, root.Gen)
 			}
 			if !as.jsa.awaitDeleteSlot(stop) {
 				return _EMPTY_, false, false

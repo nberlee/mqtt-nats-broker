@@ -170,17 +170,20 @@ func (l *testActorLedger) check(t *testing.T) {
 	l.errs = nil
 }
 
-// testKickOutcomes counts the prompt drive's outcomes per generation of one client.
+// testKickOutcomes counts the prompt drive's outcomes, and its waits for a delete slot, per
+// generation of one client.
 type testKickOutcomes struct {
 	mu      sync.Mutex
 	charged map[string]int
 	refused map[string]int
 	gone    map[string]int
+	waits   map[string]int
 }
 
 func testRecordKickOutcomes(t *testing.T, id string) *testKickOutcomes {
 	t.Helper()
-	k := &testKickOutcomes{charged: map[string]int{}, refused: map[string]int{}, gone: map[string]int{}}
+	k := &testKickOutcomes{charged: map[string]int{}, refused: map[string]int{}, gone: map[string]int{},
+		waits: map[string]int{}}
 	h := func(kid, gen string, out mqttRecoveryVisitOutcome) {
 		if kid != id {
 			return
@@ -198,7 +201,22 @@ func testRecordKickOutcomes(t *testing.T, id string) *testKickOutcomes {
 	}
 	prev := mqttTestRecoveryKickOutcomeV.Swap(&h)
 	t.Cleanup(func() { mqttTestRecoveryKickOutcomeV.Store(prev) })
+	w := func(kid, gen string) {
+		if kid == id {
+			k.mu.Lock()
+			k.waits[gen]++
+			k.mu.Unlock()
+		}
+	}
+	prevWait := mqttTestRecoveryDeleteWaitHookV.Swap(&w)
+	t.Cleanup(func() { mqttTestRecoveryDeleteWaitHookV.Store(prevWait) })
 	return k
+}
+
+func (k *testKickOutcomes) waited(gen string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.waits[gen] != 0
 }
 
 func (k *testKickOutcomes) get(gen string) (charged, refused, gone int) {
