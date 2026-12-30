@@ -214,8 +214,10 @@ func TestQoS1FastEarlyPubAckOnAResumedConnectionWaitsForTheResend(t *testing.T) 
 	})
 	c.Close()
 
-	// A restart, so the resend waits for AckWait (no same-process hint) and the PUBACK below is
-	// deterministically early.
+	// The resend waits for AckWait, so the PUBACK below is deterministically early: the redelivery
+	// hint a restored allocation NAKs at once, also after a restart, is suppressed.
+	mqttTestRestoredHintHook.Set(func(sess *mqttSession, _ string) bool { return sess.id != id })
+	t.Cleanup(func() { mqttTestRestoredHintHook.Set(nil) })
 	s = testRestartPreservingStore(t, s, o)
 	c, r = testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
