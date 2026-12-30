@@ -180,13 +180,14 @@ func (f *testDiscardFix) bothRetired(t *testing.T) error {
 	return f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, f.pubRel)
 }
 
-// testAwaitKickWaiting returns once the kick of gen has stopped completing visits for half a second
-// while still holding its root: its visit is waiting for a slot.
+// testAwaitKickWaiting returns once a visit of the kick of gen waits for a slot, and then completes
+// no visit for half a second while still holding its root. The quiet alone does not show the wait: a
+// visit that has not reached its delete yet is as quiet.
 func testAwaitKickWaiting(t *testing.T, f *testDiscardFix, outcomes *testKickOutcomes) {
 	t.Helper()
 	last, stable := -1, time.Now()
 	deadline := time.Now().Add(30 * time.Second)
-	for time.Since(stable) < 500*time.Millisecond {
+	for !outcomes.waited(f.gen) || time.Since(stable) < 500*time.Millisecond {
 		if time.Now().After(deadline) {
 			t.Fatal("the kick never settled into a wait")
 		}
@@ -201,6 +202,16 @@ func testAwaitKickWaiting(t *testing.T, f *testDiscardFix, outcomes *testKickOut
 	}
 	if !testKickHolds(f.asm, f.id, f.epoch(), f.gen) {
 		t.Fatal("the kick let go of its root while waiting for a slot")
+	}
+}
+
+// testAwaitKickWoke waits for the signal a test's wake hook gives once a waiting kick got its slot.
+func testAwaitKickWoke(t *testing.T, signal <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the kick never woke from its wait for a slot")
 	}
 }
 
@@ -267,7 +278,7 @@ func TestAKickedCleanupReAdmitsItsCompletionAfterWaitingForItsSlot(t *testing.T)
 	testAwaitKickWaiting(t, f, outcomes)
 	fg, _ := f.asm.announceForeground(f.id)
 	unhold()
-	<-woke
+	testAwaitKickWoke(t, woke)
 	// The first delete is issued after the wait; its completion must not be written while the
 	// client is announced.
 	src := f.ownership(t, mqttOwnedStreamMsgs, f.src)
@@ -323,7 +334,7 @@ func TestAKickRereadsTheAuthorityAfterWaitingForItsSlot(t *testing.T) {
 		t.Fatalf("fixture: deletes were issued before the wait: %v", n)
 	}
 	unhold()
-	<-gone
+	testAwaitKickWoke(t, gone)
 	time.Sleep(time.Second)
 	for _, n := range requests() {
 		if n == f.src || n == f.pubRel {
