@@ -285,9 +285,10 @@ func (as *mqttAccountSessionManager) concludeRecoveryRoot(s *Server, root *mqttR
 		if !b.spendProgress(1) {
 			return
 		}
-		// THE FLOOR ADVANCEMENT IS AN AUTHORITY ATTEMPT OF ITS OWN, admitted immediately before
-		// it, after the position deletes: an announcement landing between the two refuses it,
-		// and the deletes it leaves behind are repeated by the next visit as already-gone.
+		// THE FLOOR ADVANCEMENT IS ADMITTED ON ITS OWN, immediately before it and after the position
+		// deletes. Its batch writes no authority; the refusal is what stops this visit from going on
+		// to roll or conclude under an announcement that landed between the two, and the deletes it
+		// leaves behind are repeated by the next visit as already-gone.
 		admit := func() bool { return as.admitRecoveryAttempt(root.ID, b) }
 		if _, derr := as.jsa.deleteRetiredPositionsStep(root.ID, root.Epoch, root.Gen, admit); derr != nil {
 			s.Debugf("MQTT recovery pass: deleting retired positions of %q/%q was not confirmed: %v",

@@ -1103,20 +1103,23 @@ func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransit
 
 // mqttKindMayOmitAuthority reports the kinds that may run AUTHORITY-FREE: a completion of an
 // exchange already admitted, which a client's answer drives across tenures and which every
-// member it writes fences by its own CAS. Every other kind writes the authority.
+// member it writes fences by its own CAS; the release of what endings already earned; and the
+// retirement of finished positions, which the generation ledger fences (opAdvanceFloor). The last
+// two never carry an authority. Every other kind writes it.
 //
 // May, not must: a completion whose batch needs the authority CAS as a fence carries it
 // (mqttFenceAdvanceOnAuthority). Which shape an attempt has is its revision: zero proposes none
 // (mqttAttemptAuthorityFree).
 func mqttKindMayOmitAuthority(k mqttTransitionKind) bool {
-	return k == mqttTransitionAdvanceExchange || k == mqttTransitionReleaseHolds
+	return k == mqttTransitionAdvanceExchange || k == mqttTransitionReleaseHolds ||
+		k == mqttTransitionAdvanceFloor
 }
 
 // mqttKindWritesReceipt reports whether a kind's commit writes an outcome (issue #192). The
 // receipt-free kinds are arbitrated by a mandatory member's CAS and no caller resolves or aborts
 // them: an acknowledgement advance and a hold release (the exchange, the changed resource or
-// duty), and a floor advance (the ledger). Every other kind writes one, and since the two
-// authority-free kinds are among these, every receipted attempt writes the authority.
+// duty), and a floor advance (the ledger). Every other kind writes one, and these are the kinds
+// that may omit the authority, so every receipted attempt writes it.
 func mqttKindWritesReceipt(k mqttTransitionKind) bool {
 	switch k {
 	case mqttTransitionAdvanceExchange, mqttTransitionReleaseHolds, mqttTransitionAdvanceFloor:
@@ -1217,8 +1220,8 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 	}
 	switch a.Kind {
 	case mqttTransitionAdvanceFloor:
-		// Retiring finished history behind the floor (issue #114): any predecessor state, nothing
-		// moved, only the ledger and duty members. checkFloorAdvance decides every member.
+		// Retiring finished history behind the floor (issue #114): authority-free, always, and only
+		// the ledger and duty members. checkFloorAdvance decides every member.
 		if err := mqttCheckAdvanceFloorKind(t); err != nil {
 			return err
 		}

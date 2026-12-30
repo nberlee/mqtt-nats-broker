@@ -690,10 +690,12 @@ type mqttSession struct {
 	// The floor unit's state (issue #114, outbound_floor_unit.go), protected by mu and replaced with the
 	// generation: floorWanted latches its demand until a run finds nothing to do; floorDueAt is
 	// when it is next due (zero: now) and floorDelay its no-progress backoff; floorHorizon is this
-	// broker's scan toward a qualifying advance (scan state only).
+	// broker's scan toward a qualifying advance (scan state only), and floorAwaits how many endings
+	// the last exhausted scan was short of one (pacing only: armFloorForEndingsLocked).
 	floorWanted  bool
 	floorDueAt   time.Time
 	floorDelay   time.Duration
+	floorAwaits  uint64
 	floorHorizon *mqttFloorHorizon
 	// The releaser's state (outbound_release_holds.go), protected by mu and replaced with the
 	// generation: releaseOwed is the generation's acknowledgement endings whose holds a
@@ -1049,7 +1051,7 @@ func (sess *mqttSession) deriveGenerationLocked(gen string) {
 	sess.custodyDemand, sess.custodyDemandDelay, sess.custodyDemandDueAt = false, 0, time.Time{}
 	sess.custodyRetry, sess.custodyPassQueue, sess.custodyRR = nil, nil, 0
 	sess.custodyTickAt, sess.custodyTickKey = time.Time{}, _EMPTY_ // custodyTickArm keeps increasing
-	sess.floorWanted, sess.floorDueAt, sess.floorDelay, sess.floorHorizon = false, time.Time{}, 0, nil
+	sess.floorWanted, sess.floorDueAt, sess.floorDelay, sess.floorHorizon, sess.floorAwaits = false, time.Time{}, 0, nil, 0
 	sess.releaseOwed, sess.releaseDueAt, sess.releaseDelay = nil, time.Time{}, 0
 	// Owed withdrawals name the retiring generation's obligations; its successor's recovery
 	// reconstructs any it still owes (issue #90).

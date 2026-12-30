@@ -1036,7 +1036,7 @@ func (sess *mqttSession) acceptExchangeObservationLocked(gen string, xs []*mqttO
 	// AN ENDING ARMS THE FLOOR (issue #114): it is what makes a position resolvable and, once its
 	// register goes, reclaimable. Inside a dispatcher run the loop takes the unit; outside one,
 	// the newly set latch starts the dispatcher.
-	if len(ended) > 0 && sess.armFloorLocked(gen, time.Time{}) {
+	if len(ended) > 0 && sess.armFloorForEndingsLocked(gen, len(ended)) {
 		go sess.startCustodyDispatcher()
 	}
 	// A shared dependant that left source delivery may unblock a withheld release (issue #107 7e).
@@ -1065,7 +1065,7 @@ func (sess *mqttSession) acceptReclaimedLineageLocked(gen, lin string) bool {
 	for _, l := range ended {
 		sess.removeLineageProjectionsLocked(gen, l)
 	}
-	if len(ended) > 0 && sess.armFloorLocked(gen, time.Time{}) {
+	if len(ended) > 0 && sess.armFloorForEndingsLocked(gen, len(ended)) {
 		go sess.startCustodyDispatcher()
 	}
 	return released

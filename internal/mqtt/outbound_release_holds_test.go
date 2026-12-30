@@ -18,6 +18,7 @@ package mqtt
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -552,53 +553,85 @@ func TestReleaseHoldsRacesAndLostResponses(t *testing.T) {
 	})
 }
 
-// THE FLOOR YIELDS WITHOUT HOLDING THE DISPATCHER: while a foreground operation stays announced
-// and the floor unit is due, the floor's step is refused admission and returns, and the releaser
-// on the same dispatcher still releases the owed holds. Deterministic: the releaser is held until
-// the floor has been refused once.
+// ONE DISPATCHER SERVES THE FLOOR AND THE RELEASER WHILE A FOREGROUND OPERATION STANDS: neither waits
+// for it, so each makes its own progress for as long as it is announced. The holds alone would not tell
+// the releaser's work apart, since the floor's resolving batch releases them too: what it OWES
+// (releaseOwed) is taken off only by a batch of its own.
 //
-// Mutation: the floor waits for admission (admitBackgroundAuthority) -> the dispatcher is held for
-// as long as the foreground lasts and the holds stay listed.
-func TestFloorYieldDoesNotHoldTheReleaser(t *testing.T) {
-	g := testReleaseRigUp(t, "floor-yield", true)
-	var floorHeld atomic.Bool
-	floorHeld.Store(true)
-	g.sess.mu.Lock()
-	g.sess.testCustodyDriver.floorHeld = func(string) bool { return floorHeld.Load() }
-	g.sess.mu.Unlock()
+// Mutations: the floor waits for admission (admitBackgroundAuthority) -> the dispatcher is held for
+// as long as the foreground lasts and neither moves; the release queue is never due -> what the
+// releaser owes stays owed.
+func TestAnAnnouncedForegroundHoldsNeitherTheFloorNorTheReleaser(t *testing.T) {
+	g := testReleaseRigUp(t, "floor-and-releaser", true)
 	g.deliverAcked(t, 2*mqttFloorSlack)
-	if len(g.source(t).Deps) == 0 {
+	owed := func() int {
+		g.sess.mu.Lock()
+		defer g.sess.mu.Unlock()
+		return len(g.sess.releaseOwed)
+	}
+	if len(g.source(t).Deps) == 0 || owed() == 0 {
 		t.Fatal("fixture: the holds were released with the releaser held")
+	}
+	before := testSessLedger(t, g.sess)
+	if before == nil || before.Lo != 1 {
+		t.Fatalf("fixture: the held floor moved: %+v", before)
 	}
 	release := g.sess.announceForegroundAuthority().release
 	defer release()
-	refused := make(chan struct{}, 1)
-	wait := func() {
-		select {
-		case refused <- struct{}{}:
-		default:
-		}
-	}
-	g.sess.testBackgroundWait.Store(&wait)
-	defer g.sess.testBackgroundWait.Store(nil)
-	floorHeld.Store(false)
 	g.sess.mu.Lock()
+	g.sess.testCustodyDriver.floorHeld = nil
 	g.sess.armFloorLocked(g.sess.gen, time.Time{})
 	g.sess.mu.Unlock()
-	go g.sess.startCustodyDispatcher()
-	select {
-	case <-refused:
-	case <-time.After(10 * time.Second):
-		t.Fatal("fixture: the floor never asked for admission while the foreground was announced")
-	}
 	g.releaser.Store(false)
 	go g.sess.startCustodyDispatcher()
-	deadline := time.Now().Add(10 * time.Second)
-	for len(g.source(t).Deps) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d holds still listed: the releaser never ran behind the yielding floor", len(g.source(t).Deps))
+	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+		led, held, still := testSessLedger(t, g.sess), len(g.source(t).Deps), owed()
+		if led == nil || led.Lo == before.Lo || held != 0 || still != 0 {
+			return fmt.Errorf("under an announced foreground operation %d holds are listed, the releaser owes %d and the ledger reads %+v",
+				held, still, led)
 		}
-		time.Sleep(50 * time.Millisecond)
+		return nil
+	})
+}
+
+// THE FLOOR FOLLOWS QoS 2 TRAFFIC THAT DOES NOT PAUSE (issue #319): with eight deliveries outstanding
+// at a time and a foreground operation of the client announced throughout, the floor passes the
+// finished ones while they keep coming, and the inventory's span stays a small multiple of what one
+// advance needs instead of growing with the deliveries.
+//
+// Mutation: the floor yields to announced foreground operations -> Lo stays 1.
+func TestTheFloorFollowsQoS2TrafficThatDoesNotPause(t *testing.T) {
+	g := testReleaseRigUp(t, "floor-under-traffic", false)
+	g.sess.mu.Lock()
+	g.sess.testCustodyDriver.floorHeld = nil
+	g.sess.mu.Unlock()
+	release := g.sess.announceForegroundAuthority().release
+	defer release()
+	const window, rounds = 8, 24
+	var widest uint64
+	stood := map[uint64]bool{}
+	r := 0
+	for ; r < rounds && len(stood) < 3; r++ {
+		for i := 0; i < window; i++ {
+			testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "foo", uint16(i+1), []byte("m"))
+		}
+		var pis []uint16
+		for i := 0; i < window; i++ {
+			pis = append(pis, testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "foo", mqttPubQoS2, []byte("m")))
+		}
+		for _, pi := range pis {
+			testInflightCompleteQoS2(t, g.sub, g.subr, pi)
+		}
+		if led := testSessLedger(t, g.sess); led != nil {
+			widest = max(widest, mqttLedgerSpan(led))
+			stood[led.Lo] = true
+		}
+	}
+	if len(stood) < 3 {
+		t.Fatalf("the floor stood only at %v over %d deliveries without a pause", stood, window*r)
+	}
+	if widest > 3*mqttFloorMinReclaim {
+		t.Fatalf("the inventory grew to %d positions over %d deliveries", widest, window*r)
 	}
 }
 

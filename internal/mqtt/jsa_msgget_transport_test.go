@@ -112,6 +112,7 @@ var jsaMsgGetResponseHolders = map[string]string{
 	"loadElectionRecords":       "holds the ownership and floor responses loadLastMsgForMulti decoded",
 	"loadSharedFloors":          "holds the floor responses loadLastMsgForMulti decoded",
 	"withBoundaryPrefetch":      "holds the write boundary's prefetched responses, which loadLastMsgForMulti decoded",
+	"withFloorPrefetch":         "holds the floor's prefetched responses, which loadLastMsgForMulti decoded",
 }
 
 // TestJSAMsgGetHasNoSecondDecoder: the decoded response type is named only by the message-GET
