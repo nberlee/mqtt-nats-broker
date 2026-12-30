@@ -97,7 +97,9 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 
 	// The floor follows the deliveries, and what is left at the burst's end is retired at rest and at the
 	// machine's pace, the last of it by the periodic re-arm. What fails is a floor that stands still:
-	// longer than one re-arm (one tick, +20% jitter) and the work of a step.
+	// longer than one re-arm (one tick, +20% jitter) and the work of a step. An advance carries the
+	// positions still in use past Hi, so the inventory outgrows the n deliveries: passing them does
+	// not end the work, the span does.
 	const stalled = mqttFloorTick*6/5 + 30*time.Second
 	var led *mqttGenLedger
 	var lo, del uint64
@@ -105,7 +107,7 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 		if led = testSessLedger(t, sub.sess); led == nil {
 			continue
 		}
-		if led.Lo > n-mqttFloorSlack && led.Del == led.Lo {
+		if led.Lo > n-mqttFloorSlack && led.Del == led.Lo && mqttLedgerSpan(led) <= mqttFloorSlack+8 {
 			break
 		}
 		if led.Lo != lo || led.Del != del {
