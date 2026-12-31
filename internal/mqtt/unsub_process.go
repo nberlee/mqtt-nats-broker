@@ -175,20 +175,14 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 			c.mu.Lock()
 			sub := c.subs[cc.DeliverSubject]
 			c.mu.Unlock()
-			// stageDrain drops the durable's withheld markers. The offers they stand for are still
-			// owed if the save definitely fails, in their order and with their tags, so they are
-			// put back whole; a staged drain owns them (d.cancelled), and a committed teardown
-			// drops them again (commitDrains, purgeConsumerPendingLocked).
-			marks := sess.withheldMarksLocked(cc.Durable)
-			staged := sess.stageDrain(sid, cc, sub, mqttLicenceOf(c))
-			sess.reinstallWithheldMarksLocked(marks)
+			staged, marks := sess.stageDrainKeepingMarksLocked(sid, cc, sub, mqttLicenceOf(c))
 			if staged {
 				drainedSids[sid] = true
 				if d := sess.drains[sid]; d != nil {
 					if d.cancelled == nil {
-						d.cancelled = make(map[mqttDeferredKey]string, len(marks.reply))
+						d.cancelled = make(map[mqttDeferredKey]string, len(marks))
 					}
-					for k, v := range marks.reply {
+					for k, v := range marks {
 						d.cancelled[k] = v
 					}
 				}

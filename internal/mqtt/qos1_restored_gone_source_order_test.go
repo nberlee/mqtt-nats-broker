@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"encoding/base64"
 	"fmt"
 	"testing"
 	"time"
@@ -281,6 +282,19 @@ func TestARestoredSuccessorReofferedPastAGoneSourceLeavesNoOrderBehind(t *testin
 		t.Fatalf("fixture: %v", err)
 	}
 	y, z := h.seqs[2], h.seqs[2]+100
+	// JetStream answers the NAK below for real. Its re-offer waits here until the test has played its own,
+	// or it could reach Y's exchange before the marker is looked at.
+	release := make(chan struct{})
+	offered := func(_ *subscription, reply string) {
+		if sseq, _, _, _, _ := ackReplyInfo(reply); sseq == y {
+			<-release
+		}
+	}
+	mqttTestDeliveryOfferedHookV.Store(&offered)
+	defer func() {
+		mqttTestDeliveryOfferedHookV.Store(nil)
+		close(release)
+	}()
 	h.locked(func(sess *mqttSession) {
 		h.entry(0).fast.refusedHere = true
 		h.arm(1)
@@ -435,4 +449,107 @@ func TestAnAcknowledgedNakedReofferReoffersWhatWaitedBehindIt(t *testing.T) {
 		}
 	})
 	h.nak(z, "Z, withheld behind Y's acknowledged re-offer")
+}
+
+// offerWithExpiry has a message of two seconds, stored at stored, offered as (h.dur, sseq) to the
+// durable's own subscription, and returns its reply.
+func (h *testHintRig) offerWithExpiry(sseq uint64, stored time.Time) string {
+	h.t.Helper()
+	var sub *subscription
+	h.client.mu.Lock()
+	for _, s := range h.client.subs {
+		if s.mqtt != nil && s.mqtt.jsDur == h.dur {
+			sub = s
+		}
+	}
+	h.client.mu.Unlock()
+	if sub == nil {
+		h.t.Fatal("fixture: no subscription over the durable")
+	}
+	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":1\r\n" + mqttNatsHeaderProps + ":" +
+		base64.StdEncoding.EncodeToString([]byte{5, mqttPropMessageExpiry, 0, 0, 0, 2}) + "\r\n\r\n")
+	pc := &client{kind: JETSTREAM}
+	pc.pa.hdr = len(hdr)
+	reply := fmt.Sprintf("$JS.ACK.%s.%s.1.%d.1.%d.0", mqttStreamName, h.dur, sseq, stored.UnixNano())
+	mqttDeliverMsgCbQoS12(sub, pc, nil, mqttStreamSubjectPrefix+"foo", reply, append(hdr, "Y"...))
+	return reply
+}
+
+// testCleanWithheldExpiries notes expiries of offers long gone, which makes the session drop every one
+// nothing is said to need. Session lock held.
+func testCleanWithheldExpiries(sess *mqttSession) {
+	for sseq := uint64(1); sseq <= 300; sseq++ {
+		sess.noteWithheldExpiryLocked(mqttDeferredKey{jsDur: "gone", sseq: sseq}, 1)
+	}
+}
+
+// TestARecoveredOffersExpiryEndsTheOrderBehindIt: a fresh Y waits behind a restored X, its reply kept, and
+// is NAKed when X no longer orders. Its message expired out of the stream by then and never comes back.
+// A fresh Z waits for Y until that expiry, not for AckWait (a minute here).
+func TestARecoveredOffersExpiryEndsTheOrderBehindIt(t *testing.T) {
+	h := newTestHintRig(t, "rg-expiry", 10, 1)
+	y, stored := h.seqs[0]+50, time.Now()
+	ky := mqttDeferredKey{jsDur: h.dur, sseq: y}
+	reply := h.offerWithExpiry(y, stored)
+	h.locked(func(sess *mqttSession) {
+		if sess.fastRec == nil || sess.fastRec.orderReplies[ky] != reply {
+			t.Fatal("fixture: Y's reply was not kept behind X")
+		}
+		testCleanWithheldExpiries(sess)
+		h.entry(0).fast.refusedHere = true
+		sess.wakeRecoveryRepliesLocked()
+		if _, ok := sess.deferredNaked[ky]; !ok {
+			t.Fatal("fixture: Y was not NAKed")
+		}
+	})
+	if h.offerFresh(y + 1) {
+		t.Fatal("Z was allocated ahead of Y, which is on its way back")
+	}
+	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
+		if !h.offerFresh(y + 1) {
+			return fmt.Errorf("Z still waits behind Y %v after Y was stored, with an expiry of 2 s", time.Since(stored))
+		}
+		return nil
+	})
+}
+
+// offerFresh is one arrival of sseq at the allocation gate; it reports whether it was allocated.
+func (h *testHintRig) offerFresh(sseq uint64) (allocated bool) {
+	h.locked(func(sess *mqttSession) {
+		pi, _ := sess.trackPublishAs(h.dur, testInflightAckSubject(h.dur, sseq, 1), mqttOfferOrigin{}, mqttRouteRegister)
+		allocated = pi != 0
+	})
+	return allocated
+}
+
+// TestARecoveredOfferSettledMeanwhileOrdersNothing: a recovery keeps the reply of a Y this session
+// settled, before the reply was kept or after. It NAKs Y as it would any other, and JetStream answers
+// with nothing: a fresh Z does not wait for it.
+func TestARecoveredOfferSettledMeanwhileOrdersNothing(t *testing.T) {
+	for i, name := range []string{"settled before", "settled after"} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestHintRig(t, fmt.Sprintf("rg-settled-%d", i), 10, 1)
+			y := h.seqs[0] + 50
+			settle := func() { h.locked(func(sess *mqttSession) { sess.recordAckedSourceLocked(h.dur, y) }) }
+			if i == 0 {
+				settle()
+			}
+			h.locked(func(sess *mqttSession) {
+				if !sess.withholdForFastRecoveryLocked(h.dur, y, testInflightAckSubject(h.dur, y, 2)) {
+					t.Fatal("fixture: Y's reply was not kept behind X")
+				}
+			})
+			if i == 1 {
+				settle()
+			}
+			h.locked(func(sess *mqttSession) {
+				h.entry(0).fast.refusedHere = true
+				sess.wakeRecoveryRepliesLocked()
+			})
+			h.nak(y, "Y's kept reply")
+			if !h.offerFresh(y + 1) {
+				t.Fatal("Z waits behind Y, which was settled")
+			}
+		})
+	}
 }

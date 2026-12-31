@@ -76,8 +76,8 @@ func TestWithheldMarkerIsNeverRecordedBesideAMappedExchange(t *testing.T) {
 		e.sess.mu.Unlock()
 		t.Fatal("the tracked exchange is not mapped, so this fixture proves nothing")
 	}
-	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 5, 2))
-	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 6, 1))
+	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 5, 2), 0)
+	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 6, 1), 0)
 	e.sess.mu.Unlock()
 
 	if len(decided) != 1 || decided[0] {
@@ -121,7 +121,7 @@ func TestAFreedSlotNAKsTheWithheldNewDeliveryNotAStartedExchange(t *testing.T) {
 	defer e.sess.mu.Unlock()
 	testReferenceDurableLocked(e.sess, dur)
 	e.sess.maxp = 1
-	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 5, 2))
+	e.sess.recordWithheldDeliveryLocked(e.c, sub, testInflightAckSubject(dur, 5, 2), 0)
 	if pi, _ := e.sess.trackPublish(dur, held, mqttOfferOrigin{}); pi != 0 {
 		t.Fatalf("sequence 6 was allocated (pi %d) at a full in-flight cap", pi)
 	}

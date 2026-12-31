@@ -260,11 +260,7 @@ func (sess *mqttSession) takeFastWithheldLocked(durable string) []string {
 	slices.SortFunc(keys, func(a, b mqttDeferredKey) int { return cmp.Compare(a.sseq, b.sseq) })
 	naks := make([]string, 0, len(keys))
 	for _, k := range keys {
-		naks = append(naks, sess.deferred[k])
-		delete(sess.deferred, k)
-		delete(sess.deferredLate, k)
-		delete(sess.deferredFast, k)
-		sess.noteDeferredNakedLocked(k)
+		naks = append(naks, sess.takeMarkerLocked(k))
 	}
 	return naks
 }

@@ -5012,17 +5012,12 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 	// nothing left to NAK.
 	for k := range sess.deferred {
 		if k.jsDur == durable {
-			delete(sess.deferred, k)
+			sess.dropMarkerLocked(k)
 		}
 	}
 	for k := range sess.deferredNaked {
 		if k.jsDur == durable {
 			delete(sess.deferredNaked, k)
-		}
-	}
-	for k := range sess.deferredFast {
-		if k.jsDur == durable {
-			delete(sess.deferredFast, k)
 		}
 	}
 	delete(sess.fastSources, durable)
@@ -6842,12 +6837,18 @@ func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint
 	// the continuity record decides the first admission; it is then re-offered, never doubled.
 	if sess.installAdmissionContinuityLocked(pi, jsDur, sseq, nonce, ack.ev.lin, ack.kind == mqttPendingRetained,
 		ackSubject, lic) {
+		// On its way back as far as its durable's order goes (withheld_order.go): the record's end
+		// NAKs it, or finds it delivered.
+		sess.noteDeferredNakedLocked(mqttDeferredKey{jsDur, sseq})
 		return
 	}
 	// The ALLOCATION'S origin, captured with it: the offer that made it, never whichever
 	// connection is bound now (recordWithheldAttemptLocked decides record or late NAK).
-	if sess.recordWithheldAttemptLocked(jsDur, sseq, ackSubject, ack.origin) == mqttWithheldNAKOwed {
+	switch sess.recordWithheldAttemptLocked(jsDur, sseq, ackSubject, ack.origin) {
+	case mqttWithheldNAKOwed:
 		lateNAK = ackSubject
+	case mqttWithheldRecorded:
+		sess.noteAdmissionRefusedLocked(jsDur, sseq)
 	}
 	return false
 }
@@ -8562,6 +8563,8 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 			return mqttDropResult{kept: true}
 		}
 		res.removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+		// Its unit is free now, and no acknowledgement of the client's will say so.
+		sess.releaseWithheldLocked()
 		sess.mu.Unlock()
 		return res
 	}

@@ -7076,7 +7076,9 @@ was not transmitted: withheld at the in-flight cap, by the restore or reconcilia
 by a refused or stopped delivery lease, or left by a cancelled or abandoned registration.
 A freed slot NAKs the marked sequences in stream order (`deferredNaksLocked`, at most the
 capacity freed), and a resume NAKs them after its replay (`resendPendingRedelivery`), so
-the delivery is re-offered at once instead of after AckWait. It is in memory only, and it
+the delivery is re-offered at once instead of after AckWait. Both take them through one
+selector, which consumes each marker it NAKs (`takeWithheldLocked`; "Withheld offers keep
+their durable's order" below). It is in memory only, and it
 says nothing about DUP, which is the exchange's transmitted bit
 ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)).
 
@@ -7102,16 +7104,107 @@ The rule is enforced where the two maps change, not at the readers:
 
 So the readers (the freed-slot NAK, the resume's deferred NAKs and its allowance,
 `stageDrain`'s I5 drop and the conversion's re-install, and the custody demand latch) see
-only unmapped sources. The resume reads its deferred set twice, because its stream lookups
-release the lock: it selects what to NAK from the markers still standing under its final
-budget lock, so a sequence a delivery callback allocated in that gap is not NAK'd from the
-deferred allowance. As for its replay NAKs, the accounting is coherent at that lock, not
-through the sends that follow it. Unmapped is not "never transmitted": a terminal-held, disposal-held
-or past-PUBREC source is unmapped too, and its marker's NAK re-offers it to its owner, which
-keeps the fresh reply or declines it. A re-offer of a mapped exchange that a gate withholds
-is replayed by the resume when its entry carries an ack subject; an entry rebuilt from its
-register after a restart or a failover has none, and is re-offered on its register's recorded
-reply instead ("A restored register delivery is re-offered at once").
+only unmapped sources. The resume's stream lookups release the lock, so it selects what
+to NAK from the markers still standing under its final budget lock: a sequence a
+delivery callback allocated in that gap is not NAK'd from the deferred allowance. As for
+its replay NAKs, the accounting is coherent at that lock, not through the sends that
+follow it. Unmapped is not "never transmitted": a terminal-held, disposal-held or
+past-PUBREC source is unmapped too, and its marker's NAK re-offers it to its owner,
+which keeps the fresh reply or declines it. A re-offer of a mapped exchange that a gate
+withholds is replayed by the resume when its entry carries an ack subject; an entry
+rebuilt from its register after a restart or a failover has none, and is re-offered on
+its register's recorded reply instead ("A restored register delivery is re-offered at
+once").
+
+## Withheld offers keep their durable's order
+
+JetStream offers a consumer's messages in stream order, and a NAK brings a withheld one
+back behind whatever was already on its way. A slot the client frees NAKs the oldest
+withheld offer, so a later one could arrive first, find the slot free and be delivered
+ahead of it ([MQTT-4.6.0-5], [MQTT-4.6.0-6];
+[issue #331](https://github.com/nberlee/mqtt-nats-broker/issues/331)). The rule, in
+`internal/mqtt/withheld_order.go`: **no fresh source of an ordinary durable is allocated,
+on either route, while an earlier one of that durable has a place ahead of it.** The later
+one is withheld behind it, and so has a place of its own.
+
+- **A place** is held from the moment an offer is withheld, whatever withheld it (the
+  in-flight cap, a gate, the fast path, receipt pressure, an abandoned admission,
+  exhausted identifiers, a callback that stopped or was refused its lease), until its
+  re-offer is allocated: as its withheld marker, then, once a NAK asked for it, as a NAKed
+  offer (`deferredNaked`). One NAKed as it is withheld (a late NAK, issue #170) starts as
+  the latter. It is never both, and a displaced callback's second decision leaves the NAK
+  it asked for outstanding. An offer withheld again keeps it. An admission whose outcome
+  is unknown keeps it while its continuity record decides.
+- **It is per durable, not a reservation of the freed slot.** A NAK may be answered by
+  nothing, and a slot kept for it would take a unit from every other durable of the
+  session.
+- **It ends early** when the source is owed no first transmission here (denied,
+  acknowledged, past PUBREC, being disposed of), at the message's own expiry, and after
+  the durable's AckWait (the value it was created with), when JetStream re-offers a
+  still-pending sequence anyway. The expiry matters because `$MQTT_msgs` removes an
+  expired message by its TTL and answers a NAK of it with nothing. It is measured as
+  onward delivery measures it (`mqttForwardExpiry`), so an offer whose place ended is one
+  that is never delivered. It is kept from the offer's first arrival, so an allocation
+  taken back still has it; one restored from a register does not, and withdrawn unsent it
+  keeps its place for the AckWait. An expired marker is still NAKed, so that a copy still
+  stored is discarded, and takes no unit from one that is owed.
+- **It holds back allocations, not deliveries already allocated.** An admission abandoned
+  within a batch can still be overtaken by the rest of that batch.
+- **A source this session remembers settling gets none** (`sourceSettledHereLocked`),
+  whoever still brings an offer of it. It remembers the last 1,024 acknowledged sources of
+  a durable, for 64 durables; an older one's place would last the AckWait. Any other is
+  still pending at JetStream, so its re-offer, its acknowledgement or its expiry ends its
+  place.
+- **It starts when a callback decides the offer.** One a displaced connection has not
+  decided yet orders nothing, and its successor may have been given later messages by
+  then.
+- **A shared group's source has none.** Its re-offer may go to another member and never
+  reach this session, and the specification orders no shared subscription.
+
+**What releases a held offer.** A freed slot and a resume run a release pass
+(`takeWithheldLocked`), which NAKs in stream order what the free capacity allows. It leaves
+alone what would only be withheld again:
+
+- everything, while receipt pressure lasts;
+- an offer the fast path withheld, while that condition stands;
+- an offer whose admission was refused less than a second ago (`mqttWithheldRetry`). The
+  end of a refused admission's custody is itself a release pass: asked for at once, the
+  offer would come back to the same refusal, thousands of times a second while a dependency
+  is unreadable. A rolled-back UNSUBSCRIBE or downgrade keeps that time; the message's
+  expiry and a resume end it early. A shared group's offer has none: its NAK may bring it
+  to a member that can admit it;
+- what waits behind either of these two;
+- what waits behind an offer on its way, once that one is late: NAKed more than
+  `mqttWithheldRetry` ago and not back.
+
+**No return may sustain a cycle by itself.** An offer that comes back and is withheld again
+is asked for again only after a client packet, after another delivery or a gate has made
+progress, or at a retry time. Behind an offer on its way that leaves one second
+in which such passes can ask for the same later offers more than once. It is deliberate:
+that offer is normally back within milliseconds, and the later ones have to follow it
+closely. Leaving them alone from the start cost 11% of the QoS 1 rate with three
+subscriptions (4,318 against 4,873 messages a second).
+
+These run a pass where the client sends nothing:
+
+- the return of a NAKed offer. Two passes send their NAKs off the lock, so a later offer
+  can return first and be withheld behind the earlier one; it is asked for again once
+  nothing on its way is ahead of it;
+- the end of an admission's custody that frees its charge;
+- the end of a place whose source is owed no first transmission;
+- the discard of a fast allocation that was never sent, which frees its slot;
+- a landed checkpoint snapshot;
+- a timer (`withheldWake`, one per session, always at the earliest time due): when the
+  place of an offer that was NAKed or that the fast path withheld ends of itself, at its
+  message's expiry or after the AckWait; at the end of receipt pressure; and
+  `mqttWithheldRetry` after an admission was refused or an offer was held behind markers
+  that stand although there is capacity.
+
+The timer runs no pass while no client is bound: the next one is the resume's, which arms
+it again. Four events ask for offers beside these passes, each once per event: the end of
+a fast-path condition for the offers it withheld, a displaced connection's drain for the
+markers it left, a session's abandonment, and the end of a continuity record. All of it is
+in memory, under the session lock.
 
 ## The QoS 1 fast path
 
@@ -7239,16 +7332,12 @@ worst-case bytes stay reserved until it has left AND a landed snapshot omits it 
 writer starts from every entry of the checkpoint its acceptance carried, and every
 snapshot taken since the last landing is reserved as if it may still land); an offer that
 would exceed the bound is withheld like an in-flight-cap refusal and re-offered when a
-snapshot lands. **Order**: no fresh allocation of its durable, fast or durable-path, goes
-ahead of an earlier offer of its own durable that the fast path withheld (`deferredFast`:
-a pending source verdict, a checkpoint admission refusal, a licence refused after
-tracking, or an offer withheld behind one of these) and that is still withheld, or was
-NAKed and whose re-offer has not reached a callback yet (`deferredNaked`), each wait
-bounded by the
-durable's own AckWait (the value it was created with), after which JetStream re-offers a
-still-pending sequence anyway. An offer withheld only at the in-flight cap orders nothing,
-as before the fast path: in a shared group its re-offer may go to another member and never
-reach this session. A fresh allocation refused its licence after it was tracked goes back
+snapshot lands. **Order**: a withheld fast offer keeps its place in its durable's order
+like any other ("Withheld offers keep their durable's order"). One the fast path withheld
+(`deferredFast`: a pending source verdict, a checkpoint admission refusal, or a licence
+refused after tracking) is re-offered by the end of that condition, not by a freed slot
+while it would only be withheld again. A fresh
+allocation refused its licence after it was tracked goes back
 to being a withheld offer, so it keeps its place; only the allocation its own offer made
 (same durable and nonce) is withdrawn. **Retirement** closes a discarded generation's
 checkpoint by expected-sequence writes only, in the fenced phase
@@ -7399,10 +7488,11 @@ MQTT 3.1.1 connection, a SUBSCRIBE fails whole; a stream configured against drai
 consumer inactivity limit) keeps the documented teardown. A consumer a SUBSCRIBE packet
 creates is tentative until its membership commits (an ambiguous final save keeps it
 tentative until the save lands): fresh offers on it are withheld, so a rollback
-that deletes it leaves no fast delivery without a route. Staging an UNSUBSCRIBE's drain
-drops its durable's withheld markers; the packet puts them back whole (sequence, NAK
-subject, when withheld, fast-caused and late tags), so a definite save failure leaves the
-offers they stand for owed in their order, and a committed teardown drops them again.
+that deletes it leaves no fast delivery without a route. Staging a drain, for an
+UNSUBSCRIBE or a downgrade to QoS 0, drops its durable's withheld markers; the packet puts
+them back whole (`stageDrainKeepingMarksLocked`: sequence, NAK subject, when withheld,
+fast-caused, refused and late tags), so a definite save failure leaves the offers they
+stand for owed in their order, and a committed teardown drops them again.
 At CONNECT, a downgraded
 fast-held durable converts into a drain even when the stream could not be read; only an
 older drain holding its sid leaves its QoS 0 membership and positive-QoS consumer pair as
@@ -10795,7 +10885,7 @@ So the run alone decides when its receipts are no longer needed
   their settled neighbours and batches whose purge fails. A new attempt refused at a spent
   budget is definite, nothing is sent, and it is **not** contention: the generation goes
   under the **pressure gate** (`receipt_pressure.go`) for one AckWait, during which no fresh
-  source delivery is allocated (the offer is withheld and re-offered after AckWait), the
+  source delivery is allocated (the offer is withheld and NAKed when the gate ends), the
   refused allocation frees its identifier when it was provably never submitted, and the
   driver and the floor are kicked. A retained replay is not withheld: its refusal is an
   ordinary refusal of the replay step, which skips the snapshot once its attempts are spent.
@@ -11874,7 +11964,8 @@ stream's does.
 A QoS 2 admission whose source dependency refuses reads nothing of the PUBREL dependency.
 A batched admission ("A subscription's fresh deliveries are admitted in batches") pays
 these rows once per QoS present in the batch, not per delivery. A refused admission is
-re-offered on AckWait, so a persistent misconfiguration pays its row on every re-offer.
+asked for again after `mqttWithheldRetry`, so a persistent misconfiguration pays its row
+once a second per subscription.
 `TestReadinessRefusalCosts` pins each row. These reads, and the composition reads of
 `opAdmitPublish` and `opAcquireAction`, are not issued in rounds
 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132), "JetStream path
@@ -11885,13 +11976,14 @@ section).
 ### An admission defeated only by contention keeps the subscription's order
 
 A subscription's offers are processed on one dispatch goroutine, in the order JetStream
-offers them, and that serial dispatch is the whole of what keeps a non-shared
-subscription's same-topic messages in publish order (MQTT-4.6.0-6). One callback may
-process several of them and admit their fresh deliveries in one batch (next section); they
-are still processed, admitted and sent in offer order. An admission that gives up abandons
-its offer, and JetStream's re-offer queues behind everything already pushed to the
-subscription, so the message reaches the client after messages published later. Every
-admission CASes the session's one authority record, so under a backlog an admission
+offers them. That serial dispatch, and the place a withheld offer keeps ("Withheld offers
+keep their durable's order"), keep a non-shared subscription's same-topic messages in
+publish order (MQTT-4.6.0-6). One callback may process several of them and admit their
+fresh deliveries in one batch (next section); they are still processed, admitted and sent
+in offer order, a withheld offer that is back ahead of the later ones. An admission that
+gives up abandons its offer. Later offers wait for its re-offer, but deliveries already
+allocated do not, so the message can still reach the client after others of its batch.
+Every admission CASes the session's one authority record, so under a backlog an admission
 bounded by `mqttForegroundAcquireAttempts` alone could lose its whole budget to the
 session's other authority writers and reorder the subscription. An acknowledgement writes
 neither the authority ("A completion writes no authority record") nor the source resource
@@ -11981,15 +12073,18 @@ allocated, acknowledged or recorded for it, and it keeps its own header length, 
 the per-subscription delivery client's is overwritten for every message. Up to
 `mqttAdmissionBatchMax` (16) offers are taken this way; the callback that finds nothing
 more queued, or the bound reached, processes every held offer and then its own, in arrival
-order. An offer is never held when nothing is queued behind it, so a delivery at rest is
-processed by the callback that received it: there is no intentional coalescing delay. A
-re-offer of an offer still held is dropped and the held one keeps its position. A held
-offer is an unacknowledged JetStream delivery exactly like those still queued in nats.go:
-if the subscription is unsubscribed (an UNSUBSCRIBE, a re-SUBSCRIBE replacing it, a server
-shutdown) neither is processed and AckWait re-offers both. A connection that detaches DRAINS
-it instead, so both are processed and recorded or NAKed ("Delivery subscriptions are
-drained at detach"). A shared subscription granted QoS 1 or 2 holds too (issue #244 stage
-2); one that stores its messages stops holding at 4 MiB.
+order, with one exception (`orderHeldRun`): a withheld offer that is back goes ahead of
+the later sources in the run. It is queued behind them, and taken as they arrived they
+would be withheld behind it and end the batch there. An offer is never held when nothing
+is queued behind it, so a delivery at rest is processed by the callback that received it:
+there is no intentional coalescing delay. A re-offer of an offer still held is dropped and
+the held one keeps its position. A held offer is an unacknowledged JetStream delivery
+exactly like those still queued in nats.go: if the subscription is unsubscribed (an
+UNSUBSCRIBE, a re-SUBSCRIBE replacing it, a server shutdown) neither is processed and
+AckWait re-offers both. A connection that detaches DRAINS it instead, so both are
+processed and recorded or NAKed ("Delivery subscriptions are drained at detach"). A shared
+subscription granted QoS 1 or 2 holds too (issue #244 stage 2); one that stores its
+messages stops holding at 4 MiB.
 
 **The whole flush runs under the callback's one lease**, inside the incarnation lease that
 callback acquired (`leasedHandler`), so a retirement of the connection (a takeover) waits
@@ -15086,8 +15181,9 @@ complete-source reaps), and only the remainder stands against them. A failed att
 resets the record's QoS with its lineage: a replacement preserves the occupant's QoS, and
 the create that follows a refused one admits a fresh exchange whose dependencies were
 assembled for the incoming QoS. Exhausted, the delivery is abandoned and its source
-deferred, and the deferral is NAKed when the admission's custody reservation is released,
-so it is re-offered at once when every attempt settled and at AckWait at the latest.
+deferred, and the deferral is NAKed a second later (`mqttWithheldRetry`), or once the
+admission's custody reservation is released if that is later, and re-offered at AckWait at
+the latest.
 
 The remaining foreground authority loops are spaced the same way
 ([issue #116](https://github.com/nberlee/mqtt-nats-broker/issues/116)): each announces

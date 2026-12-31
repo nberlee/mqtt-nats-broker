@@ -25,9 +25,9 @@ import (
 // contention ladder retrying under its announcement would keep every background writer yielded,
 // the receipt driver's aborts and progress writes among them, and those are what return the budget.
 // So the session's generation is put under PRESSURE: for mqttReceiptPressure no fresh delivery is
-// allocated (the offer is withheld, as at the in-flight cap, and the source re-offers after
-// AckWait), the refused allocation releases its identifier when it was never submitted, and the
-// receipt driver and the floor are kicked. The pressure only suppresses work; it never authorizes a
+// allocated (the offer is withheld, as at the in-flight cap, and NAKed when the pressure ends), the
+// refused allocation releases its identifier when it was never submitted, and the receipt driver and
+// the floor are kicked. The pressure only suppresses work; it never authorizes a
 // write, and the budget at prepare stays the only arbiter.
 
 // mqttReceiptPressure is how long a generation's fresh deliveries are withheld after a budget
@@ -53,6 +53,7 @@ func (sess *mqttSession) relieveReceiptBudget(err error, gen string) error {
 		now := time.Now()
 		sess.receiptPressureGen, sess.receiptPressureUntil = gen, now.Add(mqttReceiptPressure)
 		sess.armFloorLocked(gen, now)
+		sess.wakeWithheldInLocked(mqttReceiptPressure)
 	}
 	sess.mu.Unlock()
 	if sess.jsa != nil {
@@ -71,7 +72,7 @@ func (sess *mqttSession) receiptPressureLocked(now time.Time) bool {
 
 // releaseUnsubmittedAllocation ends an allocation whose attempt was refused before submission at a
 // spent budget: the identifier is FREED rather than excluded, since no register of it can exist,
-// and the offer is withheld rather than NAKed, so the source re-offers after AckWait. It falls back
+// and the offer is withheld, NAKed when the pressure ends (takeWithheldLocked). It falls back
 // to the ordinary abandonment for anything it cannot prove: the entry moved, an attempt of the
 // allocation may have landed or is unsettled, or the ledger holds its exchange. That abandonment
 // queues the withdrawal a cancelled allocation's earlier attempt may owe (subject is the
@@ -93,7 +94,12 @@ func (sess *mqttSession) releaseUnsubmittedAllocation(lic mqttDestroyLicence, ge
 	}
 	if proven {
 		sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
+		var lateNAK string
+		if sess.recordWithheldAttemptLocked(jsDur, sseq, ack.jsAckSubject, ack.origin) == mqttWithheldNAKOwed {
+			lateNAK = ack.jsAckSubject
+		}
 		sess.mu.Unlock()
+		sess.publishLateNAKs(lateNAK)
 		return
 	}
 	sess.mu.Unlock()

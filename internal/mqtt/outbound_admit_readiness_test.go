@@ -183,8 +183,8 @@ func testDeleteReadinessSubject(t *testing.T, f *testReadinessFixture, subj stri
 
 // What each refusal costs, on a real store: the readiness's reads per class. The reads are serial
 // and stop at the first refusal, so no class reads more than the admitting path, and dependency 1's
-// refusal reads nothing of dependency 2. A refused admission repeats on its AckWait re-offer, so
-// each count is also the per-re-offer cost under a persistent fault.
+// refusal reads nothing of dependency 2. A refused admission repeats after mqttWithheldRetry, so each
+// count is also the cost of one repeat under a persistent fault.
 func TestReadinessRefusalCosts(t *testing.T) {
 	type mutateFn func(t *testing.T, f *testReadinessFixture)
 	rewriteOwnership := func(change func(o *mqttNameOwnership)) mutateFn {

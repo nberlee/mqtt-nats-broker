@@ -238,6 +238,13 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// This is immutable
 	sess := cc.mqtt.sess
 
+	// When the message expires, should this offer be withheld (withheld_order.go).
+	var expires int64
+	if h != nil && len(h.props) > 0 {
+		_, _, _, ts, _ := ackReplyInfo(reply)
+		expires = mqttMessageExpiresAt(h.props, ts)
+	}
+
 	if h := mqttTestDeliveryOfferedHookV.Load(); h != nil {
 		(*h)(sub, reply)
 	}
@@ -258,7 +265,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	if sess.awaitTransmissionGatesThen(cc, col.flushLasts) != mqttTransmissionOpen {
 		col.flushLasts()
 		mqttTestRestoreGateBlockedHook("qos12")
-		sess.recordWithheldDelivery(cc, sub, reply)
+		sess.recordWithheldDelivery(cc, sub, reply, expires)
 		return
 	}
 
@@ -298,7 +305,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		if h := mqttTestDeliverySkippedHookV.Load(); h != nil {
 			(*h)(sub, reply)
 		}
-		nak := sess.recordWithheldDeliveryLocked(cc, sub, reply)
+		nak := sess.recordWithheldDeliveryLocked(cc, sub, reply, expires)
 		col.unlockAndFlush(sess)
 		sess.publishLateNAKs(nak)
 		return
@@ -309,10 +316,12 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// drain-removal save of its readback retry.
 	offeredSeq, _, _, _, _ := ackReplyInfo(reply)
 	if sess.offerDisposalLocked(sub.mqtt.jsDur, reply, offeredSeq) {
+		sess.spendNakedMarkerLocked(sub.mqtt.jsDur, offeredSeq)
 		col.unlockAndFlush(sess)
 		return
 	}
 	if sess.terminalSourceHeldLocked(sub.mqtt.jsDur, offeredSeq) {
+		sess.spendNakedMarkerLocked(sub.mqtt.jsDur, offeredSeq)
 		var wake []mqttInflightSlotRef
 		if mqttSourceAckReplyBinds(reply, mqttStreamName,
 			sub.mqtt.jsDur, offeredSeq) {
@@ -366,6 +375,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// what confirms.
 	if rec := sess.fastSettling[mqttDeferredKey{jsDur: sub.mqtt.jsDur, sseq: rsseq}]; rec != nil {
 		rec.reply = reply
+		sess.spendNakedMarkerLocked(sub.mqtt.jsDur, rsseq)
 		if !col.unlockAndFlush(sess) {
 			return
 		}
@@ -378,6 +388,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// (qos1_restore.go). An exchange that owns the source at another identifier (an acting mapped
 	// PUBLISH) keeps its offer: its retransmission is how it earns the release the entry waits on.
 	if sess.withholdForFastRecoveryLocked(sub.mqtt.jsDur, rsseq, reply) {
+		sess.noteWithheldExpiryLocked(mqttDeferredKey{jsDur: sub.mqtt.jsDur, sseq: rsseq}, expires)
 		col.unlockAndFlush(sess)
 		return
 	}
@@ -800,6 +811,8 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// THE QOS 1 FAST PATH (qos1_fast.go) takes every fresh ordinary, source-backed delivery whose wire
 	// QoS is 1, withheld while a drain blocks its durable (fastAdmissionBlockedLocked); an entry that
 	// already stands keeps the route it was allocated on.
+	origin := mqttOriginOf(sub, cc)
+	origin.expires = expires
 	var pi uint16
 	var isNew bool
 	// A SHARED QoS 2 DELIVERY IS STORED WITH ITS MESSAGE (outbound_body_delivery.go), and needs the
@@ -810,9 +823,9 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 			col.unlockAndFlush(sess)
 			return // unacknowledged: the group re-offers it
 		}
-		pi, isNew = sess.trackBodyPublish(cc, sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+		pi, isNew = sess.trackBodyPublish(cc, sub.mqtt.jsDur, reply, origin)
 	} else if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
-		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, origin)
 	} else {
 		// A CLAIMED RE-OFFER WITH NO STANDING ENTRY IS NEVER ALLOCATED: the exchange the drain claims
 		// is the claim's, and with no entry mapping its source either its completion is under way
@@ -833,7 +846,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 				return
 			}
 		}
-		pi, isNew = sess.trackPublish(sub.mqtt.jsDur, reply, mqttOriginOf(sub, cc))
+		pi, isNew = sess.trackPublish(sub.mqtt.jsDur, reply, origin)
 	}
 	var fastEntry bool
 	if ack := sess.pendingPublish[pi]; pi != 0 && ack != nil {

@@ -505,9 +505,9 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 	}
 	e.asm.testAdmitReserved = func(*mqttSession, string) { reserved.Store(true) }
 	e.asm.mu.Unlock()
-	sseq := testRealPubRelSrcSeq + 1
+	sseq := testRealPubRelSrcSeq // the refused source's re-offer: a later source would wait for it
 	e.sess.mu.Lock()
-	pi2, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 1), mqttOfferOrigin{})
+	pi2, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 2), mqttOfferOrigin{})
 	nonce2 := e.sess.pendingPublish[pi2].regNonce
 	delete(e.sess.pendingPublish, pi2)
 	e.sess.mu.Unlock()

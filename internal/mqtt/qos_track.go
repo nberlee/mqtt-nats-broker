@@ -104,7 +104,7 @@ func (sess *mqttSession) bumpPI() uint16 {
 // deferredNaksLocked removes and returns up to capacityAvailableLocked
 // deferred ack subjects in ascending stream-sequence
 // order, so NAK-forced redeliveries preserve publication order
-// [MQTT-4.6.0-1]. The caller must send AckNak on each subject AFTER releasing
+// [MQTT-4.6.0-1] (takeWithheldLocked). The caller must send AckNak on each subject AFTER releasing
 // the session lock. A NAK'd message that arrives while the session is again at
 // the cap simply re-enters deferred via trackPublish.
 //
@@ -113,57 +113,8 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 	// FIRST the restored allocations' redelivery hints, under their own replay allowance: they already
 	// hold their units, so the withheld markers below get what is left of the new-delivery capacity.
 	hints := sess.takeRestoredHintsLocked()
-	if len(sess.deferred) == 0 {
-		return hints
-	}
-	capacity := sess.capacityAvailableLocked()
-	if capacity <= 0 {
-		return hints
-	}
-	type deferredNak struct {
-		key        mqttDeferredKey
-		ackSubject string
-	}
-	// Only markers of durables the record references (markerOwnedLocked). The others are
-	// skipped, and kept while their membership may only be tentatively removed: a definite
-	// save failure restoring it must find them.
-	own := sess.markerOwnershipLocked()
-	all := make([]deferredNak, 0, len(sess.deferred))
-	for k, subj := range sess.deferred {
-		if sess.abandonedMarkerLocked(k) {
-			continue // the abandonment's alone (session_abandon.go)
-		}
-		if _, fast := sess.deferredFast[k]; fast && !sess.fastWithheldReleasableLocked(k.jsDur) {
-			continue // re-offered now it would only be withheld again: its blocker's release NAKs it
-		}
-		if sess.markerOwnedLocked(&own, k) {
-			all = append(all, deferredNak{k, subj})
-		}
-	}
-	slices.SortFunc(all, func(a, b deferredNak) int {
-		switch {
-		case a.key.sseq < b.key.sseq:
-			return -1
-		case a.key.sseq > b.key.sseq:
-			return 1
-		default:
-			return 0
-		}
-	})
-	if len(all) > capacity {
-		all = all[:capacity]
-	}
-	subjects := make([]string, 0, len(hints)+len(all))
-	subjects = append(subjects, hints...)
-	for _, n := range all {
-		delete(sess.deferred, n.key)
-		if _, fast := sess.deferredFast[n.key]; fast {
-			delete(sess.deferredFast, n.key)
-			sess.noteDeferredNakedLocked(n.key)
-		}
-		subjects = append(subjects, n.ackSubject)
-	}
-	return subjects
+	naks, _ := sess.takeWithheldLocked(sess.capacityAvailableLocked(), nil)
+	return append(hints, naks...)
 }
 
 // recordWithheldAttemptLocked records that an offer of (dur, sseq) reached its callback and
@@ -199,8 +150,8 @@ func (sess *mqttSession) deferredNaksLocked() []string {
 //     that subscription issues later NAKs it (handOffLateMarkersLocked).
 //
 // At most one late NAK per source per cutoff (sess.lateNAKed): a second decision for the same
-// source records a marker. Recording itself stays permissive; the readers skip a
-// marker whose durable the record no longer references.
+// source keeps the place it has, or records a marker. A mapped source and a settled one record nothing; otherwise recording
+// stays permissive, and the readers skip a marker whose durable the record no longer references.
 //
 // Lock held on entry.
 func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, reply string, origin mqttOfferOrigin) mqttWithheldOutcome {
@@ -208,6 +159,13 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
 	}
 	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
+		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
+	}
+	// Nor a source this session settled: JetStream answers its NAK with nothing, so a place would hold
+	// later offers back for an AckWait. A displaced connection's callback can still bring one, after its
+	// successor delivered it and was answered. Any other source is still pending there: its re-offer
+	// or its acknowledgement ends the place.
+	if sess.sourceSettledHereLocked(dur, sseq) {
 		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
 	}
 	key := mqttDeferredKey{dur, sseq}
@@ -221,11 +179,20 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 	// The zero origin (bookkeeping) carries no subscription, so it is never NAKed nor tagged.
 	late := origin.cc != weak.Make(sess.c) && sess.resumeCutoffPassedLocked()
 	if late && origin.drain != nil && origin.drain.issued {
-		if _, spent := sess.lateNAKed[key]; !spent && sess.recordReferencesDurableLocked(dur) {
+		_, spent := sess.lateNAKed[key]
+		// ITS SECOND DECISION adds nothing while the source has its place: the NAK is out and its re-offer
+		// comes to this connection only, or came and was withheld here. A marker in that place would have
+		// a release pass ask for the source again with its re-offer on the way.
+		if spent && sess.withheldPlaceLocked(key) {
+			return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRecorded)
+		}
+		if !spent && sess.recordReferencesDurableLocked(dur) {
 			if sess.lateNAKed == nil {
 				sess.lateNAKed = make(map[mqttDeferredKey]struct{})
 			}
 			sess.lateNAKed[key] = struct{}{}
+			sess.noteWithheldExpiryLocked(key, origin.expires)
+			sess.noteDeferredNakedLocked(key) // on its way to this connection: later offers wait for it
 			return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldNAKOwed)
 		}
 	}
@@ -233,6 +200,11 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 		sess.deferred = make(map[mqttDeferredKey]string)
 	}
 	sess.deferred[key] = reply
+	// Here again, whatever refused it: it keeps its place, as a marker (withheld_order.go), and the
+	// newest reason decides who releases it.
+	delete(sess.deferredNaked, key)
+	delete(sess.deferredFast, key)
+	sess.noteWithheldExpiryLocked(key, origin.expires)
 	if sess.deferredAt == nil || len(sess.deferredAt) > 2*len(sess.deferred)+64 {
 		// Rebuilt from the live markers when it has outgrown them: entries of removed markers are
 		// never read, only carried.
@@ -256,8 +228,9 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 	return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRecorded)
 }
 
-// recordFastWithheldLocked records a withheld offer the QoS 1 fast path caused, marked so it orders
-// later offers of its durable (earlierWithheldLocked).
+// recordFastWithheldLocked records a withheld offer the QoS 1 fast path caused: a NAK while that
+// condition stands would only have it withheld again, so its release re-offers it, not a freed slot
+// (fastWithheldReleasableLocked).
 //
 // Lock held on entry.
 func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply string, origin mqttOfferOrigin) mqttWithheldOutcome {
@@ -266,18 +239,38 @@ func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply
 		if sess.deferredFast == nil {
 			sess.deferredFast = make(map[mqttDeferredKey]struct{})
 		}
-		sess.deferredFast[mqttDeferredKey{dur, sseq}] = struct{}{}
+		k := mqttDeferredKey{dur, sseq}
+		sess.deferredFast[k] = struct{}{}
+		sess.wakeAtPlaceEndLocked(k, sess.deferredAt[k])
 	}
 	return out
 }
 
 // mqttWithheldMarks is one durable's withheld markers with everything that orders and tags them:
-// the NAK subject, when it was withheld, whether the fast path withheld it, and its late tag.
+// the NAK subject, when it was withheld, whether the fast path withheld it, when a refused one may be
+// asked for again, and its late tag.
 type mqttWithheldMarks struct {
-	reply map[mqttDeferredKey]string
-	at    map[mqttDeferredKey]time.Time
-	fast  map[mqttDeferredKey]struct{}
-	late  map[mqttDeferredKey]mqttLateMarker
+	reply   map[mqttDeferredKey]string
+	at      map[mqttDeferredKey]time.Time
+	fast    map[mqttDeferredKey]struct{}
+	refused map[mqttDeferredKey]time.Time
+	late    map[mqttDeferredKey]mqttLateMarker
+}
+
+// stageDrainKeepingMarksLocked is stageDrain for a packet whose save may still definitely fail.
+// stageDrain drops the durable's withheld markers; the offers they stand for are owed again after such
+// a failure, in their order and with their tags, so they are put back whole, whatever stageDrain
+// returned (one of its refusals comes after the drop). It returns their NAK subjects: a staged drain
+// owns them (d.cancelled), and a committed teardown drops them again (commitDrains,
+// purgeConsumerPendingLocked).
+//
+// Lock held on entry.
+func (sess *mqttSession) stageDrainKeepingMarksLocked(sid string, cc *ConsumerConfig, sub *subscription,
+	lic mqttDestroyLicence) (staged bool, marks map[mqttDeferredKey]string) {
+	m := sess.withheldMarksLocked(cc.Durable)
+	staged = sess.stageDrain(sid, cc, sub, lic)
+	sess.reinstallWithheldMarksLocked(m)
+	return staged, m.reply
 }
 
 // withheldMarksLocked copies dur's withheld markers, for a staging that drops them
@@ -286,10 +279,11 @@ type mqttWithheldMarks struct {
 // Lock held on entry.
 func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
 	m := mqttWithheldMarks{
-		reply: map[mqttDeferredKey]string{},
-		at:    map[mqttDeferredKey]time.Time{},
-		fast:  map[mqttDeferredKey]struct{}{},
-		late:  map[mqttDeferredKey]mqttLateMarker{},
+		reply:   map[mqttDeferredKey]string{},
+		at:      map[mqttDeferredKey]time.Time{},
+		fast:    map[mqttDeferredKey]struct{}{},
+		refused: map[mqttDeferredKey]time.Time{},
+		late:    map[mqttDeferredKey]mqttLateMarker{},
 	}
 	for k, v := range sess.deferred {
 		if k.jsDur != dur {
@@ -302,6 +296,9 @@ func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
 		if _, ok := sess.deferredFast[k]; ok {
 			m.fast[k] = struct{}{}
 		}
+		if t, ok := sess.deferredRefused[k]; ok {
+			m.refused[k] = t
+		}
 		if t, ok := sess.deferredLate[k]; ok {
 			m.late[k] = t
 		}
@@ -311,8 +308,8 @@ func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
 
 // reinstallWithheldMarksLocked puts back markers withheldMarksLocked copied, through the one
 // writer (recordWithheldAttemptLocked, which refuses a sequence an exchange has mapped since), and
-// then restores what that writer would have reset: when each was withheld, and its fast-caused and
-// late tags.
+// then restores what that writer would have reset: when each was withheld, and its fast-caused,
+// refused and late tags.
 //
 // Lock held on entry.
 func (sess *mqttSession) reinstallWithheldMarksLocked(m mqttWithheldMarks) {
@@ -333,6 +330,12 @@ func (sess *mqttSession) reinstallWithheldMarksLocked(m mqttWithheldMarks) {
 			}
 			sess.deferredFast[k] = struct{}{}
 		}
+		if t, ok := m.refused[k]; ok {
+			if sess.deferredRefused == nil {
+				sess.deferredRefused = make(map[mqttDeferredKey]time.Time)
+			}
+			sess.deferredRefused[k] = t
+		}
 		if t, ok := m.late[k]; ok {
 			if sess.deferredLate == nil {
 				sess.deferredLate = make(map[mqttDeferredKey]mqttLateMarker)
@@ -349,8 +352,7 @@ func (sess *mqttSession) reinstallWithheldMarksLocked(m mqttWithheldMarks) {
 // Lock held on entry.
 func (sess *mqttSession) mapSourceLocked(dur string, sseq uint64, pi uint16) {
 	sess.cpending.put(dur, sseq, pi)
-	delete(sess.deferred, mqttDeferredKey{dur, sseq})
-	delete(sess.deferredFast, mqttDeferredKey{dur, sseq})
+	sess.dropMarkerLocked(mqttDeferredKey{dur, sseq})
 	delete(sess.deferredNaked, mqttDeferredKey{dur, sseq})
 }
 
@@ -452,6 +454,7 @@ const (
 func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttOfferOrigin, route mqttAllocationRoute) (packetID uint16, isNew bool) {
 	fast := route == mqttRouteFast
 	var pi uint16
+	var reoffered bool // a NAK asked for this offer
 
 	if jsAckSubject == _EMPTY_ || jsDur == _EMPTY_ {
 		return 0, false
@@ -467,6 +470,7 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 	// property of the entry (mqttPending.transmitted), derived from the durable pair.
 	sseq, _, _, _, _ := ackReplyInfo(jsAckSubject)
 	if sess.disposalSourceLocked(jsDur, sseq) {
+		sess.spendNakedMarkerLocked(jsDur, sseq)
 		return 0, false
 	}
 	// AN ABANDONED ADMISSION OF THIS VERY DELIVERY MAY HAVE LANDED (issue #99 WP5): the offer is
@@ -485,6 +489,9 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 	pi, _ = sess.cpending.lookup(jsDur, sseq)
 
 	if pi != 0 {
+		// A NAKed re-offer has reached the exchange that owns its source: from here that exchange
+		// orders later offers of its durable (as at mapping, mapSourceLocked), not the marker.
+		sess.spendNakedMarkerLocked(jsDur, sseq)
 		// There is a possible race between a PUBLISH re-delivery calling us,
 		// and a PUBREC received already having submitting a PUBREL into JS . If
 		// so, indicate no need for (re-)delivery by returning a PI of 0.
@@ -536,9 +543,6 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			// it acts for nothing, whatever its other fields say.
 			return 0, false
 		}
-		// A NAKed re-offer has reached the exchange that owns its source: from here that exchange
-		// orders later offers of its durable (as at mapping, mapSourceLocked), not the marker.
-		delete(sess.deferredNaked, mqttDeferredKey{jsDur, sseq})
 	} else {
 		// A SOURCE WHOSE EXCHANGE IS PAST PUBREC IS NOT ADMITTED AGAIN (issue #117). The PUBREC handoff
 		// removed this source's link above and installed its PUBREL-phase entry in the same
@@ -549,6 +553,7 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		// acknowledged, because the source's acknowledgement belongs to the PUBREC handler, its
 		// retirement, the drain or recovery — never to this offer.
 		if sess.sourcePendingPubRelLocked(jsDur, sseq) {
+			sess.spendNakedMarkerLocked(jsDur, sseq)
 			return 0, false
 		}
 		// A SOURCE WHOSE DISCARD IS STILL SETTLING IS NOT ALLOCATED AGAIN (outbound_discard_settlement.go):
@@ -556,6 +561,7 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		// would stack a register per offer while that is unknown. The offer's reply is kept as the
 		// newest; nothing is acknowledged here.
 		if sess.discardSettlementWithholdsLocked(jsDur, sseq, jsAckSubject) {
+			sess.spendNakedMarkerLocked(jsDur, sseq)
 			return 0, false
 		}
 		// Gate new deliveries at the effective cap: MaxAckPending capped by the
@@ -574,19 +580,11 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			return 0, false
 		}
 
-		// A withheld sequence's NAK subject is consumed with the offer that admits it;
-		// the marker says nothing about DUP — the fresh allocation's entry starts
-		// transmitted=false whatever the delivery count says. Consumed HERE, ahead of
-		// bumpPI and not at the mapping below: a successful allocation retires the
-		// custody demand only when nothing is left deferred (noteAllocationSucceededLocked).
-		delete(sess.deferred, mqttDeferredKey{jsDur, sseq})
-		delete(sess.deferredFast, mqttDeferredKey{jsDur, sseq})
-		delete(sess.deferredNaked, mqttDeferredKey{jsDur, sseq})
-
 		// UNDER RECEIPT PRESSURE no fresh delivery is allocated (receipt_pressure.go): withheld as at
-		// the in-flight cap, with no NAK, so the source re-offers after AckWait and the background
-		// work that returns the budget is not kept yielded.
+		// the in-flight cap, and NAKed by nothing until the pressure ends (takeWithheldLocked), so
+		// the background work that returns the budget is not kept yielded.
 		if sess.receiptPressureLocked(time.Now()) {
+			sess.recordWithheldAttemptLocked(jsDur, sseq, jsAckSubject, origin)
 			return 0, false
 		}
 
@@ -615,16 +613,28 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
 			return 0, false
 		}
-		// THE SOURCE'S ORDER, ACROSS ROUTES: no fresh allocation, fast or durable, goes ahead of an
-		// earlier offer of its durable the fast path withheld, or NAKed and not yet re-offered; a
-		// durable offer behind a withheld fast one would otherwise overtake it. Withheld behind it,
-		// this offer is ordered the same way, so a third cannot overtake it in turn.
-		if sess.earlierWithheldLocked(jsDur, sseq) {
-			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+		// THE SOURCE'S ORDER, ACROSS ROUTES (withheld_order.go): no fresh allocation, fast or durable,
+		// goes ahead of an earlier offer of its durable that is withheld, or NAKed and not yet
+		// re-offered. Withheld behind it, this offer keeps its own place, so a third cannot overtake
+		// it in turn.
+		if hold := sess.orderHoldLocked(jsDur, sseq); hold.held() {
+			sess.recordWithheldAttemptLocked(jsDur, sseq, jsAckSubject, origin)
+			if hold.marker && !hold.naked {
+				// Nothing it waits for is on its way, and with capacity free no slot need be freed.
+				sess.wakeWithheldInLocked(mqttWithheldRetry)
+			}
 			return 0, false
 		}
+
+		// A withheld sequence's NAK subject is consumed with the offer that admits it;
+		// the marker says nothing about DUP — the fresh allocation's entry starts
+		// transmitted=false whatever the delivery count says. Consumed HERE, ahead of
+		// bumpPI and not at the mapping below: a successful allocation retires the
+		// custody demand only when nothing is left deferred (noteAllocationSucceededLocked).
+		sess.dropMarkerLocked(mqttDeferredKey{jsDur, sseq})
 		pi = sess.bumpPI()
 		if pi == 0 {
+			sess.recordWithheldAttemptLocked(jsDur, sseq, jsAckSubject, origin)
 			return 0, false
 		}
 
@@ -635,7 +645,9 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			}
 			return pi, true
 		}
+		_, reoffered = sess.deferredNaked[mqttDeferredKey{jsDur, sseq}]
 		sess.mapSourceLocked(jsDur, sseq, pi)
+		sess.noteWithheldExpiryLocked(mqttDeferredKey{jsDur, sseq}, origin.expires)
 		isNew = true
 	}
 
@@ -660,6 +672,9 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 		}
 		if !sess.setPendingLocked(mqttPendingPublishMap, pi, mqttExpectEmpty(), entry) {
 			return 0, false
+		}
+		if reoffered {
+			sess.releaseBehindReturnedLocked(jsDur, sseq) // this entry's unit is counted from here
 		}
 	} else {
 		// The exchange's own subject is refreshed by its re-offer. No withheld marker can stand
@@ -1082,25 +1097,15 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// Any pending PUBREL (including a placeholder created at PUBREC before its
 	// delivery recorded an ack subject) needs the PUBREL delivery subscription.
 	hasPendingPubRel := len(sess.pendingPubRel) > 0
-	// Deferred (withheld) delivery attempts from before the disconnect should
-	// not wait an AckWait either; NAK them here too.
-	//
-	// The entry is NAK'd but KEPT; the offer it produces consumes it when trackPublish's
-	// new-allocation branch admits the message. Every marker names an UNMAPPED source
+	// Deferred (withheld) delivery attempts from before the disconnect should not wait an
+	// AckWait either: the pass takes its share of the markers under the final lock below, through
+	// the selector every pass uses (takeWithheldLocked). Every marker names an UNMAPPED source
 	// (recordWithheldAttemptLocked, issue #162), so none of these is also in pubNaks above:
-	// nothing is NAK'd twice or budgeted twice. It does not protect DUP: since issue #76 DUP
-	// is the entry's transmitted bit, so a first transmission carries DUP=0 whatever the
-	// delivery count.
+	// nothing is NAK'd twice or budgeted twice.
 	//
-	// THIS READ IS THE RESUME CUTOFF (issue #170): a marker another connection's offer writes
-	// from here on is not in this snapshot, so the writer NAKs it, or tags it for its
-	// subscription's drain to NAK (recordWithheldAttemptLocked). Which of these markers is
-	// still the session's to NAK is decided at the final validation below, under the lock that
-	// sends them.
-	deferredNaks := make([]pendingNak, 0, len(sess.deferred))
-	for k, subj := range sess.deferred {
-		deferredNaks = append(deferredNaks, pendingNak{0, k.sseq, subj, k.jsDur, false})
-	}
+	// THIS IS THE RESUME CUTOFF (issue #170): the writer of a marker another connection's offer
+	// writes from here on NAKs it, or tags it for its subscription's drain to NAK
+	// (recordWithheldAttemptLocked).
 	sess.setResumeCutoffLocked(c)
 	sess.mu.Unlock()
 	if h := sess.drainAtDetachHooks(); h != nil && h.cutoff != nil {
@@ -1272,27 +1277,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		live = append(live, n)
 	}
 	pubNaks = live
-	// So is the deferred set, and against the LIVE markers: a delivery callback can have
-	// allocated a marked sequence while the lock was released, and mapSourceLocked consumed
-	// its marker then. A snapshot surviving that mapping would NAK a sequence that now has an
-	// exchange, from the deferred allowance, and leave a still-withheld one to AckWait (issue
-	// #162). The live subject is taken, which is the latest withheld attempt.
-	// And only a marker whose durable the record references (markerOwnedLocked), decided
-	// here, under the lock the NAK set is taken in: a predecessor's offer decided after the
-	// session stopped owning its durable, before this pass or while its lock was released, is
-	// skipped, and deleted once that absence is settled.
-	liveDeferred := deferredNaks[:0]
-	if len(deferredNaks) > 0 {
-		own := sess.markerOwnershipLocked()
-		for _, n := range deferredNaks {
-			key := mqttDeferredKey{n.jsDur, n.sseq}
-			if subj, ok := sess.deferred[key]; ok && sess.markerOwnedLocked(&own, key) {
-				n.ackSubject = subj
-				liveDeferred = append(liveDeferred, n)
-			}
-		}
-	}
-	deferredNaks = liveDeferred
 	// Everything in flight that is NOT being NAK'd still occupies a slot at the client:
 	// a fresh delivery, a pre-resume entry with no ack subject to NAK, every exchange the
 	// custody ledger charges, and — since issue #102 — an entry this pass reserved because its
@@ -1332,10 +1316,25 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		sent = append(sent, n)
 	}
 	pubNaks = sent
+	// Deferred (withheld) delivery attempts fill the capacity left after pending redeliveries; the
+	// rest wait for a freed slot or AckWait. Taken HERE, from the LIVE markers: a delivery callback
+	// can have allocated a marked sequence while the lock was released, and mapSourceLocked consumed
+	// its marker then (issue #162).
+	// Not the markers tagged late, which another connection's subscription recorded after the cutoff:
+	// asked for while that subscription still stands, the offer could only return to it. Its drain
+	// NAKs them (handOffLateMarkersLocked).
+	sess.deferredRefused = nil // refused on an earlier binding: this one asks at once
+	deferredNaks, _ := sess.takeWithheldLocked(deferredCap, func(k mqttDeferredKey) bool {
+		_, late := sess.deferredLate[k]
+		return late
+	})
 	var lateHints []string
 	if sess.c == c {
 		sess.restoredHintsReady = true
 		lateHints = sess.takeRestoredHintsLocked()
+		if len(sess.deferred)+len(sess.deferredNaked) != 0 {
+			sess.wakeWithheldInLocked(mqttWithheldRetry) // what came due while no client was bound
+		}
 	}
 	sess.mu.Unlock()
 	for _, subj := range lateHints {
@@ -1345,17 +1344,8 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 		jsa.sendMsg(n.ackSubject, AckNak)
 	}
 
-	// Deferred (withheld) delivery attempts fill the capacity left after pending
-	// redeliveries; the rest re-offer via AckWait and may be withheld, and
-	// recorded, again.
-	if rem := deferredCap; rem > 0 {
-		slices.SortFunc(deferredNaks, bySeq)
-		if len(deferredNaks) > rem {
-			deferredNaks = deferredNaks[:rem]
-		}
-		for _, n := range deferredNaks {
-			jsa.sendMsg(n.ackSubject, AckNak)
-		}
+	for _, subj := range deferredNaks {
+		jsa.sendMsg(subj, AckNak)
 	}
 	// The pass is over. A test asserting an ABSENCE — that a reserved entry spent the
 	// capacity a redelivery would otherwise have used — has no arrival to wait on, and

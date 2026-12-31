@@ -117,8 +117,8 @@ func TestMQTTAdmissionLadderOutlastsTheBackgroundWriters(t *testing.T) {
 			if x := extends.Load(); x != 0 {
 				t.Fatalf("an admission whose last loss was not contention was extended %d time(s)", x)
 			}
-			// EXHAUSTED, the source is deferred and NAKed when the admission's custody reservation is
-			// released, so the re-offer follows at once rather than at AckWait. What separates the
+			// EXHAUSTED, the source is deferred and NAKed after mqttWithheldRetry, so the re-offer
+			// follows a second later rather than at AckWait. What separates the
 			// budget is the count: the first offer spends exactly its budget, every attempt lost and
 			// each re-attempt spaced, and the re-offer's first attempt lands unspaced. A larger budget
 			// would have landed the extra attempt inside the first offer after one more wait; a

@@ -682,7 +682,7 @@ func (sess *mqttSession) leasedHandler(h msgHandler, recordWithheld bool) msgHan
 		l, ok := tr.acquire()
 		if !ok {
 			if recordWithheld {
-				sess.recordWithheldRefused(tr, sub, reply)
+				sess.recordWithheldRefused(tr, sub, reply, mqttOfferExpiresAt(msg, pc.pa.hdr, reply))
 			}
 			return
 		}
@@ -694,12 +694,12 @@ func (sess *mqttSession) leasedHandler(h msgHandler, recordWithheld bool) msgHan
 // recordWithheldRefused records a delivery whose callback was REFUSED its lease. Both conditions, in
 // the one critical section that can settle them: the tracker must still be this session's, and
 // still be closing — with no lease held, a retired tracker's session may already be re-minted.
-func (sess *mqttSession) recordWithheldRefused(tr *mqttIncarnationTracker, sub *subscription, reply string) {
+func (sess *mqttSession) recordWithheldRefused(tr *mqttIncarnationTracker, sub *subscription, reply string, expires int64) {
 	var nak string
 	sess.mu.Lock()
 	if sess.leases == tr {
 		if isClosing, _ := tr.closingAndDecided(); isClosing {
-			nak = sess.recordWithheldDeliveryLocked(sub.client, sub, reply)
+			nak = sess.recordWithheldDeliveryLocked(sub.client, sub, reply, expires)
 		}
 	}
 	sess.mu.Unlock()
@@ -711,11 +711,11 @@ func (sess *mqttSession) recordWithheldRefused(tr *mqttIncarnationTracker, sub *
 // session cannot have been re-minted under it: the tracker being this session's is the whole
 // condition, whatever its state now. A reopen after the stop, or a connection that stopped serving
 // without a retirement, still owes the record (recordWithheldDeliveryLocked decides the rest).
-func (sess *mqttSession) recordWithheldStopped(life *mqttDeliveryLifecycle, sub *subscription, reply string) {
+func (sess *mqttSession) recordWithheldStopped(life *mqttDeliveryLifecycle, sub *subscription, reply string, expires int64) {
 	var nak string
 	sess.mu.Lock()
 	if life.tr != nil && sess.leases == life.tr {
-		nak = sess.recordWithheldDeliveryLocked(sub.client, sub, reply)
+		nak = sess.recordWithheldDeliveryLocked(sub.client, sub, reply, expires)
 	}
 	sess.mu.Unlock()
 	sess.publishLateNAKs(nak)

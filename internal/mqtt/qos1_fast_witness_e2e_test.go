@@ -1956,22 +1956,53 @@ func TestQoS1FastEqualBytesAtAnUnconsumedBaseAreNotALanding(t *testing.T) {
 	})
 }
 
-// TestQoS1FastCapacityMarkerOrdersNothing (consult 10, the narrowed order rule): an offer withheld
-// at the session's own in-flight cap is a plain capacity marker. It orders no later offer of its
-// durable, so a shared member whose capacity re-offer goes elsewhere never waits out AckWait behind
-// it; only a withhold the fast path caused does.
-func TestQoS1FastCapacityMarkerOrdersNothing(t *testing.T) {
-	rig := newTestFastRig(t, "fw-capacity-order", time.Minute)
-	sess := rig.sess
+// TestCapacityMarkerOrdersItsOrdinaryDurableOnly: an offer withheld at the session's own in-flight
+// cap orders the later offers of its durable (issue #331). A shared group's orders nothing: a member
+// whose capacity re-offer goes elsewhere never waits out AckWait behind it.
+func TestCapacityMarkerOrdersItsOrdinaryDurableOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, filter string
+		orders       bool
+	}{{"ordinary", "fw/t", true}, {"shared", "$share/g/fw/t", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, r, sess, dur, key, pi := testWithholdAtTheCap(t, "fw-capacity-order-"+tc.name, tc.filter)
+			sess.mu.Lock()
+			_, fast := sess.deferredFast[key]
+			orders := sess.earlierWithheldLocked(dur, key.sseq+1)
+			sess.mu.Unlock()
+			if fast || orders != tc.orders {
+				t.Fatalf("a capacity marker: fast-caused %v, orders later offers %v, want false and %v", fast, orders, tc.orders)
+			}
+			testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
+			testHintReadFirst(t, r, "fw/t", "m1")
+		})
+	}
+}
+
+// testWithholdAtTheCap has a client subscribed to filter, which matches "fw/t", hold m0 unanswered at a
+// Receive Maximum of 1 and m1 withheld at the cap behind it. It returns the client's connection, its
+// session, the durable, m1's marker and m0's identifier.
+func testWithholdAtTheCap(t *testing.T, id, filter string) (net.Conn, *mqttReader, *mqttSession, string, mqttDeferredKey, uint16) {
+	t.Helper()
+	o := testMQTTDefaultOptionsV5()
+	o.MQTT.AckWait = time.Minute
+	s := testMQTTRunServer(t, o)
+	t.Cleanup(func() { testMQTTShutdownServer(s) })
+	c, r, _ := testHintConnect(t, o, id, 10, 0)
+	t.Cleanup(func() { c.Close() })
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: 1}})
+	pc, pr := testHintPublisher(t, o, id)
+	t.Cleanup(func() { pc.Close() })
+	sess := testMQTTResidentSession(t, s, id)
 	sess.mu.Lock()
-	sess.rmax = 1
+	sess.rmax = 1 // below what the consumer was created to offer
 	sess.mu.Unlock()
-	rig.publish(0)
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, "fw/t", mqttPubQos1, []byte("m0"))
+	testMQTTPubV5Props(t, pc, pr, 1, false, 1, "fw/t", []byte("m0"), nil)
+	pi := testHintReadFirst(t, r, "fw/t", "m0")
 	sess.mu.Lock()
 	dur := sess.pendingPublish[pi].jsDur
 	sess.mu.Unlock()
-	rig.publish(1)
+	testMQTTPubV5Props(t, pc, pr, 1, false, 2, "fw/t", []byte("m1"), nil)
 	var key mqttDeferredKey
 	checkFor(t, 10*time.Second, 5*time.Millisecond, func() error {
 		sess.mu.Lock()
@@ -1984,15 +2015,7 @@ func TestQoS1FastCapacityMarkerOrdersNothing(t *testing.T) {
 		}
 		return errors.New("m1 was not withheld at the cap")
 	})
-	sess.mu.Lock()
-	_, fast := sess.deferredFast[key]
-	orders := sess.earlierWithheldLocked(dur, key.sseq+1)
-	sess.mu.Unlock()
-	if fast || orders {
-		t.Fatalf("a capacity marker orders later offers: fast-caused %v, orders %v", fast, orders)
-	}
-	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
-	testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, "fw/t", mqttPubQos1, []byte("m1"))
+	return c, r, sess, dur, key, pi
 }
 
 // TestQoS1FastPubAckCountsOnlyOnTheConsumingBinding (I-a, round 1 F5b): a PUBACK settles a fast
@@ -2379,40 +2402,33 @@ func TestQoS1FastStaleUnsentDiscardLeavesAnotherDeliverysHold(t *testing.T) {
 	}
 }
 
-// TestQoS1FastCapacityMarkerNakLeavesNoReofferBarrier (consult 10, shared member resume): a plain
-// capacity marker NAKed when a slot frees is not recorded as a NAK awaiting its re-offer. In a shared
-// group that re-offer may go to another member and never reach this session, so recording it would
-// hold this member's next fresh offer of the durable back until AckWait; only a fast-caused withhold
-// is ordered that way.
-func TestQoS1FastCapacityMarkerNakLeavesNoReofferBarrier(t *testing.T) {
-	rig := newTestFastRig(t, "fw-capacity-nak", time.Minute)
-	_, sub, _ := testFastRigSub(t, rig)
-	sess, dur := rig.sess, sub.mqtt.jsDur
-	capacity := mqttDeferredKey{jsDur: dur, sseq: 900}
-	fast := mqttDeferredKey{jsDur: dur, sseq: 950}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	sess.recordWithheldAttemptLocked(dur, capacity.sseq, "ack.900", mqttOfferOrigin{})
-	sess.recordFastWithheldLocked(dur, fast.sseq, "ack.950", mqttOfferOrigin{})
-	if _, ok := sess.deferred[capacity]; !ok {
-		t.Fatal("fixture: the capacity marker was not recorded")
+// TestCapacityMarkerNakIsAReofferBarrierForItsOrdinaryDurableOnly: a capacity marker NAKed when a slot
+// frees is recorded as awaiting its re-offer (issue #331), except a shared group's: that re-offer may
+// go to another member and never reach this session, so recording it would hold this member's next
+// fresh offer of the durable back until AckWait.
+func TestCapacityMarkerNakIsAReofferBarrierForItsOrdinaryDurableOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, filter string
+		barrier      bool
+	}{{"ordinary", "fw/t", true}, {"shared", "$share/g/fw/t", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, r, sess, dur, key, _ := testWithholdAtTheCap(t, "fw-capacity-nak-"+tc.name, tc.filter)
+			sess.mu.Lock()
+			sess.rmax = 2 // a slot frees
+			naks := sess.deferredNaksLocked()
+			_, naked := sess.deferredNaked[key]
+			held := sess.earlierWithheldLocked(dur, key.sseq+1)
+			sess.mu.Unlock()
+			if len(naks) != 1 {
+				t.Fatalf("fixture: the freed slot NAKed %q, want the one capacity marker", naks)
+			}
+			if naked != tc.barrier || held != tc.barrier {
+				t.Fatalf("a capacity marker's NAK: recorded as a re-offer barrier %v, a later offer held back %v, want %v", naked, held, tc.barrier)
+			}
+			sess.sendDeferredNaks(naks)
+			testHintReadFirst(t, r, "fw/t", "m1")
+		})
 	}
-	if _, ok := sess.deferred[fast]; !ok {
-		t.Fatal("fixture: the fast-caused marker was not recorded")
-	}
-	sess.deferredNaksLocked()
-	_, capNaked := sess.deferredNaked[capacity]
-	_, fastNaked := sess.deferredNaked[fast]
-	if capNaked {
-		t.Fatal("a capacity marker's NAK was recorded as a re-offer barrier")
-	}
-	if !fastNaked {
-		t.Fatal("fixture: a fast-caused marker's NAK was not recorded as a re-offer barrier")
-	}
-	if sess.earlierWithheldLocked(dur, capacity.sseq+1) {
-		t.Fatal("an offer after a NAKed capacity marker is held back")
-	}
-	delete(sess.deferredNaked, fast)
 }
 
 // TestQoS1FastSectionEndedByAResumeKeepsACheckpointedObligation: an ordinary fast send section

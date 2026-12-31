@@ -722,20 +722,29 @@ type mqttSession struct {
 	// transmitted before can have a re-offer withheld too, and DUP is the entry's
 	// transmitted bit (issue #76). In-memory only, naturally bounded by the
 	// consumers' MaxAckPending.
+	// A marker orders later offers of its durable (withheld_order.go), by these, guarded by mu:
 	// deferredNaked: withheld sources a NAK has asked JetStream to re-offer, and whose re-offer has
-	// not reached a callback yet, by when the NAK was sent (qos1_fast.go, earlierWithheldLocked):
-	// a later source's offer must not overtake them while their markers are gone. Guarded by mu.
+	// not reached a callback yet, by when the NAK was sent: a later source's offer must not overtake
+	// them while their markers are gone.
 	// deferredAt: when each withheld marker was recorded (recordWithheldAttemptLocked): a marker
-	// orders later offers of its durable for one AckWait, no longer (earlierWithheldLocked). Guarded
-	// by mu.
+	// orders later offers for one AckWait, no longer.
+	// withheldExpires: when the message of a withheld, NAKed or allocated source expires, where it does
+	// and that is known: a place orders nothing from then on.
 	// deferredFast: the withheld markers the QoS 1 fast path caused (a pending source verdict, a
-	// checkpoint admission refusal, a licence refused after tracking, an offer withheld behind one of
-	// these): only they order later offers of their durable (earlierWithheldLocked). A plain
-	// in-flight-cap refusal orders nothing. Guarded by mu.
-	deferredFast  map[mqttDeferredKey]struct{}
-	deferredAt    map[mqttDeferredKey]time.Time
-	deferredNaked map[mqttDeferredKey]time.Time
-	deferred      map[mqttDeferredKey]string
+	// checkpoint admission refusal, a licence refused after tracking): the end of that condition
+	// re-offers them, not a freed slot.
+	// deferredRefused: the withheld markers whose admission was refused, by when a release pass may ask
+	// for them again (noteAdmissionRefusedLocked).
+	// withheldWake is the scheduled release pass no event runs.
+	deferredFast    map[mqttDeferredKey]struct{}
+	deferredRefused map[mqttDeferredKey]time.Time
+	deferredAt      map[mqttDeferredKey]time.Time
+	deferredNaked   map[mqttDeferredKey]time.Time
+	withheldExpires map[mqttDeferredKey]int64
+	// withheldExpiresMax: the size at which withheldExpires drops what nothing reads any more.
+	withheldExpiresMax int
+	deferred           map[mqttDeferredKey]string
+	withheldWake       *mqttWithheldWake
 
 	// THE RESUME CUTOFF (issue #170). resumeReadBy is the binding connection whose
 	// resendPendingRedelivery has read sess.deferred, set in the same sess.mu section as that

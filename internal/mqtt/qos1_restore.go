@@ -262,8 +262,8 @@ func (sess *mqttSession) settleRestoredBelowFloor(dur string, floor uint64, dele
 }
 
 // dropSettledOrderLocked removes the ordering markers of dur's sources at or below floor (all of
-// them when the consumer is deleted): a withheld order reply, a NAKed-offer marker and a fast
-// withheld marker, so no later delivery waits on a re-offer the decline will take.
+// them when the consumer is deleted): a withheld order reply, a NAKed-offer marker and a withheld
+// marker, so no later delivery waits on a re-offer the decline will take.
 //
 // Session lock held on entry.
 func (sess *mqttSession) dropSettledOrderLocked(dur string, floor uint64, deleted bool) {
@@ -272,7 +272,11 @@ func (sess *mqttSession) dropSettledOrderLocked(dur string, floor uint64, delete
 		maps.DeleteFunc(r.orderReplies, func(k mqttDeferredKey, _ string) bool { return settled(k) })
 	}
 	maps.DeleteFunc(sess.deferredNaked, func(k mqttDeferredKey, _ time.Time) bool { return settled(k) })
-	maps.DeleteFunc(sess.deferredFast, func(k mqttDeferredKey, _ struct{}) bool { return settled(k) })
+	for k := range sess.deferred {
+		if settled(k) {
+			sess.dropMarkerLocked(k)
+		}
+	}
 }
 
 // sourceSettledHereLocked reports a re-offer of a source this session settled: one it acknowledged,
@@ -503,7 +507,8 @@ func (sess *mqttSession) takeRestoredHintsLocked() []string {
 // gone, so neither its record nor any allocation installed for it may ever be armed or sent here, and
 // an armed one is disarmed, whatever state either had when the read was taken. Its identifier and
 // charge stay. Its own place in its durable's order goes: no re-offer of it is awaited, so neither its
-// withheld order reply nor a NAKed-offer marker may hold a later delivery (earlierWithheldLocked).
+// withheld order reply nor a withheld or NAKed-offer marker may hold a later delivery
+// (earlierWithheldLocked).
 //
 // Session lock held on entry.
 func (sess *mqttSession) excludeRestoredHintLocked(dur string, sseq uint64) {
@@ -515,7 +520,7 @@ func (sess *mqttSession) excludeRestoredHintLocked(dur string, sseq uint64) {
 		delete(r.orderReplies, k)
 	}
 	delete(sess.deferredNaked, k)
-	delete(sess.deferredFast, k)
+	sess.dropMarkerLocked(k)
 	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.jsDur == dur && ack.sseq == sseq {
 			sess.endReplayHintLocked(pi, ack) // an armed replay hint ends too

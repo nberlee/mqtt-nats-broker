@@ -119,9 +119,10 @@ func TestOrdinaryAdmissionRefusesQoS1BeforeAnyWrite(t *testing.T) {
 		t.Fatalf("a register stands for the refused QoS 1 admission: %+v (%v)", cur, err)
 	}
 
-	// CONTROL: the next delivery of the same source, at QoS 2, is admitted on the same fixture.
-	pi2, nonce2 := testAllocateOrdinary(t, e, testRealPubRelSrcSeq+1)
-	if !e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq+1, nonce2, nil) {
+	// CONTROL: the next delivery of the same source, at QoS 2, is admitted on the same fixture. It is the
+	// refused message's re-offer: a later message would wait for it (withheld_order.go).
+	pi2, nonce2 := testAllocateOrdinary(t, e, testRealPubRelSrcSeq)
+	if !e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce2, nil) {
 		t.Fatal("control: the QoS 2 admission on the same fixture was refused")
 	}
 	if writes.Load() == 0 {

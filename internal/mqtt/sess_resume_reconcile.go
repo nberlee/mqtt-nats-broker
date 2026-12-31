@@ -554,7 +554,7 @@ func (as *mqttAccountSessionManager) reconcileResumedConsumers(sess *mqttSession
 		for _, cc := range created {
 			for key := range sess.deferred {
 				if key.jsDur == cc.Durable {
-					delete(sess.deferred, key)
+					sess.dropMarkerLocked(key)
 				}
 			}
 		}
@@ -697,7 +697,7 @@ func (as *mqttAccountSessionManager) reconcileResumedConsumers(sess *mqttSession
 			// on every resume. Same reasoning as undo's purge of created durables.
 			for key := range sess.deferred {
 				if key.jsDur == e.cc.Durable {
-					delete(sess.deferred, key)
+					sess.dropMarkerLocked(key)
 				}
 			}
 		}

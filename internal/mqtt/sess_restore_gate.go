@@ -312,10 +312,13 @@ func (sess *mqttSession) refundSharedCharges(fromSubProto bool, charges []mqttSh
 // restore verdict's arm and the post-verdict re-check arm owe the client exactly the
 // same thing.
 //
+// expires is when the message expires (mqttMessageExpiresAt), which bounds the place the offer keeps
+// in its durable's order.
+//
 // No lock held on entry.
-func (sess *mqttSession) recordWithheldDelivery(cc *client, sub *subscription, reply string) {
+func (sess *mqttSession) recordWithheldDelivery(cc *client, sub *subscription, reply string, expires int64) {
 	sess.mu.Lock()
-	nak := sess.recordWithheldDeliveryLocked(cc, sub, reply)
+	nak := sess.recordWithheldDeliveryLocked(cc, sub, reply, expires)
 	sess.mu.Unlock()
 	sess.publishLateNAKs(nak)
 }
@@ -378,7 +381,7 @@ func (sess *mqttSession) recordWithheldDelivery(cc *client, sub *subscription, r
 // deleted by the first reader pass that finds its absence settled.
 //
 // sess.mu held on entry.
-func (sess *mqttSession) recordWithheldDeliveryLocked(cc *client, sub *subscription, reply string) (lateNAK string) {
+func (sess *mqttSession) recordWithheldDeliveryLocked(cc *client, sub *subscription, reply string, expires int64) (lateNAK string) {
 	if sub == nil || sub.mqtt == nil || sub.mqtt.jsDur == _EMPTY_ {
 		return _EMPTY_
 	}
@@ -391,7 +394,9 @@ func (sess *mqttSession) recordWithheldDeliveryLocked(cc *client, sub *subscript
 	}
 	// A re-offer of a sequence that already has an exchange is that exchange's to replay, and
 	// records nothing (issue #162): the writer refuses a mapped sequence.
-	outcome := sess.recordWithheldAttemptLocked(sub.mqtt.jsDur, sseq, reply, mqttOriginOf(sub, cc))
+	origin := mqttOriginOf(sub, cc)
+	origin.expires = expires
+	outcome := sess.recordWithheldAttemptLocked(sub.mqtt.jsDur, sseq, reply, origin)
 	if h := mqttTestWithheldDecidedV.Load(); h != nil {
 		(*h)(sub.mqtt.jsDur, sseq, outcome == mqttWithheldRecorded)
 	}
