@@ -12036,26 +12036,36 @@ fail, not who moved the record. The other marker consumers (`opReleaseHolds`'
 recompositions, the resume's replacement-consumer claim) re-attempt on exactly what they
 would re-attempt on when the store's CAS returned 10071 a moment later.
 
+**The acquisition of an admitted delivery is extended by the same rule**, a flush's batched
+one (`acquirePublishActions`) and a single one (`acquirePublishAction`) alike. An admitted
+delivery that was not sent holds no later one back: its source is mapped, so it has no
+place among the withheld offers, and its re-offer comes an AckWait later. At the client's
+Receive Maximum slots free one at a time, so most deliveries are acquired alone there,
+while the client's own acknowledgements write the authority. Each attempt is composed from
+fresh reads of the authority, the exchange, the register and a shared delivery's election.
+An attempt whose outcome is unknown ends the eligibility for good, whatever the later ones
+return. Only a delivery callback's section is extended: a retained replay's has no
+callback lifecycle, keeps the budget, and is retried by its driver.
+
 It is bounded by the connection's life, not by time: a periodic give-up while the
 connection lives would reorder exactly as before. A subscription can therefore stall for
-as long as its admissions keep losing, and the session's background authority writers
-stay yielded meanwhile (`docs/CONFORMANCE.md`). Making the losses rarer is the
-delivery-protocol redesign's business, not this extension's.
+as long as its admissions or acquisitions keep losing, and the session's background
+authority writers stay yielded meanwhile (`docs/CONFORMANCE.md`). Making the losses rarer
+is the delivery-protocol redesign's business, not this extension's.
 
 **A QoS 2 burst is where it shows**
 ([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270)). Each recorded
 PUBREC is followed by its PUBREL acquisition (`admitStoredPubRel` to
-`acquirePubRelThroughAuthority`), which writes the next authority revision. A delivery
-admission, single or batched, or a flush's batched acquisition, whose authority snapshot
-one of those acquisitions overtakes loses on the authority predecessor check, and under
-this extension it can keep losing for as long as they keep landing; nothing bounds that.
-A single acquisition (`acquirePublishAction`) has no extension and stops at its foreground
-budget. In the measured workload (16 publishers, one subscriber, 2,000 QoS 2 messages, one
-run per arm), the subscriber received in bursts separated by 1-6 s pauses on `main`. Each
-pause held 11-81 losing delivery commits while the previous burst's PUBREL acquisitions
-landed. Serializing the session's authority-moving writers in-process removed the pauses,
-but that experiment observed no end-to-end improvement: the work moved from the receipt
-interval into settlement.
+`acquirePubRelThroughAuthority`), which writes the next authority revision. A delivery's
+admission or acquisition, single or batched, whose authority snapshot one of those
+acquisitions overtakes loses on the authority predecessor check, and under this extension
+it can keep losing for as long as they keep landing; nothing bounds that. In the measured
+workload (16 publishers, one subscriber, 2,000 QoS 2 messages, one run per arm), the
+subscriber received in bursts separated by 1-6 s pauses on `main`. Each pause held 11-81
+losing delivery commits while the previous burst's PUBREL acquisitions landed. Serializing
+the session's authority-moving writers in-process removed the pauses, but that experiment
+observed no end-to-end improvement: the work moved from the receipt interval into
+settlement.
 
 ### A subscription's fresh deliveries are admitted in batches
 

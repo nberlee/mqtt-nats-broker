@@ -2045,9 +2045,9 @@ by that walk; the census still reads every position. A restore of the stream und
 running brokers would leave stale identities the same way, so a restore requires every
 broker stopped.
 
-**And a subscription can stall.** An admission, or a flush's batched acquisition, that
-loses only to stale expectations is re-attempted for its connection's life rather than
-abandoned (an abandoned offer's re-offer can arrive behind later messages, next section).
+**And a subscription can stall.** A delivery's admission or acquisition that loses only to
+stale expectations is re-attempted for its connection's life rather than given up (the
+re-offer can arrive behind later messages, next section).
 A subscription whose admissions or acquisitions keep losing stops delivering until they
 win or the connection closes; the session's background authority writers stay yielded
 meanwhile, and a stalled acquisition keeps its flush's sections open and their identifiers
@@ -2096,8 +2096,10 @@ topic-filter+QoS stream rides a single ordered carrier (one core-NATS subscripti
 carrier is ordered only while no delivery is abandoned and re-offered: later messages wait
 for the re-offer, for at most an AckWait ("Publish order across withheld offers holds for
 an AckWait"), but those already allocated when the delivery was abandoned (the rest of its
-batch) reach the client first. An admission defeated only by stale
-expectations is re-attempted for the connection's life instead of abandoned
+batch) reach the client first. So does every later message when a delivery was admitted
+and its send then gave up (a store failure, a lost response): nothing waits for that one,
+and it is sent an AckWait later. An admission or a send defeated only by stale
+expectations is re-attempted for the connection's life instead of given up
 (docs/ARCHITECTURE.md, "An admission defeated only by contention keeps the subscription's
 order"), which removes that route. It is not a universal ordering guarantee: an admission
 refused for any other reason (a dependency not ready, a withholding, a closing connection)

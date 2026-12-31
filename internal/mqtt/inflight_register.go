@@ -7592,6 +7592,15 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 		sess.resolveUnacquiredPublishAction(c, tok, expectAcq, cur.Claim, cur.ClaimSeq)
 		return false
 	}
+	// A DELIVERY CALLBACK'S SECTION THAT LOSES ONLY TO STALE EXPECTATIONS KEEPS ITS PLACE, under the
+	// delivery entrance's contention extension, as its admission and a flush's batched acquisition do:
+	// admitted and unsent, it orders nothing, so giving up lets every later delivery pass it until an
+	// AckWait re-offers it. A section without the callback's lifecycle (a retained replay's) has an
+	// owner that retries it, and keeps the budget.
+	var ext *mqttDeliveryContentionExtension
+	if foreground && tok.life != nil {
+		ext = newDeliveryContentionExtension(sess, c, tok.life)
+	}
 	var acquired *mqttOutboundAction
 	for attempt := 0; ; attempt++ {
 		if tok.admit != nil && !tok.admit() {
@@ -7642,15 +7651,23 @@ func (sess *mqttSession) acquirePublishAction(c *client, pi uint16, tok *mqttSen
 		// attempt admitted before the announcement can still commit, at most one per background
 		// writer, so mqttForegroundAcquireAttempts cannot all be lost to them. Each re-attempt is
 		// spaced by the shared contention wait before its fresh reads, which is all that stands
-		// against a FOREGROUND burst (acknowledgement advances); that one is not bounded.
+		// against a FOREGROUND burst (acknowledgement advances); that one is not bounded, and past the
+		// budget only the extension outlasts it.
 		budget := mqttInflightStoreAttempts
 		if foreground {
 			budget = fg.budget(mqttForegroundAcquireAttempts)
 		}
-		if attempt+1 < budget {
-			if foreground {
-				sess.authorityContentionWait()
-			}
+		again := attempt+1 < budget
+		if ext != nil {
+			ext.noteWrite(aqerr)
+		}
+		switch {
+		case again && foreground:
+			sess.authorityContentionWait()
+		case !again && ext != nil:
+			again = ext.extend(attempt+1, aqerr) // spaces the next attempt itself
+		}
+		if again {
 			rcur, rsmsg, rlerr := as.loadInflightRecord(tok.slot.name.subject)
 			if rlerr != nil || rsmsg == nil || rcur == nil ||
 				rcur.Nonce != tok.slot.nonce || rcur.State != mqttInflightPublish ||

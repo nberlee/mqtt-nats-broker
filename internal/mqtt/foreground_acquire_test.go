@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"errors"
 	"net"
 	"runtime"
 	"strings"
@@ -134,17 +135,26 @@ func TestMQTTForegroundAcquireAnnouncesAcrossItsAttempts(t *testing.T) {
 }
 
 // TestMQTTForegroundAcquireBudgetOutlastsTheBackgroundWriters: the acquisition survives one lost
-// attempt per background writer and transmits at once, and one more loss than that is left to the
-// redelivery. The losses are the production CAS rejection, injected at the commit, so the count is
-// exact; each re-attempt is preceded by the shared contention wait.
+// attempt per background writer and transmits at once. Past that budget it goes on only while it has
+// lost to nothing but stale expectations, whichever way they were refused: one other failure, first
+// or last, leaves the delivery to the redelivery. The losses are injected at the commit, so the count
+// is exact; each re-attempt is preceded by the shared contention wait.
 func TestMQTTForegroundAcquireBudgetOutlastsTheBackgroundWriters(t *testing.T) {
+	const budget = mqttForegroundAcquireAttempts
 	for _, tc := range []struct {
 		name  string
-		lose  int
-		inBud bool
+		lose  int  // attempts lost on the first offer
+		other int  // the one of them that is no stale expectation; 0 for none
+		lands bool // that one lands, and only its response is lost
+		sent  bool // by the first offer
 	}{
-		{name: "one loss per background writer", lose: mqttBackgroundAuthorityWriters, inBud: true},
-		{name: "one loss more", lose: mqttBackgroundAuthorityWriters + 1, inBud: false},
+		{name: "one loss per background writer", lose: mqttBackgroundAuthorityWriters, sent: true},
+		{name: "one loss more, all stale", lose: budget, sent: true},
+		{name: "many losses, all stale", lose: 2 * budget, sent: true},
+		{name: "one loss more, the first a failure", lose: budget, other: 1},
+		{name: "one loss more, the last a failure", lose: budget, other: budget},
+		{name: "past the budget, then a failure", lose: budget + 2, other: budget + 2},
+		{name: "past the budget, then a lost response", lose: budget + 2, other: budget + 2, lands: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rig := testAcquireRigUp(t, "fgacq-bud", 2*time.Second)
@@ -153,10 +163,21 @@ func TestMQTTForegroundAcquireBudgetOutlastsTheBackgroundWriters(t *testing.T) {
 				if at.Attempt == nil || at.Attempt.ID != rig.id || at.Attempt.Op != "op-acquire-publish" {
 					return send()
 				}
-				if int(attempts.Add(1)) <= tc.lose {
+				switch n := int(attempts.Add(1)); {
+				case n > tc.lose:
+					return send()
+				case n == tc.other:
+					if tc.lands {
+						if _, err := send(); err != nil {
+							t.Errorf("fixture: the attempt whose response is lost must land: %v", err)
+						}
+					}
+					return 0, errors.New("injected: no response")
+				case n%2 == 0:
+					return 0, mqttStaleExpectationf("injected at the write boundary")
+				default:
 					return 0, ApiErrors[JSStreamWrongLastSequenceErrF]
 				}
-				return send()
 			}
 			rig.asm.jsa.testTransitionCommit.Store(&commit)
 			defer rig.asm.jsa.testTransitionCommit.Store(nil)
@@ -171,7 +192,7 @@ func TestMQTTForegroundAcquireBudgetOutlastsTheBackgroundWriters(t *testing.T) {
 
 			start := time.Now()
 			testMQTTPubV5Props(t, rig.cp, rig.rp, 2, false, 1, rig.topic, []byte("live"), nil)
-			if tc.inBud {
+			if tc.sent {
 				testMQTTReadPubV5Props(t, rig.c, rig.r, rig.topic, []byte("live"))
 				if el := time.Since(start); el >= rig.o.MQTT.AckWait {
 					t.Fatalf("the delivery took %v, which is the redelivery's (AckWait %v), not the first offer's",
@@ -188,9 +209,8 @@ func TestMQTTForegroundAcquireBudgetOutlastsTheBackgroundWriters(t *testing.T) {
 			if _, _, got := testMQTTReadPacketReady(rig.r, time.Second); got {
 				t.Fatal("a delivery was transmitted although every attempt of its budget was lost")
 			}
-			if n := attempts.Load(); int(n) != mqttForegroundAcquireAttempts {
-				t.Fatalf("the acquisition made %d attempts on the first offer, want its budget %d",
-					n, mqttForegroundAcquireAttempts)
+			if n := attempts.Load(); int(n) != tc.lose {
+				t.Fatalf("the acquisition made %d attempts on the first offer, want %d", n, tc.lose)
 			}
 			testMQTTReadPubV5Props(t, rig.c, rig.r, rig.topic, []byte("live"))
 		})
