@@ -1345,7 +1345,9 @@ addition to* its entry-count one, so a node pauses at least as readily as before
 - **Per-message TTL** and **JetStream double ack** (`AckPolicy` explicit with a
   confirmed acknowledgment), used where a cleanup must be known to have landed. The
   confirmation is an EMPTY reply with no header (`consumer.go` `sendAckReply`); a reply
-  carrying a `Status` is no confirmation, per the next bullet.
+  carrying a `Status` is no confirmation, per the next bullet. On one replica it is sent
+  before the consumer's state is on disk, so a killed server can forget what it confirmed
+  (`docs/known-upstream-issues.md`, ACKSYNC-BEFORE-STATE-WRITE).
 - **A publish nobody receives is answered with a header-only status.** nats.go sets
   `headers` and `no_responders` in CONNECT whenever the server supports headers
   (`connectProto`), with no option to opt out. The server, after trying local and gateway
