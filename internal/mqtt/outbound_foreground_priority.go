@@ -93,7 +93,8 @@ import (
 // What none of this covers, stated rather than implied: writes by another broker; the one recovery
 // exclusion, the adopted teardown's completion (finishAdoptedTeardown's settlement and close);
 // writes background code makes WITHOUT an admission (the retained PUBREL action drain's completion,
-// the denied delivery's disposal timer step, abandonOwnProposal's asynchronous settlement,
+// a PUBLISH section's token drain (drainPublishAction), which can cost the PUBREC that answers it an
+// attempt, the denied delivery's disposal timer step, abandonOwnProposal's asynchronous settlement,
 // record-driven expiry's clear through settleDiscardAuthority, and every unit of the custody
 // dispatcher: one that waited would hold all the others, and the hold releaser and the floor unit
 // (issue #319), which run while deliveries do not pause, write no authority and contend on the
