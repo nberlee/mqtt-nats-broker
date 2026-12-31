@@ -15241,13 +15241,22 @@ Writes outside the handshake are not covered by any of these budgets: another br
 one recovery exclusion, the adopted teardown's completion (`finishAdoptedTeardown`'s
 settlement and close); background code that writes without an admission, namely the
 retained PUBREL action drain's completion (`startActionDrain`, which the PUBCOMP of the same
-exchange waits for instead of losing an attempt to it), the ACL-denied delivery's
+exchange waits for instead of losing an attempt to it), the PUBLISH send section's token
+drain (`drainPublishAction`, below), the ACL-denied delivery's
 disposal timer step (`(*mqttDisposal).step`, from `armDisposalLocked`),
 `abandonOwnProposal`'s asynchronous settlement, record-driven expiry's clear
 (`settleDiscardAuthority`) and the custody dispatcher's units, of which the hold releaser
 and the floor unit write no authority and contend on the source resource and the ledger
 alone; foreground operations of the same client contending with each other; and store
 failures. Continuous foreground traffic can delay background work without bound.
+
+The drain of a PUBLISH's token and the successful PUBREC that answers that PUBLISH rewrite
+the same register and do not take turns
+([issue #325](https://github.com/nberlee/mqtt-nats-broker/issues/325)). When the drain clears
+the token between the PUBREC's read and its advance, the advance loses its exact-sequence
+CAS. The PUBREC then waits out the contention (10-25 ms), reads again and retries, within
+its `mqttPubRecAdvanceAttempts`. The announcement does not order this pair: the drain asks
+for no admission.
 
 The foreground waits for background work in one place only: an announced PUBCOMP step, and
 an announced PUBREL redispatch that drains its own action, may wait for the turn on that

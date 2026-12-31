@@ -1224,9 +1224,10 @@ leaves:
   outside the handshake can still exhaust its budget and, for a SUBSCRIBE claim, refuse
   the subscription: another broker, the adopted teardown's completion (the one recovery
   exclusion), background writes made without an admission (the retained PUBREL action
-  drain's completion, the denied delivery's disposal timer step, `abandonOwnProposal`'s
-  settlement, record-driven expiry's clear, the custody dispatcher's units; among those
-  the floor unit contends on the ledger and the source resource, several times in a row
+  drain's completion, a PUBLISH's token drain, the denied delivery's disposal timer step,
+  `abandonOwnProposal`'s settlement, record-driven expiry's clear, the custody dispatcher's
+  units; among those the floor unit contends on the ledger and the source resource, several
+  times in a row
   while it drains a long backlog), the same client's foreground operations contending with
   each other, and store failures; the spacing adds 70-175 ms then and bounds no latency.
   A PUBCOMP also WAITS for background work, with its connection's read loop: for the PUBREL
@@ -1234,6 +1235,14 @@ leaves:
   that exchange was handed to the completion worker, for that worker's terminal cleanup,
   whose record scan has no bound (docs/ARCHITECTURE.md, "A PUBREL's drain and the PUBCOMP
   that answers it take turns").
+  A successful PUBREC can LOSE an attempt to the token drain of the PUBLISH it answers: it
+  uses up one of its eight attempts, and the connection's read loop waits 10-25 ms and reads
+  again. Together with other contention or store failures that can use up all eight. The
+  broker then reads the exchange once more: when that read shows the PUBREC recorded it
+  goes on, and otherwise it closes the connection of a live exchange. In four traced runs
+  of 200 shared QoS 2 deliveries on one server with a disk store, 201 of 800 PUBRECs lost
+  their first attempt this way, and each landed on its second
+  ([issue #325](https://github.com/nberlee/mqtt-nats-broker/issues/325)).
   Background authority work waits, and recovery of the client's roots is refused, while
   any foreground operation of that client is announced, so continuous foreground traffic
   on one client, or a foreground operation that never returns, delays its background work
