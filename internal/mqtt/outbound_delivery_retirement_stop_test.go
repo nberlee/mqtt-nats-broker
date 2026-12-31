@@ -414,25 +414,31 @@ func TestRetirementStopsABatchAcquisitionAtItsNextAttempt(t *testing.T) {
 	r.readAllOnce(n, 30*time.Second)
 }
 
-// TestRetirementStopsASingleAcquisitionAtItsNextAttempt: one delivery's section acquires alone; its
-// first attempt loses to contention as the incarnation begins retiring, and no second attempt is
-// made.
+// TestRetirementStopsASingleAcquisitionAtItsNextAttempt: one delivery's section acquires alone; an
+// attempt loses to contention as the incarnation begins retiring, its first or one past the budget,
+// and no further attempt is made.
 func TestRetirementStopsASingleAcquisitionAtItsNextAttempt(t *testing.T) {
-	r := newTestStopRig(t, "rs-acq-single", 2)
-	r.hooks(func(op string, _ int, _ *mqttAuthorityTransition) {
-		if op == "op-acquire-publish" && r.tr.Load() == nil {
-			r.stale()
-			r.closeTracker()
-		}
-	}, nil)
-	r.publish(r.qos, 0)
-	r.waitClosed()
-	r.expectNothingStarted("single acquisition", testDeliveryOps...)
-	if d := r.transmits.Load() - r.sentAt.Load(); d != 0 {
-		t.Fatalf("%d section(s) reached transmission after the incarnation began retiring", d)
+	for _, last := range []int{1, mqttForegroundAcquireAttempts + 2} {
+		t.Run(fmt.Sprintf("attempt %d", last), func(t *testing.T) {
+			r := newTestStopRig(t, fmt.Sprintf("rs-acq-single-%d", last), 2)
+			r.hooks(func(op string, n int, _ *mqttAuthorityTransition) {
+				if op == "op-acquire-publish" && r.tr.Load() == nil {
+					r.stale()
+					if n == last {
+						r.closeTracker()
+					}
+				}
+			}, nil)
+			r.publish(r.qos, 0)
+			r.waitClosed()
+			r.expectNothingStarted("single acquisition", testDeliveryOps...)
+			if d := r.transmits.Load() - r.sentAt.Load(); d != 0 {
+				t.Fatalf("%d section(s) reached transmission after the incarnation began retiring", d)
+			}
+			r.reopen()
+			r.readAllOnce(1, 30*time.Second)
+		})
 	}
-	r.reopen()
-	r.readAllOnce(1, 30*time.Second)
 }
 
 // testHeldStop observes the callback stopped by testStopAtHeldOffers: how many of ITS offers began
@@ -776,12 +782,18 @@ func TestRetirementStopsAnExpiredDeliverysDisposal(t *testing.T) {
 	}
 }
 
-// TestRetirementEndsAnExtendedAdmissionWhoseConnectionClosed: an admission extended past its budget
-// whose connection closes during the extension's wait — the tracker untouched — makes no further
-// attempt: the lifecycle is decided after the wait, before the write.
+// TestRetirementEndsAnExtendedAdmissionWhoseConnectionClosed: an admission, or a single acquisition,
+// extended past its budget whose connection closes during the extension's wait — the tracker
+// untouched — makes no further attempt: the lifecycle is decided after the wait, before the write.
 func TestRetirementEndsAnExtendedAdmissionWhoseConnectionClosed(t *testing.T) {
-	rig := newTestAdmissionContentionRig(t, "rs-extclose")
-	seen := rig.contendAdmissions(t, 1<<30, 0)
+	for _, op := range []string{"op-admit-publish", "op-acquire-publish"} {
+		t.Run(op, func(t *testing.T) { testExtensionEndsAtItsConnectionsClose(t, op) })
+	}
+}
+
+func testExtensionEndsAtItsConnectionsClose(t *testing.T, op string) {
+	rig := newTestAdmissionContentionRig(t, "rs-extclose-"+op)
+	seen := rig.contend(t, op, 1<<30, 0)
 	var at atomic.Int32
 	mqttTestAdmissionExtendedHook.Set(func(sess *mqttSession, _ int) {
 		if sess != rig.sess || at.Load() != 0 {
@@ -795,7 +807,7 @@ func TestRetirementEndsAnExtendedAdmissionWhoseConnectionClosed(t *testing.T) {
 	rig.publish(t, 0)
 	checkFor(t, 15*time.Second, 5*time.Millisecond, func() error {
 		if at.Load() == 0 {
-			return fmt.Errorf("the admission was never extended")
+			return fmt.Errorf("%s was never extended", op)
 		}
 		return nil
 	})

@@ -1083,7 +1083,15 @@ func TestAcquisitionBatchOversizeParticipantIsDisposedInPlace(t *testing.T) {
 // holder's token when the batch reads it falls out of the batch; once that holder lets go it is
 // acquired by the single route at its own turn and written in publish order in the same flush.
 func TestAcquisitionBatchFallsOutToTheSingleRoute(t *testing.T) {
-	rig := newTestBatchRig(t, "acq-fallout", 2, nil)
+	t.Run("at once", func(t *testing.T) { testBatchFallOut(t, 0) })
+	// The sections behind it have their actions already, and wait for its turn to end.
+	t.Run("losing past its budget", func(t *testing.T) { testBatchFallOut(t, mqttForegroundAcquireAttempts+2) })
+}
+
+// testBatchFallOut is TestAcquisitionBatchFallsOutToTheSingleRoute with the fallen-out participant's
+// first lose single attempts refused as stale.
+func testBatchFallOut(t *testing.T, lose int32) {
+	rig := newTestBatchRig(t, fmt.Sprintf("acq-fallout-%d", lose), 2, nil)
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var calls atomic.Int32
@@ -1131,10 +1139,24 @@ func TestAcquisitionBatchFallsOutToTheSingleRoute(t *testing.T) {
 			rec.fail("fixture: draining the foreign token: %v", err)
 		}
 	})
+	var lost atomic.Int32
+	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if at.Attempt != nil && at.Attempt.ID == sess.id && at.Attempt.Op == "op-acquire-publish" && fell.Load() &&
+			lost.Load() < lose {
+			lost.Add(1)
+			return 0, ApiErrors[JSStreamWrongLastSequenceErrF]
+		}
+		return send()
+	}
+	sess.jsa.testTransitionCommit.Store(&commit)
+	t.Cleanup(func() { sess.jsa.testTransitionCommit.Store(nil) })
 	const n = 16
 	rig.backlog(n)
 	rig.readInOrder(n)
 	rec.check(t)
+	if got := lost.Load(); got != lose {
+		t.Fatalf("fixture: %d single attempts were refused, want %d", got, lose)
+	}
 	if !fell.Load() {
 		t.Fatalf("fixture: the foreign-held participant was not in a batched flush")
 	}

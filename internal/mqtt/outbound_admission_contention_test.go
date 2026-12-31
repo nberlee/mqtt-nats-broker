@@ -95,8 +95,14 @@ func (rig *testAdmissionContentionRig) bumpAuthority(tenure string) error {
 // tenureAt (0: never) the write also moves the tenure.
 func (rig *testAdmissionContentionRig) contendAdmissions(t *testing.T, n, tenureAt int32) *atomic.Int32 {
 	t.Helper()
+	return rig.contend(t, "op-admit-publish", n, tenureAt)
+}
+
+// contend is contendAdmissions for the attempts of operation op.
+func (rig *testAdmissionContentionRig) contend(t *testing.T, op string, n, tenureAt int32) *atomic.Int32 {
+	t.Helper()
 	var seen atomic.Int32
-	testPresendFor(t, rig.sess, "op-admit-publish", _EMPTY_, func(*mqttAuthorityTransition) {
+	testPresendFor(t, rig.sess, op, _EMPTY_, func(*mqttAuthorityTransition) {
 		k := seen.Add(1)
 		if k > n {
 			return
@@ -106,7 +112,7 @@ func (rig *testAdmissionContentionRig) contendAdmissions(t *testing.T, n, tenure
 			tenure = mqttNewInflightNonce()
 		}
 		if err := rig.bumpAuthority(tenure); err != nil {
-			t.Errorf("contending admission attempt %d: %v", k, err)
+			t.Errorf("contending attempt %d of %s: %v", k, op, err)
 		}
 	})
 	return &seen
