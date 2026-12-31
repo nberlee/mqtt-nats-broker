@@ -35,6 +35,7 @@ The witness of issue #112 stops reproducing from v2.15.3 without an upstream cor
 2026-12-22, on the pin and on both projects' `main` (its section). Upstream reports filed
 independently by third parties and found on 2026-12-22 are linked from the sections they
 extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
+ACKSYNC-BEFORE-STATE-WRITE was found on 2026-12-31, on the pin.
 
 ## Index
 
@@ -49,6 +50,7 @@ extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
 | CONSUMERINFO-NONODE-NOTFOUND | A member holding a committed consumer's assignment, before its Raft node exists, answers consumer info "not found" after 500 ms, and wins when the leader answers slower | PR [#8894](https://github.com/nats-io/nats-server/pull/8894), released in v2.15.4, fixes PR [#8741](https://github.com/nats-io/nats-server/pull/8741) | nothing at the v2.15.4 floor; a v2.15.3 peer is below it | **Fixed in v2.15.4**, closed by the v2.15.4 pin and floor |
 | BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | PR [#9095](https://github.com/nats-io/nats-server/pull/9095) (the owner's, open): syncs only with `sync_interval: always` | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), and QoS 2 and shared-subscription QoS 1 delivery rates there, a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` (2026-12-23); with #9095's commit on v2.15.4, CONNECT p50 with 8 clients falls from 90.8 to 11.6 ms |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
+| ACKSYNC-BEFORE-STATE-WRITE ([issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335)) | On one replica, an acknowledgement is confirmed before the consumer's state is written, so a killed server offers the confirmed message again | Issue [#8821](https://github.com/nats-io/nats-server/issues/8821) (filed by a third party, open) with fix PR [#8947](https://github.com/nats-io/nats-server/pull/8947) (a contributor's, open) | a finished QoS 2 delivery after a kill of a single nats-server (a stated residual, not a blocker) | The older state reproduces the second delivery on v2.15.4 (3 of 3 restarts); the kill is reproduced in #8821, not here; same code on `main` (2026-12-31); the fix PR is not witness-tested here |
 
 ## MAXMSGSPER-REVIVAL: a limit-evicted record revives on raw-block recovery
 
@@ -596,3 +598,35 @@ the
 witness gives 6 of 2700 reads "not found", each right after that reader's own create
 (4 of 2700 on v2.15.2, 2026-12-16). When a release stops
 answering "not found" for an assigned stream, the pin moves onto it.
+
+## ACKSYNC-BEFORE-STATE-WRITE: an R1 acknowledgement is confirmed before it is on disk
+
+[issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335).
+
+**What.** On one replica, `consumer.updateAcks` (`server/consumer.go`) changes the state
+in memory and sends the confirmation. `consumerFileStore.flushLoop`
+(`server/filestore.go`) writes the state file afterwards, about ten times a second under
+load. A server killed in between comes back with the older state and offers the
+confirmed message again. On a replicated consumer the confirmation waits until the
+acknowledgement is committed.
+
+**Why it matters here.** The broker deletes a finished QoS 2 exchange's records on the
+acknowledgement floor it observed. When the message is still stored for another session
+and the broker restarted too, the new offer looks like a message the client never had
+(`docs/CONFORMANCE.md`, "A killed nats-server can offer a finished QoS 2 delivery
+again").
+
+**Witness.** A server and a broker restarted from a copy of the store in which the
+consumer's state file has its content from before the acknowledgement: the finished
+message was delivered twice in 3 of 3 runs on v2.15.4. The kill itself was not tried
+here; #8821 has a reproduction of it.
+
+**Upstream.** Issue [#8821](https://github.com/nats-io/nats-server/issues/8821), filed
+by a third party on 2026-11-01, is open and has no answer from a maintainer. PR
+[#8947](https://github.com/nats-io/nats-server/pull/8947), a contributor's, is open: the
+confirmation waits for the state to be written, one write for all that wait. It was
+read, not tested. The code is unchanged on `main` at `16441874`. It closes when a
+release with a correction is adopted under the ordinary reviewed-bump procedure.
+
+**Here.** A stated residual. The broker keeps no record of its own against it ("Boundary
+ruling").

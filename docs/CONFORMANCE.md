@@ -152,7 +152,11 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   freed slot NAKs the oldest withheld delivery, so JetStream redelivers in milliseconds
   rather than after AckWait (default 30 s); session resume drains deferred deliveries the
   same way. Spec5 [4.9]. Limits:
-  - Ordering is preserved on this path (ascending stream sequence, Spec5 §4.6).
+  - A freed slot releases withheld deliveries in ascending stream sequence, but does not
+    keep the slot for them: a QoS 2 delivery that arrives before the released one comes
+    back can take it, so on a stable connection an ordinary QoS 2 backlog larger than the
+    Receive Maximum can reach the client out of publish order
+    ([issue #331](https://github.com/nberlee/mqtt-nats-broker/issues/331)).
   - The released redelivery is a first transmission (DUP=0, [MQTT-3.3.1-1]): the withheld
     message was never sent. A re-offer of a message already sent is never recorded as
     withheld, so it never takes a freed slot's NAK; the resume's replay resends it.
@@ -2016,6 +2020,11 @@ runs each: 32.0-37.8 msg/s before, 41.0-56.3 after. Shared QoS 2 on R3, three ru
 standalone, two runs each: 7.6 before, 7.7-7.8 after, unchanged. The reads that prove or
 protect a write stay serial, and so do those of a QoS 2 admission and acquisition.
 
+A prototype that records a window of ordinary QoS 2 deliveries in one write, its
+measurements and what it still owes are in
+[issue #332](https://github.com/nberlee/mqtt-nats-broker/issues/332); it is not part of the
+broker.
+
 A QoS 2 delivery's PUBREL acquisition still CASes the authority record
 a flush's acquisition also CASes, so the two still contend
 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
@@ -2092,9 +2101,11 @@ expectations is re-attempted for the connection's life instead of abandoned
 (docs/ARCHITECTURE.md, "An admission defeated only by contention keeps the subscription's
 order"), which removes that route. It is not a universal ordering guarantee: an admission
 refused for any other reason (a dependency not ready, a withholding, a closing connection)
-still abandons its offer, and that re-offer still arrives late. The order is the intent on
-every path, and it is what justified rewriting three inherited upstream tests that
-asserted order across topics or QoS levels (`docs/PROVENANCE.md`): two
+still abandons its offer, and that re-offer still arrives late. So does a delivery that a
+replicated consumer's leader recorded and had not sent when the leadership changed: the
+next leader counts it as delivered and offers it again only after AckWait. The order
+is the intent on every path, and it is what justified rewriting three inherited upstream
+tests that asserted order across topics or QoS levels (`docs/PROVENANCE.md`): two
 Subscription-Identifier cases accept either arrival order of their topic/property pairs,
 and `TestMQTTv5OutboundTopicAliasMixedQoS` lets whichever QoS path arrives first bind the
 alias.
@@ -3137,6 +3148,21 @@ batches that admit or claim several deliveries at once, where by the source a cu
 can hold back several packets. Nor was any loss but the end of this one log: a power loss
 can also drop whole acknowledged writes, leave the six streams at different moments, and
 leave a hole inside a log, since nats-server recovers each block of a stream on its own.
+
+### A killed nats-server can offer a finished QoS 2 delivery again - UPSTREAM DEFECT
+
+[issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335),
+tracked in `docs/known-upstream-issues.md` (ACKSYNC-BEFORE-STATE-WRITE). On one replica,
+nats-server v2.15.4 confirms an acknowledgement before it writes the consumer's state to
+its file, which it does about ten times a second. A nats-server that is killed in
+between comes back without the last acknowledgements. If the message is still in
+`$MQTT_msgs` because another session owes it, the consumer offers it again. The broker
+deletes a finished exchange's records on the acknowledgement floor it observed, so after
+a restart of the broker too, nothing says that the client completed the exchange, and
+the message is delivered a second time under a new Packet Identifier. Reproduced for an
+ordinary subscription by restarting a server and a broker from a copied store with the
+older consumer state (3 of 3 runs); the kill itself was not tried here. The broker does
+not work around it.
 
 ### A reconnect racing its own DISCONNECT
 
