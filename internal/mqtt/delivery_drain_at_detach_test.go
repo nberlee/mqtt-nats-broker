@@ -899,8 +899,8 @@ func TestLateNAKIsIssuedAtMostOncePerSource(t *testing.T) {
 
 	// The first decision and a second for the same source, both through the predecessor's
 	// detached arm.
-	rig.sess.recordWithheldDelivery(predCli, predSub, reply)
-	rig.sess.recordWithheldDelivery(predCli, predSub, reply)
+	rig.sess.recordWithheldDelivery(predCli, predSub, reply, 0)
+	rig.sess.recordWithheldDelivery(predCli, predSub, reply, 0)
 	got := probe.decisionsFrom(dur, sseq, predCli)
 	if len(got) != 2 || got[0] != mqttWithheldNAKOwed || got[1] != mqttWithheldRecorded {
 		t.Fatalf("decisions for one source under one cutoff = %v, want NAK-owed then recorded", got)
@@ -1543,6 +1543,88 @@ func TestRolledBackUnsubscribeKeepsItsMarker(t *testing.T) {
 	}
 	if s, _, _, _, _ := ackReplyInfo(naks[0]); s != sseq {
 		t.Fatalf("the next freed slot NAK'd sequence %d, want %d", s, sseq)
+	}
+}
+
+// A packet that stages a drain takes the durable's withheld offers off and, before its save, puts them
+// back. When that save definitely fails, one whose admission was refused is still left alone until its
+// retry is due, and is then asked for.
+func TestARolledBackDrainKeepsARefusedOffersRetry(t *testing.T) {
+	for name, packet := range map[string]func(topic string) []byte{
+		"UNSUBSCRIBE": func(topic string) []byte {
+			w := newMQTTWriter(0)
+			w.WriteByte(mqttPacketUnsub | mqttUnsubscribeFlags)
+			w.WriteVarInt(2 + 2 + len(topic))
+			w.WriteUint16(9)
+			w.WriteBytes([]byte(topic))
+			return w.Bytes()
+		},
+		"SUBSCRIBE at QoS 0": func(topic string) []byte {
+			w := newMQTTWriter(0)
+			w.WriteByte(mqttPacketSub | mqttSubscribeFlags)
+			w.WriteVarInt(2 + 2 + len(topic) + 1)
+			w.WriteUint16(9)
+			w.WriteBytes([]byte(topic))
+			w.WriteByte(0)
+			return w.Bytes()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := drainRigStart(t, "refusedretry")
+			dur := rig.durable()
+			rig.sess.mu.Lock()
+			rig.sess.maxp = 1
+			rig.sess.mu.Unlock()
+			rig.publish("m1") // in flight, so the packet has a drain to stage
+			testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, rig.topic, mqttPubQos1, []byte("m1"))
+			rig.publish("m2") // withheld at the cap
+			var refused mqttDeferredKey
+			checkFor(t, testMQTTTimeout, 2*time.Millisecond, func() error {
+				rig.sess.mu.Lock()
+				defer rig.sess.mu.Unlock()
+				for k := range rig.sess.deferred {
+					refused = k
+				}
+				if refused.jsDur != dur {
+					return fmt.Errorf("m2 is not withheld: %v", rig.sess.deferred)
+				}
+				rig.sess.noteAdmissionRefusedLocked(refused.jsDur, refused.sseq)
+				rig.sess.deferredRefused[refused] = time.Now().Add(time.Hour)
+				return nil
+			})
+			staged := false
+			restore := setMQTTTestSessSaveHook(func(s *mqttSession) error {
+				if s != rig.sess {
+					return nil
+				}
+				s.mu.Lock()
+				staged = staged || len(s.drains) != 0
+				s.mu.Unlock()
+				return fmt.Errorf("injected definite save failure")
+			})
+			defer restore()
+			if _, err := testMQTTWrite(rig.c, packet(rig.topic)); err != nil {
+				t.Fatalf("writing the %s: %v", name, err)
+			}
+			checkFor(t, testMQTTTimeout, 2*time.Millisecond, func() error {
+				rig.sess.mu.Lock()
+				defer rig.sess.mu.Unlock()
+				if !staged || len(rig.sess.drains) != 0 || !rig.sess.recordReferencesDurableLocked(dur) {
+					return fmt.Errorf("the drain was not staged and rolled back: staged %v, drains %d", staged, len(rig.sess.drains))
+				}
+				return nil
+			})
+			rig.sess.mu.Lock()
+			defer rig.sess.mu.Unlock()
+			rig.sess.maxp = 100
+			if naks := rig.sess.deferredNaksLocked(); len(naks) != 0 {
+				t.Fatalf("a freed slot asked for the refused offer before its retry was due: %v", naks)
+			}
+			rig.sess.deferredRefused[refused] = time.Now()
+			if got := testNakedSources(t, rig.sess.deferredNaksLocked()); len(got) != 1 || got[0] != refused.sseq {
+				t.Fatalf("sources asked for once the retry was due: %v, want %d", got, refused.sseq)
+			}
+		})
 	}
 }
 

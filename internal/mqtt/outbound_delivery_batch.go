@@ -95,8 +95,8 @@ var mqttTestDeliveryCallbackDoneHook = new(mqttKnob[func(sub *subscription, col 
 // offer of a non-shared subscription that has more offers queued behind it is HELD (nothing is
 // read, allocated, acknowledged or recorded for it), up to the batch bound; the callback that finds
 // nothing more queued, or the bound reached, processes every held offer and then its own, in
-// arrival order, collecting the fresh deliveries among them, and admits and sends what it collected
-// (mqttDeliverQoS12Offer). An offer is never held when nothing is queued behind it, so a delivery
+// arrival order but for a withheld one that is back (orderHeldRun), collecting the fresh deliveries
+// among them, and admits and sends what it collected (mqttDeliverQoS12Offer). An offer is never held when nothing is queued behind it, so a delivery
 // at rest is processed by the callback that received it, with no added delay.
 //
 // A held offer is an unacknowledged JetStream delivery exactly like those still queued in the
@@ -119,15 +119,19 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 		}
 		return
 	}
-	held := sub.held
+	run := sub.held
 	sub.held = nil
 	sess := sub.client.mqtt.sess
 	col := &mqttDeliveryCollector{sess: sess, life: newDeliveryLifecycle(sess, sub.client)}
 	own := pc.pa.hdr
-	col.readElections(sub, append(held[:len(held):len(held)], mqttHeldOffer{subject: subject, reply: reply, rmsg: rmsg, hdr: own}))
-	for _, h := range held {
+	if !mqttHeldOfferListed(run, reply) {
+		run = append(run, mqttHeldOffer{subject: subject, reply: reply, rmsg: rmsg, hdr: own})
+	}
+	sess.orderHeldRun(run)
+	col.readElections(sub, run)
+	for _, h := range run {
 		if col.life.over() {
-			sess.recordWithheldStopped(col.life, sub, h.reply)
+			sess.recordWithheldStopped(col.life, sub, h.reply, mqttOfferExpiresAt(h.rmsg, h.hdr, h.reply))
 			continue
 		}
 		if oh := mqttTestDeliveryOfferHook.Get(); oh != nil {
@@ -137,16 +141,6 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 		mqttDeliverQoS12Offer(sub, pc, h.subject, h.reply, h.rmsg, col)
 	}
 	pc.pa.hdr = own
-	if !mqttHeldOfferListed(held, reply) {
-		if col.life.over() {
-			sess.recordWithheldStopped(col.life, sub, reply)
-		} else {
-			if oh := mqttTestDeliveryOfferHook.Get(); oh != nil {
-				oh(sub, reply, col)
-			}
-			mqttDeliverQoS12Offer(sub, pc, subject, reply, rmsg, col)
-		}
-	}
 	col.flush()
 	if col.fastSent > 0 {
 		sess.checkpointAtCallbackBoundary(col.life)

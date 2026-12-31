@@ -35,10 +35,14 @@ import (
 // same object compare equal, before and after it is reclaimed), and the one fact a decision
 // reads from the subscription, its drain state, is the drain cell, which holds no reference
 // back.
+//
+// expires is when the offered message expires (mqttMessageExpiresAt), 0 when it does not or is not
+// known here.
 type mqttOfferOrigin struct {
-	sub   weak.Pointer[subscription]
-	cc    weak.Pointer[client]
-	drain *mqttDetachDrain
+	sub     weak.Pointer[subscription]
+	cc      weak.Pointer[client]
+	drain   *mqttDetachDrain
+	expires int64
 }
 
 // mqttOriginOf names the offer's subscription and connection.
@@ -75,7 +79,8 @@ const (
 	// mqttWithheldRefused: nothing recorded (empty arguments, or a mapped sequence whose
 	// exchange owns the re-offer).
 	mqttWithheldRefused mqttWithheldOutcome = iota
-	// mqttWithheldRecorded: a marker names the source for a freed slot or a resume.
+	// mqttWithheldRecorded: a marker names the source for a freed slot or a resume, or it already was
+	// on its way back. The caller owes nothing.
 	mqttWithheldRecorded
 	// mqttWithheldNAKOwed: nothing recorded; the caller NAKs the reply after unlocking.
 	mqttWithheldNAKOwed
@@ -397,8 +402,7 @@ func (sess *mqttSession) markerOwnedLocked(o *mqttMarkerOwnership, k mqttDeferre
 		return true
 	}
 	if o.settled {
-		delete(sess.deferred, k)
-		delete(sess.deferredLate, k)
+		sess.dropMarkerLocked(k)
 	}
 	return false
 }
@@ -559,13 +563,7 @@ func (sess *mqttSession) handOffLateMarkersLocked(sub *subscription) []string {
 			sess.lateNAKed = make(map[mqttDeferredKey]struct{})
 		}
 		sess.lateNAKed[k] = struct{}{}
-		delete(sess.deferred, k)
-		delete(sess.deferredLate, k)
-		if _, fast := sess.deferredFast[k]; fast {
-			delete(sess.deferredFast, k)
-			sess.noteDeferredNakedLocked(k)
-		}
-		naks = append(naks, t.reply)
+		naks = append(naks, sess.takeMarkerLocked(k))
 	}
 	return naks
 }

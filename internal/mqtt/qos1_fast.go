@@ -232,7 +232,7 @@ func (sess *mqttSession) sendFastPublish(pc, cc *client, sub *subscription, pi u
 		if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast && ack.sseq == sseq &&
 			ack.jsDur == sub.mqtt.jsDur && ack.regNonce == nonce && !ack.fast.attempted() && ack.sendNonce == _EMPTY_ {
 			sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
-			if sess.recordFastWithheldLocked(sub.mqtt.jsDur, sseq, reply, mqttOriginOf(sub, cc)) == mqttWithheldNAKOwed {
+			if sess.recordFastWithheldLocked(sub.mqtt.jsDur, sseq, reply, ack.origin) == mqttWithheldNAKOwed {
 				owed = reply // the session was abandoned meanwhile (session_abandon.go)
 			}
 		}
@@ -671,45 +671,6 @@ func (sess *mqttSession) fastSettlementReply(rec *mqttFastSettlement) string {
 	return rec.reply
 }
 
-// earlierWithheldLocked reports whether an offer of durable dur earlier than sseq is still withheld:
-// a later one admitted first would overtake it once it is re-offered.
-//
-// Session lock held on entry.
-func (sess *mqttSession) earlierWithheldLocked(dur string, sseq uint64) bool {
-	// Each wait is bounded by the durable's own AckWait: after it JetStream re-offers a sequence that
-	// is still pending anyway, so one whose re-offer never comes (an expired or removed message)
-	// holds the durable back for no longer.
-	horizon := time.Now().Add(-sess.ackWaitForDurableLocked(dur))
-	for k := range sess.deferredFast {
-		if k.jsDur != dur || k.sseq >= sseq {
-			continue
-		}
-		if _, withheld := sess.deferred[k]; !withheld {
-			delete(sess.deferredFast, k) // its marker went another way
-			continue
-		}
-		if at, ok := sess.deferredAt[k]; ok && at.Before(horizon) {
-			continue
-		}
-		return true
-	}
-	// A NAKed one whose re-offer is still on its way counts too: its marker is gone, and the
-	// offer overtaking it would break the source's order.
-	for k, at := range sess.deferredNaked {
-		if k.jsDur != dur {
-			continue
-		}
-		if at.Before(horizon) {
-			delete(sess.deferredNaked, k)
-			continue
-		}
-		if k.sseq < sseq {
-			return true
-		}
-	}
-	return false
-}
-
 // ackWaitForDurableLocked is the AckWait durable was created with: a consumer keeps the value it
 // was created under across a configuration change, so the broker's current option is only the
 // fallback for a durable the session no longer names.
@@ -725,49 +686,6 @@ func (sess *mqttSession) ackWaitForDurableLocked(durable string) time.Duration {
 		return aw
 	}
 	return sess.ackWaitLocked()
-}
-
-// spendNakedMarkerLocked ends source k's NAKed-offer marker when its re-offer arrived and will never
-// be delivered on this binding (denied, or acknowledged on any path: recordAckedSourceLocked): the
-// offers withheld behind it are re-offered now, not at AckWait, their NAKs sent off the lock and off
-// the caller's path.
-//
-// Session lock held on entry.
-func (sess *mqttSession) spendNakedMarkerLocked(dur string, sseq uint64) {
-	k := mqttDeferredKey{jsDur: dur, sseq: sseq}
-	if _, ok := sess.deferredNaked[k]; !ok {
-		return
-	}
-	delete(sess.deferredNaked, k)
-	if naks := sess.deferredNaksLocked(); len(naks) != 0 {
-		go sess.sendDeferredNaks(naks)
-	}
-}
-
-// sendDeferredNaks NAKs subjects deferredNaksLocked returned. Session lock NOT held.
-func (sess *mqttSession) sendDeferredNaks(subjects []string) {
-	for _, subj := range subjects {
-		sess.jsa.sendMsg(subj, AckNak)
-	}
-}
-
-// noteDeferredNakedLocked records that withheld source k was NAKed and its marker removed: until its
-// re-offer reaches a callback, a later source of its durable waits behind it (earlierWithheldLocked).
-//
-// Session lock held on entry.
-func (sess *mqttSession) noteDeferredNakedLocked(k mqttDeferredKey) {
-	now := time.Now()
-	if sess.deferredNaked == nil {
-		sess.deferredNaked = make(map[mqttDeferredKey]time.Time)
-	}
-	// Entries past their durable's AckWait no longer order anything (earlierWithheldLocked): swept
-	// here, so a re-offer that never comes (a removed message) leaves nothing behind.
-	for old, at := range sess.deferredNaked {
-		if at.Before(now.Add(-sess.ackWaitForDurableLocked(old.jsDur))) {
-			delete(sess.deferredNaked, old)
-		}
-	}
-	sess.deferredNaked[k] = now
 }
 
 // ackWaitLocked is the AckWait the session's consumers are created with.

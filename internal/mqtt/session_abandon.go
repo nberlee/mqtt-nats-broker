@@ -74,6 +74,7 @@ func (sess *mqttSession) abandonLocked() []string {
 		return nil
 	}
 	sess.abandoned = true
+	sess.stopWithheldWakeLocked()
 	own := sess.markerOwnershipLocked()
 	var keys []mqttDeferredKey
 	for k := range sess.deferred {
@@ -93,13 +94,7 @@ func (sess *mqttSession) abandonLocked() []string {
 		if !sess.abandonClaimLocked(k) {
 			continue
 		}
-		naks = append(naks, sess.deferred[k])
-		delete(sess.deferred, k)
-		delete(sess.deferredLate, k)
-		if _, fast := sess.deferredFast[k]; fast {
-			delete(sess.deferredFast, k)
-			sess.noteDeferredNakedLocked(k)
-		}
+		naks = append(naks, sess.takeMarkerLocked(k))
 	}
 	if h := mqttTestSessionAbandonedV.Load(); h != nil {
 		(*h)(sess, len(naks))

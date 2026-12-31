@@ -218,6 +218,13 @@ func (sess *mqttSession) runAdmissionContinuityUnit(gen string, c *mqttAdmission
 	ok := false
 	if retire {
 		reply, ok = sess.retireAdmissionContinuityLocked(c)
+		switch k := (mqttDeferredKey{c.dur, c.seq}); {
+		case !ok:
+		case nak && reply != _EMPTY_:
+			sess.noteDeferredNakedLocked(k) // its place runs from the NAK below
+		default:
+			sess.spendNakedMarkerLocked(k.jsDur, k.sseq) // nothing will re-offer it for this session
+		}
 	} else if sess.admissionContinuity[mqttDeferredKey{c.dur, c.seq}] == c {
 		if again {
 			c.nextEligibleAt = time.Time{}

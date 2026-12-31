@@ -152,11 +152,11 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   freed slot NAKs the oldest withheld delivery, so JetStream redelivers in milliseconds
   rather than after AckWait (default 30 s); session resume drains deferred deliveries the
   same way. Spec5 [4.9]. Limits:
-  - A freed slot releases withheld deliveries in ascending stream sequence, but does not
-    keep the slot for them: a QoS 2 delivery that arrives before the released one comes
-    back can take it, so on a stable connection an ordinary QoS 2 backlog larger than the
-    Receive Maximum can reach the client out of publish order
-    ([issue #331](https://github.com/nberlee/mqtt-nats-broker/issues/331)).
+  - A freed slot releases withheld deliveries in ascending stream sequence, and a later
+    delivery of the same subscription waits until an earlier released one is back
+    (`docs/ARCHITECTURE.md`, "Withheld offers keep their durable's order"), for at most an
+    AckWait. A shared subscription's does not wait: the released one may go to another
+    member.
   - The released redelivery is a first transmission (DUP=0, [MQTT-3.3.1-1]): the withheld
     message was never sent. A re-offer of a message already sent is never recorded as
     withheld, so it never takes a freed slot's NAK; the resume's replay resends it.
@@ -528,7 +528,7 @@ evidence stands. Limits:
     session expiry. A
     corrupt or contradictory receipt decides nothing and keeps its batch (up to 256) and
     its share of the budget until the purge. A
-    generation whose budget is spent has fresh source deliveries withheld an AckWait at a
+    generation whose budget is spent has fresh source deliveries withheld 30 seconds at a
     time until settled batches are purged; a retained replay admission refused there is
     retried and, once attempts are spent, the snapshot is SKIPPED (the retained loss
     disposition stated under the retained replay).
@@ -2047,13 +2047,12 @@ broker stopped.
 
 **And a subscription can stall.** An admission, or a flush's batched acquisition, that
 loses only to stale expectations is re-attempted for its connection's life rather than
-abandoned (an abandoned offer's re-offer arrives behind later messages, next section). A
-subscription whose admissions or acquisitions keep losing stops delivering until they win
-or the connection closes; the session's background authority writers stay yielded
-meanwhile, and a stalled acquisition keeps its flush's sections open and their
-identifiers reserved. A QoS 2 burst stalls delivery this way temporarily: the
-subscription loses to the session's own PUBREL acquisitions, leaving 1-6 s pauses between
-bursts of receipts
+abandoned (an abandoned offer's re-offer can arrive behind later messages, next section).
+A subscription whose admissions or acquisitions keep losing stops delivering until they
+win or the connection closes; the session's background authority writers stay yielded
+meanwhile, and a stalled acquisition keeps its flush's sections open and their identifiers
+reserved. A QoS 2 burst stalls delivery this way temporarily: the subscription loses to
+the session's own PUBREL acquisitions, leaving 1-6 s pauses between bursts of receipts
 ([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270);
 docs/ARCHITECTURE.md, "A QoS 2 burst is where it shows").
 
@@ -2094,14 +2093,15 @@ normative statements end at MQTT-4.6.0-6). It does **not** order across topics o
 QoS levels. This broker **intends** that per-(Topic, QoS) order on every path: each
 topic-filter+QoS stream rides a single ordered carrier (one core-NATS subscription for QoS
 0, one JetStream push consumer for QoS 1 and 2) on a single dispatch goroutine. That
-carrier is ordered only while no delivery is abandoned and re-offered: a re-offer queues
-behind everything already pushed to the subscription, so the message it carries reaches
-the client after messages published later. An admission defeated only by stale
+carrier is ordered only while no delivery is abandoned and re-offered: later messages wait
+for the re-offer, for at most an AckWait ("Publish order across withheld offers holds for
+an AckWait"), but those already allocated when the delivery was abandoned (the rest of its
+batch) reach the client first. An admission defeated only by stale
 expectations is re-attempted for the connection's life instead of abandoned
 (docs/ARCHITECTURE.md, "An admission defeated only by contention keeps the subscription's
 order"), which removes that route. It is not a universal ordering guarantee: an admission
 refused for any other reason (a dependency not ready, a withholding, a closing connection)
-still abandons its offer, and that re-offer still arrives late. So does a delivery that a
+still abandons its offer, with that limit. Late, too, is a delivery that a
 replicated consumer's leader recorded and had not sent when the leadership changed: the
 next leader counts it as delivered and offers it again only after AckWait. The order
 is the intent on every path, and it is what justified rewriting three inherited upstream
@@ -2626,18 +2626,23 @@ Residuals:
   [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery (shared, retained
   replay) follows "MQTT 3.1.1 resends an unacknowledged register-backed delivery every
   AckWait".
-- **Publish order across withheld fast-path offers holds for an AckWait**
-  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244);
-  `docs/ARCHITECTURE.md`, "The QoS 1 fast path", admission and drains). An offer withheld
-  while a source verdict is pending, a checkpoint snapshot is in flight, or a drain or the
-  resume's restore blocks its durable is NAKed forward, and until its re-offer reaches a
-  callback no later offer of its durable is allocated ahead of it. An offer withheld only
-  at the client's Receive Maximum orders nothing; in a shared group its re-offer may go to
-  another member. A re-offer delayed past AckWait (a loaded server, a short AckWait) no
-  longer holds later offers back and can be overtaken. A resume's restored delivery asks
-  for its own re-offer at once (the redelivery hint), so later offers wait an AckWait
-  behind it only when its checkpoint entry recorded no delivery sequence or the hint goes
-  unanswered.
+- **Publish order across withheld offers holds for an AckWait** ([issue
+  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244), [issue
+  #331](https://github.com/nberlee/mqtt-nats-broker/issues/331); `docs/ARCHITECTURE.md`,
+  "Withheld offers keep their durable's order"). Until a withheld offer's re-offer reaches
+  a callback, no later offer of its ordinary durable is allocated ahead of it. A re-offer
+  delayed past AckWait (a loaded server, a short AckWait) no longer holds later offers
+  back and can be overtaken. A message an administrator removes from the stream while it
+  is withheld holds the later ones of its subscription back for that AckWait; one its
+  Message Expiry removes does not, unless it was restored after a restart or a move
+  between brokers and withdrawn before it was sent: its expiry is not known then. Nor does
+  one the client acknowledged, unless more than 1,024 later acknowledgements on its
+  subscription pushed it out of the broker's memory before its last copy arrived. When a
+  client reconnects, a message its old connection had received from JetStream and not yet
+  decided can be overtaken by those the new connection is given meanwhile. A resume's
+  restored delivery asks for its own re-offer at once (the redelivery hint), so later
+  offers wait an AckWait behind it only when its checkpoint entry recorded no delivery
+  sequence or the hint goes unanswered.
 - **Retained-message deliveries are covered across a restart, and so is the identifier**
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c): restored like
   an ordinary delivery (DUP when possibly sent) under the ledger's identifier. What

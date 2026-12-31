@@ -285,7 +285,9 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	sess.fastSettling = nil
 	// So are its redelivery hints, source verdicts and NAKed-in-flight sources.
 	sess.fastHintPIs, sess.replayHintPIs, sess.restoredHintsReady = nil, nil, false
-	sess.fastSources, sess.deferredNaked, sess.deferredAt, sess.deferredFast = nil, nil, nil, nil
+	sess.fastSources, sess.deferredNaked, sess.deferredAt, sess.deferredFast, sess.withheldExpires = nil, nil, nil, nil, nil
+	sess.deferredRefused = nil
+	sess.stopWithheldWakeLocked()
 	sess.floorSettled = nil
 	sess.terminalSources = nil
 	sess.terminalRetries = nil

@@ -879,7 +879,7 @@ func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscri
 	// (recordWithheldAttemptLocked, issue #162) — so the drop touches no started exchange.
 	for k := range sess.deferred {
 		if k.jsDur == cc.Durable {
-			delete(sess.deferred, k)
+			sess.dropMarkerLocked(k)
 		}
 	}
 	// The cancelled registrations go in AFTER that drop, which is why they were collected
@@ -1217,7 +1217,7 @@ func (sess *mqttSession) commitDrains() (withdrawn []mqttVoidedReg) {
 		// withheld sequence can still be re-offered — the delivery callback's unclaimed arm
 		// acknowledges it there. What ends is the marker's purpose, not the re-offer.
 		for k := range d.cancelled {
-			delete(sess.deferred, k)
+			sess.dropMarkerLocked(k)
 		}
 		d.cancelled = nil
 	}
@@ -4263,19 +4263,8 @@ func (sess *mqttSession) convertDowngradeCandidatesLocked(c *client, dels []*mqt
 		// (recordReferencedDurablesLocked) is deliberately not applied: stageDrain drops what is
 		// not re-installed, and filtering here would turn a reader into a deleter. The durable
 		// is the membership's own consumer, which the just-applied QoS 0 membership still
-		// references, so the filter would pass every marker anyway. A marker's late tag rides
-		// with it, so a re-install does not forget that its origin's drain owes the NAK
-		// (handOffLateMarkersLocked).
-		marks := make(map[mqttDeferredKey]string)
-		lateTags := make(map[mqttDeferredKey]mqttLateMarker)
-		for k, v := range sess.deferred {
-			if k.jsDur == dd.cc.Durable {
-				marks[k] = v
-				if t, ok := sess.deferredLate[k]; ok {
-					lateTags[k] = t
-				}
-			}
-		}
+		// references, so the filter would pass every marker anyway.
+		//
 		// c.mu inside sess.mu is the order closeSharedDeliveryLocked already uses. The
 		// subscription is still installed and still closed; stageDrain reads this
 		// packet's PRE-downgrade terms off it, which are the terms the drain owes.
@@ -4283,18 +4272,7 @@ func (sess *mqttSession) convertDowngradeCandidatesLocked(c *client, dels []*mqt
 		sub := c.subs[dd.cc.DeliverSubject]
 		c.mu.Unlock()
 
-		staged := sess.stageDrain(dd.sid, dd.cc, sub, mqttLicenceOf(c))
-
-		for k, v := range marks {
-			if sess.recordWithheldAttemptLocked(k.jsDur, k.sseq, v, mqttOfferOrigin{}) == mqttWithheldRecorded {
-				if t, ok := lateTags[k]; ok {
-					if sess.deferredLate == nil {
-						sess.deferredLate = make(map[mqttDeferredKey]mqttLateMarker)
-					}
-					sess.deferredLate[k] = t
-				}
-			}
-		}
+		staged, marks := sess.stageDrainKeepingMarksLocked(dd.sid, dd.cc, sub, mqttLicenceOf(c))
 		if !staged {
 			// Nothing provably started, or a held drain owns this sid. The ordinary
 			// destructive teardown stands, and its transmitted-register verdicts belong
