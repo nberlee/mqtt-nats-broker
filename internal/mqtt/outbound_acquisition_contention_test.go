@@ -174,12 +174,14 @@ func TestAcquisitionExtensionCoversEveryCallbackSection(t *testing.T) {
 		}
 		r.expectNothingStarted("fixture", "op-none")
 	}
-	t.Run("a retransmission", func(t *testing.T) {
-		r := newTestStopRigAckWait(t, "aq-retx", 2, 3*time.Second)
+	t.Run("a retransmission on the client's next connection", func(t *testing.T) {
+		r := newTestStopRigAckWait(t, "aq-retx", 1, 3*time.Second)
 		extended := testCountExtensions(t, r.ss)
 		lose(r, 1)
 		r.publish(2, 0)
 		r.checkPub("m0", false, false) // left unanswered
+		r.detach()
+		r.connectSubscriber(true)
 		flags, pi, _, payload := r.getPub()
 		if string(payload) != "m0" || flags&mqttPubFlagDup == 0 {
 			t.Fatalf("received %q with flags %x, want m0 with DUP", payload, flags)

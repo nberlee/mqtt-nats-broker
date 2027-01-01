@@ -29,7 +29,7 @@ import (
 // entry check, whose premise is that nothing was written, is never met, and nothing is written for
 // the item afresh.
 
-// testReadBackBatch tracks ordinary (QoS 2) deliveries of one subscription for a batched admission on
+// testReadBackBatch tracks shared QoS 1 deliveries of one subscription for a batched admission on
 // the real store.
 type testReadBackBatch struct {
 	e      *testInflightEnv
@@ -47,8 +47,9 @@ func testNewReadBackBatchOf(t *testing.T, clientID string, n int) *testReadBackB
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	dur, qos := testRealPubRelSrcDur, byte(2)
+	dur, qos := testSharedSrcDur, byte(1)
 	e.admissionPrerequisites(t, dur, qos)
+	shared := e.sharedDependency(t, dur)
 	b := &testReadBackBatch{e: e}
 	for sseq := uint64(41); sseq < 41+uint64(n); sseq++ {
 		e.sess.mu.Lock()
@@ -57,7 +58,7 @@ func testNewReadBackBatchOf(t *testing.T, clientID string, n int) *testReadBackB
 		if pi == 0 || !isNew {
 			t.Fatalf("fixture: tracking delivery %d allocated %d (new %v)", sseq, pi, isNew)
 		}
-		b.items = append(b.items, &mqttBatchAdmission{pi: pi, qos: qos, jsDur: dur, sseq: sseq, nonce: e.nonceOf(pi)})
+		b.items = append(b.items, &mqttBatchAdmission{pi: pi, qos: qos, jsDur: dur, sseq: sseq, nonce: e.nonceOf(pi), shared: shared})
 	}
 	e.acceptUnderServingAuthority(t)
 	e.sess.mu.Lock()
@@ -469,7 +470,7 @@ func TestABatchItemWhoseReReadFailsTooIsAdoptedInItsPlace(t *testing.T) {
 // TestABatchItemWhoseReReadFailsTooIsDeliveredInItsPlace: on the wire, a backlog whose middle
 // participant fails its read-back and its first re-read is delivered whole and in order.
 func TestABatchItemWhoseReReadFailsTooIsDeliveredInItsPlace(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-reread-order", 2, nil)
+	rig := newTestBatchRig(t, "ab-reread-order", 1, nil)
 	sess := rig.sess()
 	var target atomic.Value // the register subject whose read-back and first re-read fail
 	var failures atomic.Int32

@@ -551,10 +551,9 @@ func TestRecoveryInstallsAreGated(t *testing.T) {
 			return true
 		})
 	}
-	// EXACTLY the three restore sites (restored PUBLISH, restored PUBREL, opaque-decided with
-	// identity): a fourth is a new install the gate's review has not seen, and fewer means the
-	// scan stopped reaching them.
-	if installs != 3 {
-		t.Fatalf("the scan found %d recovery installs, want the 3 reviewed restore sites", installs)
+	// EXACTLY the two restore sites (restored PUBLISH, opaque-decided with identity): a third is a
+	// new install the gate's review has not seen, and fewer means the scan stopped reaching them.
+	if installs != 2 {
+		t.Fatalf("the scan found %d recovery installs, want the 2 reviewed restore sites", installs)
 	}
 }

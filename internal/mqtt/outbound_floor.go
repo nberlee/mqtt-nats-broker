@@ -32,7 +32,7 @@ import (
 // floor: RECLAIMED, when the duty and what it names are finished and nothing can still need them;
 // or RELOCATED, when the duty is carried unchanged to a fresh ordinal above Hi in the same batch and
 // the old position is left as an inert marker naming where. Relocation is what lets the floor pass
-// a long-lived duty — the PUBREL consumer's, a live subscription's, an abandoned exchange's — that
+// a long-lived duty — a live subscription's, an abandoned exchange's — that
 // would otherwise pin it near ordinal 1 for the generation's life.
 //
 // So "a missing entry is an inconsistency, never completed work" still holds where it is read:
@@ -822,8 +822,6 @@ const (
 	// that wrote this lineage. ABORTED and unresolved are not proofs: a permanent aborted
 	// outcome is exactly what a never-landed admission leaves.
 	mqttLandingCommitted
-	// mqttLandingValidatedRegister: a resume read a validated register naming the lineage.
-	mqttLandingValidatedRegister
 	// mqttLandingAdmittedDuty: this process decoded a duty entry naming the lineage. A duty is
 	// allocated only by the batch that admits its exchange (the coverage rule), so a decoded one
 	// proves the admission landed.

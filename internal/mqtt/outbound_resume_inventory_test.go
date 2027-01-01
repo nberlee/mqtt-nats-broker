@@ -78,7 +78,7 @@ func testDutyOrdinalOf(t *testing.T, e *testInflightEnv, gen, lin string) uint64
 // Mutation M1: the inventory's exchange reservation omitted -> the identifier is handed out.
 func TestResumeInventoryReservesAnExchangeWithoutARegister(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t1", 2)
+	f := testWithdrawAdmitted(t, "inv-t1", 1)
 	e := f.e
 	testDeleteSubject(t, e, f.subject)
 	testDeleteSubject(t, e, mqttInflightMarkerSubject(e.sess.idHash, f.gen, f.pi))
@@ -121,7 +121,7 @@ func TestResumeInventoryHoleIsUncertainty(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "inv-t3-"+tc.name, 2)
+			f := testWithdrawAdmitted(t, "inv-t3-"+tc.name, 1)
 			e := f.e
 			ord := testDutyOrdinalOf(t, e, f.gen, f.lin)
 			dutySubject := mqttDutySubject(e.sess.idHash, f.gen, ord)
@@ -175,7 +175,7 @@ func TestResumeInventoryHoleIsUncertainty(t *testing.T) {
 // itself is left exactly as the inventory records it.
 func TestResumeInventoryResourceDutyDischargesCustodyOnly(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t3-resource", 2)
+	f := testWithdrawAdmitted(t, "inv-t3-resource", 1)
 	e := f.e
 	led, _, err := e.asm.jsa.loadGenLedger(e.sess.id, e.asm.sessStreamEpoch, f.gen)
 	if err != nil || led == nil {
@@ -245,7 +245,7 @@ func TestResumeInventoryResourceDutyDischargesCustodyOnly(t *testing.T) {
 // Mutation M6: the refusal removed -> the register is restored as a sendable delivery.
 func TestResumeRefusesAnOrdinaryRegisterTheInventoryDidNotReach(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "inv-t7", 2)
+	f := testWithdrawAdmitted(t, "inv-t7", 1)
 	e := f.e
 	// A register written ALONE, naming an obligation no admission created: a shape this broker
 	// never writes (the register, its exchange and its duty land in one batch), beside a
@@ -254,7 +254,7 @@ func TestResumeRefusesAnOrdinaryRegisterTheInventoryDidNotReach(t *testing.T) {
 	nonce := mqttNewInflightNonce()
 	subject := mqttInflightSubject(e.sess.idHash, f.gen, pi)
 	if _, err := e.asm.jsa.storeInflightCAS(subject, 0, freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: testRealPubRelSrcDur, Seq: f.sseq + 1, QoS: 1, Nonce: nonce,
+		State: mqttInflightPublish, PI: pi, Dur: testSharedSrcDur, Seq: f.sseq + 1, QoS: 1, Nonce: nonce,
 	})); err != nil {
 		t.Fatalf("plant the unadmitted register: %v", err)
 	}
@@ -266,9 +266,9 @@ func TestResumeRefusesAnOrdinaryRegisterTheInventoryDidNotReach(t *testing.T) {
 	ack := e.sess.pendingPublish[pi]
 	var sendOK bool
 	if ack != nil {
-		_, sendOK = e.sess.beginSendLocked(e.c, pi, testRealPubRelSrcDur, f.sseq+1)
+		_, sendOK = e.sess.beginSendLocked(e.c, pi, testSharedSrcDur, f.sseq+1)
 	}
-	_, mapped := e.sess.cpending[testRealPubRelSrcDur][f.sseq+1]
+	_, mapped := e.sess.cpending[testSharedSrcDur][f.sseq+1]
 	withholds := e.sess.custody.withholdsAllocation()
 	admitted := e.sess.pendingPublish[f.pi]
 	e.sess.mu.Unlock()
@@ -302,7 +302,7 @@ func TestResumeDropsAPendingTombstoneWithoutAnExchange(t *testing.T) {
 	testReadyForRealPubRelDelivery(t, e)
 	e.acceptUnderServingAuthority(t)
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1), mqttOfferOrigin{})
+	pi, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1), mqttOfferOrigin{})
 	nonce := e.sess.pendingPublish[pi].regNonce
 	e.sess.mu.Unlock()
 	if pi == 0 || !isNew {
@@ -317,8 +317,8 @@ func TestResumeDropsAPendingTombstoneWithoutAnExchange(t *testing.T) {
 	// asserted below is unchanged, and no verdict-retention prerequisite is involved.
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	if err := e.sess.markInflightRegisterCancelledPending(e.c, mqttRegCancellation{
-		pi: pi, nonce: nonce, durable: testRealPubRelSrcDur, sseq: testRealPubRelSrcSeq,
-		reply: testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1),
+		pi: pi, nonce: nonce, durable: testSharedSrcDur, sseq: testSharedSrcSeq,
+		reply: testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1),
 	}, mqttLicenceOf(e.c)); err != nil {
 		t.Fatalf("land the pending tombstone: %v", err)
 	}
@@ -353,7 +353,7 @@ func TestResumeInventoryReadsEveryOrdinal(t *testing.T) {
 	t.Parallel()
 	const hi = 5000
 	const hole = hi - 1
-	f := testWithdrawAdmitted(t, "inv-t8", 2)
+	f := testWithdrawAdmitted(t, "inv-t8", 1)
 	e := f.e
 	led, _, err := e.asm.jsa.loadGenLedger(e.sess.id, e.asm.sessStreamEpoch, f.gen)
 	if err != nil || led == nil || led.Hi >= hi {

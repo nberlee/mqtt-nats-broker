@@ -107,3 +107,12 @@ func testResumeHandoff(t *testing.T, jsa *mqttJSA, domainTk, id, epoch string,
 		serving.Gen, mqttNewInflightNonce(), false)
 	return bt.Auth.Gen, bt.Auth.Tenure
 }
+
+// testAcceptAndBind commits one acceptance of whatever shape the standing authority calls for,
+// with a session record derived from the standing one (or a minimal one over none), and binds
+// it. gen, when set, is the generation the fixture expects the lifecycle to allocate.
+func testAcceptAndBind(t *testing.T, jsa *mqttJSA, domainTk, id, epoch, txn, gen, tenure string, clean bool) (*mqttAuthorityTransition, uint64) {
+	t.Helper()
+	bt, bseq, _ := testAcceptAndBindAs(t, jsa, domainTk, id, epoch, txn, gen, tenure, clean, false)
+	return bt, bseq
+}

@@ -247,12 +247,11 @@ var frozenJSASendCallers = map[jsaSendCaller]struct {
 	{"sendMsgReply", "mqttPreparedAck.enqueue"}:            {1, jsaSendBackendAck},
 	{"sendAck", "mqttSession.submitSourceAckLocked"}:       {1, jsaSendBackendAck},
 	{"sendMsg", "client.mqttProcessPubComp"}:               {2, jsaSendBackendAck},
-	{"sendMsg", "client.mqttProcessPublishReceived"}:       {2, jsaSendBackendAck},
+	{"sendMsg", "client.mqttProcessPublishReceived"}:       {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.processFastAckLocked"}:        {2, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.endSendCore"}:                 {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.fastCkLanded"}:                {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.judgeFastSource"}:             {1, jsaSendBackendAck},
-	{"sendMsg", "mqttDeliverPubRelCb"}:                     {1, jsaSendBackendAck},
 	{"sendMsg", "mqttDeliverQoS12Offer"}:                   {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.handBackLocked"}:              {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.publishLateNAKs"}:             {1, jsaSendBackendAck},
@@ -263,9 +262,8 @@ var frozenJSASendCallers = map[jsaSendCaller]struct {
 	{"sendMsg", "mqttSession.wakeRecoveryRepliesLocked"}:   {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.sendDeferredNaks"}:            {1, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.releaseTerminalReservation"}:  {1, jsaSendBackendAck},
-	{"sendMsg", "mqttSession.resendPendingRedelivery"}:     {3, jsaSendBackendAck},
+	{"sendMsg", "mqttSession.resendPendingRedelivery"}:     {2, jsaSendBackendAck},
 	{"sendMsg", "mqttSession.runAdmissionContinuityUnit"}:  {1, jsaSendBackendAck},
-	{"sendMsg", "mqttSession.wakePubRelRedrive"}:           {1, jsaSendBackendAck},
 }
 
 // brokerListedPackage is the part of `go list -json` the census reads.
@@ -657,8 +655,8 @@ func TestEnvelopeHeadersAreTheDocumentedOnes(t *testing.T) {
 	}
 }
 
-// The names two brokers must derive identically for one shared group, one PUBREL generation and one
-// topic. Literal values, never built from the constants: a change to any is a broker-to-broker
+// The names two brokers must derive identically for one shared group, one generation's QoS 2 window
+// and one topic. Literal values, never built from the constants: a change to any is a broker-to-broker
 // protocol change (and, for the persisted ones, a persisted-format change) and bumps the format
 // under its rules.
 func TestCrossBrokerNamesAreThePinnedOnes(t *testing.T) {
@@ -676,10 +674,7 @@ func TestCrossBrokerNamesAreThePinnedOnes(t *testing.T) {
 	check("shared durable", dur, "$MQTT_SHARED_JPih1A17gkOWPh2j_7")
 	check("shared raw QoS 0 queue group", mqttSharedQueueName("grp", "sensors.temp"), "$mqttshare.JPih1A17gkOWPh2j")
 
-	s, d, dur := mqttPubRelNames("aBcD1234", "g5")
-	check("PUBREL subject", s, "$MQTT.out.pubrel.aBcD1234.g5")
-	check("PUBREL deliver subject", d, "$MQTT.deliver.pubrel.aBcD1234.g5")
-	check("PUBREL durable", dur, "$MQTT_PUBREL_aBcD1234_g5")
+	check("QoS 2 window subject", mqttQoS2WindowSubject("aBcD1234", "g5"), "$MQTT.inflight.ob.qos2win.aBcD1234.g5")
 
 	for topic, want := range map[string]string{
 		"a/b/c": "a.b.c",

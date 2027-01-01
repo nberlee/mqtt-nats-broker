@@ -17,12 +17,12 @@ removed or given a new default, its replacement if any, and what an operator mus
 
 **Moving from 0.1.0-alpha.2 does not keep the MQTT state.**
 
-- **Persisted format:** `6`. A broker of this release refuses a store of format 4
-  (0.1.0-alpha.2) or earlier, or of format 5, which only builds of `main` wrote. An alpha.2
-  broker refuses a format-6 store. The move is
-  offline and starts with empty streams. The broker now keeps **six** streams: delete
-  `$MQTT_qos2assign` with the others. An account that still holds it is refused at start,
-  with a message that names it.
+- **Persisted format:** `7`. A broker of this release refuses a store of format 4
+  (0.1.0-alpha.2) or earlier, or of format 5 or 6, which only builds of `main` wrote. An
+  alpha.2 broker refuses a format-7 store. The move is offline and starts with empty
+  streams. The broker now keeps **five** streams: delete `$MQTT_out` and
+  `$MQTT_qos2assign` with the others. An account that still holds either is refused at
+  start, with a message that names it.
 
 ### Added
 
@@ -37,6 +37,24 @@ removed or given a new default, its replacement if any, and what an operator mus
 
 ### Changed
 
+- **Ordinary QoS 2 delivery is many times faster**: a stored burst of 20,000 messages
+  reached one subscriber at about 30,000 messages a second on one server (43 before) and
+  28,000 on three (138 before). The broker keeps one small record per session that names
+  the QoS 2 deliveries in progress, instead of writing several records per message. A
+  killed broker no longer leaves a message undelivered or an exchange unfinished. After a
+  power loss on a single server a session's QoS 2 deliveries continue, where they often
+  stopped before. A power loss can still repeat messages, with `sync_interval: always` too.
+  With a longer interval it can, rarely, lose a message, or the session's record, and then
+  the client is refused until it connects with Clean Start. Shared subscriptions and
+  retained messages keep the previous route
+  (`docs/CONFORMANCE.md`, "The QoS 2 window: what an ordinary QoS 2 delivery promises";
+  [#332](https://github.com/nberlee/mqtt-nats-broker/issues/332)).
+- Two QoS 2 behaviors change with it. A SUBSCRIBE to a filter that was unsubscribed
+  while one of its deliveries waited for PUBCOMP is granted; before, it could be refused
+  with 0x80. And a delivery the broker gave up after the client may have received it
+  (its permission was withdrawn, or it exceeds the client's new Maximum Packet Size)
+  keeps its place in the Receive Maximum until the client answers it or the session ends
+  ([#332](https://github.com/nberlee/mqtt-nats-broker/issues/332)).
 - A message published at QoS 2 and delivered to a shared subscription at QoS 0 or 1 costs
   one more stored record, which keeps two brokers from delivering it to two members. At
   QoS 0 that record is written twice before the message is sent
@@ -71,6 +89,9 @@ removed or given a new default, its replacement if any, and what an operator mus
 
 - **Shutdown:** an MQTT 5.0 client whose CONNACK had only just been sent could lose its
   connection without the DISCONNECT 0x8B (server shutting down) it is owed.
+- **QoS 2 completion of a retained message:** when a reconnect could not read the record of
+  a delivery that waited for PUBCOMP, and a later one could, the broker still did not send
+  its PUBREL, and the exchange stayed open until the broker restarted or the session moved.
 
 ### Documentation
 
@@ -78,7 +99,9 @@ removed or given a new default, its replacement if any, and what an operator mus
   the worst one a client ID is refused until the broker state is recreated or restored.
   The documentation recommends `sync_interval: 1s` for a single server you run yourself,
   and says when to choose `always` and what it costs
-  ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)).
+  ([#299](https://github.com/nberlee/mqtt-nats-broker/issues/299)). It can also take a
+  record that is often rewritten whole, its older versions too, because of a nats-server
+  defect ([#339](https://github.com/nberlee/mqtt-nats-broker/issues/339)).
 
 ## [0.1.0-alpha.2] - 2026-12-27
 

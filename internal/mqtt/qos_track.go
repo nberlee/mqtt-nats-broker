@@ -28,9 +28,38 @@ import (
 //
 // Session lock held on entry.
 func (sess *mqttSession) piOwnedLocked(pi uint16) bool {
+	return sess.windowHoldsPILocked(pi) || sess.piOwnedOutsideWindowLocked(pi)
+}
+
+// piOwnedOutsideWindowLocked is piOwnedLocked for the QoS 2 window's own entries: whether anything else
+// holds pi.
+//
+// Session lock held on entry.
+func (sess *mqttSession) piOwnedOutsideWindowLocked(pi uint16) bool {
 	_, usedInPublish := sess.pendingPublish[pi]
 	_, usedInPubRel := sess.pendingPubRel[pi]
 	return usedInPublish || usedInPubRel || sess.sendReservedLocked(pi) || sess.custody.holdsPI(pi) || sess.disposalPILocked(pi)
+}
+
+// mqttPIResumeGap is how far past the recorded identifier a process that resumes a session starts to
+// allocate. The end of a record can be lost (a power loss with sync_interval above zero), and with it the
+// identifiers of PUBLISH packets the client holds: a new message under one of them is a repeat to the
+// client, which drops it. The gap passes over them where no more identifiers were allocated since the
+// write that survived. It is a choice of where to look for a free identifier, not a proof that one is free.
+// A small part of the space, so that several resumes in a row do not lead back to the identifiers that the
+// first one passed over.
+const mqttPIResumeGap = 8192
+
+// seedPacketIdentifiersLocked sets where a resumed session allocates next. recorded is the record's last
+// allocated identifier. live: this process served the generation before, and goes on from its own position,
+// unless the record shows that another broker allocated since.
+//
+// Session lock held on entry.
+func (sess *mqttSession) seedPacketIdentifiersLocked(recorded uint16, live bool) {
+	if ahead := recorded - sess.allocatedPI; live && (ahead == 0 || ahead > 1<<15) {
+		return
+	}
+	sess.allocatedPI, sess.last_pi = recorded, recorded+mqttPIResumeGap
 }
 
 func (sess *mqttSession) bumpPI() uint16 {
@@ -78,8 +107,8 @@ func (sess *mqttSession) bumpPI() uint16 {
 		usedInCustody := sess.custody.holdsPI(next)
 		custodyHeld = custodyHeld || usedInCustody
 		if !usedInPublish && !usedInPubRel && !usedInSend && !usedInCustody && !sess.disposalPILocked(next) &&
-			!sess.fastRecoveryHoldsPILocked(next) {
-			sess.last_pi = next
+			!sess.fastRecoveryHoldsPILocked(next) && !sess.windowHoldsPILocked(next) {
+			sess.last_pi, sess.allocatedPI = next, next
 			sess.countMintLocked(next)
 			avail = true
 			break
@@ -158,7 +187,7 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 	if dur == _EMPTY_ || sseq == 0 || reply == _EMPTY_ {
 		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
 	}
-	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 {
+	if pi, _ := sess.cpending.lookup(dur, sseq); pi != 0 || sess.windowHoldsSourceLocked(dur, sseq) {
 		return sess.withheldDecidedLocked(dur, sseq, origin, mqttWithheldRefused)
 	}
 	// Nor a source this session settled: JetStream answers its NAK with nothing, so a place would hold
@@ -234,13 +263,21 @@ func (sess *mqttSession) recordWithheldAttemptLocked(dur string, sseq uint64, re
 //
 // Lock held on entry.
 func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply string, origin mqttOfferOrigin) mqttWithheldOutcome {
+	return sess.recordTaggedWithheldLocked(dur, sseq, reply, origin, false)
+}
+
+// recordTaggedWithheldLocked is recordFastWithheldLocked, saying whether the QoS 2 window withheld the
+// offer (byWindow): it has no room for it, or an earlier message of its source is still to be sent again.
+//
+// Lock held on entry.
+func (sess *mqttSession) recordTaggedWithheldLocked(dur string, sseq uint64, reply string, origin mqttOfferOrigin, byWindow bool) mqttWithheldOutcome {
 	out := sess.recordWithheldAttemptLocked(dur, sseq, reply, origin)
 	if out == mqttWithheldRecorded {
 		if sess.deferredFast == nil {
-			sess.deferredFast = make(map[mqttDeferredKey]struct{})
+			sess.deferredFast = make(map[mqttDeferredKey]bool)
 		}
 		k := mqttDeferredKey{dur, sseq}
-		sess.deferredFast[k] = struct{}{}
+		sess.deferredFast[k] = byWindow
 		sess.wakeAtPlaceEndLocked(k, sess.deferredAt[k])
 	}
 	return out
@@ -252,7 +289,7 @@ func (sess *mqttSession) recordFastWithheldLocked(dur string, sseq uint64, reply
 type mqttWithheldMarks struct {
 	reply   map[mqttDeferredKey]string
 	at      map[mqttDeferredKey]time.Time
-	fast    map[mqttDeferredKey]struct{}
+	fast    map[mqttDeferredKey]bool
 	refused map[mqttDeferredKey]time.Time
 	late    map[mqttDeferredKey]mqttLateMarker
 }
@@ -281,7 +318,7 @@ func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
 	m := mqttWithheldMarks{
 		reply:   map[mqttDeferredKey]string{},
 		at:      map[mqttDeferredKey]time.Time{},
-		fast:    map[mqttDeferredKey]struct{}{},
+		fast:    map[mqttDeferredKey]bool{},
 		refused: map[mqttDeferredKey]time.Time{},
 		late:    map[mqttDeferredKey]mqttLateMarker{},
 	}
@@ -293,8 +330,8 @@ func (sess *mqttSession) withheldMarksLocked(dur string) mqttWithheldMarks {
 		if t, ok := sess.deferredAt[k]; ok {
 			m.at[k] = t
 		}
-		if _, ok := sess.deferredFast[k]; ok {
-			m.fast[k] = struct{}{}
+		if byWindow, ok := sess.deferredFast[k]; ok {
+			m.fast[k] = byWindow
 		}
 		if t, ok := sess.deferredRefused[k]; ok {
 			m.refused[k] = t
@@ -324,11 +361,11 @@ func (sess *mqttSession) reinstallWithheldMarksLocked(m mqttWithheldMarks) {
 			}
 			sess.deferredAt[k] = t
 		}
-		if _, ok := m.fast[k]; ok {
+		if byWindow, ok := m.fast[k]; ok {
 			if sess.deferredFast == nil {
-				sess.deferredFast = make(map[mqttDeferredKey]struct{})
+				sess.deferredFast = make(map[mqttDeferredKey]bool)
 			}
-			sess.deferredFast[k] = struct{}{}
+			sess.deferredFast[k] = byWindow
 		}
 		if t, ok := m.refused[k]; ok {
 			if sess.deferredRefused == nil {
@@ -449,10 +486,14 @@ const (
 	mqttRouteRegister mqttAllocationRoute = iota // its register, beside the source it depends on
 	mqttRouteFast                                // the session's checkpoint (qos1_fast.go)
 	mqttRouteBody                                // its register, beside the message itself
+	mqttRouteWindow                              // the session's QoS 2 window (qos2_window.go)
 )
 
 func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttOfferOrigin, route mqttAllocationRoute) (packetID uint16, isNew bool) {
-	fast := route == mqttRouteFast
+	// The window waits for what the fast path waits for: a drain that may name the durable, and proof
+	// that nothing else reaps the source.
+	window := route == mqttRouteWindow
+	fast := route == mqttRouteFast || window
 	var pi uint16
 	var reoffered bool // a NAK asked for this offer
 
@@ -544,18 +585,6 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			return 0, false
 		}
 	} else {
-		// A SOURCE WHOSE EXCHANGE IS PAST PUBREC IS NOT ADMITTED AGAIN (issue #117). The PUBREC handoff
-		// removed this source's link above and installed its PUBREL-phase entry in the same
-		// critical section, so a re-offer arriving after it — an AckWait redelivery racing the
-		// handler, or one JetStream dispatched before it processed the source acknowledgement —
-		// lands here, and allocating would deliver the payload a second time under a fresh
-		// identifier. Declined exactly as usedForPubRel declines a mapped one: nothing is
-		// acknowledged, because the source's acknowledgement belongs to the PUBREC handler, its
-		// retirement, the drain or recovery — never to this offer.
-		if sess.sourcePendingPubRelLocked(jsDur, sseq) {
-			sess.spendNakedMarkerLocked(jsDur, sseq)
-			return 0, false
-		}
 		// A SOURCE WHOSE DISCARD IS STILL SETTLING IS NOT ALLOCATED AGAIN (outbound_discard_settlement.go):
 		// its earlier allocation's withdrawal decides whether it is acknowledged, so a second one
 		// would stack a register per offer while that is unknown. The offer's reply is kept as the
@@ -609,8 +638,21 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
 			return 0, false
 		}
-		if fast && !sess.fastCkAdmitsLocked(mqttQoS1CheckpointEntryWorstCase(len(jsDur))) {
+		if window && !sess.windowReadyLocked(jsDur, sseq, 0) {
+			// Its record is not open or has no room, or an earlier message of this source is still to
+			// be sent again. What ends either asks for this one.
+			sess.recordTaggedWithheldLocked(jsDur, sseq, jsAckSubject, origin, true)
+			return 0, false
+		}
+		if fast && !window && !sess.fastCkAdmitsLocked(mqttQoS1CheckpointEntryWorstCase(len(jsDur))) {
 			sess.recordFastWithheldLocked(jsDur, sseq, jsAckSubject, origin)
+			return 0, false
+		}
+		if fast && !window && sess.windowOwesBeforeLocked(jsDur, sseq) {
+			// An earlier message of this source is still to be written at QoS 2, its record not landed or
+			// its own offer not back. The retry is for a landing that no later packet follows.
+			sess.recordTaggedWithheldLocked(jsDur, sseq, jsAckSubject, origin, true)
+			sess.wakeWithheldInLocked(mqttWithheldRetry)
 			return 0, false
 		}
 		// THE SOURCE'S ORDER, ACROSS ROUTES (withheld_order.go): no fresh allocation, fast or durable,
@@ -644,6 +686,10 @@ func (sess *mqttSession) trackPublishAs(jsDur, jsAckSubject string, origin mqttO
 				return 0, false
 			}
 			return pi, true
+		}
+		if window {
+			sess.noteWithheldExpiryLocked(mqttDeferredKey{jsDur, sseq}, origin.expires)
+			return pi, true // the caller records it in this same critical section
 		}
 		_, reoffered = sess.deferredNaked[mqttDeferredKey{jsDur, sseq}]
 		sess.mapSourceLocked(jsDur, sseq, pi)
@@ -756,39 +802,29 @@ func (sess *mqttSession) untrackPublishEntry(pi uint16, why mqttUntrackReason) *
 	return ack
 }
 
-// mqttRetiredSource is one QoS 2 source that is past PUBREC while its acknowledgement is
-// unproven: its payload must never be sent again, and its next delivery attempt is to be
-// acknowledged rather than delivered.
+// mqttRetiredSource is one source whose delivery is over while its acknowledgement is unproven:
+// its payload must never be sent again, and its next delivery attempt is to be acknowledged rather
+// than delivered.
 //
-// It carries what is needed to make the fact DURABLE later as well as to act on it now.
-// durable says whether the register already records the retirement; while it is false the
-// exchange's PUBREL record is the only cross-restart evidence, so that PUBREL must not be
-// acknowledged away (see mqttProcessPubComp).
+// It is in memory only: a restart restores the abandoned register, whose recovery records it again.
 type mqttRetiredSource struct {
-	pi      uint16 // the identifier whose exchange retired this source
-	regSeq  uint64 // the register's current sequence: CAS base while unmarked, delete target once settled
-	nonce   string // the register's identity, so a later CAS can prove the record is ours
-	durable bool
+	pi    uint16 // the identifier whose exchange retired this source
+	nonce string // the register's identity
 }
 
-// retireSourceLocked records that a QoS 2 source delivery is past PUBREC while its
-// acknowledgement is NOT proven: its payload must never be sent again, and the next
-// delivery attempt is to be acknowledged rather than delivered.
+// retireSourceLocked records that a source delivery is over while its acknowledgement is NOT
+// proven: its payload must never be sent again, and the next delivery attempt is to be
+// acknowledged rather than delivered.
 //
-// Keyed by the SOURCE, deliberately, and not by the packet identifier. The obvious
-// alternative — restoring the source's cpending link so the usedForPubRel guard in
-// trackPublish suppresses the redelivery — works only until PUBCOMP: untrackPubRel
-// removes the pendingPubRel entry the guard tests, and the very next redelivery then
-// re-sends the payload of an exchange the client has already COMPLETED. A fact about
-// the source has to outlive the identifier's bookkeeping.
+// Keyed by the SOURCE, deliberately, and not by the packet identifier: a fact about the source has
+// to outlive the identifier's bookkeeping.
 //
 // The set is drained by settleRetiredSource, which is why it cannot grow with traffic: an
 // entry costs one map slot until the first delivery attempt whose acknowledgement is
 // CONFIRMED, and it is only ever created when an acknowledgement could not be proven.
 //
 // Idempotent: a same-broker reconnect re-runs the resume barrier while an existing
-// retirement is still in place, and re-recording one must not undo what is already known
-// about it (in particular that it is already durable).
+// retirement is still in place, and re-recording one keeps the standing entry.
 //
 // Lock held on entry.
 func (sess *mqttSession) retireSourceLocked(jsDur string, sseq uint64, rs *mqttRetiredSource) {
@@ -799,28 +835,10 @@ func (sess *mqttSession) retireSourceLocked(jsDur string, sseq uint64, rs *mqttR
 		sess.srcAckOwed = make(map[mqttDeferredKey]*mqttRetiredSource)
 	}
 	key := mqttDeferredKey{jsDur, sseq}
-	if cur := sess.srcAckOwed[key]; cur != nil {
-		if rs.durable {
-			cur.durable = true
-			cur.regSeq = rs.regSeq
-		}
+	if sess.srcAckOwed[key] != nil {
 		return
 	}
 	sess.srcAckOwed[key] = rs
-}
-
-// retiredSourceForLocked finds the retirement an exchange's packet identifier created, so
-// PUBCOMP can secure it before destroying the PUBREL that also evidences it. The map holds
-// one entry per unproven acknowledgement, so the scan is over a handful of entries at most.
-//
-// Lock held on entry.
-func (sess *mqttSession) retiredSourceForLocked(pi uint16) (mqttDeferredKey, bool) {
-	for key, rs := range sess.srcAckOwed {
-		if rs != nil && rs.pi == pi && !rs.durable {
-			return key, true
-		}
-	}
-	return mqttDeferredKey{}, false
 }
 
 // sourceRetiredLocked reports whether a delivery attempt belongs to a source that is
@@ -841,9 +859,7 @@ func (sess *mqttSession) sourceRetiredLocked(jsDur string, sseq uint64) bool {
 }
 
 // clearRetiredSourceMatching drops a settled SOURCE retirement, if it is still the one the caller
-// settled. It may reap an ordinary PUBLISH-phase register whose source is complete, but an
-// explicitly past-PUBREC whole-life owner remains for PUBCOMP's terminal cleanup. Retired
-// describes the source and is deliberately not treated as a second slot phase.
+// settled. The slot is a separate obligation and stays.
 func (sess *mqttSession) clearRetiredSourceMatching(c *client, jsDur string, sseq uint64, expected *mqttRetiredSource) {
 	key := mqttDeferredKey{jsDur, sseq}
 	sess.mu.Lock()
@@ -851,41 +867,8 @@ func (sess *mqttSession) clearRetiredSourceMatching(c *client, jsDur string, sse
 		sess.mu.Unlock()
 		return
 	}
-	var regSeq uint64
-	var nonce string
-	var retiredPI uint16
-	if rs := sess.srcAckOwed[key]; rs != nil {
-		regSeq, nonce, retiredPI = rs.regSeq, rs.nonce, rs.pi
-		// The settled source's retained terminal slot is handed on BEFORE the retirement
-		// that owned this source leaves (retained_terminal_cleanup.go).
-		sess.wakeRetainedTerminalCleanupLocked(rs.nonce, jsDur, sseq)
-	}
 	delete(sess.srcAckOwed, key)
 	sess.mu.Unlock()
-	if regSeq != 0 && sess.asm != nil {
-		// Through the verdict property: this settle holds the exchange nonce, so a
-		// void verdict naming the register it deletes is released against the
-		// proof of that deletion rather than stranded (issue #89 WP3).
-		//
-		// PHASE-GATED (census C08). Clearing the retired SOURCE is what this settle
-		// discharges; the exchange's owner slot is a different fact, and past PUBREC that
-		// slot is the identifier's only claimant. The reference is built from the
-		// retirement, which carries both the identifier and the exchange nonce.
-		var slot *mqttInflightSlotRef
-		sess.mu.Lock()
-		idHash, gen := sess.idHash, sess.gen
-		sess.mu.Unlock()
-		if idHash != _EMPTY_ && gen != _EMPTY_ && retiredPI != 0 {
-			if nm, perr := mqttParseInflightSubject(mqttInflightSubject(idHash, gen, retiredPI)); perr == nil {
-				slot = &mqttInflightSlotRef{
-					name: *nm, seq: regSeq, nonce: nonce,
-					state: mqttInflightPublish, dur: jsDur, sseq: sseq,
-				}
-			}
-		}
-		// No licence: a retired register is past PUBREC, never an unsent obligation.
-		sess.reapRegisterWithVerdictGated(regSeq, false, slot, mqttSlotDeleteComplete, mqttDestroyLicence{})
-	}
 	c.Debugf("MQTT: settled retired QoS 2 source %s/%d for client %q", jsDur, sseq, sess.id)
 }
 
@@ -912,9 +895,7 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 			jsDur, sseq, sess.id, err)
 		return
 	}
-	// The source is provably gone, so its suppression can be removed. The slot is a
-	// separate obligation: if its slot has durably crossed PUBREC it remains the
-	// identifier's owner until PUBCOMP, and clearRetiredSourceMatching's phase gate preserves it.
+	// The source is provably gone, so its suppression can be removed.
 	// The CONFIRMED acknowledgement is exact proof for a recovery record of the same source.
 	sess.mu.Lock()
 	sess.fastRecoveryProveSourceLocked(jsDur, sseq, 0, _EMPTY_)
@@ -924,9 +905,8 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 
 // retrackPublishLocked reinstates an entry removed by untrackPublishEntry, under
 // the SAME packet identifier, restoring both maps. Used to roll back a PUBREC
-// whose PUBREL store failed: without it the identifier stays wedged in
-// pendingPubRel with no ack subject anything will ever fill, and the delivery's
-// tracking is gone, so it can neither be redelivered nor acknowledged.
+// whose durable advance did not land: without it the delivery's tracking is gone, so it
+// can neither be redelivered nor acknowledged.
 //
 // c is the connection the PUBREC arrived on.
 //
@@ -1007,7 +987,7 @@ func (sess *mqttSession) retrackPublishLocked(c *client, pi uint16, ack *mqttPen
 // check may already redeliver a message as interest is re-established; the NAK
 // then produces one extra copy. That is harmless (same packet identifier, DUP
 // set, so the client dedups) and does not happen on a timely reconnect.
-func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRels map[mqttPendingRef]struct{}) {
+func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs map[mqttPendingRef]struct{}) {
 	type pendingNak struct {
 		pi         uint16
 		sseq       uint64
@@ -1082,21 +1062,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			readOnly = append(readOnly, pendingNak{0, rec.e.Q, _EMPTY_, rec.e.U, true})
 		}
 	})
-	relNaks := make([]pendingNak, 0, len(sess.pendingPubRel))
-	for pi, ack := range sess.pendingPubRel {
-		if _, atResume := resumeRels[mqttPendingRef{pi, ack.sseq, ack.jsDur}]; !atResume {
-			continue
-		}
-		if !ack.acts() {
-			continue // a reservation's delivery is not this session's to re-offer
-		}
-		if ack.jsAckSubject != _EMPTY_ {
-			relNaks = append(relNaks, pendingNak{pi, ack.sseq, ack.jsAckSubject, _EMPTY_, false})
-		}
-	}
-	// Any pending PUBREL (including a placeholder created at PUBREC before its
-	// delivery recorded an ack subject) needs the PUBREL delivery subscription.
-	hasPendingPubRel := len(sess.pendingPubRel) > 0
 	// Deferred (withheld) delivery attempts from before the disconnect should not wait an
 	// AckWait either: the pass takes its share of the markers under the final lock below, through
 	// the selector every pass uses (takeWithheldLocked). Every marker names an UNMAPPED source
@@ -1171,6 +1136,7 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 				if ack == nil || ack.sseq != n.sseq || ack.jsDur != n.jsDur {
 					continue
 				}
+				sess.endReplayHintLocked(n.pi, ack) // the exclusion misses one whose mapping recovery dropped
 				if !sess.provenUnsentReleasableLocked(ack) {
 					// POSSIBLY-ATTEMPTED. Reserved, not released: the receiver may hold
 					// this identifier from an attempt whose PUBREC or PUBACK was lost.
@@ -1209,22 +1175,6 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 			sess.mu.Unlock()
 		}
 		pubNaks = kept
-	}
-
-	// Replay pending PUBRELs: they complete already-started QoS2 handshakes (the
-	// client answers PUBCOMP, freeing its Receive Maximum slot) rather than
-	// starting new deliveries. The PUBREL delivery subscription is only (re)created
-	// by the QoS2 subscribe path, so ensure it exists here whenever any PUBREL is
-	// pending (a resume may restore no QoS2 subscription, and a placeholder created
-	// at PUBREC may not yet carry an ack subject). Spec5 [MQTT-4.4.0-1].
-	if hasPendingPubRel {
-		if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-			c.Errorf("Unable to re-establish PUBREL delivery on resume: %v", err)
-		}
-		slices.SortFunc(relNaks, bySeq)
-		for _, n := range relNaks {
-			jsa.sendMsg(n.ackSubject, AckNak)
-		}
 	}
 
 	// PUBLISH redeliveries reuse their packet identifiers and bypass the in-flight
@@ -1284,7 +1234,8 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	// redelivery budget. The replayed entries themselves are ALREADY counted, so exactly
 	// their counts come back out (replayAllowanceLocked): budgeting them as new work would
 	// replay nothing at saturation, and the acknowledgements that free the capacity would
-	// never come.
+	// never come. The resends of the QoS 2 window are not counted out: they keep their room, and an offer that
+	// comes back ahead of one of its own subscription is withheld until its turn (resend_order.go).
 	replay := make(map[uint16]*mqttPending, len(pubNaks))
 	for _, n := range pubNaks {
 		replay[n.pi] = sess.pendingPublish[n.pi]
@@ -1353,87 +1304,35 @@ func (sess *mqttSession) resendPendingRedelivery(c *client, resumePubs, resumeRe
 	mqttTestRestorePauseHook("resume-naks-done")
 }
 
-// pubRelDurable is the PUBREL consumer's durable name, or empty when none is installed.
-// sess.mu must be held.
-func (sess *mqttSession) pubRelDurable() string {
-	if sess.pubRelConsumer == nil {
-		return _EMPTY_
-	}
-	return sess.pubRelConsumer.Durable
-}
-
-// trackAsPubRel is invoked in 2 cases: (a) when we receive a PUBREC and we need
-// to change from tracking the PI as a PUBLISH to a PUBREL; and (b) when we
-// attempt to deliver the PUBREL to record the JS ack subject for it.
+// trackAsPubRel moves the identifier from its PUBLISH entry to its PUBREL entry, on the client's
+// PUBREC.
+//
+// THE EXCHANGE'S DURABLE IDENTITY SURVIVES IT: the slot reference, its sequence and the exchange
+// nonce are facts about the EXCHANGE. Losing them here silently disarms the terminal release:
+// PUBCOMP addresses the slot through this entry, and with a zero reference the slot stays past
+// PUBREC forever and its identifier is reserved for the life of the session. AND SO DOES ITS
+// AUTHORITY, and no more of it: the successor inherits the predecessor's kind and evidence
+// (mqttNewPubRelSuccessor) and never mints any.
 //
 // Lock held on entry
-func (sess *mqttSession) trackAsPubRel(pi uint16, jsAckSubject string) {
+func (sess *mqttSession) trackAsPubRel(pi uint16) {
 	if sess.recoveryPIHeldLocked(pi) {
 		return
 	}
-	if sess.pubRelConsumer == nil {
-		// The cosumer MUST be set up already.
-		return
-	}
-	jsDur := sess.pubRelConsumer.Durable
-
 	if sess.pendingPubRel == nil {
 		sess.pendingPubRel = make(map[uint16]*mqttPending)
 	}
-
-	// THE EXCHANGE'S DURABLE IDENTITY SURVIVES THIS BOOKKEEPING, and it has to.
-	//
-	// This function REPLACES the entry — that is deliberate, because a redelivery must
-	// pick up a fresh acknowledgement subject — but the slot reference, its sequence and
-	// the exchange nonce are facts about the EXCHANGE, not about the delivery attempt.
-	// Losing them here silently disarms the terminal release: PUBCOMP addresses the slot
-	// through this entry, and with a zero reference it does nothing at all, so the slot
-	// stays past PUBREC forever and its identifier is reserved for the life of the
-	// session. That defect appeared twice during issue #94's implementation, at two different
-	// sites, before being fixed here where every caller inherits it.
-	//
-	// AND SO DOES ITS AUTHORITY, and no more of it: the successor inherits the
-	// predecessor's kind and evidence (mqttNewPubRelSuccessor) and never mints any. Prefer
-	// an existing pendingPubRel: on record redelivery it is already the PUBREL-side
-	// authority, while a resident pendingPublish entry may be the stale half issue #95's
-	// ordered handoff is about. The first PUBREC handoff runs before untrackPublishEntry,
-	// so the PUBLISH entry supplies the identity there, and the custody charge, which the
-	// PUBREC keeps (Spec5 [4.9]) and the ledger already charges. A Hold predecessor (the
-	// scan's placeholder) yields a Hold: only an acquired action promotes it
-	// (bindActionToPubRelLocked).
+	// An Ordinary successor whose lineage custody no longer holds is refused: the exchange ended,
+	// and its projection may not be re-created.
 	prev, pub := sess.pendingPubRel[pi], sess.pendingPublish[pi]
-	var sseq uint64
-	if jsAckSubject != _EMPTY_ {
-		sseq, _, _, _, _ = ackReplyInfo(jsAckSubject)
-	}
-	next := mqttNewPubRelSuccessor(prev, pub, jsDur, sseq, jsAckSubject)
-	if !sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectCaptured(prev), next) {
-		// An Ordinary successor whose lineage custody no longer holds: the exchange ended,
-		// and its projection may not be re-created.
-		return
-	}
-	if jsAckSubject == _EMPTY_ {
-		return
-	}
-	sess.mapSourceLocked(jsDur, sseq, pi)
+	sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectCaptured(prev), mqttNewPubRelSuccessor(prev, pub))
 }
 
 // Stops a PI from being tracked as a PUBREL.
 //
 // Lock held on entry
-func (sess *mqttSession) untrackPubRel(pi uint16) (jsAckSubject string) {
-	ack, ok := sess.pendingPubRel[pi]
-	if !ok {
-		return _EMPTY_
-	}
-
+func (sess *mqttSession) untrackPubRel(pi uint16) {
 	delete(sess.pendingPubRel, pi)
-
-	if sess.pubRelConsumer != nil {
-		sess.cpending.deleteSeq(ack.jsDur, ack.sseq)
-	}
-
-	return ack.jsAckSubject
 }
 
 // chargeConsumerLocked records that this process added amt to tmaxack for durable,

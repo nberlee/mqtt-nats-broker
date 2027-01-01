@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-// The PUBCOMP arm across a restart, on a real server: what recovery concludes about an ordinary
+// The PUBCOMP arm across a restart, on a real server: what recovery concludes about a register-backed
 // exchange from its durable records, measured where it matters — a Receive Maximum 1 client either
 // receives its next message or, when the identifier must stay reserved, does not.
 
@@ -42,8 +42,8 @@ type testRestartWorld struct {
 	pubN    int
 }
 
-// testRestartWorldAtPubRelReady connects a Receive Maximum 1 v5 subscriber, delivers one
-// ordinary QoS 2 message, answers PUBREC, reads the PUBREL, and waits for the slot to stand at
+// testRestartWorldAtPubRelReady connects a Receive Maximum 1 v5 subscriber of a shared group (whose
+// QoS 2 deliveries are register-backed), delivers one QoS 2 message, answers PUBREC, reads the PUBREL, and waits for the slot to stand at
 // pubrel_ready with no action.
 func testRestartWorldAtPubRelReady(t *testing.T, clientID string) *testRestartWorld {
 	t.Helper()
@@ -53,7 +53,7 @@ func testRestartWorldAtPubRelReady(t *testing.T, clientID string) *testRestartWo
 	w.ci = &mqttV5ConnInfo{clientID: clientID, props: props}
 	w.sub, w.subr = testMQTTConnectV5(t, w.ci, w.o.MQTT.Host, w.o.MQTT.Port)
 	testMQTTReadConnAckV5(t, w.subr)
-	testMQTTSubV5(t, w.sub, w.subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
+	testMQTTSubV5(t, w.sub, w.subr, 1, []mqttV5SubFilter{{topic: "$share/restart/foo", opts: 2}})
 	w.bind(t)
 	w.publish(t, "first")
 	_, pi := testMQTTReadPublishV5(t, w.subr, "foo", []byte("first"))
@@ -121,6 +121,12 @@ func (w *testRestartWorld) slot(t *testing.T) *mqttInflightRecord {
 	return cur
 }
 
+// canonicalStands reports whether the canonical PUBREL on relSubj is stored.
+func (w *testRestartWorld) canonicalStands(t *testing.T, relSubj string) bool {
+	t.Helper()
+	return testCanonicalStands(t, &testInflightEnv{asm: w.asm, sess: w.sess}, relSubj)
+}
+
 func (w *testRestartWorld) phase(t *testing.T) mqttExchangePhase {
 	t.Helper()
 	w.sess.mu.Lock()
@@ -155,17 +161,21 @@ func (w *testRestartWorld) nextDelivered(t *testing.T) bool {
 	return false
 }
 
-// T10. An ordinary pubrel_ready slot whose canonical record vanished is NOT completed by recovery:
+// T10. A pubrel_ready slot whose canonical record vanished is NOT completed by recovery:
 // "no record" is no proof of a PUBCOMP. The identifier stays reserved and the exchange still owes
 // its release (the stated residual).
 //
-// Mutation M8: the absence arm left in force for ordinary slots -> the slot is finalized and the
-// next message is delivered. M29: every ordinary ready slot treated as finished -> the same.
-func TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange(t *testing.T) {
+// Mutation M8: an absent canonical read as a completion -> the slot is finalized and the next message
+// is delivered. M29: every ready slot treated as finished -> the same.
+func TestRecoveryAbsenceDoesNotEndTheExchange(t *testing.T) {
 	t.Parallel()
 	w := testRestartWorldAtPubRelReady(t, "f105-absence")
 	rec := w.slot(t)
-	if err := w.asm.jsa.deleteMsg(mqttOutStreamName, rec.PubRelStreamSeq, true); err != nil {
+	canonical, err := w.asm.jsa.loadLastMsgFor(mqttSessStreamName, rec.RelSubj)
+	if err != nil {
+		t.Fatalf("no canonical PUBREL to delete: %v", err)
+	}
+	if err := w.asm.jsa.deleteMsg(mqttSessStreamName, canonical.Sequence, true); err != nil {
 		t.Fatalf("deleting the canonical PUBREL: %v", err)
 	}
 	w.restart(t)
@@ -180,14 +190,13 @@ func TestRecoveryAbsenceDoesNotEndAnOrdinaryExchange(t *testing.T) {
 	}
 }
 
-// T16. A completed ordinary exchange whose pre-PUBCOMP slot version the store revives
-// (MAXMSGSPER-REVIVAL) is finished by recovery on its exchange's word, restoring capacity.
-// T16b/T16c: the same revival beside a pending-drain exchange, or with no matching exchange,
-// stays reserved.
+// T16. A pre-PUBCOMP slot version the store revives (MAXMSGSPER-REVIVAL) contradicts its exchange, and
+// recovery acts on nothing it says: beside a completed exchange, a pending drain, or no matching
+// exchange, the slot stands and its identifier and Receive Maximum slot stay reserved.
 //
-// Mutation M28: accept TerminalPendingDrain as completion -> T16b's next message is delivered.
-func TestRecoveryFinishesARevivedSlotBesideATerminalExchange(t *testing.T) {
-	t.Run("beside Terminal: finished", func(t *testing.T) {
+// Mutation M28: accept Terminal or TerminalPendingDrain as completion -> the next message is delivered.
+func TestARevivedSlotThatContradictsItsExchangeStaysReserved(t *testing.T) {
+	t.Run("beside Terminal: reserved", func(t *testing.T) {
 		t.Parallel()
 		w := testRestartWorldAtPubRelReady(t, "f105-revived-terminal")
 		revived := *w.slot(t)
@@ -207,14 +216,14 @@ func TestRecoveryFinishesARevivedSlotBesideATerminalExchange(t *testing.T) {
 			t.Fatalf("reviving the slot: %v", err)
 		}
 		w.restart(t)
-		checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-			if slot := w.slot(t); slot != nil {
-				return fmt.Errorf("the revived slot stands at %q", slot.State)
-			}
-			return nil
-		})
-		if !w.nextDelivered(t) {
-			t.Fatal("the Receive Maximum 1 client did not receive its next message after the revived slot was finished")
+		if slot := w.slot(t); slot == nil || slot.State != mqttInflightPubRelReady {
+			t.Fatalf("recovery acted on a slot that contradicts its completed exchange: %+v", slot)
+		}
+		if got := w.phase(t); got != mqttExchangeTerminal {
+			t.Fatalf("the revived slot moved its completed exchange to phase %d", got)
+		}
+		if w.nextDelivered(t) {
+			t.Fatal("the identifier was released beside a revived slot nothing accounts for")
 		}
 	})
 	t.Run("beside terminal-pending-drain: reserved", func(t *testing.T) {
@@ -266,14 +275,15 @@ func TestRecoveryFinishesARevivedSlotBesideATerminalExchange(t *testing.T) {
 }
 
 // T5c / T5g(c). A PUBCOMP whose batch LANDED behind a lost final response and a failed resolving
-// read is unconfirmed: the ack is withheld. After a restart recovery finds the terminal slot beside
-// its Terminal exchange, finalizes it, disposes of the unacked record, and re-sends nothing.
+// read is unconfirmed: its cleanup is withheld, so the canonical PUBREL stands. After a restart
+// recovery finds the terminal slot beside its Terminal exchange, finalizes it, removes the canonical,
+// and re-sends nothing.
 func TestUnconfirmedButLandedPubCompIsFinishedByRecovery(t *testing.T) {
 	t.Parallel()
 	w := testRestartWorldAtPubRelReady(t, "f105-landed-unconfirmed")
+	relSubj := w.slot(t).RelSubj
 	var calls atomic.Int32
 	var failLoad, loadFailed atomic.Bool
-	var acks atomic.Int32
 	w.asm.mu.Lock()
 	w.asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		if !testIsPubCompAdvance(req, w.lin) {
@@ -298,7 +308,6 @@ func TestUnconfirmedButLandedPubCompIsFinishedByRecovery(t *testing.T) {
 		}
 		return w.asm.jsa.loadInflightRecord(subject)
 	}
-	w.asm.testPubCompAck = func(string, bool) { acks.Add(1) }
 	w.asm.mu.Unlock()
 
 	testMQTTSendPIPacket(mqttPacketPubComp, t, w.sub, w.pi)
@@ -309,8 +318,8 @@ func TestUnconfirmedButLandedPubCompIsFinishedByRecovery(t *testing.T) {
 		}
 		return nil
 	})
-	if n := acks.Load(); n != 0 {
-		t.Fatalf("an unconfirmed completion sent %d acks", n)
+	if !w.canonicalStands(t, relSubj) {
+		t.Fatal("an unconfirmed completion removed the canonical PUBREL")
 	}
 	if slot := w.slot(t); slot == nil || slot.State != mqttInflightPubRelTerminal {
 		t.Fatalf("the landed batch did not leave the slot terminal: %+v", slot)
@@ -322,6 +331,9 @@ func TestUnconfirmedButLandedPubCompIsFinishedByRecovery(t *testing.T) {
 		}
 		return nil
 	})
+	if w.canonicalStands(t, relSubj) {
+		t.Fatal("recovery finished the exchange and left its canonical PUBREL")
+	}
 	if !w.nextDelivered(t) {
 		t.Fatal("the Receive Maximum 1 client did not receive its next message")
 	}
@@ -334,7 +346,7 @@ func TestRecordedCleanupOwnedAtShutdownIsFinishedByRecovery(t *testing.T) {
 	w := testRestartWorldAtPubRelReady(t, "f105-recorded-at-shutdown")
 	var enrolled atomic.Int32
 	w.asm.mu.Lock()
-	w.asm.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) { return nil, 0, false }
+	w.asm.testInflightDelete = func(uint64) error { return errors.New("test: the register delete is refused") }
 	w.asm.testPubCompEnrolled = func(uint16, bool) { enrolled.Add(1) }
 	w.asm.mu.Unlock()
 	testMQTTSendPIPacket(mqttPacketPubComp, t, w.sub, w.pi)

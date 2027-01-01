@@ -19,7 +19,7 @@ func TestRestoreGateVerdictTransitions(t *testing.T) {
 	// CONNECT restore, and it must cost a delivery nothing.
 	t.Run("unarmed is open", func(t *testing.T) {
 		sess := &mqttSession{}
-		got := sess.awaitTransmissionGates(nil)
+		got := sess.awaitTransmissionGates(nil, nil)
 		if got != mqttTransmissionOpen {
 			t.Fatalf("unarmed verdict = %v, want open", got)
 		}
@@ -45,7 +45,7 @@ func TestRestoreGateVerdictTransitions(t *testing.T) {
 		sess := &mqttSession{}
 		sess.armRestoreGate()
 		got := make(chan mqttTransmissionVerdict, 1)
-		go func() { got <- sess.awaitTransmissionGates(nil) }()
+		go func() { got <- sess.awaitTransmissionGates(nil, nil) }()
 		// The waiter is either parked or about to park; either way the open below
 		// is what it must observe.
 		sess.openRestoreGate()
@@ -69,7 +69,7 @@ func TestRestoreGateVerdictTransitions(t *testing.T) {
 		sess := &mqttSession{}
 		sess.armRestoreGate()
 		got := make(chan mqttTransmissionVerdict, 1)
-		go func() { got <- sess.awaitTransmissionGates(nil) }()
+		go func() { got <- sess.awaitTransmissionGates(nil, nil) }()
 		sess.abandonRestoreGate()
 		select {
 		case v := <-got:
@@ -89,7 +89,7 @@ func TestRestoreGateVerdictTransitions(t *testing.T) {
 		sess := &mqttSession{}
 		sess.armRestoreGate()
 		sess.abandonRestoreGate()
-		got := sess.awaitTransmissionGates(nil)
+		got := sess.awaitTransmissionGates(nil, nil)
 		if got != mqttTransmissionWithheld {
 			t.Fatalf("late verdict = %v, want withheld", got)
 		}
@@ -108,7 +108,7 @@ func TestRestoreGateVerdictTransitions(t *testing.T) {
 		sess.abandonRestoreGate()
 		sess.armRestoreGate()
 		sess.openRestoreGate()
-		got := sess.awaitTransmissionGates(nil)
+		got := sess.awaitTransmissionGates(nil, nil)
 		if got != mqttTransmissionOpen {
 			t.Fatalf("verdict after re-arm and open = %v, want open", got)
 		}

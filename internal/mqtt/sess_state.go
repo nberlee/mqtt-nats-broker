@@ -228,9 +228,14 @@ type mqttSession struct {
 	// forkCkSeq, 0 = absent) into the acceptance's batch: a merge row that would remove the last
 	// route to a durable one of its open entries names is refused, and a checkpoint that moved
 	// re-drives fork repair (qos1_drain_view.go).
-	forkCk         *mqttQoS1Checkpoint
-	forkCkPinned   bool
-	forkCkSeq      uint64
+	forkCk       *mqttQoS1Checkpoint
+	forkCkPinned bool
+	forkCkSeq    uint64
+	// win is the session's QoS 2 window for its accepted entitlement (qos2_window.go).
+	win *mqttQoS2Win
+	// forkWin is the QoS 2 window read and pinned with it, at forkWinSeq.
+	forkWin        *mqttQoS2Window
+	forkWinSeq     uint64
 	forkNotServing map[string]struct{}
 	// displacedMarker is the nonce of the teardown marker this session's base record holds when
 	// the CONNECT that restored it is about to write over that marker (plan 5.1 shape 4): its
@@ -251,37 +256,6 @@ type mqttSession struct {
 	// another broker constructs a new object and therefore takes a new claim, while a
 	// same-broker rebind keeps the object and its claim. See inflight_register.go.
 	regClaim string
-
-	// pubRelRedrive is the identity-bound WAITER set for stored PUBRELs that admission
-	// refused because a PUBLISH action was still live on their slot (issue #100).
-	//
-	// It exists because exclusion without a continuation is indistinguishable from a
-	// stall. The schedule is ordinary, not exotic: the PUBLISH bytes reach the client,
-	// the client answers PUBREC immediately, the PUBREC handler stores the PUBREL, and
-	// the PUBREL's own delivery callback — an independent goroutine — finds the PUBLISH
-	// action still draining and correctly refuses. Nothing then woke it, so the exchange
-	// waited out AckWait: 30 s by default, where a client, or a test, gives up in 10.
-	// The refusal is right; the silence after it is not.
-	//
-	// KEYED BY THE STORED RECORD, not by the identifier alone and not by the reply.
-	//
-	// One reply per identifier was wrong in one direction and a raw list of replies in
-	// the other. Several stored PUBREL records under one identifier is a SUPPORTED shape
-	// — the slot names one canonical record and a stale broker's is a duplicate — so two
-	// distinct records refused in the same window must BOTH keep a continuation; a single
-	// slot silently abandoned one. But a record AckWait re-offers while the blocker still
-	// stands is the SAME waiter at a new address, and appending it grows the set for the
-	// life of a permanently blocked slot.
-	//
-	// So the identity is the record — its PUBREL consumer durable and its own stream
-	// sequence — and the value is the newest delivery's reply. Repeated offers of one
-	// record REPLACE its retry address; distinct records COEXIST. The delivery sequence
-	// is carried for exactly one reason: a slow callback for an older delivery must not
-	// overwrite a newer registration's address with a stale one.
-	//
-	// Values are dropped when consumed: a redrive is one-shot, and a later refusal
-	// registers again.
-	pubRelRedrive map[uint16]map[mqttPubRelRedriveKey]mqttPubRelRedriveWaiter
 
 	cons map[string]*ConsumerConfig
 	// drains holds consumers that survived the removal of their membership — an
@@ -376,27 +350,14 @@ type mqttSession struct {
 	// — see mqttSubGate, where the two together are what keep an abandoned verdict from
 	// crossing into the next connection and a waiter from escaping the next packet's
 	// gate, up to that waiter's final read. See sub_operation_gate.go.
-	subGate        atomic.Pointer[mqttSubGate]
-	subGateGen     atomic.Uint64
-	pubRelConsumer *ConsumerConfig
-	// pubRelVerified says that this connection
-	// has PROVEN the durable exists, rather than trusting a config restored from the
-	// record. Every restore starts it false. See
-	// ensurePubRelConsumerSubscription.
-	pubRelVerified bool
+	subGate    atomic.Pointer[mqttSubGate]
+	subGateGen atomic.Uint64
 	// uncertainLanded holds what callers deferred for want of proof that a record
 	// write landed, for mutations retained because it MAY have. Run by the resolver
 	// once it proves those exact bytes durable. See retainOnLanded.
 	uncertainLanded []func(recordTx)
 
-	pubRelSubscribed       bool
-	pubRelDeliverySubject  string
-	pubRelDeliverySubjectB []byte
-	pubRelSubject          string
-	// pubRelIndex is the incarnation's enumerated PUBREL records terminal disposal reads
-	// (pubrel_index.go); dropped with the generation.
-	pubRelIndex *mqttPubRelIndex
-	seq         uint64
+	seq uint64
 
 	// pendingPublish maps packet identifiers (PI) to JetStream ACK subjects for
 	// QoS1 and 2 PUBLISH messages pending delivery to the session's client.
@@ -436,9 +397,6 @@ type mqttSession struct {
 	// One entry per durable, never evicted; dropped when a read finds the durable deleted.
 	floorSettled    map[string]uint64
 	terminalRetries map[mqttTerminalRetryKey]*mqttTerminalRetry
-	// retainedCleanups owns every retained terminal slot's cleanup until it completes
-	// (retained_terminal_cleanup.go).
-	retainedCleanups map[mqttTerminalSourceKey]*mqttRetainedCleanup
 	// retainedDriver executes the retained replay queues SUBSCRIBE transfers (issue #107 7c), and
 	// retainedReclaim reclaims their copies; each guards itself.
 	retainedDriver  mqttRetainedDriver
@@ -502,10 +460,7 @@ type mqttSession struct {
 	// read, once per register per pass (issue #107 7c). Nil outside tests.
 	testRetainedClassify atomic.Pointer[func(subject string)]
 	// retainedDiscovery is the resume's census of resource incarnations, consumed after CONNACK.
-	retainedDiscovery mqttRetainedDiscovery
-	// testRetainedCleanupDelay replaces the owner's retry pacing. Nil outside tests.
-	testRetainedCleanupDelay func(attempt int) time.Duration
-
+	retainedDiscovery   mqttRetainedDiscovery
 	disposals           map[mqttDisposalKey]*mqttDisposal
 	disposalsBySource   map[mqttDeferredKey]map[*mqttDisposal]struct{}
 	disposalsByPI       map[uint16]map[*mqttDisposal]struct{}
@@ -730,13 +685,14 @@ type mqttSession struct {
 	// orders later offers for one AckWait, no longer.
 	// withheldExpires: when the message of a withheld, NAKed or allocated source expires, where it does
 	// and that is known: a place orders nothing from then on.
-	// deferredFast: the withheld markers the QoS 1 fast path caused (a pending source verdict, a
-	// checkpoint admission refusal, a licence refused after tracking): the end of that condition
-	// re-offers them, not a freed slot.
+	// deferredFast: the withheld markers a standing condition caused, whose end re-offers them, not a
+	// freed slot. False: the QoS 1 fast path's (a pending source verdict, a checkpoint admission refusal,
+	// a licence refused after tracking). True: the QoS 2 window has no room for the offer, or an earlier
+	// message of its source is still to be sent again.
 	// deferredRefused: the withheld markers whose admission was refused, by when a release pass may ask
 	// for them again (noteAdmissionRefusedLocked).
 	// withheldWake is the scheduled release pass no event runs.
-	deferredFast    map[mqttDeferredKey]struct{}
+	deferredFast    map[mqttDeferredKey]bool
 	deferredRefused map[mqttDeferredKey]time.Time
 	deferredAt      map[mqttDeferredKey]time.Time
 	deferredNaked   map[mqttDeferredKey]time.Time
@@ -777,6 +733,9 @@ type mqttSession struct {
 
 	// "Last used" publish packet identifier (PI). starting point searching for the next available.
 	last_pi uint16
+	// allocatedPI is the last identifier that was allocated, which last_pi is not where a resume seeded
+	// it (seedPacketIdentifiersLocked). It is what the QoS 2 window records.
+	allocatedPI uint16
 	// mintWatches counts the allocations of the identifiers survivor exits are watching across
 	// their unlocked reads (mqttMintWatch, mqttSurvivorSnapshot); an entry lives exactly as long as
 	// an exit holds it, so the map is bounded by the exits in flight. Not reset with last_pi: a
@@ -853,10 +812,8 @@ type mqttPersistedSession struct {
 	// find it.
 	AcqReleases []mqttSharedAcqRef         `json:"acq_releases,omitempty"`
 	Cons        map[string]*ConsumerConfig `json:"cons,omitempty"`
-	PubRel      *ConsumerConfig            `json:"pubrel,omitempty"`
 	// Gen is this session incarnation's generation, which namespaces every
-	// resource named after idHash alone (the PUBREL path, the inbound QoS 2 hold
-	// subjects). It is mandatory. A record without one predates generations and is
+	// resource named after idHash alone (the inbound QoS 2 hold subjects). It is mandatory. A record without one predates generations and is
 	// REFUSED rather than interpreted under the hash-only names it was written with
 	// (issue #61): nothing reclaims such a record, so the recovery is recreating the
 	// broker-owned streams. See sess_incarnation.go.
@@ -1073,9 +1030,4 @@ func (sess *mqttSession) deriveGenerationLocked(gen string) {
 	sess.discardSettle = nil           // their discards' settlements go with them
 	sess.dropAcquireSettleOwedLocked() // the retiring generation's owed acquisition settlements
 	sess.admissionContinuity = nil     // the retiring generation's admissions (issue #99 WP5)
-	subject, deliver, _ := mqttPubRelNames(sess.idHash, gen)
-	sess.pubRelSubject = subject
-	sess.pubRelIndex = nil // it names the retiring generation's subject
-	sess.pubRelDeliverySubject = deliver
-	sess.pubRelDeliverySubjectB = []byte(deliver)
 }

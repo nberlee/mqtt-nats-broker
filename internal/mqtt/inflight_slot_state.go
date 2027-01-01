@@ -6,14 +6,11 @@
 // terminal release live in pubrel_action.go; every production write and read is checked
 // against the matrix here.
 //
-// Before this, a register's life ended at PUBREC: the handoff deleted it and the
-// correlated PUBREL record on `$MQTT_out` became the identifier's authority (R2/R5).
-// That left the identifier's owner described by TWO independently changing durable
-// sets — the registers and the PUBREL records — read by two non-transactional scans.
-// Nothing could arbitrate between them, and issue #94's whole population is a stale record
-// meeting an identifier a later exchange now owns. Five plan revisions tried to
-// arbitrate it and each was refuted; the answer is that there is only ever ONE
-// authoritative claimant, and it is this record.
+// One record for the whole exchange, because two could not be arbitrated: with the PUBREL's own
+// record as the identifier's authority past PUBREC, the owner was described by TWO independently
+// changing durable sets read by two non-transactional scans, and a stale record met an identifier a
+// later exchange owned (issue #94). There is only ever ONE authoritative claimant, and it is this
+// record.
 //
 // # Why a re-read is not a fence
 //
@@ -82,19 +79,9 @@ const (
 	// slot names it canonically. This is the state a PUBREL action is acquired FROM and
 	// drained BACK TO.
 	mqttInflightPubRelReady mqttInflightState = "pubrel_ready"
-	// mqttInflightPubRelIntended: past PUBREC, and the slot says so BEFORE the canonical
-	// record exists. It is a MONOTONE PHASE, never a holder-exclusive action: a crash
-	// between this CAS and the store would permanently pin a holder-exclusive intent with
-	// no other broker able to advance it, which is the correction consult C1 made to the
-	// original candidate.
-	//
-	// A slot here is OWED a canonical record, and materialization — which needs custody
-	// but no action — is what supplies one. See the owed-materialization work kind in
-	// pubrel_action.go.
-	mqttInflightPubRelIntended mqttInflightState = "pubrel_intended"
 	// mqttInflightPubRelTerminal: PUBCOMP was observed. The exchange is over; what remains
-	// is idempotent obligation completion, the complete same-nonce duplicate scan, the
-	// canonical record's acknowledgement, and the exact deletion. Nothing transmits from
+	// is idempotent obligation completion, the canonical record's deletion, and the exact
+	// deletion of the slot. Nothing transmits from
 	// here, which is what makes terminal finalization custody-agnostic.
 	mqttInflightPubRelTerminal mqttInflightState = "pubrel_terminal"
 	// mqttInflightDeliveryAbandoned: the broker PERMANENTLY ABANDONED delivery of this
@@ -133,7 +120,7 @@ func mqttInflightTerminalPhase(st mqttInflightState) bool {
 // exchange ended without a PUBREL, so there is no PUBREL obligation to protect.
 func mqttInflightPastPubRec(st mqttInflightState) bool {
 	switch st {
-	case mqttInflightPubRelIntended, mqttInflightPubRelReady, mqttInflightPubRelTerminal:
+	case mqttInflightPubRelReady, mqttInflightPubRelTerminal:
 		return true
 	}
 	return false
@@ -143,7 +130,7 @@ func mqttInflightPastPubRec(st mqttInflightState) bool {
 // is refused rather than normalised.
 func mqttInflightStateKnown(s mqttInflightState) bool {
 	switch s {
-	case mqttInflightPublish, mqttInflightPublishTerminal, mqttInflightPubRelIntended,
+	case mqttInflightPublish, mqttInflightPublishTerminal,
 		mqttInflightPubRelReady, mqttInflightPubRelTerminal, mqttInflightDeliveryAbandoned:
 		return true
 	}
@@ -394,17 +381,18 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 	if err := mqttValidateCancelOrigin(r); err != nil {
 		return err
 	}
-	// THE SELF-CONTAINED ARMS (retained, issue #107 7c, and body) have their own exclusions; the
-	// ordinary arm may not borrow their canonical members. The canonical reference follows the
-	// source arm: a self-contained exchange's
-	// release lives at an exchange-specific $MQTT.inflight. subject, an ordinary one's on a
-	// consumer at a sequence — different KINDS, so a record naming the other kind is refused.
+	// THE SELF-CONTAINED ARMS (retained, issue #107 7c, and body) have their own exclusions, and
+	// only they carry a QoS 2 exchange: a register that names a source is a QoS 1 delivery, since a
+	// non-shared QoS 2 delivery is recorded in its session's window (qos2_window_record.go) and a
+	// shared one stores its message. So no register that names a source names a canonical PUBREL.
 	if r.selfContained() {
 		if err := mqttValidateSelfContainedRegisterShape(r); err != nil {
 			return err
 		}
 	} else if r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_ {
 		return mqttShapeErr("an in-flight canonical PUBREL on an ordinary register")
+	} else if r.QoS != 1 {
+		return mqttShapeErr("a register that names a source at a QoS other than 1")
 	}
 
 	if mqttOrdinarySourceRegister(r) {
@@ -417,12 +405,12 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 
 	// THE ABANDONMENT FIELDS belong to the delivery_abandoned state and to nothing else, and
 	// that state is exactly the abandoned PUBLISH register with them set: no action (nothing
-	// may transmit), no canonical PUBREL (it never reached PUBREC), and neither Cancelled
-	// (which asserts never-transmitted) nor Retired (which asserts past PUBREC).
+	// may transmit), no canonical PUBREL (it never reached PUBREC), and not Cancelled (which
+	// asserts never-transmitted).
 	//
 	// Unit C2: a client acknowledgement may still advance an abandoned delivery — PUBACK and a
-	// refused PUBREC to publish_terminal, a successful PUBREC to pubrel_intended and on through
-	// its PUBREL — and the successor CARRIES the fields unchanged (the durable projection of the
+	// refused PUBREC to publish_terminal, a successful PUBREC to pubrel_ready and on through its
+	// PUBREL — and the successor CARRIES the fields unchanged (the durable projection of the
 	// exchange's historical fact). Only the abandonment and exactly those successors may carry
 	// them; every successor keeps its own token and canonical-PUBREL rules below.
 	abandoned := r.State == mqttInflightDeliveryAbandoned
@@ -438,9 +426,8 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 	}
 	if abandoned {
 		if r.ActionToken != _EMPTY_ || r.ActionClaim != _EMPTY_ || r.ActionClaimSeq != 0 ||
-			r.PubRelDurable != _EMPTY_ || r.PubRelStreamSeq != 0 || r.RelSubj != _EMPTY_ ||
-			r.RelID != _EMPTY_ || r.Cancelled || r.Retired {
-			return mqttShapeErr("an abandoned slot carrying an action, a canonical PUBREL, or a cancellation or retirement mark")
+			r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_ || r.Cancelled {
+			return mqttShapeErr("an abandoned slot carrying an action, a canonical PUBREL, or a cancellation")
 		}
 		if !mqttValidInflightNonce(r.Lin) {
 			return mqttShapeErr("no well-formed exchange lineage")
@@ -505,15 +492,8 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 		return mqttShapeErr("action claimant without an action token")
 	}
 
-	// The canonical PUBREL record identity is whole or absent, for the same reason: half
-	// of it names no message.
-	hasPubRel := r.PubRelDurable != _EMPTY_
-	if hasPubRel != (r.PubRelStreamSeq != 0) {
-		return mqttShapeErr("canonical PUBREL record identity is partially written")
-	}
-	// Either canonical arm counts as NAMING the release in the phase rules below; which arm is
-	// legal was decided by the source arm above.
-	hasPubRel = hasPubRel || r.RelSubj != _EMPTY_
+	// Whole or absent was decided by the self-contained arm above.
+	hasPubRel := r.RelSubj != _EMPTY_
 
 	if r.QoS == 1 {
 		// QoS 1 has one acknowledgement, so no PUBREL belongs to it.
@@ -534,9 +514,6 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 		if hasPubRel {
 			return mqttShapeErr("QoS 1 carrying PUBREL state")
 		}
-		if r.Retired {
-			return mqttShapeErr("QoS 1 marked retired")
-		}
 		return nil
 	}
 
@@ -550,20 +527,9 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 
 	// The QoS 2 per-state matrix.
 	if r.State == mqttInflightPublish {
-		// Retired IS legal here, and that surprised me until the tree said otherwise.
-		// `Retired` is a fact about the SOURCE — "past PUBREC with an unproven
-		// acknowledgement" — not about the slot's phase, and the pre-existing design
-		// records it while the register is still in its PUBLISH shape: recovery reads
-		// register-plus-PUBREL-record as past PUBREC precisely because the register
-		// itself does not say so. Several e2e paths set it before anything could
-		// re-phase the slot. Cancelled alone is legal too: a never-transmitted
-		// allocation.
-		//
-		// What is NOT legal in `publish` is anything naming a PUBREL exchange, because
-		// no PUBREL record exists until the PUBREC handoff writes one. An ACTION is now
-		// legal here, and that is C-I's representation change: the PUBLISH transmission
-		// holds a durable action exactly as a PUBREL transmission does, where before it
-		// held only process memory.
+		// Nothing here may name a PUBREL exchange: no PUBREL record exists until the PUBREC
+		// advance writes one. An ACTION is legal (C-I): the PUBLISH transmission holds a durable
+		// action exactly as a PUBREL transmission does.
 		if hasPubRel {
 			return mqttShapeErr("a PUBLISH-phase slot naming a canonical PUBREL record")
 		}
@@ -579,10 +545,10 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 		if hasPubRel {
 			return mqttShapeErr("a publish_terminal slot naming a canonical PUBREL record")
 		}
-		if r.Cancelled && !r.Retired {
+		if r.Cancelled {
 			// The exchange reached the client far enough to be acknowledged or refused,
 			// so "never transmitted" is false here by construction.
-			return mqttShapeErr("a publish_terminal slot marked cancelled but not retired")
+			return mqttShapeErr("a publish_terminal slot marked cancelled")
 		}
 		return nil
 	}
@@ -590,24 +556,16 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 	// PAST PUBREC. The client is holding this identifier for a PUBREL exchange, so every
 	// rule below exists to stop something freeing or re-minting it.
 
-	// The canonical record is what the exchange IS from pubrel_ready on: admission
-	// correlates against it, duplicate disposal is scoped by it, and terminal cleanup
-	// acknowledges it.
-	//
-	// pubrel_intended is the ONE past-PUBREC phase that legally names none, and that is
-	// the whole point of it: the phase is written BEFORE the store, so that a crash
-	// between them leaves a slot that says "past PUBREC, canonical record OWED" instead
-	// of a `publish` slot a peer may reap. A tuple-less intent is what materialization
-	// binds.
-	if !hasPubRel && r.State != mqttInflightPubRelIntended {
+	// The canonical record is what the exchange IS past PUBREC: it is created in the batch that
+	// moves the slot there, and terminal cleanup deletes it.
+	if !hasPubRel {
 		return mqttShapeErr("a past-PUBREC slot naming no canonical PUBREL record")
 	}
 
 	// Cancelled says "never transmitted", and past PUBREC that is false by construction:
-	// the client answered under this identifier. It is legal ONLY alongside Retired,
-	// where Retired dominates and the exchange is correctly read as transmitted.
-	if r.Cancelled && !r.Retired {
-		return mqttShapeErr("a past-PUBREC slot marked cancelled but not retired")
+	// the client answered under this identifier.
+	if r.Cancelled {
+		return mqttShapeErr("a past-PUBREC slot marked cancelled")
 	}
 
 	// An action is legal in EVERY phase (C-I): the token is the authority to transmit,
@@ -659,14 +617,13 @@ func mqttValidateCancelOrigin(r *mqttInflightRecord) error {
 
 // mqttPendingFenceBodyOK is the sparse form of a pending cancellation fence, for every class
 // (ordinary, shared and retained): a PUBLISH-phase QoS 1 record of a
-// fresh allocation (lineage equal to its nonce), never acquired, carrying no token, no
-// retirement and no canonical PUBREL. It is the shape
+// fresh allocation (lineage equal to its nonce), never acquired, carrying no token and no
+// canonical PUBREL. It is the shape
 // markInflightRegisterCancelledPending writes, and nothing else may carry the provenance.
 func mqttPendingFenceBodyOK(r *mqttInflightRecord) bool {
 	return r != nil && r.Cancelled && r.CancelOrigin == mqttCancelOriginPendingCreate &&
 		r.State == mqttInflightPublish && r.QoS == 1 && r.Acq == 0 &&
 		r.ActionToken == _EMPTY_ && r.ActionClaim == _EMPTY_ && r.ActionClaimSeq == 0 &&
-		!r.Retired && r.PubRelDurable == _EMPTY_ && r.PubRelStreamSeq == 0 &&
 		r.RelSubj == _EMPTY_ && r.RelID == _EMPTY_ &&
 		r.AbandonReason == _EMPTY_ && r.AbandonTenure == _EMPTY_ &&
 		r.Lin != _EMPTY_ && r.Lin == r.Nonce
@@ -696,22 +653,14 @@ func mqttDoorDisposition(subject string, rec *mqttInflightRecord, d mqttInflight
 // mqttValidateSelfContainedRegisterShape is the exclusions of the two arms whose message is stored
 // for the delivery: a retained copy (issue #107 7c) and a shared QoS 2 body.
 //
-// Such a delivery owes nothing to a source consumer, so it carries no source ACK reply and no source retirement; its QoS 2
-// canonical is the in-flight arm, whole or absent; and its PUBREC advance installs that canonical
-// in the same batch, so it is never at pubrel_intended (the phase that exists only to bridge the
-// ordinary path's cross-stream store).
+// Such a delivery owes nothing to a source consumer, so it carries no source ACK reply. Its QoS 2
+// canonical PUBREL is whole or absent, installed by the PUBREC advance in the same batch.
 func mqttValidateSelfContainedRegisterShape(r *mqttInflightRecord) error {
 	if r.bodySource() && r.QoS != 2 {
 		return mqttShapeErr("a body register at a QoS other than 2")
 	}
-	if r.SourceAckReply != _EMPTY_ || r.Retired {
+	if r.SourceAckReply != _EMPTY_ {
 		return mqttShapeErr("a self-contained register carrying source-delivery state")
-	}
-	if r.PubRelDurable != _EMPTY_ || r.PubRelStreamSeq != 0 {
-		return mqttShapeErr("a self-contained register naming a consumer canonical PUBREL")
-	}
-	if r.State == mqttInflightPubRelIntended {
-		return mqttShapeErr("a self-contained register at pubrel_intended: its canonical is installed with the PUBREC advance")
 	}
 	hasRel := r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_
 	if hasRel {
@@ -996,9 +945,6 @@ func mqttSlotReleaseAuthority(ev mqttSlotEvidence) mqttSlotAuthority {
 	// answered under this identifier, so non-transmission is false by construction
 	// whatever a stale flag says.
 	//
-	// CONTRADICTION. Retired DOMINATES: a retirement is backed by the client's own PUBREC, so
-	// the transmission provably happened.
-	//
 	// A CANCELLATION IS NOT EVIDENCE (issue #90). Neither the record's Cancelled bit nor the
 	// session record's void verdict says anything about transmission: both are written
 	// by a local decision that cannot see another broker, or an inherited occupant, that may
@@ -1016,7 +962,7 @@ func mqttSlotReleaseAuthority(ev mqttSlotEvidence) mqttSlotAuthority {
 		mqttInflightRecordMatchesSubject(ev.rec, ev.bound.subject) {
 		return mqttSlotPendingFenceAuthority
 	}
-	if ev.rec.State == mqttInflightPublish && !ev.rec.Retired {
+	if ev.rec.State == mqttInflightPublish {
 		if ev.marker == mqttSlotMarkerPresent {
 			return mqttSlotProvenUnsentAuthority
 		}
@@ -1178,10 +1124,6 @@ const (
 	// completed (issue #104). It was cancellation-only until then, and reading it that way now
 	// makes the recovery caller look unlicensed.
 	mqttSlotDeleteNeverTransmitted
-	// mqttSlotMarkRetired: recording that this exchange's SOURCE is past PUBREC with an
-	// unproven acknowledgement. Legal from any supported state, because the mark is about
-	// the SOURCE rather than the slot's phase and the tree records it on a PUBLISH slot.
-	mqttSlotMarkRetired
 	// mqttSlotMarkCancelled: recording that this allocation was NEVER TRANSMITTED. Legal
 	// only from PUBLISH: past PUBREC the client is holding the identifier, so the claim
 	// would be false and would license freeing an identifier still in use.
@@ -1207,12 +1149,6 @@ const (
 	// duplicate scan and canonical acknowledgement both presuppose a
 	// canonical PUBREL record, and a publish_terminal slot has none.
 	mqttSlotDeletePublishTerminal
-	// mqttSlotRebindCanonical: owed materialization installing the canonical PUBREL
-	// tuple. Legal only from pubrel_intended (an INITIAL binding, with no named record to
-	// prove absent) and from pubrel_ready whose named record is PROVABLY absent — a failed
-	// lookup, an incomplete scan, an unreadable record and a mismatching record are all
-	// insufficient. It needs custody and NO action.
-	mqttSlotRebindCanonical
 	// mqttSlotDeletePendingFence: disposing of a positively identified PENDING CANCELLATION
 	// FENCE (issue #90, consult C4 item 3): the create-only tombstone written on an empty subject
 	// before any admission landed, identified by its written provenance alone. Legal only from
@@ -1234,15 +1170,14 @@ const (
 //
 // An UNSUPPORTED shape authorises nothing — the clause that stops a record from elsewhere
 // licensing a delete — and past that, each arm is a real per-state rule. The distinction
-// the gate turns on is PUBLISH versus past PUBREC. Retired is deliberately not folded into
-// this decision: it is a fact about the source, not a second encoding of the slot phase.
+// the gate turns on is PUBLISH versus past PUBREC.
 func mqttInflightTransitionAllowed(d mqttInflightDisposition, st mqttInflightState) bool {
 	if !mqttInflightStateKnown(st) {
 		return false // an unsupported shape authorises nothing
 	}
 	if st == mqttInflightDeliveryAbandoned {
-		// NOTHING acts on an abandoned register — not a delete, a replacement, a cancellation,
-		// a retirement mark or a drain — EXCEPT a phase arrow (unit C2): a client acknowledgement
+		// NOTHING acts on an abandoned register — not a delete, a replacement, a cancellation
+		// or a drain — EXCEPT a phase arrow (unit C2): a client acknowledgement
 		// of the delivery it abandoned re-phases it (mqttAckSlotArrow). Abandonment is absorbing for PUBLISH delivery,
 		// not for the protocol. Generation discard removes the register without this gate
 		// (reapIncarnationRegisters).
@@ -1272,15 +1207,6 @@ func mqttInflightTransitionAllowed(d mqttInflightDisposition, st mqttInflightSta
 		// obligations, because a publish_terminal slot names no canonical record — which
 		// is exactly why it may not borrow that branch's disposition.
 		return st == mqttInflightPublishTerminal
-	case mqttSlotRebindCanonical:
-		// Materialization installs the canonical tuple from the two owed phases and
-		// nowhere else. Which of the two it is decides whether an absence must be PROVED
-		// first, and that is the caller's obligation, not this gate's.
-		return st == mqttInflightPubRelIntended || st == mqttInflightPubRelReady
-	case mqttSlotMarkRetired:
-		// Any known state: the mark is about the SOURCE, and it is legitimately recorded
-		// while the slot is still in its PUBLISH shape (see the validator's note).
-		return true
 	case mqttSlotDrainAction:
 		// An action is legal in EVERY phase now that the token is no longer encoded in
 		// the phase, so draining is a thing that may happen in any of them. The caller
@@ -1323,7 +1249,7 @@ func mqttSlotRefFromRecord(subject string, seq uint64, cur *mqttInflightRecord) 
 // PUBLISH ending (PUBACK, refused PUBREC) and the release path a successful PUBREC opens.
 func mqttInflightAbandonSuccessor(st mqttInflightState) bool {
 	switch st {
-	case mqttInflightPublishTerminal, mqttInflightPubRelIntended, mqttInflightPubRelReady, mqttInflightPubRelTerminal:
+	case mqttInflightPublishTerminal, mqttInflightPubRelReady, mqttInflightPubRelTerminal:
 		return true
 	}
 	return false

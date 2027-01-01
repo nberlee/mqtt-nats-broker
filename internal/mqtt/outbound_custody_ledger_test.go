@@ -120,7 +120,7 @@ func testCustodyKick(sess *mqttSession) {
 // ledger's charge released inside forgetVoidedReg's parked branch -> B admitted at once.
 func TestCustodyMetadataRemovalReleasesNothing(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-metadata", 2)
+	f := testWithdrawAdmitted(t, "custody-metadata", 1)
 	sess := f.e.sess
 	testCustodyRM1(t, sess)
 	if c := testCustodyCapacity(sess); c != 0 {
@@ -157,13 +157,13 @@ func TestCustodyMetadataRemovalReleasesNothing(t *testing.T) {
 		t.Fatal("fixture: the rig connection already has a transport")
 	}
 	f.e.c.nc, f.e.c.rawConn = tc, tc
-	bSeq := testRealPubRelSrcSeq + 1
-	bReply := testInflightAckSubject(testRealPubRelSrcDur, bSeq, 1)
+	bSeq := testSharedSrcSeq + 1
+	bReply := testInflightAckSubject(testSharedSrcDur, bSeq, 1)
 	regsBefore := f.e.countRegisters(t)
 	xchBefore := testCustodyCountExchanges(t, f.e, f.gen)
 	sess.mu.Lock()
-	bPI, bNew := sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
-	_, deferred := sess.deferred[mqttDeferredKey{testRealPubRelSrcDur, bSeq}]
+	bPI, bNew := sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
+	_, deferred := sess.deferred[mqttDeferredKey{testSharedSrcDur, bSeq}]
 	sess.mu.Unlock()
 	if bPI != 0 || bNew {
 		t.Fatalf("B was given identifier %d (new=%v) while A's exchange still holds the only slot", bPI, bNew)
@@ -194,13 +194,13 @@ func TestCustodyMetadataRemovalReleasesNothing(t *testing.T) {
 	// THEN B IS ADMITTED through the same route: an identifier from the gate, and the admission
 	// lands its register beside its exchange at Publish.
 	sess.mu.Lock()
-	bPI, bNew = sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, bNew = sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	sess.mu.Unlock()
 	if bPI == 0 || !bNew {
 		t.Fatalf("B was not given an identifier after A's ending was observed: %d (new=%v)", bPI, bNew)
 	}
 	bNonce := f.e.nonceOf(bPI)
-	if !sess.admitInflightPublish(f.e.c, bPI, 2, testRealPubRelSrcDur, bSeq, bNonce, nil) {
+	if !f.e.admitTracked(t, bPI, testSharedSrcDur, bSeq, bNonce, nil) {
 		t.Fatal("B was refused by the admission after A's ending was observed")
 	}
 	bLin := f.e.linOf(t, bPI)
@@ -254,7 +254,7 @@ func TestCustodyLostAdmissionResponseStaysCharged(t *testing.T) {
 		return 0, false
 	}
 	e.asm.mu.Unlock()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
+	pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
 	if !faulted.Load() || !resolvedOnce.Load() {
 		t.Fatal("fixture: the lost response and the faulted first resolution never happened")
 	}
@@ -276,7 +276,7 @@ func TestCustodyRefusedAdmissionReleasesAtLadderEnd(t *testing.T) {
 	testReadyForRealPubRelDelivery(t, e)
 	// The source's name must be claimed, or readiness refuses before the ladder is ever entered
 	// and the batch this test refuses is never composed (issue #107 WP-F W2, row 10).
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
+	e.admissionPrerequisites(t, testSharedSrcDur, 1)
 	testCustodyRM1(t, e.sess)
 	var refused atomic.Int64
 	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
@@ -290,11 +290,11 @@ func TestCustodyRefusedAdmissionReleasesAtLadderEnd(t *testing.T) {
 	t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
 	e.installServingAuthority(t)
 	e.sess.mu.Lock()
-	pi, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1), mqttOfferOrigin{})
+	pi, _ := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
 	nonce := e.nonceOf(pi)
 	e.acceptUnderServingAuthority(t)
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil) {
+	if e.admitTracked(t, pi, testSharedSrcDur, testSharedSrcSeq, nonce, nil) {
 		t.Fatal("fixture: an admission whose every batch was refused was admitted")
 	}
 	// ROUTE WITNESS: the refusal came from the ladder's composed batches, not from readiness.
@@ -338,7 +338,7 @@ func TestCustodyLateSettlementKeepsTheLandedExchange(t *testing.T) {
 		return 0, false
 	}
 	e.asm.mu.Unlock()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
+	pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
 	nonce := e.nonceOf(pi)
 	lin := e.linOf(t, pi)
 	if lin != nonce {
@@ -388,7 +388,7 @@ func TestCustodyReconcilerSettlesAnUnresolvedAdmission(t *testing.T) {
 		return 0, false
 	}
 	e.asm.mu.Unlock()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
+	pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
 	nonce := e.nonceOf(pi)
 	lin := e.linOf(t, pi)
 	if !testCustodyHasAdmission(e.sess, nonce) {
@@ -438,7 +438,7 @@ func TestCustodyReservationSpansTheLadder(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 	done := make(chan uint16, 1)
-	go func() { done <- e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2) }()
+	go func() { done <- e.track(t, testSharedSrcDur, testSharedSrcSeq, 1) }()
 	select {
 	case <-paused:
 	case <-time.After(testCustodyBound):
@@ -469,23 +469,23 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "custody-no-handle")
 	testReadyForRealPubRelDelivery(t, e)
-	// Both dependencies claimed, so the ladder runs and its writes are the ones refused.
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
+	// The group joined and its consumer standing, so the ladder runs and its writes are the ones refused.
+	e.admissionPrerequisites(t, testSharedSrcDur, 1)
 	testCustodyRM1(t, e.sess)
 	var refusedWrites atomic.Int32
 	e.asm.mu.Lock()
 	e.asm.testAdmitWrite = func(*mqttSession, bool, func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		refusedWrites.Add(1)
-		return mqttOpOutcome{}, errMQTTReplacementDepsNotReady
+		return mqttOpOutcome{}, errors.New("test: refused before submission")
 	}
 	e.asm.mu.Unlock()
 	e.installServingAuthority(t)
 	e.sess.mu.Lock()
-	pi, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1), mqttOfferOrigin{})
+	pi, _ := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
 	nonce := e.nonceOf(pi)
 	e.acceptUnderServingAuthority(t)
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil) {
+	if e.admitTracked(t, pi, testSharedSrcDur, testSharedSrcSeq, nonce, nil) {
 		t.Fatal("fixture: an admission whose every attempt was refused was admitted")
 	}
 	if refusedWrites.Load() == 0 {
@@ -505,13 +505,13 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 	}
 	e.asm.testAdmitReserved = func(*mqttSession, string) { reserved.Store(true) }
 	e.asm.mu.Unlock()
-	sseq := testRealPubRelSrcSeq // the refused source's re-offer: a later source would wait for it
+	sseq := testSharedSrcSeq // the refused source's re-offer: a later source would wait for it
 	e.sess.mu.Lock()
-	pi2, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 2), mqttOfferOrigin{})
+	pi2, _ := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, sseq, 2), mqttOfferOrigin{})
 	nonce2 := e.sess.pendingPublish[pi2].regNonce
 	delete(e.sess.pendingPublish, pi2)
 	e.sess.mu.Unlock()
-	if e.sess.admitInflightPublish(e.c, pi2, 2, testRealPubRelSrcDur, sseq, nonce2, nil) {
+	if e.admitTracked(t, pi2, testSharedSrcDur, sseq, nonce2, nil) {
 		t.Fatal("an allocation abandoned before admission was admitted")
 	}
 	if reached.Load() {
@@ -531,7 +531,7 @@ func TestCustodyRefusalWithoutSubmissionReleases(t *testing.T) {
 // Mutation M5: the allocator ignores heldPIs -> both fail.
 func TestCustodyAllocatorSkipsALedgerHeldIdentifier(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-allocator", 2)
+	f := testWithdrawAdmitted(t, "custody-allocator", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
 	delete(sess.pendingPublish, f.pi)
@@ -577,8 +577,8 @@ func TestCustodyLateCallbackOfAnOldGeneration(t *testing.T) {
 	e := testNewInflightEnv(t, "custody-old-gen")
 	testReadyForRealPubRelDelivery(t, e)
 	// A first admission provisions the source and the authority the delayed one needs.
-	e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
-	sseq := testRealPubRelSrcSeq + 1
+	e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
+	sseq := testSharedSrcSeq + 1
 	testCustodyRM1(t, e.sess)
 	e.sess.mu.Lock()
 	e.sess.rmax = 2
@@ -597,13 +597,13 @@ func TestCustodyLateCallbackOfAnOldGeneration(t *testing.T) {
 	}
 	e.asm.mu.Unlock()
 	e.sess.mu.Lock()
-	pi, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 1), mqttOfferOrigin{})
+	pi, _ := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, sseq, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
 	nonce := e.nonceOf(pi)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, nonce, nil)
+		e.admitTracked(t, pi, testSharedSrcDur, sseq, nonce, nil)
 	}()
 	select {
 	case <-committed:
@@ -635,7 +635,7 @@ func TestCustodyLateCallbackOfAnOldGeneration(t *testing.T) {
 // Mutation M7b: forGen made to accept any generation -> the late census charges the fresh ledger.
 func TestCustodyLateCensusOfAnOldGeneration(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-old-census", 2)
+	f := testWithdrawAdmitted(t, "custody-old-census", 1)
 	sess := f.e.sess
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -681,7 +681,7 @@ func TestCustodyLateCensusOfAnOldGeneration(t *testing.T) {
 // Mutation M17b: the door's scheduling removal releases the ledger entry -> uncharged live.
 func TestCustodyDestructionWithoutEvidenceKeepsItsCharge(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-no-evidence", 2)
+	f := testWithdrawAdmitted(t, "custody-no-evidence", 1)
 	sess := f.e.sess
 	testCustodyRM1(t, sess)
 	ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
@@ -747,7 +747,7 @@ func TestCustodyDestructionWithoutEvidenceKeepsItsCharge(t *testing.T) {
 // Mutation M14: the hint after the withdrawal removed -> held past the bound.
 func TestCustodyWithdrawalHintReleases(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-withdraw-hint", 2)
+	f := testWithdrawAdmitted(t, "custody-withdraw-hint", 1)
 	sess := f.e.sess
 	testCustodyRM1(t, sess)
 	if r := sess.withdrawUnsent(f.gen, f.subject, mqttNewInflightNonce(), f.lin, mqttTestLicence(sess, nil), nil); r == mqttWithdrawLanded {
@@ -809,7 +809,7 @@ func TestCustodyIncompleteCensusWithholds(t *testing.T) {
 // Mutation CAP: charges() drops the uncertain subjects -> capacity 5 before the re-read.
 func TestCustodyUncertainSubjectRecovers(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-uncertain", 2)
+	f := testWithdrawAdmitted(t, "custody-uncertain", 1)
 	sess := f.e.sess
 	testCustodyRM1(t, sess)
 	sess.mu.Lock()
@@ -872,6 +872,7 @@ func TestCustodyCensusShapesStayConservative(t *testing.T) {
 	// NOT parallel: installs a process-global load hook.
 	e := testNewInflightEnv(t, "custody-census-shapes")
 	testReadyForRealPubRelDelivery(t, e)
+	testClaimedSourceConsumer(t, e, "census.shapes") // a generation has a ledger once it claims a resource
 	gen := e.sess.gen
 	ledgerSubject := mqttGenLedgerSubject(e.sess.idHash, gen)
 	var failLedger atomic.Bool
@@ -1209,15 +1210,15 @@ func (e *testInflightEnv) linOf(t *testing.T, pi uint16) string {
 }
 
 // T2. An acknowledgement that ends the exchange frees the slot only once the exchange's advance
-// is durable and observed: while the advance is held, a competing delivery is withheld. An
-// ordinary obligation is QoS 2, so the acknowledgement that ends it at its PUBLISH is a refused
+// is durable and observed: while the advance is held, a competing delivery is withheld. The
+// delivery is a stored QoS 2 one, so the acknowledgement that ends it at its PUBLISH is a refused
 // PUBREC (Rejected), through the handler a PUBACK shares; PUBCOMP's ending is T3.
 //
 // Mutation M2: the charge released with the scheduling entry -> B admitted while the advance is
 // held.
 func TestCustodyRefusedPubRecReleasesAfterTheAdvance(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-puback", 2)
+	f := testAbandonStored(t, "custody-refused-pubrec")
 	sess := f.e.sess
 	testCustodyRM1(t, sess)
 	entered := make(chan struct{})
@@ -1289,6 +1290,7 @@ func TestCustodySuccessivePubRelEmissionsAreDistinctAcquisitions(t *testing.T) {
 	e := testNewInflightEnv(t, "custody-pubrel-twice")
 	testReadyForRealPubRelDelivery(t, e)
 	seed := testSeedRealPubRelReady(t, e)
+	before := testRealSlot(t, e, seed)
 	var mu sync.Mutex
 	var landed []*mqttAuthorityTransition
 	testObserveAcquisitions(t, e, func(tr *mqttAuthorityTransition) {
@@ -1297,7 +1299,9 @@ func TestCustodySuccessivePubRelEmissionsAreDistinctAcquisitions(t *testing.T) {
 		mu.Unlock()
 	})
 	for n := 1; n <= 2; n++ {
-		testDeliverPubRelAs(t, e, seed.pi, seed.reply(n), seed.nonce)
+		if !testEmitPubRel(e, seed) {
+			t.Fatalf("emission %d was not made", n)
+		}
 		testRow2Eventually(t, testRow2Timeout, "the emission's drain to clear the token", func() bool {
 			cur, _, _ := e.asm.loadInflightRecord(seed.subject)
 			return cur != nil && cur.ActionToken == _EMPTY_
@@ -1315,8 +1319,10 @@ func TestCustodySuccessivePubRelEmissionsAreDistinctAcquisitions(t *testing.T) {
 	if a.action.Acq == b.action.Acq {
 		t.Fatalf("both emissions acquired ordinal %d", a.action.Acq)
 	}
-	if a.reg.PubRelStreamSeq != seed.canon || b.reg.PubRelStreamSeq != seed.canon {
-		t.Fatalf("the canonical tuple moved: %d, %d, want %d", a.reg.PubRelStreamSeq, b.reg.PubRelStreamSeq, seed.canon)
+	for _, reg := range []*mqttInflightRecord{a.reg, b.reg} {
+		if reg.RelSubj != before.RelSubj || reg.RelID != before.RelID {
+			t.Fatalf("the canonical tuple moved: %q/%q, want %q/%q", reg.RelSubj, reg.RelID, before.RelSubj, before.RelID)
+		}
 	}
 }
 
@@ -1355,14 +1361,14 @@ func TestCustodyHintNeverReleases(t *testing.T) {
 // Mutation M9: the superseded lineage not hinted -> its charge stays past the bound.
 func TestCustodyPairReplacementMovesOneCharge(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-pair", 2)
+	f := testWithdrawAdmitted(t, "custody-pair", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
 	sess.rmax, sess.maxp = 2, 100
 	delete(sess.pendingPublish, f.pi)
 	nonce := mqttNewInflightNonce()
-	sess.pendingPublish[f.pi] = &mqttPending{jsDur: testRealPubRelSrcDur, sseq: f.sseq,
-		jsAckSubject: testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2), regPending: true, regNonce: nonce}
+	sess.pendingPublish[f.pi] = &mqttPending{jsDur: testSharedSrcDur, sseq: f.sseq,
+		jsAckSubject: testInflightAckSubject(testSharedSrcDur, f.sseq, 2), regPending: true, regNonce: nonce}
 	sess.mu.Unlock()
 	// One charge, the occupant's: the successor's tracked entry sits on an identifier the ledger
 	// holds, so it is read as the ledger's (receiveMaxOccupancyLocked) — the allocator could not
@@ -1370,7 +1376,7 @@ func TestCustodyPairReplacementMovesOneCharge(t *testing.T) {
 	if c := testCustodyCapacity(sess); c != 1 {
 		t.Fatalf("fixture: one charge (the occupant's) before the replacement, capacity %d", c)
 	}
-	if !sess.admitInflightPublish(f.e.c, f.pi, 2, testRealPubRelSrcDur, f.sseq, nonce, nil) {
+	if !f.e.admitTracked(t, f.pi, testSharedSrcDur, f.sseq, nonce, nil) {
 		t.Fatal("the pair replacement was refused")
 	}
 	heir, _ := f.register(t)
@@ -1402,7 +1408,7 @@ func testCustodyEnsureExchange(l *mqttCustodyLedger, gen, lin string, pi uint16)
 // Mutation M47: exhaustion returns 0 without requesting a pass -> the space never reopens.
 func TestCustodyExhaustionRequestsObservation(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "custody-exhaustion", 2)
+	f := testWithdrawAdmitted(t, "custody-exhaustion", 1)
 	sess := f.e.sess
 	xsubj := mqttExchangeSubject(sess.idHash, f.gen, f.lin)
 	var fault atomic.Bool
@@ -1518,7 +1524,7 @@ func TestCustodyRetainedCapacityRequestsObservation(t *testing.T) {
 	t.Parallel()
 	t.Run("ended-exchange-failed-observation", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "custody-retained-ended", 2)
+		f := testWithdrawAdmitted(t, "custody-retained-ended", 1)
 		sess := f.e.sess
 		testCustodyRM1(t, sess)
 		xsubj := mqttExchangeSubject(sess.idHash, f.gen, f.lin)
@@ -1589,7 +1595,7 @@ func TestCustodyRetainedCapacityRequestsObservation(t *testing.T) {
 	})
 	t.Run("publish-stays-charged", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "custody-retained-live", 2)
+		f := testWithdrawAdmitted(t, "custody-retained-live", 1)
 		sess := f.e.sess
 		testCustodyRM1(t, sess)
 		sess.mu.Lock()

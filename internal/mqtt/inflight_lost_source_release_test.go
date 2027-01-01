@@ -67,13 +67,13 @@ func TestMQTTInflightRecoveryConsumesAProvenUnsentRegisterOverALostSource(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "client-f102-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 
 			// An ordinary (QoS 2) SINGLETON: not shared, not cancelled, not
 			// retired, no drain. Every one of those is diverted before the routing site,
 			// so a fixture carrying one would never reach the arm under test.
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			if tc.transmitted {
 				e.transmit(t, pi, dur, sseq, true)
 				e.waitMarkerAbsent(t, pi)
@@ -140,12 +140,12 @@ func TestMQTTInflightDrainOwnedRegisterIsNeverConsumedByTheSourceArm(t *testing.
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "client-f102-drain-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 
 			// Proven-unsent — marker present — which is exactly the shape the source arm
 			// would otherwise consume.
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 
 			// The drain OWNS this delivery: claimed, and addressing this same identifier.
 			// computeDrainRegisterStateLocked requires both, and rejects neither a
@@ -198,10 +198,10 @@ func TestMQTTInflightDrainOwnedRegisterIsNeverConsumedByTheSourceArm(t *testing.
 func TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-f102-cap")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 
 	e.sess.mu.Lock()
 	e.sess.rmax = 1
@@ -263,11 +263,11 @@ func TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot(t *testing.T
 func TestMQTTInflightLostSourcePossiblyAttemptedKeepsItsSourceMapping(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-f102-mapping")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// Possibly-attempted: transmitted, so the marker is gone.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 
@@ -323,11 +323,11 @@ func TestMQTTInflightLostSourcePossiblyAttemptedKeepsItsSourceMapping(t *testing
 func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-f102-disp")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// Proven-unsent over a Lost source: the marker-proven drop.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	subject := e.regSubject(pi)
 
 	var markerLoads int
@@ -381,10 +381,10 @@ func TestMQTTInflightMarkerProvenDropDoesNotInitiateMarkerCleanup(t *testing.T) 
 func TestMQTTInflightLostSourceDropWritesNoRegister(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-lost-source-no-write-"+nuid.Next())
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	if _, mk := e.loadMarker(t, pi); mk == nil {
 		t.Fatal("fixture: the marker must be present, or this is not the drop arm")
 	}

@@ -229,8 +229,10 @@ const (
 	mqttRetiredTeardownStreamName = "$MQTT_teardown"
 
 	// mqttRetiredQoS2AssignStreamName is the stream format 4 reserved for shared-subscription
-	// QoS 2 and format 5 dropped. See mqttRefuseLeftoverQoS2AssignStream.
+	// QoS 2 and format 5 dropped; mqttRetiredOutStreamName held the PUBRELs through format 6, and
+	// format 7 records them in the session's window. See mqttRefuseLeftoverStreams.
 	mqttRetiredQoS2AssignStreamName = "$MQTT_qos2assign"
+	mqttRetiredOutStreamName        = "$MQTT_out"
 
 	// Reserved $MQTT_sess metadata key holding the generated stream-incarnation
 	// epoch, and the only valid epoch form: "nuid:<22-character NUID>". The epoch
@@ -242,7 +244,7 @@ const (
 
 	// Reserved stream metadata key naming the persisted format every broker-owned
 	// stream was written in, and the one format this build writes and reads. The
-	// format is everything the broker writes into the six streams and every rule a
+	// format is everything the broker writes into the five streams and every rule a
 	// reader applies to it (docs/ARCHITECTURE.md, "The persisted format"). It is a
 	// separate fact from the recovery epoch: a reset changes the incarnation and
 	// keeps the format, and a migration would change the format and keep the
@@ -252,18 +254,11 @@ const (
 	// apply to each other's records, the live publication's Nmqtt-* envelope and the
 	// names peers derive (docs/ARCHITECTURE.md, "The broker-to-broker protocol").
 	mqttStoreFormatMetaKey = "mqtt_nats_broker_format"
-	mqttStoreFormat        = "6"
+	mqttStoreFormat        = "7"
 
 	// Stream name and subject for incoming MQTT QoS2 messages
 	mqttQoS2IncomingMsgsStreamName          = "$MQTT_qos2in"
 	mqttQoS2IncomingMsgsStreamSubjectPrefix = mqttPrefix + "qos2.in."
-
-	// Stream name and subjects for outgoing MQTT QoS (PUBREL) messages
-	mqttOutStreamName               = "$MQTT_out"
-	mqttOutSubjectPrefix            = mqttPrefix + "out."
-	mqttPubRelSubjectPrefix         = mqttPrefix + "out.pubrel."
-	mqttPubRelDeliverySubjectPrefix = mqttPrefix + "deliver.pubrel."
-	mqttPubRelConsumerDurablePrefix = "$MQTT_PUBREL_"
 
 	// Subject space for OUTBOUND in-flight registers and the issue #107 outbound
 	// records, on the session stream ($MQTT_sess): one tiny record per started QoS
@@ -271,8 +266,7 @@ const (
 	// source durable and stream sequence it came from (MaxMsgsPer:1, keyed by the
 	// identifier). This is what makes an outbound identifier survive a broker
 	// restart or a failover instead of only a same-process reconnect. It is a
-	// subject space of its own, not part of the session record: $MQTT_out is
-	// interest-retained and would keep nothing, and a per-message write to the
+	// subject space of its own, not part of the session record: a per-message write to the
 	// session record would serialize every delivery on the record CAS. Every CAS
 	// is per subject, so sharing the stream puts no write behind another subject's
 	// expectation. See inflight_register.go.

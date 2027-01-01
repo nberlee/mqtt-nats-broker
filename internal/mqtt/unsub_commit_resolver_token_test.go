@@ -10,11 +10,11 @@ import (
 	"time"
 )
 
-// TestMQTTUnsubCommitResolverTokenRealRoute pins the record token commitUnsub hands both
-// release arms when it runs as a LANDED CONTINUATION: the resolver's, which is open, and never
-// the packet's, which is closed by then and refuses every write at entry.
+// TestMQTTUnsubCommitResolverTokenRealRoute pins the record token commitUnsub hands the shared
+// release when it runs as a LANDED CONTINUATION: the resolver's, which is open, and never the
+// packet's, which is closed by then and refuses every write at entry.
 //
-// A real QoS 1 delivery has its send section open when the UNSUBSCRIBE stages, so the staging
+// A real shared QoS 1 delivery has its send section open when the UNSUBSCRIBE stages, so the staging
 // treats it as possibly attempted and leaves its register unvoided. The section then ends with
 // nothing written, which makes the delivery proven unsent, and the release's purge collects its
 // register. With both register-stream rungs failing, the NEW never-transmitted verdict that
@@ -24,9 +24,9 @@ import (
 // crash in that interval leaves its identifier reserved for the session's lifetime (see
 // deleteInflightRegisters).
 //
-// The plain arm imposes a consumer inactivity limit on the messages stream after the delivery
-// parks, as a deployment would out of band: that refuses draining, so the consumer reaches the
-// deferred delete instead of being converted into a drain.
+// Only a shared delivery has a register to void. The deferred delete of a plain consumer, which
+// takes the same token, collects none: an ordinary delivery is in the QoS 1 checkpoint or the QoS 2
+// window.
 //
 // The oracle is the RESOLVER's transaction release, sampled under sess.mu before its fence
 // closes: the verdict revision must be credited as saved by then. That release follows the
@@ -34,29 +34,15 @@ import (
 // the verdict after the fact and hide a refused one. It checks durability credit at that
 // release; it does not crash and recover, and it does not time the physical consumer delete.
 //
-// Mutation M1: run the continuation as commitUnsub(packetTok) and both arms fail.
-// Mutation M2: hand releaseUnsubSharedTargets the packet's token and the shared arm fails.
-// Mutation M3: hand execDeferredConsumerDelete the packet's token and the plain arm fails.
+// Mutation M1: run the continuation as commitUnsub(packetTok) and it fails.
+// Mutation M2: hand releaseUnsubSharedTargets the packet's token and it fails.
 //
 // NOT covered: the token commitUnsub hands secureRegCancellations for the STAGED
 // cancellations. Where that read is reachable (one staged tombstone succeeding beside one
 // failing) every verdict the save would carry is already durable: the failed one in the landed
 // packet record, the forgotten one as a tombstone.
 func TestMQTTUnsubCommitResolverTokenRealRoute(t *testing.T) {
-	for _, tc := range []struct {
-		name, filter, topic string
-		shared              bool
-	}{
-		{name: "shared", filter: "$share/realgrp/real/shared", topic: "real/shared", shared: true},
-		{name: "plain", filter: "real/plain", topic: "real/plain"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testUnsubCommitResolverTokenRealRoute(t, tc.filter, tc.topic, tc.shared)
-		})
-	}
-}
-
-func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, shared bool) {
+	const filter, topic = "$share/realgrp/real/shared", "real/shared"
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
@@ -68,14 +54,7 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	if _, reason, _ := testMQTTReadConnAckV5(t, r); reason != mqttReasonSuccess {
 		t.Fatalf("CONNACK reason = %v", reason)
 	}
-	// The plain arm at QoS 2: its parked send section and register are the durable path's (an
-	// ordinary QoS 1 delivery takes the fast path, which has neither). The shared arm keeps QoS 1,
-	// which a shared delivery takes durably.
-	qos := byte(1)
-	if !shared {
-		qos = 2
-	}
-	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: qos}}); len(codes) != 1 || codes[0] != qos {
+	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: 1}}); len(codes) != 1 || codes[0] != 1 {
 		t.Fatalf("SUBACK = %v", codes)
 	}
 	testMQTTFlush(t, c, nil, r)
@@ -85,7 +64,7 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	var dur string
 	sess.mu.Lock()
 	for _, cc := range sess.cons {
-		if cc != nil && (cc.DeliverGroup != _EMPTY_) == shared {
+		if cc != nil && cc.DeliverGroup != _EMPTY_ {
 			dur = cc.Durable
 		}
 	}
@@ -120,7 +99,7 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "unsubrealpub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, qos, false, 1, topic, []byte("payload"), nil)
+	testMQTTPubV5Props(t, pub, pubr, 1, false, 1, topic, []byte("payload"), nil)
 	var pi uint16
 	select {
 	case pi = <-parked:
@@ -135,20 +114,6 @@ func testUnsubCommitResolverTokenRealRoute(t *testing.T, filter, topic string, s
 	sess.mu.Unlock()
 	if nonce == _EMPTY_ {
 		t.Fatalf("the parked delivery %d has no register nonce", pi)
-	}
-
-	// Imposed only now, with the delivery parked: the limit is read by the UNSUBSCRIBE's
-	// drain decision, and imposing it earlier would gate the delivery itself.
-	if !shared {
-		si, lerr := sess.jsa.lookupStream(mqttStreamName)
-		if lerr != nil || si == nil {
-			t.Fatalf("lookupStream: %v", lerr)
-		}
-		cfg := si.Config
-		cfg.ConsumerLimits.InactiveThreshold = time.Hour
-		if _, uerr := sess.jsa.updateStream(&cfg); uerr != nil {
-			t.Fatalf("could not impose a consumer inactivity limit on %q: %v", mqttStreamName, uerr)
-		}
 	}
 
 	// Both register-stream rungs fail from here on (the delivery's own pair is already

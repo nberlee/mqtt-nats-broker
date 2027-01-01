@@ -243,7 +243,7 @@ func (asm *mqttAccountSessionManager) discardTakenOverClient(c *client, ec *clie
 func (asm *mqttAccountSessionManager) detachConnectingClientForReDrive(es *mqttSession, c *client) {
 	es.mu.Lock()
 	if es.c == c {
-		es.c = nil
+		es.dropConnLocked()
 	}
 	// The re-drive binds the client to the object restored from the winning record: this one is
 	// resumed by nobody (session_abandon.go).

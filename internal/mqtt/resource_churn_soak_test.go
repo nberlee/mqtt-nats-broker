@@ -240,6 +240,7 @@ type resourceCounts struct {
 	willTimerKeys                                  []string
 	// Per resident session, summed.
 	cpending, pendingPublish, pendingPubRel, deferred, drains, disposals, subs int
+	windowExchanges                                                            int
 	endedLineages                                                              map[string]int
 }
 
@@ -261,7 +262,6 @@ func countResources(s *Server, as *mqttAccountSessionManager) resourceCounts {
 	rc.owedDisposals = lockLen(&s.owedDisposalsMu, func() int { return len(s.owedDisposals) })
 	rc.owedActions = lockLen(&s.owedActionsMu, func() int { return len(s.owedActions) })
 	rc.owedTerminals = lockLen(&s.owedTerminalsMu, func() int { return len(s.owedTerminals) })
-	rc.owedRetained = lockLen(&s.owedRetainedMu, func() int { return len(s.owedRetained) })
 	rc.owedWills = lockLen(&s.owedWills.mu, func() int { return len(s.owedWills.owed) })
 	rc.owedDelayedWills = lockLen(&s.owedDelayedWills.mu, func() int { return len(s.owedDelayedWills.owed) })
 	s.willDispatchMu.Lock()
@@ -297,10 +297,14 @@ func countResources(s *Server, as *mqttAccountSessionManager) resourceCounts {
 		rc.drains += len(sess.drains)
 		rc.disposals += len(sess.disposals)
 		rc.subs += len(sess.subs)
+		if sess.win != nil {
+			rc.windowExchanges += len(sess.win.t.byPI)
+		}
 		if sess.custody != nil {
 			rc.endedLineages[sess.id] = len(sess.custody.endedLineages)
 		}
 		sess.mu.Unlock()
+		rc.owedRetained += lockLen(&sess.retainedDriver.mu, func() int { return len(sess.retainedDriver.owed) })
 	}
 	return rc
 }
@@ -452,7 +456,7 @@ func assertExpected(t *testing.T, block int, rc resourceCounts, persistent []str
 		"owedRetained": rc.owedRetained, "owedWills": rc.owedWills, "owedDelayedWills": rc.owedDelayedWills,
 		"JSA replies": rc.jsaReplies, "cpending buckets": rc.cpending, "pendingPublish": rc.pendingPublish,
 		"pendingPubRel": rc.pendingPubRel, "deferred": rc.deferred, "drains": rc.drains,
-		"disposals": rc.disposals, "session subscriptions": rc.subs,
+		"disposals": rc.disposals, "session subscriptions": rc.subs, "window exchanges": rc.windowExchanges,
 	}
 	for name, n := range zero {
 		if n != 0 {

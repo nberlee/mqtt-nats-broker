@@ -658,7 +658,7 @@ CHECK:
 	// The QoS 1/2 deliveries this session already had in flight when it was bound
 	// to this connection, filled in by the resume path below and consumed by
 	// resendPendingRedelivery. Empty for a session that was not resumed.
-	var resumePubs, resumeRels map[mqttPendingRef]struct{}
+	var resumePubs map[mqttPendingRef]struct{}
 	// Do we have an existing session for this client ID
 	es, exists := asm.sessions[cid]
 	if exists {
@@ -853,7 +853,7 @@ restoreSession:
 			if staleGen && !pending {
 				disposeThroughPhases(nil, mqttDisposalForLineage(false), nil)
 				es, exists, sessp = nil, false, false
-				resumePubs, resumeRels = nil, nil
+				resumePubs = nil
 			}
 		}
 	}
@@ -947,7 +947,7 @@ restoreSession:
 					return formatError(aerr)
 				}
 				es, exists, sessp = nil, false, false
-				resumePubs, resumeRels = nil, nil
+				resumePubs = nil
 				goto restoreSession
 			}
 		}
@@ -964,7 +964,6 @@ restoreSession:
 	var (
 		cleanStartHandoff bool
 		cshRetiringGen    string
-		cshPubRelDur      string
 		cshDurs           []string
 	)
 
@@ -1009,7 +1008,7 @@ restoreSession:
 			// Completed, or superseded by another claimant: this object is not the
 			// client ID's session any more, so start over from the record.
 			es, exists, sessp = nil, false, false
-			resumePubs, resumeRels = nil, nil
+			resumePubs = nil
 			goto restoreSession
 		}
 		// A SESSION ITS BOUND CONNECTION HAS ALREADY ENDED (issue #44). The connection still
@@ -1073,7 +1072,7 @@ restoreSession:
 					return formatError(aerr)
 				}
 				es, exists, sessp = nil, false, false
-				resumePubs, resumeRels = nil, nil
+				resumePubs = nil
 				goto restoreSession
 			}
 			if es.isSeqUncertain() {
@@ -1122,7 +1121,7 @@ restoreSession:
 						return formatError(aerr)
 					}
 					es, exists, sessp = nil, false, false
-					resumePubs, resumeRels = nil, nil
+					resumePubs = nil
 					goto restoreSession
 				default: // mqttPreConnackLocal
 					// Under Final the terms stand in memory, so the decision below still
@@ -1173,17 +1172,15 @@ restoreSession:
 				prepared *mqttPreparedClear
 				cerr     error
 			)
-			// P2 (issue #107 8b): a clean start that will hand off from a SERVING predecessor names
-			// the PUBREL consumer of the record the accepted batch DISPLACES, read here under
-			// the record fence and before the detach, never from this object's memory; and a
-			// clean start never discards where a marker built from memory could be continued into
+			// P2 (issue #107 8b): a clean start that will hand off from a SERVING predecessor proves
+			// the record the accepted batch DISPLACES, read here under the record fence and
+			// before the detach, never from this object's memory; and a clean start never discards where a marker built from memory could be continued into
 			// a receipt for a generation that may still serve. ONE disposition, defaulting to
-			// refuse with the incumbent intact (consult 123): see displacedRetireTargets.
-			var displacedPubRelDur string
+			// refuse with the incumbent intact (consult 123): see displacedRecordHandsOff.
 			var handoff bool
 			capsule, prepared, cerr = asm.retireBoundIncarnationChecked(es, func(s *mqttSession, p *mqttPreparedClear) error {
 				var derr error
-				displacedPubRelDur, handoff, derr = s.displacedRetireTargets(p)
+				handoff, derr = s.displacedRecordHandsOff(p)
 				return derr
 			})
 			if cerr != nil {
@@ -1228,7 +1225,7 @@ restoreSession:
 			// The choice was made ONCE, before the detach, from the discard boundary's own load
 			// (issue #107 8a; see mqttPreparedClear.auth): the disposition proved this object's record
 			// at s1Seq under an authority SERVING at s1Gen, or chose the discard arm, or refused
-			// (issue #107 8b; displacedRetireTargets). Nothing here re-decides it.
+			// (issue #107 8b; displacedRecordHandsOff). Nothing here re-decides it.
 			if handoff {
 				// No inbound release is executing: the permit drained their leases. Capture the
 				// held durables, then re-mint the object as a FRESH incarnation while KEEPING
@@ -1261,7 +1258,7 @@ restoreSession:
 				}
 				cleanStartHandoff = true
 				cshRetiringGen = s1Gen
-				cshDurs, cshPubRelDur = durs, displacedPubRelDur
+				cshDurs = durs
 			} else if err := prepared.destroy(capsule.permit, false); err != nil {
 				if errors.Is(err, errMQTTClearSuperseded) {
 					// R1 at transition T1. The base this discard claimed is not current,
@@ -1285,7 +1282,7 @@ restoreSession:
 						return formatError(aerr)
 					}
 					es, exists, sessp = nil, false, false
-					resumePubs, resumeRels = nil, nil
+					resumePubs = nil
 					goto restoreSession
 				}
 				// EVERY REMAINING ERROR IS POST-RESET, and since issue #40 unit 1 that is
@@ -1388,15 +1385,6 @@ restoreSession:
 			es.clean, es.expiryInterval = sessClean, expiry
 		}
 		es.disconnectedAt = 0
-		// Clear this flag so we resubscribe to the PUBREL delivery subject if needed: the
-		// subscription belonged to the previous connection and went with it, while the
-		// consumer behind it (and its pending deliveries) is session state that survives.
-		es.pubRelSubscribed = false
-		// A resumed session must re-prove its PUBREL path before it stores a PUBREL: the
-		// persisted consumer config is not evidence that the consumer still exists, and
-		// $MQTT_out's interest retention silently drops what it stores when it does not.
-		// See ensurePubRelConsumerSubscription.
-		es.pubRelVerified = false
 		// A resumed session's retained (QoS 1/2) entries are deliberately NOT dropped here,
 		// and this is where they used to be (issue #103). An admitted retained exchange is
 		// register-backed and the resume restores it from its records (issue #107 7c); a
@@ -1408,7 +1396,7 @@ restoreSession:
 		// "pending from before the disconnect". resendPendingRedelivery NAKs exactly
 		// these; anything the restored consumers push from here on is a first
 		// transmission that must not be redelivered on top of itself.
-		resumePubs, resumeRels = mqttPendingRefs(es.pendingPublish), mqttPendingRefs(es.pendingPubRel)
+		resumePubs = mqttPendingRefs(es.pendingPublish)
 		es.mu.Unlock()
 		// The displaced predecessor's ordinary delivery subscriptions are DRAINED now, after the
 		// bind and before this connection restores its own (issue #170): their routed offers
@@ -1576,6 +1564,8 @@ restoreSession:
 			// it accepted (restoreFastCheckpoint): a callback or retrier of the resident object writing
 			// under the new tenure before then could replace the only stored copy of an entry.
 			es.fastRestorePending = true
+			// The window of the entitlement this acceptance replaced licenses nothing any more.
+			es.stopWindowLocked()
 			es.mu.Unlock()
 			break
 		}
@@ -1594,7 +1584,7 @@ restoreSession:
 				return formatError(aerr)
 			}
 			es, exists, sessp = nil, false, false
-			resumePubs, resumeRels = nil, nil
+			resumePubs = nil
 			goto restoreSession
 		}
 		asm.abandonAndRemove(es)
@@ -1602,8 +1592,8 @@ restoreSession:
 	}
 	// A clean-start HANDOFF has now installed the successor SERVING authority. The metadata
 	// batch displaced the predecessor record; the later finalization closed the predecessor
-	// generation with Discard and sealed its inventory ledger; its source and PUBREL consumers were
-	// enrolled when they were provisioned. Its SHARED acquisition ledger, in the $MQTT.shared. space,
+	// generation with Discard and sealed its inventory ledger; its source consumers were enrolled
+	// when they were provisioned. Its SHARED acquisition ledger, in the $MQTT.shared. space,
 	// is in neither batch: the recovery executor seals and releases it under the same closure and
 	// certifies only once it reads sealed and empty (issue #107 7e). The classification transfers the
 	// rest to the recovery executor (issue #107 7d) and what remains here is the generation's inbound
@@ -1620,7 +1610,7 @@ restoreSession:
 		// root with every other outstanding generation (kickRetirementAfterAcceptance).
 		target := &mqttTeardownTarget{
 			id: cid, idHash: es.idHash, gen: cshRetiringGen,
-			durs: cshDurs, pubRelDur: cshPubRelDur,
+			durs: cshDurs,
 		}
 		if own, cerr := asm.classifyTeardownGeneration(cid, asm.sessStreamEpoch, cshRetiringGen, target); cerr != nil {
 			es.jsa.c.Errorf("MQTT: clean-start predecessor classification for %q: %v", cid, cerr)
@@ -1692,9 +1682,8 @@ restoreSession:
 	c.mu.Unlock()
 
 	// Rebuild the outbound in-flight identifier space from durable state (R3,
-	// inflight_register.go), BEFORE the CONNACK. Two orderings depend on it: no source
-	// interest may exist yet (processSubs below installs it), and recoverDrainPubRels
-	// stores PUBRELs under recorded identifiers that must already be reserved.
+	// inflight_register.go), BEFORE the CONNACK. No source interest may exist
+	// yet: processSubs below installs it.
 	//
 	// Before the CONNACK rather than beside those steps, for a reason that is not
 	// aesthetic: a client may publish the instant its CONNACK lands, so every JetStream
@@ -1841,6 +1830,7 @@ restoreSession:
 		// the writer closed, so nothing replaces the stored checkpoint the next resume reads.
 		es.mu.Lock()
 		es.fastRestorePending = false
+		es.createWindowLocked(c)
 		es.kickFastWithheldReleaseLocked()
 		es.mu.Unlock()
 	}
@@ -1853,6 +1843,14 @@ restoreSession:
 			return formatError(err)
 		}
 		stagedReleases = staged
+		// THE QOS 2 WINDOW comes before the QoS 1 checkpoint, which is written behind its sends and can
+		// still name an identifier the window has taken since (qos2_window.go).
+		if rerr := es.restoreWindow(c); rerr != nil {
+			c.Errorf("MQTT: refusing to resume session %q: %v", cid, rerr)
+			abortAcceptedResume()
+			refusePreConnack(mqttReasonImplementationSpecificError, rerr.Error())
+			return formatError(rerr)
+		}
 		// THE QOS 1 CHECKPOINT this resume accepted is installed after the registers and before any
 		// source interest (qos1_restore.go).
 		if rerr := es.restoreFastCheckpoint(c); rerr != nil {
@@ -2787,34 +2785,11 @@ restoreSession:
 	// of its own, so they run only after the accept transaction is released, and
 	// their ORDER is load-bearing (see unsub_drain.go):
 	//
-	//  1. make PUBREL delivery ready — needed whenever a PUBREL consumer is
-	//     persisted or a QoS 2 drain was restored, and BEFORE the barrier, because
-	//     $MQTT_out is interest-retained and a recreate with no consumer returns
-	//     success while keeping nothing. Once per resume, not per drain: the
-	//     barrier can finalize the last drain before a per-drain loop would run;
-	//  2. if that fails, withhold every QoS 2 drain — without a delivery path an
-	//     exchange cannot complete, so the barrier must not finalize one;
-	//  3. run the past-PUBREC barrier, before any source interest exists;
-	//  4. reconcile the rest against consumer state, skipping what the barrier
-	//     could not resolve — a claim past PUBREC is owed a PUBREL, not a source
-	//     message, and must not be pruned by the fate of its consumer;
-	//  5. install source interest, then the NAKs, so a redelivery lands on a
+	//  1. reconcile the drains against consumer state;
+	//  2. install source interest, then the NAKs, so a redelivery lands on a
 	//     subscription that exists.
-	skipDrains, pubRelReady := make(map[string]bool), true
-	if es.needsPubRelDelivery() {
-		if err := es.ensurePubRelConsumerSubscription(c); err != nil {
-			c.Errorf("Unable to re-establish PUBREL delivery on resume: %v", err)
-			pubRelReady = false
-			for _, dur := range es.qos2DrainDurables() {
-				skipDrains[dur] = true
-			}
-		}
-	}
-	if pubRelReady {
-		skipDrains = es.recoverDrainPubRels(c)
-	}
-	es.recoverDrains(c, skipDrains)
-	es.restoreDrains(c, skipDrains)
+	es.recoverDrains(c)
+	es.restoreDrains(c)
 	// And every release request the record carried: its obligation is to the client's
 	// identifier, so it may not wait for a source delivery that no longer has to come.
 	es.enrolRecoveredDrainReleases(c)
@@ -2823,7 +2798,10 @@ restoreSession:
 	// Re-send unacked QoS 1/2 messages (and reconcile any that expired while
 	// offline) on resume, whether or not saved subscriptions were restored: a
 	// session can carry unacknowledged PUBRELs with no active subscription.
-	es.resendPendingRedelivery(c, resumePubs, resumeRels)
+	es.resendPendingRedelivery(c, resumePubs)
+	if sessp && replayed {
+		es.openWindow(c)
+	}
 	// A RESUMED generation settles what its displaced tenures left undecided or unretired
 	// (issue #107 7f): this accept is what fenced them out.
 	if sessp {

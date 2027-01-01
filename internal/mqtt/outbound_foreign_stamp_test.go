@@ -79,7 +79,7 @@ func TestForeignStampDecidesNothingOnAnOrdinaryRoute(t *testing.T) {
 	t.Parallel()
 	t.Run("refused PUBREC completes the exchange", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stamp-puback", 2)
+		f := testWithdrawAdmitted(t, "stamp-puback", 1)
 		testStampForeign(t, f)
 		if err := f.e.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
 			t.Fatalf("refused PUBREC: %v", err)
@@ -90,7 +90,7 @@ func TestForeignStampDecidesNothingOnAnOrdinaryRoute(t *testing.T) {
 	})
 	t.Run("withdrawal ends the unsent obligation", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stamp-withdraw", 2)
+		f := testWithdrawAdmitted(t, "stamp-withdraw", 1)
 		testStampForeign(t, f)
 		if r := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, mqttLicenceOf(f.e.c), nil); r != mqttWithdrawLanded {
 			t.Fatalf("withdrawal under a foreign stamp: %v", r)
@@ -101,7 +101,7 @@ func TestForeignStampDecidesNothingOnAnOrdinaryRoute(t *testing.T) {
 	})
 	t.Run("the cancellation tombstone lands", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stamp-tombstone", 2)
+		f := testWithdrawAdmitted(t, "stamp-tombstone", 1)
 		testStampForeign(t, f)
 		cur, seq := f.register(t)
 		next := *cur
@@ -115,7 +115,7 @@ func TestForeignStampDecidesNothingOnAnOrdinaryRoute(t *testing.T) {
 	})
 	t.Run("the resume restores the delivery as work", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stamp-resume", 2)
+		f := testWithdrawAdmitted(t, "stamp-resume", 1)
 		testStampForeign(t, f)
 		testRestart(f.e)
 		if _, err := f.e.sess.recoverInflightRegisters(f.e.c); err != nil {
@@ -125,7 +125,7 @@ func TestForeignStampDecidesNothingOnAnOrdinaryRoute(t *testing.T) {
 		ack := f.e.sess.pendingPublish[f.pi]
 		var sendOK bool
 		if ack != nil {
-			_, sendOK = f.e.sess.beginSendLocked(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq)
+			_, sendOK = f.e.sess.beginSendLocked(f.e.c, f.pi, testSharedSrcDur, f.sseq)
 		}
 		f.e.sess.mu.Unlock()
 		if ack == nil || ack.regNonce != f.nonce || !sendOK {
@@ -143,7 +143,7 @@ func TestOwnStampWithAStaleEntitlementIsRefused(t *testing.T) {
 	t.Parallel()
 	t.Run("withdrawal", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-withdraw", 2)
+		f := testWithdrawAdmitted(t, "stale-withdraw", 1)
 		testSupersedeTenure(t, f.e)
 		if r := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, mqttLicenceOf(f.e.c), nil); r != mqttWithdrawUnlicensed {
 			t.Fatalf("a stale entitlement's withdrawal must be refused as unlicensed, got %v", r)
@@ -154,7 +154,7 @@ func TestOwnStampWithAStaleEntitlementIsRefused(t *testing.T) {
 	})
 	t.Run("cancellation tombstone", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-tombstone", 2)
+		f := testWithdrawAdmitted(t, "stale-tombstone", 1)
 		testSupersedeTenure(t, f.e)
 		cur, seq := f.register(t)
 		next := *cur

@@ -83,10 +83,10 @@ func TestPendingBucketsDoNotAccumulate(t *testing.T) {
 // whose only entry that was, goes with it.
 func TestAbandonedDeliveryLeavesNoPendingBucket(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-bucket", 2)
+	f := testAbandonAdmitted(t, "abandon-bucket", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
-	entries := sess.cpending.entries(testRealPubRelSrcDur)
+	entries := sess.cpending.entries(testSharedSrcDur)
 	var reached int
 	sess.testAbandonedAckInstalled = func() { reached++ }
 	sess.mu.Unlock()
@@ -105,7 +105,7 @@ func TestAbandonedDeliveryLeavesNoPendingBucket(t *testing.T) {
 	if _, ok := sess.pendingPublish[f.pi]; ok {
 		t.Fatal("the abandoned entry is still resident")
 	}
-	if _, ok := sess.cpending[testRealPubRelSrcDur]; ok {
+	if _, ok := sess.cpending[testSharedSrcDur]; ok {
 		t.Fatal("the abandonment emptied the durable's bucket but left it in place")
 	}
 }

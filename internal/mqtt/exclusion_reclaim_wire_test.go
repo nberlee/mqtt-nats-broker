@@ -63,14 +63,14 @@ func TestMQTTExclusionReclaimWireSafetyUnderADisplacedWriterCreate(t *testing.T)
 			s := testMQTTRunServer(t, o)
 			defer testMQTTShutdownServer(s)
 
-			sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: "excl-wire-sub", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+			sub, subr := testMQTTConnectFor(t, "$share/g/excl/wire", &mqttConnInfo{clientID: "excl-wire-sub", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 			defer sub.Close()
 			testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
-			// QoS 2: what this decides is the allocation's create-only CAS on the register subject,
-			// the durable path's fence. A QoS 1 fast allocation writes no register; its contest with a
-			// durable record is decided at the next resume, where durable custody keeps the
-			// identifier ("The QoS 1 fast path", restore).
-			testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "excl/wire", qos: 2}}, []byte{2})
+			// A SHARED subscription: what this decides is the allocation's create-only CAS on the
+			// register subject, the durable path's fence. An ordinary delivery writes no register; its
+			// contest with a durable record is decided at the next resume, where durable custody keeps
+			// the identifier ("The QoS 1 fast path", restore).
+			testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "$share/g/excl/wire", qos: 1}}, []byte{1})
 			testMQTTFlush(t, sub, nil, subr)
 
 			pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "excl-wire-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -207,11 +207,9 @@ func TestMQTTExclusionReclaimWireSafetyUnderADisplacedWriterCreate(t *testing.T)
 				defer as.jsa.testTransitionCommit.Store(nil)
 			}
 
-			testMQTTPublish(t, pub, pubr, 2, false, false, "excl/wire", 2, []byte("second"))
-			var deliveredPI uint16
+			testMQTTPublish(t, pub, pubr, 1, false, false, "excl/wire", 2, []byte("second"))
 			if tc.delivers {
-				secondPI := testMQTTCheckPubMsg(t, sub, subr, "excl/wire", mqttPubQoS2, []byte("second"))
-				deliveredPI = secondPI
+				secondPI := testMQTTCheckPubMsg(t, sub, subr, "excl/wire", mqttPubQos1, []byte("second"))
 				if secondPI == 0 {
 					t.Fatalf("the delivery never reached the client: %s", tc.why)
 				}
@@ -230,17 +228,13 @@ func TestMQTTExclusionReclaimWireSafetyUnderADisplacedWriterCreate(t *testing.T)
 				}
 				// The refused allocation moves on (issue #107's admission ladder): the delivery arrives
 				// once, and NOT under the identifier the displaced record holds.
-				otherPI := testMQTTCheckPubMsg(t, sub, subr, "excl/wire", mqttPubQoS2, []byte("second"))
+				otherPI := testMQTTCheckPubMsg(t, sub, subr, "excl/wire", mqttPubQos1, []byte("second"))
 				if otherPI == 0 || otherPI == strandedPI {
 					t.Fatalf("the delivery went out under identifier %d, the contested %d is the one the "+
 						"displaced record holds: %s", otherPI, strandedPI, tc.why)
 				}
-				deliveredPI = otherPI
 			}
-			// The QoS 2 exchange completes (testMQTTCheckPubMsg sent its PUBREC).
-			testMQTTReadPIPacket(mqttPacketPubRel, t, subr, deliveredPI)
-			testMQTTSendPIPacket(mqttPacketPubComp, t, sub, deliveredPI)
-			// EITHER WAY, NOTHING MORE: one exchange, never two under one identifier — that is
+			// testMQTTCheckPubMsg sent the PUBACK. EITHER WAY, NOTHING MORE: one exchange, never two under one identifier — that is
 			// the entire claim the licence makes. On the fresh-allocation arm the durable fence
 			// shows through as the contested identifier being skipped, not shared.
 			testMQTTExpectNothing(t, subr)

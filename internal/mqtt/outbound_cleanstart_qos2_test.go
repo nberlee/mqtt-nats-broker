@@ -21,24 +21,20 @@ import (
 	"time"
 )
 
-// issue #115: a clean start over a session that delivers QoS 2, one that owns a PUBREL consumer, is
-// ACCEPTED, and the predecessor generation is discarded and retired.
+// issue #115: a clean start over a session with a QoS 2 delivery past PUBREC is ACCEPTED, and the
+// predecessor generation is discarded and retired.
 
-// testPredecessor is one ordinary QoS 2 obligation past PUBREC on a persistent session whose
+// testPredecessor is one ordinary QoS 2 delivery past PUBREC on a persistent session whose
 // connection has gone: the state a clean start then discards.
 type testPredecessor struct {
-	asm    *mqttAccountSessionManager
-	idHash string
-	gen    string
-	nonce  string
-	pi     uint16
-	src    string
-	pubRel string
+	asm *mqttAccountSessionManager
+	gen string
+	src string
 }
 
 func testCapture(t *testing.T, sess *mqttSession, pi uint16) *testPredecessor {
 	t.Helper()
-	p := &testPredecessor{asm: sess.asm, idHash: sess.idHash, pi: pi}
+	p := &testPredecessor{asm: sess.asm}
 	// What the discard leaves is inspected afterwards, which the generation's retirement would
 	// purge once its root retires.
 	sess.asm.testHoldGenerationRetirement.Store(true)
@@ -47,32 +43,33 @@ func testCapture(t *testing.T, sess *mqttSession, pi uint16) *testPredecessor {
 	for _, cc := range sess.cons {
 		p.src = cc.Durable
 	}
-	if sess.pubRelConsumer != nil {
-		p.pubRel = sess.pubRelConsumer.Durable
-	}
 	sess.mu.Unlock()
-	if p.src == _EMPTY_ || p.pubRel == _EMPTY_ {
-		t.Fatalf("fixture: the session holds no source (%q) or PUBREL (%q) consumer", p.src, p.pubRel)
+	if p.src == _EMPTY_ {
+		t.Fatal("fixture: the session holds no source consumer")
 	}
-	reg, _, err := sess.jsa.loadInflightRecord(mqttInflightSubject(p.idHash, p.gen, pi))
-	if err != nil || reg == nil || !mqttInflightPastPubRec(reg.State) {
-		t.Fatalf("fixture: the register is not past PUBREC: %+v (%v)", reg, err)
+	// The PUBREL the client read followed the PUBREC's record.
+	stored := _EMPTY_
+	for _, x := range testStoredWindow(t, sess).E {
+		if x.P == pi {
+			stored = x.S
+		}
 	}
-	p.nonce = reg.Lin
-	testExchangePhaseIs(t, sess, p.nonce, mqttExchangePubRecObserved)
+	if stored != mqttQoS2WinReleased {
+		t.Fatalf("fixture: the stored window holds packet identifier %d at %q, want past PUBREC", pi, stored)
+	}
 	return p
 }
 
-// discardedAndRetired waits for the predecessor generation's discard to complete: the obligation
-// Discarded, both consumers retired, the generation certified.
+// discardedAndRetired waits for the predecessor generation's discard to complete: the delivery
+// discarded with the generation, its source consumer retired, the generation certified and its window
+// gone.
 func (p *testPredecessor) discardedAndRetired(t *testing.T, s *Server, cid string) {
 	t.Helper()
-	f := &testDiscardFix{s: s, asm: p.asm, id: cid, gen: p.gen, nonce: p.nonce, src: p.src, pubRel: p.pubRel}
+	f := &testDiscardFix{s: s, asm: p.asm, id: cid, gen: p.gen, src: p.src}
 	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
 		for _, e := range []error{
 			f.obligationDiscarded(t),
 			f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, p.src),
-			f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, p.pubRel),
 			f.certified(t),
 		} {
 			if e != nil {
@@ -81,6 +78,7 @@ func (p *testPredecessor) discardedAndRetired(t *testing.T, s *Server, cid strin
 		}
 		return nil
 	})
+	f.requireWindowRetired(t)
 }
 
 // T1: the bullet's reproduction (v5, Session Expiry 60, one ordinary QoS 2 delivery past PUBREC,
@@ -156,7 +154,17 @@ func TestCleanStartOnAPeerOverAnOrdinaryQoS2SessionIsAccepted(t *testing.T) {
 	asmB := testMQTTGetAccountSessionManager(t, sB, cid+"-probe")
 	probe.Close()
 
-	sub, subr, sessA, pi, _ := testQoS2Delivered(t, oA, sA, cid)
+	sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, oA.MQTT.Host, oA.MQTT.Port)
+	defer sub.Close()
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "f113/t2", qos: 2}}, []byte{2})
+	testMQTTFlush(t, sub, nil, subr)
+	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, oA.MQTT.Host, oA.MQTT.Port)
+	defer pub.Close()
+	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pub, pubr, 2, false, false, "f113/t2", 1, []byte("held"))
+	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "f113/t2", mqttPubQoS2, []byte("held"))
+	_, sessA := testResidentSession(t, sA, cid)
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 	p := testCapture(t, sessA, pi)

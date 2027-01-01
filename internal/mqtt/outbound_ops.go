@@ -146,21 +146,6 @@ func (jsa *mqttJSA) servingAuthority(id, epoch string) (*mqttOutboundAuthority, 
 	return a, seq, nil
 }
 
-// servingAuthority loads this session's own serving outbound authority.
-//
-// It is the session-side accessor the converted delivery, acknowledgement and retirement routes
-// use to reach the authority under this client's recovery epoch, rather than each threading the
-// id and epoch itself. It carries no policy of its own: jsa.servingAuthority is the one place the
-// "no missing-authority fallback" rule and the serving-state requirement live, so this only
-// supplies the identity. Unwired until the routes flip.
-func (sess *mqttSession) servingAuthority() (*mqttOutboundAuthority, uint64, error) {
-	if sess.asm == nil {
-		return nil, 0, fmt.Errorf("session %q has no account manager, so its outbound authority "+
-			"cannot be resolved", sess.id)
-	}
-	return sess.jsa.servingAuthority(sess.id, sess.asm.sessStreamEpoch)
-}
-
 // mqttOutboundEntitlement is the generation and tenure one connection was accepted under.
 type mqttOutboundEntitlement struct {
 	Gen    string
@@ -736,18 +721,6 @@ type mqttAcquireActionRequest struct {
 	Register    *mqttInflightRecord
 	RegisterSeq uint64
 	Token       string
-
-	// Rebind, for the PUBREL direct arrow only, is the canonical PUBREL the delivered record
-	// proved: the token member then ALSO moves the slot `pubrel_intended -> pubrel_ready` and
-	// installs this tuple, in the same batch — the evidence and the authorization established
-	// together, so no window leaves the slot past PUBREC with nobody owning its canonical record.
-	Rebind *mqttPubRelRebind
-}
-
-// mqttPubRelRebind names the canonical PUBREL record a direct-arrow acquisition installs.
-type mqttPubRelRebind struct {
-	Durable   string
-	StreamSeq uint64
 }
 
 // opAcquireAction acquires one emitting operation for an exchange it READS.
@@ -941,23 +914,8 @@ func (jsa *mqttJSA) composeAcquisition(auth *mqttOutboundAuthority, r *mqttAcqui
 			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: the register is a "+
 				"pending cancellation fence, which no acquisition may take", r.Nonce)
 		}
-		if r.Register.State == mqttInflightPublish && r.Register.Cancelled && !r.Register.Retired {
+		if r.Register.State == mqttInflightPublish && r.Register.Cancelled {
 			next.Cancelled, next.CancelOrigin = false, _EMPTY_
-		}
-		if r.Rebind != nil {
-			// THE DIRECT ARROW: the canonical PUBREL is installed and the slot moves past its
-			// intent in the same member, which only a PUBREL acquisition of an owed slot may do.
-			if r.Kind != mqttActionPubRel || r.Register.State != mqttInflightPubRelIntended ||
-				r.Rebind.Durable == _EMPTY_ || r.Rebind.StreamSeq == 0 ||
-				(r.Register.PubRelDurable != _EMPTY_ && r.Register.PubRelDurable != r.Rebind.Durable) {
-				return nil, tok, nil, fmt.Errorf("acquiring a %q action for exchange %q: a canonical "+
-					"rebind is the PUBREL direct arrow from an owed slot, and slot %q naming %q may not "+
-					"take %s/%d", r.Kind, r.Nonce, string(r.Register.State), r.Register.PubRelDurable,
-					r.Rebind.Durable, r.Rebind.StreamSeq)
-			}
-			next.State = mqttInflightPubRelReady
-			next.PubRelDurable = r.Rebind.Durable
-			next.PubRelStreamSeq = r.Rebind.StreamSeq
 		}
 		if kerr := mqttActionKindRegisterState(r.Kind, r.Register.State, next.State); kerr != nil {
 			return nil, tok, nil, fmt.Errorf("acquiring an action for exchange %q: %w", r.Nonce, kerr)
@@ -1059,7 +1017,7 @@ func (jsa *mqttJSA) opProvisionResource(id, epoch, txn, op, gen, tenure, inc, na
 		expect: 0,
 		body:   body,
 	}}, inv...)
-	// A SOURCE or PUBREL consumer's physical NAME is claimed LIVE in this same batch (issue #107
+	// A SOURCE consumer's physical NAME is claimed LIVE in this same batch (issue #107
 	// cutover, consult 4). The physical CONSUMER.CREATE is a queued request the broker can
 	// neither fence nor retract, so the name — not the create — is what an obligation depends
 	// on, and this record is what makes "this name is owned by exactly one live resource"
@@ -1140,7 +1098,7 @@ type mqttRequestDisposalRequest struct {
 	Entitlement mqttOutboundEntitlement
 }
 
-// opRequestDisposal records that a source or PUBREL consumer is ended (issue #107 7c-lc).
+// opRequestDisposal records that a source consumer is ended (issue #107 7c-lc).
 //
 // The write is licensed by the entitlement the route decided under, never by the authority that
 // happens to stand when it is sent (mqttCheckDisposalLicence). Idempotent on a decision already
@@ -1224,7 +1182,7 @@ func (jsa *mqttJSA) opAuthorizeDeletion(id, epoch, txn, op, gen, inc string) (mq
 		return mqttOpOutcome{}, terr
 	}
 	// AUTHORIZING DELETION IS WHERE THE PHYSICAL NAME IS SPENT (issue #107 cutover, consult 4). For
-	// a source or PUBREL consumer the same batch retires the name's ownership LIVE -> RETIRED,
+	// a source consumer the same batch retires the name's ownership LIVE -> RETIRED,
 	// retaining the owner: from here no obligation may depend on the name and no replacement
 	// may claim it, so a queued CREATE that resurrects the physical consumer afterwards is a
 	// harmless orphan. The owner is checked at the boundary against the standing LIVE record.
@@ -1293,71 +1251,4 @@ func (jsa *mqttJSA) commitResourceStep(auth *mqttOutboundAuthority, authSeq uint
 			body:   body,
 		}},
 	})
-}
-
-// mqttJudgeReadyResource is the resource half of readiness for use: the resource stands LIVE for
-// a logical-use kind and undisposed, and its kind names the owned stream its consumer lives on.
-// Readiness for use is the live admission gate a source or PUBREL dependency must pass (issue #107
-// cutover, consult 4's §5.1): this half, the ownership half and the stream half below are the
-// durable and configuration facts; the consumer's own usability is the live lookup beside them.
-// readyDependencyInc applies all of them, in that order.
-func mqttJudgeReadyResource(gen, inc string, r *mqttOutboundResource, rerr error) (mqttOwnedStream, error) {
-	if rerr != nil {
-		return _EMPTY_, fmt.Errorf("readiness for use of %q/%q: %w", gen, inc, rerr)
-	}
-	if r == nil {
-		return _EMPTY_, fmt.Errorf("readiness for use of %q/%q: no resource stands", gen, inc)
-	}
-	if !mqttResourceLogicalUseKind(r.Kind) {
-		return _EMPTY_, fmt.Errorf("resource %q/%q is kind %q, which is not arbitrated by name-ownership readiness",
-			gen, inc, r.Kind)
-	}
-	if r.State != mqttResourceLive {
-		return _EMPTY_, fmt.Errorf("resource %q/%q is in state %d, so it is not ready for use", gen, inc, r.State)
-	}
-	// A DISPOSED consumer serves nothing new: the route that ended it has decided, and the
-	// boundary refuses an edge against it anyway (issue #107 7c-lc).
-	if r.Disposal != nil {
-		return _EMPTY_, fmt.Errorf("resource %q/%q was disposed (%s), so it is not ready for use", gen, inc, r.Disposal.Reason)
-	}
-	stream, owned := mqttOwnedStreamForResourceKind(r.Kind)
-	if !owned {
-		return _EMPTY_, fmt.Errorf("resource %q/%q of kind %q has no owned stream", gen, inc, r.Kind)
-	}
-	return stream, nil
-}
-
-// mqttJudgeReadyOwnership is the ownership half: the name's ownership record stands LIVE and names
-// this exact resource incarnation. The record is the client-checked read (loadNameOwnership), whose
-// read error carries an ownership that names another client.
-func mqttJudgeReadyOwnership(gen, inc, name string, o *mqttNameOwnership, oerr error) error {
-	if oerr != nil {
-		return fmt.Errorf("readiness for use of %q/%q: %w", gen, inc, oerr)
-	}
-	// A MISSING ownership record is WITHHELD, never read as ready: the name is claimed BEFORE
-	// its CREATE is issued, so an absent record means no claim landed, not a free name.
-	if o == nil {
-		return fmt.Errorf("readiness for use of %q/%q: no ownership record stands for name %q", gen, inc, name)
-	}
-	if o.State != mqttNameOwnLive {
-		return fmt.Errorf("readiness for use of %q/%q: name %q ownership is in state %d, not LIVE",
-			gen, inc, name, o.State)
-	}
-	if o.OwnerGen != gen || o.OwnerInc != inc {
-		return fmt.Errorf("readiness for use of %q/%q: name %q is owned by %q/%q, not this resource",
-			gen, inc, name, o.OwnerGen, o.OwnerInc)
-	}
-	return nil
-}
-
-// mqttJudgeReadyStream is the stream half: no effective inactivity timer could reap a depended-on
-// consumer (the drainingVerdictOf prerequisite — a refusal, never a fallback). It is judged on a FRESH
-// stream read: a limit imposed after the consumer was created is not in the consumer's own
-// configuration, but the server substitutes it whenever it re-adds the consumer (docs/ARCHITECTURE.md,
-// "JetStream behaviors this design depends on"), so only the stream shows it.
-func mqttJudgeReadyStream(gen, inc, streamName string, si *StreamInfo, lerr error) error {
-	if ierr := mqttJudgeConsumerInactivity(streamName, si, lerr, nil); ierr != nil {
-		return fmt.Errorf("readiness for use of %q/%q: %w", gen, inc, ierr)
-	}
-	return nil
 }

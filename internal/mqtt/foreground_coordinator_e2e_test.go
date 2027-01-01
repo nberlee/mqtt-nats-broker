@@ -18,6 +18,7 @@ package mqtt
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -246,7 +247,7 @@ func testKickQueued(as *mqttAccountSessionManager, id, epoch, gen string) bool {
 	return ok
 }
 
-// TestPubRelClaimYieldsPriorGenerationRecoveryAcrossSessionReplacement (witness A): a clean-session
+// TestSubscribeClaimYieldsPriorGenerationRecoveryAcrossSessionReplacement (witness A): a clean-session
 // client's previous generation is being retired by account recovery when the identifier is reused.
 // A recovery visit ENTERED before the new session object's claim announces — registered, its first
 // duty step admitted and held at its commit — continues after the announcement over the duties
@@ -254,9 +255,27 @@ func testKickQueued(as *mqttAccountSessionManager, id, epoch, gen string) bool {
 // stands, at most the announcement's allowance commit inside it, the QoS 2 SUBSCRIBE is granted, and
 // the refused cleanup resumes through the prompt drive and completes once the claim returns. The
 // visit is the prompt drive's, or the periodic pass's, whose refused visit kicks the root.
-func TestPubRelClaimYieldsPriorGenerationRecoveryAcrossSessionReplacement(t *testing.T) {
+func TestSubscribeClaimYieldsPriorGenerationRecoveryAcrossSessionReplacement(t *testing.T) {
 	t.Run("kicked", func(t *testing.T) { testPriorGenerationRecoveryYields(t, "fg-prior-kicked", false) })
 	t.Run("periodic", func(t *testing.T) { testPriorGenerationRecoveryYields(t, "fg-prior-periodic", true) })
+}
+
+// testSubscribeCodeQoS2 sends a QoS 2 SUBSCRIBE and returns its SUBACK return code.
+func testSubscribeCodeQoS2(t *testing.T, c net.Conn, r *mqttReader, filter string) byte {
+	t.Helper()
+	testMQTTSendSubPacketNoCheck(t, 1, c, []*mqttFilter{{filter: filter, qos: 2}})
+	b, _ := testMQTTReadPacket(t, r)
+	if b&mqttPacketMask != mqttPacketSubAck {
+		t.Fatalf("expected a SUBACK, got %x", b)
+	}
+	if _, err := r.readUint16("packet identifier"); err != nil {
+		t.Fatal(err)
+	}
+	code, err := r.readByte("return code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
 }
 
 func testPriorGenerationRecoveryYields(t *testing.T, id string, periodic bool) {
@@ -268,7 +287,7 @@ func testPriorGenerationRecoveryYields(t *testing.T, id string, periodic bool) {
 
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	if code := testPubRelSubscribeQoS2(t, c, r, "fgp/t"); code != 2 {
+	if code := testSubscribeCodeQoS2(t, c, r, "fgp/t"); code != 2 {
 		t.Fatalf("fixture: the first generation's QoS 2 SUBSCRIBE was answered %#x", code)
 	}
 	old := testMQTTResidentSession(t, s, id)
@@ -372,7 +391,7 @@ func testPriorGenerationRecoveryYields(t *testing.T, id string, periodic bool) {
 	}
 	succ.testForegroundAnnounce.Store(&hold)
 	defer succ.testForegroundAnnounce.Store(nil)
-	if code := testPubRelSubscribeQoS2(t, c2, r2, "fgp/t"); code != 2 {
+	if code := testSubscribeCodeQoS2(t, c2, r2, "fgp/t"); code != 2 {
 		t.Fatalf("the reused identifier's QoS 2 SUBSCRIBE was answered %#x while the previous generation's "+
 			"recovery ran", code)
 	}
@@ -422,18 +441,22 @@ func testPriorGenerationRecoveryYields(t *testing.T, id string, periodic bool) {
 	ledger.check(t)
 }
 
-// TestPubRelClaimRefusesRecoveryInItsContentionWait (witness C): the claim's first attempt loses
-// to a legitimately pre-admitted background attempt; during the contention wait before its next
-// attempt the claim is still announced, so recovery offering work there is refused, at its entry
-// and at an attempt alike.
-func TestPubRelClaimRefusesRecoveryInItsContentionWait(t *testing.T) {
-	rig := newTestPubRelClaimRig(t, "fg-retry-gap")
-	as, id := rig.sess.asm, rig.sess.id
-	dereg := as.registerForegroundActor(id)
-	defer dereg()
-	if _, _, idle := as.admitForegroundOrIdle(id); idle != nil {
-		t.Fatal("fixture: the background attempt could not be admitted before the claim")
-	}
+// TestSubscribeClaimRefusesRecoveryInItsContentionWait (witness C): the first attempt of a SUBSCRIBE's
+// consumer name claim loses to a legitimately pre-admitted background attempt; during the contention
+// wait before its next attempt the claim is still announced, so recovery offering work there is
+// refused, at its entry and at an attempt alike.
+func TestSubscribeClaimRefusesRecoveryInItsContentionWait(t *testing.T) {
+	const id = "fg-retry-gap"
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	defer c.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	sess := testMQTTGetClient(t, s, id).mqtt.sess
+	as := sess.asm
+	w := testNewAuthorityContender(t, sess)
+	w.preAdmit(1)
 	var offers, admitted atomic.Int32
 	var lost atomic.Bool
 	as.mu.Lock()
@@ -455,16 +478,14 @@ func TestPubRelClaimRefusesRecoveryInItsContentionWait(t *testing.T) {
 		as.testAuthorityContentionWait = nil
 		as.mu.Unlock()
 	})
-	attempts := rig.presend(t, func(k int32) {
-		if k == 1 {
+	var attempts atomic.Int32
+	testPresendFor(t, sess, "op-provision-source", _EMPTY_, func(*mqttAuthorityTransition) {
+		if attempts.Add(1) == 1 {
 			// THE PRE-ADMITTED ATTEMPT COMMITS inside the claim's first attempt.
-			if err := rig.bump(_EMPTY_); err != nil {
-				t.Errorf("committing the pre-admitted attempt: %v", err)
-			}
-			lost.Store(true)
+			lost.Store(w.fire())
 		}
 	})
-	if code := testPubRelSubscribeQoS2(t, rig.c, rig.r, "fgc/t"); code != 2 {
+	if code := testSubscribeCodeQoS2(t, c, r, "fgc/t"); code != 2 {
 		t.Fatalf("the QoS 2 SUBSCRIBE was answered %#x", code)
 	}
 	if n := attempts.Load(); n < 2 {

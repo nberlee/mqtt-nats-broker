@@ -191,7 +191,7 @@ func TestOnlyAnAcceptanceCarriesACheckpoint(t *testing.T) {
 // is rebuilt from a missing part.
 func TestRestoredSourceNakSubjectAcknowledgesItsSource(t *testing.T) {
 	const dur = "sess-dur_abc"
-	subj := mqttRestoredSourceNakSubject(dur, 17, 41)
+	subj := mqttRestoredSourceReply(dur, 17, 41)
 	if !mqttSourceAckReplyBinds(subj, mqttStreamName, dur, 17) {
 		t.Fatalf("%q does not acknowledge %s/17", subj, dur)
 	}
@@ -208,7 +208,7 @@ func TestRestoredSourceNakSubjectAcknowledgesItsSource(t *testing.T) {
 		dur        string
 		sseq, dseq uint64
 	}{{_EMPTY_, 17, 41}, {dur, 0, 41}, {dur, 17, 0}} {
-		if s := mqttRestoredSourceNakSubject(c.dur, c.sseq, c.dseq); s != _EMPTY_ {
+		if s := mqttRestoredSourceReply(c.dur, c.sseq, c.dseq); s != _EMPTY_ {
 			t.Fatalf("%+v rebuilt %q", c, s)
 		}
 	}

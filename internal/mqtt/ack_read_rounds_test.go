@@ -26,12 +26,11 @@ import (
 	"time"
 )
 
-// The read rounds of a PUBREC and a PUBCOMP (ackAttemptReads, phaseSlotToPubRelReady,
-// terminalCleanupReads): what is read together, and that no answer of a round is taken for more than
-// it proves. Real store; the register seam stays nil, because a hooked register read would bypass the
+// The read rounds of a PUBREC and a PUBCOMP (ackAttemptReads): what is read together, and that no
+// answer of a round is taken for more than it proves. Real store; the register seam stays nil, because a hooked register read would bypass the
 // round under test.
 
-// testAckRound is one ordinary QoS 2 exchange about to be answered by the packet under test.
+// testAckRound is one stored QoS 2 exchange about to be answered by the packet under test.
 type testAckRound struct {
 	e       *testInflightEnv
 	pubComp bool
@@ -66,9 +65,11 @@ func testNewAckRound(t *testing.T, packet, id string) *testAckRound {
 	if r.pubComp {
 		r.pi = testSeedRealPubRelReady(t, e).pi
 	} else {
-		r.pi = e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
+		r.pi = e.trackStored(t, 2)
 	}
 	e.sess.mu.Lock()
+	// The PUBREL the PUBREC handler queues is another goroutine's, and not the packet's.
+	e.c.mqtt.order.relsOwned = true
 	gen := e.sess.gen
 	e.sess.mu.Unlock()
 	idHash := getHash(e.sess.id)
@@ -250,11 +251,11 @@ func testCount(targets []string, want string) int {
 }
 
 // WHAT IS READ TOGETHER, and how often anything is read. An attempt's slot, exchange and authority are
-// all requested before the first reply; so are the PUBREC handoff's canonical record and slot, and the
-// PUBCOMP cleanup's source consumer and first walk read. The slot counts are the whole of each
-// packet's slot reads: the round, the boundary's prefetch and its second read before the write; the
-// handoff after a PUBREC; and after a PUBCOMP the read the cleanup judges, its freshness fence, the
-// reap door's own and the absence proof.
+// all requested before the first reply. The slot counts are the whole of each packet's slot reads: the
+// round, the boundary's prefetch and its second read before the write, and for a PUBREC the check of
+// the canonical PUBREL its batch adds; the refresh after a PUBREC; and after a PUBCOMP the read the
+// cleanup judges, its freshness fence, the reap door's own and the absence proof. The exchange is read
+// by the round, by the boundary's prefetch, and by the check of what a stored delivery's exchange was.
 //
 // Mutations: a round's requests sent one after another; PUBREC's refresh or PUBCOMP's second slot read
 // restored.
@@ -262,50 +263,30 @@ func TestPubRecAndPubCompReadTogether(t *testing.T) {
 	for _, packet := range testAckRoundPackets {
 		t.Run(packet, func(t *testing.T) {
 			r := testNewAckRound(t, packet, "ack-together-"+packet)
-			jsa := r.e.sess.jsa
-			r.e.sess.mu.Lock()
-			pubRel := r.e.sess.pubRelSubject
-			r.e.sess.mu.Unlock()
-			out, err := jsa.lookupStream(mqttOutStreamName)
-			if err != nil {
-				t.Fatal(err)
-			}
-			second := []string{fmt.Sprintf("seq:%d", out.State.LastSeq+1), r.reg}
-			after := 1
+			want, after := [3]int{4, 3, 1}, 1
 			if r.pubComp {
-				second = []string{fmt.Sprintf(JSApiConsumerInfoT, mqttStreamName, testRealPubRelSrcDur), testJSAWalkTarget + pubRel}
-				after = 4
+				want, after = [3]int{3, 3, 1}, 4
 			}
-			isSecond := func(target string) bool { return target == second[0] || target == second[1] }
 
-			o := testObserveJSA(t, jsa)
+			o := testObserveJSA(t, r.e.sess.jsa)
 			begin := o.mark()
-			var h2 *mqttJSAReplyHold
 			committed := make(chan int, 1)
 			r.at = func(_ int, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 				res, werr := write()
-				h2 = o.hold(isSecond)
 				committed <- o.mark()
 				return res, werr
 			}
-			done := r.firstRound(t, o, nil)
+			err := <-r.firstRound(t, o, nil)
 			var m int
 			select {
 			case m = <-committed:
-			case err := <-done:
+			default:
 				t.Fatalf("the packet ended without an attempt: %v", err)
-			}
-			ok := o.waitSends(m, 2, isSecond, 10*time.Second)
-			sent := o.sentSubjects(m, isSecond)
-			o.release(h2, nil)
-			err = <-done
-			if !ok || testCount(sent, second[0]) != 1 || testCount(sent, second[1]) != 1 {
-				t.Fatalf("while the replies after the write were held the packet sent %v, want %v together", sent, second)
 			}
 			before, rest := r.requests(o, begin, m, false), r.requests(o, m, o.mark(), false)
 			r.landed(t, err, 1, 0)
-			if n := []int{testCount(before, r.reg), testCount(before, r.xch), testCount(before, r.auth)}; n[0] != 3 || n[1] != 2 || n[2] != 1 {
-				t.Errorf("up to the write the slot, exchange and authority were read %v times, want [3 2 1]", n)
+			if n := [3]int{testCount(before, r.reg), testCount(before, r.xch), testCount(before, r.auth)}; n != want {
+				t.Errorf("up to the write the slot, exchange and authority were read %v times, want %v", n, want)
 			}
 			if n := testCount(rest, r.reg); n != after {
 				t.Errorf("after the write the slot was read %d times, want %d", n, after)
@@ -605,78 +586,6 @@ func TestWriteBoundaryIsNotAnsweredByTheRound(t *testing.T) {
 			}
 			if what == "exchange-without-prefetch" && dropped.Load() < 2 {
 				t.Fatalf("fixture: %d of the prefetch's requests were dropped", dropped.Load())
-			}
-		})
-	}
-}
-
-// THE PUBREC HANDOFF WRITES AT THE SEQUENCE ITS ROUND READ, and only over a proven record. A slot
-// rewritten after the round defeats the first CAS, and the next attempt reads the store and lands. A
-// record that is absent or another exchange's at the stored sequence moves nothing.
-//
-// Mutation: the slot's answer kept for every CAS attempt loses them all, and only the owed-record
-// continuation binds the record. Serial: the read seam is package-wide.
-func TestPubRecHandoffOverItsRound(t *testing.T) {
-	for _, what := range []string{"slot-moved", "record-absent", "record-foreign"} {
-		t.Run(what, func(t *testing.T) {
-			r := testNewAckRound(t, "PUBREC", "ack-handoff-"+what)
-			var once atomic.Bool
-			var before, after mqttInflightState
-			var handoff int
-			o := testObserveJSA(t, r.e.sess.jsa)
-			hook := func(stream string, seq uint64) error {
-				if stream != mqttOutStreamName || !once.CompareAndSwap(false, true) {
-					return nil
-				}
-				cur, _, _ := r.e.asm.jsa.loadInflightRecord(r.reg)
-				if cur != nil {
-					before = cur.State
-				}
-				if what == "slot-moved" {
-					r.move(t, r.reg)
-				}
-				handoff = o.mark()
-				switch what {
-				case "record-absent":
-					return &ApiError{Code: 404, ErrCode: uint16(JSNoMessageFoundErr), Description: "no message found"}
-				}
-				return nil
-			}
-			mqttTestLoadMsgHookV.Store(&hook)
-			t.Cleanup(func() { mqttTestLoadMsgHookV.Store(nil) })
-			if what == "record-foreign" {
-				r.at = func(_ int, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-					res, err := write()
-					h := o.hold(testSubjectHasPrefix("seq:"))
-					go func() {
-						h.waitParked(1, 10*time.Second)
-						o.release(h, func(reply *mqttJSAResponse) {
-							if v, ok := reply.value.(*JSApiMsgGetResponse); ok && v.Message != nil {
-								foreign := *v.Message
-								hdr, n := mqttNewCorrelatedPubRel(r.pi, mqttNewInflightNonce(), testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_)
-								foreign.Header = hdr[:n]
-								reply.value = &JSApiMsgGetResponse{Message: &foreign}
-							}
-						})
-					}()
-					return res, err
-				}
-			}
-			err := r.answer()
-			writes := len(r.requests(o, handoff, o.mark(), true))
-			if cur, _, _ := r.e.asm.jsa.loadInflightRecord(r.reg); cur != nil {
-				after = cur.State
-			}
-			if err != nil || !once.Load() || before != mqttInflightPubRelIntended {
-				t.Fatalf("fixture: the handoff was not reached from the intent: %v, slot %q", err, before)
-			}
-			// The owed-record continuation binds an unproven one later, on its own proof, so what
-			// the handoff did is read from its writes.
-			if what == "slot-moved" && (writes != 2 || after != mqttInflightPubRelReady) {
-				t.Fatalf("a handoff whose slot moved after its round wrote %d time(s) and left it at %q, want a lost CAS and pubrel_ready", writes, after)
-			}
-			if what != "slot-moved" && writes != 0 {
-				t.Fatalf("the handoff wrote the slot %d time(s) over an unproven record", writes)
 			}
 		})
 	}

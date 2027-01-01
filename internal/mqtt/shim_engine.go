@@ -333,10 +333,6 @@ type Server struct {
 	// PUBLISH side, and a PUBREL token survives the shutdown that could have ended it.
 	owedActionsMu sync.Mutex
 	owedActions   map[string]mqttOwedAction
-	// owedRetained holds retained terminal cleanup owners refused worker admission because
-	// shutdown had begun; each gets one last attempt in Phase 3b.
-	owedRetainedMu sync.Mutex
-	owedRetained   map[*mqttRetainedCleanup]*mqttSession
 
 	// nodeName identifies this broker instance (see NodeName). It is not a NATS
 	// cluster name and must never be presented as one.
@@ -1759,8 +1755,7 @@ func (c *client) processSub(subject, queue, sid []byte, cb msgHandler, noForward
 	// Internal plumbing rides the service connection, user topics ride the
 	// client's own. The broker creates several subscriptions on behalf of a
 	// client that are not user topics at all -- the QoS 1/2 deliver subject
-	// ($MQTT.sub.<nuid>), PUBREL delivery ($MQTT.deliver.pubrel.<hash>) and the
-	// shared-subscription deliver subject ($MQTT.qsub.<key>). Creating those on
+	// ($MQTT.sub.<nuid>) and the shared-subscription deliver subject ($MQTT.qsub.<key>). Creating those on
 	// the permission-scoped per-client connection had two costs: the client's
 	// NATS identity could read them directly, bypassing MQTT entirely; and it
 	// made "deny subscribe: [$MQTT.>]" undeployable, since NATS evaluates deny

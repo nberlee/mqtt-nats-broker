@@ -25,15 +25,10 @@ import (
 	"time"
 )
 
-// testStripDrainDelivery puts the session's single drain into the R2 state: present in
+// testStripDrainDelivery puts the session's single drain into the state a failed restore leaves: present in
 // sess.drains, absent from drainByDur, and with its delivery subscription actually GONE.
 //
-// It models R2 ALONE. R1 — the blanket QoS 2 withholding — leaves the drain INDEXED
-// with no subscription, because restoreDrains skips the durable and the entry
-// restoreDrainLocked made at record restore survives. That asymmetry is what the guard
-// keyed on the subscription exists for, and it is exercised by R1's own producer test.
-//
-// Deleting only the reverse-index entry would not even be R2. The subscription would
+// Deleting only the reverse-index entry would not be that state. The subscription would
 // still be installed, so the reclaim would take its "already delivering" exit and do
 // nothing — and the test would pass without ever reaching the defect.
 func testStripDrainDelivery(t *testing.T, sess *mqttSession) (dur, drainSid string) {
@@ -78,13 +73,8 @@ func testStripDrainDelivery(t *testing.T, sess *mqttSession) (dur, drainSid stri
 // being injected. A test that cleared its hook there would let the resume succeed and
 // then pass through ordinary adoption, exercising nothing.
 //
-// wantIndexed distinguishes the two producers, and they differ:
-//   - R2, a failed restoreDrains: the registration is rolled back, so the drain is
-//     UNINDEXED with no subscription.
-//   - R1, the blanket QoS 2 withholding: restoreDrains skips the durable entirely, so
-//     the entry restoreDrainLocked made at record restore STAYS — INDEXED, with no
-//     subscription. That asymmetry is the production bug this repair had to fix.
-func testAwaitProducedState(t *testing.T, sess *mqttSession, dur string, fired *atomic.Bool, wantIndexed bool) {
+// A failed restoreDrains rolls the registration back, so the drain is UNINDEXED with no subscription.
+func testAwaitProducedState(t *testing.T, sess *mqttSession, dur string, fired *atomic.Bool) {
 	t.Helper()
 	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
 		if !fired.Load() {
@@ -99,8 +89,8 @@ func testAwaitProducedState(t *testing.T, sess *mqttSession, dur string, fired *
 			if h := sess.drainSidHoldLocked(sid); h != mqttDrainNotHeld {
 				t.Fatalf("the drain must be UNHELD, or issue #96 refuses it and this tests nothing, got %v", h)
 			}
-			if indexed := sess.drainByDur[dur] != nil; indexed != wantIndexed {
-				return fmt.Errorf("drainByDur entry: want %v, got %v", wantIndexed, indexed)
+			if sess.drainByDur[dur] != nil {
+				return errors.New("the drain still has its drainByDur entry")
 			}
 			c := sess.c
 			if c == nil {
@@ -211,24 +201,6 @@ func testMQTTRequireOutstandingReplay(t *testing.T, c net.Conn, r *mqttReader, s
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
 }
 
-// testMQTTRequireOutstandingReplayQoS2 is the QoS 2 form of the above: the owed replay is
-// a PUBLISH, and answering it takes the full handshake rather than one PUBACK.
-func testMQTTRequireOutstandingReplayQoS2(t *testing.T, c net.Conn, r *mqttReader, seen int,
-	topic string, payload []byte) {
-
-	t.Helper()
-	if seen > 1 {
-		t.Fatalf("exactly one redelivery is owed, got %d before the SUBACK", seen)
-	}
-	if seen == 1 {
-		return // consumed ahead of the SUBACK; see the QoS 1 sibling
-	}
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQoS2|mqttPubFlagDup, payload)
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
-}
-
 // TestMQTTReSubscribeOverASubscriptionLessDrainKeepsDelivering is the defect end to
 // end, through a real client, and it is the test that has to fail on the DAMAGE.
 //
@@ -267,9 +239,8 @@ func TestMQTTReSubscribeOverASubscriptionLessDrainKeepsDelivering(t *testing.T) 
 
 	// THE FIXTURE. This one is SYNTHETIC — it strips the delivery subscription on the
 	// live connection rather than going through a resume — which is deliberate: it
-	// isolates the reclaim from CONNECT recovery. The two REAL producers, a failed
-	// restoreDrains and the blanket QoS 2 withholding, are driven end to end by the
-	// two tests below.
+	// isolates the reclaim from CONNECT recovery. The REAL producer, a failed restoreDrains,
+	// is driven end to end below.
 	testStripDrainDelivery(t, sess)
 
 	// The re-SUBSCRIBE that adopts it. At HEAD this succeeds and the filter then
@@ -382,11 +353,8 @@ func TestMQTTAFailedReclaimFailsTheFilterAndCleansUp(t *testing.T) {
 // TestMQTTASubscribeRollbackKeepsTheReclaimedDrainRouted is the snapshot retention.
 //
 // snapshotSubs copies both drain maps at packet start, and rollbackSubscribePacket
-// restores them wholesale. THIS TEST'S fixture is R2, whose drain is absent from the
-// pre-packet drainByDur because a failed restore rolled the registration back — that
-// absence is not what defines a repair in general, since R1 leaves the entry in
-// place — so
-// without recording the reclaim into the snapshot the rollback would do two things
+// restores them wholesale. The fixture's drain is absent from the pre-packet drainByDur, as a
+// failed restore that rolled the registration back leaves it, so without recording the reclaim into the snapshot the rollback would do two things
 // wrong at once: count the adopted durable among the packet's own consumers and delete
 // it once the rolled-back record confirms, and leave the live subscription over a
 // durable the reverse index no longer names, delivering a drained source as an
@@ -632,7 +600,7 @@ func TestMQTTAFailedCompanionReclaimCleansUpBothHalves(t *testing.T) {
 	}
 }
 
-// TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers is producer R2 END TO END, and
+// TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers is the producer END TO END, and
 // the reason it exists rather than another synthetic fixture: this route is
 // recorded as closed, and a hand-built fixture cannot establish that a RESUME produces
 // the state the reclaim is being credited with repairing.
@@ -667,7 +635,7 @@ func TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers(t *testing.T) {
 	conn.c.Close()
 
 	// THE PRODUCER: restoreDrains cannot install this durable's delivery subscription,
-	// so it rolls back the registration and keeps sess.drains[sid] — the R2 state.
+	// so it rolls back the registration and keeps sess.drains[sid].
 	var restoreFailed atomic.Bool
 	restore := setMQTTTestQOS12SubFailHook(func(durable string) error {
 		if durable == dur {
@@ -685,7 +653,7 @@ func TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers(t *testing.T) {
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
 	sess2 := testMQTTResidentSession(t, s, "r2route")
 	// The hook stays armed until the producer has DEMONSTRABLY fired and left its state.
-	testAwaitProducedState(t, sess2, dur, &restoreFailed, false)
+	testAwaitProducedState(t, sess2, dur, &restoreFailed)
 	restore()
 
 	// The re-SUBSCRIBE that reclaims it. At HEAD it is granted and then silent.
@@ -705,82 +673,4 @@ func TestMQTTAReSubscribeAfterAFailedDrainRestoreDelivers(t *testing.T) {
 
 	testMQTTPublish(t, pc, pr, 1, false, false, topic, 21, []byte("after-resub"))
 	testMQTTCheckPubMsg(t, c, r, topic, mqttPubQos1, []byte("after-resub"))
-}
-
-// TestMQTTAQoS2DrainWithheldByPubRelSetupIsReclaimedOnceItRecovers is producer R1 END
-// TO END, and it is the route the blanket withholding creates.
-//
-// When ensurePubRelConsumerSubscription fails during a resume, qos2DrainDurables puts
-// EVERY QoS 2 drain into the skip set — including one holding only PUBLISH-phase
-// claims, which no hold covers. That drain is then adoptable with no delivery
-// subscription. PUBREL setup retries per SUBSCRIBE, so once it succeeds the filter
-// reaches the reclaim.
-func TestMQTTAQoS2DrainWithheldByPubRelSetupIsReclaimedOnceItRecovers(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	const topic = "r1route/topic"
-	const control = "r1route/control"
-	// QoS 2, and NO PUBREC is sent, so the drain carries a PUBLISH-phase claim with no
-	// intent — the subset issue #96's hold does NOT cover, which is what makes it adoptable.
-	conn, sess, _ := testDrainSetup(t, s, o, "r1route", topic, 2)
-
-	testMQTTSub(t, 1, conn.c, conn.r, []*mqttFilter{{filter: control, qos: 1}}, []byte{1})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	testMQTTUnsub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic}})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	if n := testDrainCount(sess); n != 1 {
-		t.Fatalf("expected one draining consumer, got %d", n)
-	}
-	var dur string
-	sess.mu.Lock()
-	for _, d := range sess.drains {
-		dur = d.cc.Durable
-	}
-	sess.mu.Unlock()
-	if dur == "" {
-		t.Fatal("the UNSUBSCRIBE must have produced a drain")
-	}
-	conn.c.Close()
-
-	// THE PRODUCER: PUBREL delivery cannot be established on this resume, so every
-	// QoS 2 drain is withheld — this one included, despite owing no PUBREL.
-	var pubRelFailed atomic.Bool
-	restore := setMQTTTestPubRelSubFailHook(func() error {
-		pubRelFailed.Store(true)
-		return errors.New("pubrel subscription refused")
-	})
-	// Deferred immediately, and it matters more here than for R2: this hook is not
-	// keyed by durable, so leaking it would refuse PUBREL setup for EVERY QoS 2 test
-	// that runs afterwards.
-	defer restore()
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "r1route"}, o.MQTT.Host, o.MQTT.Port)
-	defer c.Close()
-	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
-	sess2 := testMQTTResidentSession(t, s, "r1route")
-	// INDEXED with no subscription: R1 skips the durable in restoreDrains, so the entry
-	// restoreDrainLocked made at record restore survives. Keying the reclaim's guard on
-	// that entry is the production bug this test caught.
-	testAwaitProducedState(t, sess2, dur, &pubRelFailed, true)
-	// PUBREL setup recovers, which is what lets a QoS 2 filter past the first pass.
-	restore()
-
-	seen := testMQTTSubAwaitingSubAck(t, 3, c, r, topic, 2)
-	// THE OWED REDELIVERY, required rather than tolerated — see the QoS 1 sibling. This
-	// exchange is QoS 2 and testDrainSetup left it at the PUBLISH phase unacknowledged,
-	// so the replay is a PUBLISH and the client answers it through the full QoS 2
-	// handshake.
-	testMQTTRequireOutstandingReplayQoS2(t, c, r, seen, topic, []byte("payload"))
-
-	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "r1route-pub2", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer pc.Close()
-	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-
-	testMQTTPublish(t, pc, pr, 1, false, false, control, 20, []byte("control"))
-	testMQTTCheckPubMsg(t, c, r, control, mqttPubQos1, []byte("control"))
-
-	testMQTTPublish(t, pc, pr, 2, false, false, topic, 21, []byte("after-resub"))
-	testMQTTCheckPubMsg(t, c, r, topic, mqttPubQoS2, []byte("after-resub"))
 }

@@ -273,8 +273,10 @@ type mqttAcceptRequest struct {
 	RecordExists bool
 	// ForkCkPinned / ForkCkSeq: fork repair decided its merge against the QoS 1 checkpoint at this
 	// sequence (0 = absent); a different one re-drives fork repair (errMQTTForkFenceMoved).
+	// ForkWinSeq pins the QoS 2 window the same way.
 	ForkCkPinned bool
 	ForkCkSeq    uint64
+	ForkWinSeq   uint64
 	// DisplacedMarker is the nonce of the teardown marker the CONNECT read on the record it is
 	// about to write over, or empty: a displacement names the release it discharges.
 	DisplacedMarker string
@@ -282,8 +284,10 @@ type mqttAcceptRequest struct {
 	// expiry > 0), so its acceptance allocates the Will's anchor.
 	WillDelayCapable bool
 	// Checkpoint is the serving generation's QoS 1 checkpoint a resume composes over; nil makes the
-	// composer read it (an acceptance installing a generation creates its own).
+	// composer read it (an acceptance installing a generation creates its own). Window is its QoS 2
+	// window, by the same rule.
 	Checkpoint *mqttQoS1CheckpointRead
+	Window     *mqttQoS2WindowRead
 }
 
 // mqttComposedAcceptance is an acceptance ready for its record member: the transition minus
@@ -348,6 +352,10 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 		if ckerr != nil {
 			return nil, ckerr
 		}
+		wm, werr := mqttAcceptWindowMember(r, nil, auth)
+		if werr != nil {
+			return nil, werr
+		}
 		return &mqttComposedAcceptance{Gen: gen, Anchor: own, L: l, T: &mqttAuthorityTransition{
 			Attempt: &mqttTransitionAttempt{
 				ID: r.ID, Epoch: r.Epoch, Txn: r.Txn, Scope: mqttLifeScope(auth.Life), Op: "op-" + r.Txn,
@@ -356,6 +364,7 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 			Auth:       auth,
 			Registry:   &mqttTransitionMember{subj: mqttLifecycleRegistrySubject(reg.rec.Shard), expect: reg.seq, body: regBody},
 			Checkpoint: ckm,
+			Window:     wm,
 		}}, nil
 
 	case al.status != mqttOutboundValid || al.rec == nil:
@@ -509,6 +518,15 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 		}
 		r.Checkpoint = ck
 	}
+	// ITS QOS 2 WINDOW TOO: the change of tenure is what makes every later write of a predecessor's
+	// window writer fail (qos2_window_store.go).
+	if prev != nil && prev.Gen == next.Gen && r.Window == nil {
+		w, err := jsa.loadQoS2Window(getHash(r.ID), next.Gen)
+		if err != nil {
+			return nil, fmt.Errorf("resuming %q: %w", r.ID, err)
+		}
+		r.Window = w
+	}
 	if r.ForkCkPinned {
 		var seq uint64
 		if r.Checkpoint != nil {
@@ -518,12 +536,23 @@ func (jsa *mqttJSA) composeAcceptance(r mqttAcceptRequest, al mqttAuthorityLoad,
 			return nil, fmt.Errorf("resuming %q: the QoS 1 checkpoint is at %d, fork repair decided against %d: %w",
 				r.ID, seq, r.ForkCkSeq, errMQTTForkFenceMoved)
 		}
+		seq = 0
+		if r.Window != nil {
+			seq = r.Window.Seq
+		}
+		if seq != r.ForkWinSeq {
+			return nil, fmt.Errorf("resuming %q: the QoS 2 window is at %d, fork repair decided against %d: %w",
+				r.ID, seq, r.ForkWinSeq, errMQTTForkFenceMoved)
+		}
 	}
 	ckm, ckerr := mqttAcceptCheckpointMember(r, prev, next)
 	if ckerr != nil {
 		return nil, ckerr
 	}
 	t.Checkpoint = ckm
+	if t.Window, ckerr = mqttAcceptWindowMember(r, prev, next); ckerr != nil {
+		return nil, ckerr
+	}
 	return &mqttComposedAcceptance{Gen: next.Gen, T: t, Anchor: own, L: pl.L}, nil
 }
 

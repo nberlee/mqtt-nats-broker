@@ -31,8 +31,8 @@ import (
 //	                                                the copy's reclamation (issue #107 7c,
 //	                                                outbound_retained_reclaim.go), whose boundary
 //	                                                arms decide whether the copy may close
-//	authorize-deletion / cleanup, a SOURCE or
-//	PUBREL consumer of a DISCARDED generation    -> performed (issue #107 7d): the physical delete, then
+//	authorize-deletion / cleanup, a SOURCE
+//	consumer of a DISCARDED generation           -> performed (issue #107 7d): the physical delete, then
 //	                                                the completion and the duty's resolution in ONE
 //	                                                batch. In a live generation their retirement is
 //	                                                the session's
@@ -191,7 +191,7 @@ func (as *mqttAccountSessionManager) performRecoveryWork(s *Server, root *mqttRe
 	}
 	stream, isConsumer := mqttResourceConsumerStream(r.Kind)
 	if !isConsumer {
-		// THE TRANSFERRED CONSUMER KINDS are the source and PUBREL consumers of a discarded
+		// THE TRANSFERRED CONSUMER KINDS are the source consumers of a discarded
 		// generation, the only place their cleanup duty classifies as owed work without a live
 		// route's decision (issue #107 7d). Shared group durables are not a resource kind at all; they
 		// are released by arbitration on their own group record (shared_lifecycle_ops.go).
@@ -384,7 +384,7 @@ func (as *mqttAccountSessionManager) retireRecoveryRoot(s *Server, root *mqttRec
 // no verdict is computed for a duty this pass will not act on. An unreadable resource is NOT
 // transferred: a record this broker cannot read is one it may neither act on nor reason about.
 //
-// A source or PUBREL consumer is transferred only in a DISCARDED generation (issue #107 7d), where no
+// A source consumer is transferred only in a DISCARDED generation (issue #107 7d), where no
 // live route remains to retire it. In a live generation its retirement is the session's
 // (outbound_source_retire.go).
 func (as *mqttAccountSessionManager) transferredCleanupKind(root *mqttRecoveryRoot, inc string, discarded bool) bool {

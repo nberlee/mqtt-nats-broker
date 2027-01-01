@@ -30,7 +30,7 @@ import (
 // Mutation: M2 (abandon reports success without recording).
 func TestAnAbandonedAcquisitionIsRefusedByItsCell(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "exec-cell-abandoned", 2)
+	s := testRow2OpenSection(t, "exec-cell-abandoned", 1)
 	s.acquire(t)
 	acq := s.tok.out.acq
 	s.tok.out.abandonProven(acq)
@@ -60,7 +60,7 @@ func TestAnAbandonedAcquisitionIsRefusedByItsCell(t *testing.T) {
 // Mutation: M6 (enterWrite drops the connection comparison).
 func TestAPublishOutputAdmitsOnlyItsOwnConnection(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "exec-cell-conn", 2)
+	s := testRow2OpenSection(t, "exec-cell-conn", 1)
 	s.acquire(t)
 	other := &client{}
 	if s.tok.out.enterWrite(s.tok.out.action, other) {

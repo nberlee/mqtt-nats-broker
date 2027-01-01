@@ -99,7 +99,7 @@ type mqttAdvanceExchangeAckRequest struct {
 // a PUBCOMP's slot to publish_terminal and lose the canonical record it still has to dispose.
 //
 //	publish      + Terminal | Rejected                 -> publish_terminal (PUBACK, refused PUBREC)
-//	publish      + PubRecObserved                      -> pubrel_intended  (successful PUBREC)
+//	publish      + PubRecObserved                      -> pubrel_ready     (successful PUBREC)
 //	pubrel_ready + Terminal | TerminalPendingDrain     -> pubrel_terminal  (PUBCOMP)
 //
 // THE PUBLISH BRANCH HAS NO PENDING-DRAIN ARROW. An acknowledgement over a PUBLISH slot whose
@@ -110,9 +110,9 @@ type mqttAdvanceExchangeAckRequest struct {
 // (finalizeTerminalSlot refuses disposal while one stands), so PUBCOMP records completion on the
 // slot and the token keeps the cleanup waiting for its holder's drain.
 //
-// SELF-CONTAINED SLOTS SKIP pubrel_intended (issue #107 7c): such an exchange's canonical PUBREL is created
-// in the $MQTT.inflight. space in the SAME batch as the PUBREC advance, so there is no cross-stream store for
-// an intent phase to bridge and the arrow lands on pubrel_ready directly.
+// ONLY A SELF-CONTAINED SLOT IS PAST PUBREC (issue #107 7c): its canonical PUBREL is created in the
+// $MQTT.inflight. space in the SAME batch as the PUBREC advance. A register that names a source is a
+// QoS 1 delivery, and a successful PUBREC does not answer one.
 func mqttAckSlotArrow(selfContained bool, from mqttInflightState, to mqttExchangePhase) (mqttInflightState, bool) {
 	switch from {
 	case mqttInflightPublish, mqttInflightDeliveryAbandoned:
@@ -126,7 +126,7 @@ func mqttAckSlotArrow(selfContained bool, from mqttInflightState, to mqttExchang
 			if selfContained {
 				return mqttInflightPubRelReady, true
 			}
-			return mqttInflightPubRelIntended, true
+			return "", false
 		}
 	case mqttInflightPubRelReady:
 		switch to {
@@ -159,7 +159,7 @@ func mqttAckExchangeOrigin(from mqttInflightState) (mqttExchangePhase, bool) {
 // pubrel_ready is an advance's slot state for a SELF-CONTAINED slot only: its PUBREC arrow lands there.
 func mqttAdvanceKindSlotState(rec *mqttInflightRecord) bool {
 	switch rec.State {
-	case mqttInflightPublishTerminal, mqttInflightPubRelIntended, mqttInflightPubRelTerminal:
+	case mqttInflightPublishTerminal, mqttInflightPubRelTerminal:
 		return true
 	case mqttInflightPubRelReady:
 		return rec.selfContained()
@@ -171,7 +171,7 @@ func mqttAdvanceKindSlotState(rec *mqttInflightRecord) bool {
 // an acknowledgement re-phase, whatever the source arm.
 func mqttAckRephaseState(st mqttInflightState) bool {
 	switch st {
-	case mqttInflightPublishTerminal, mqttInflightPubRelIntended, mqttInflightPubRelTerminal:
+	case mqttInflightPublishTerminal, mqttInflightPubRelTerminal:
 		return true
 	}
 	return false
@@ -205,7 +205,7 @@ func mqttIsAckPhaseAdvance(cur, rec *mqttInflightRecord) bool {
 	want.State = rec.State
 	// A KNOWN-FALSE CANCELLATION IS CLEARED by the client's answer (issue #90): a `publish` occupant
 	// carrying Cancelled whose client acknowledges it was transmitted, so the bit's "never sent"
-	// claim is refuted, and keeping it would build the publish_terminal/pubrel_intended shape the
+	// claim is refuted, and keeping it would build the publish_terminal/pubrel_ready shape the
 	// validator refuses. The recogniser admits the cleared body; the write boundary separately
 	// requires the marker of this allocation to read authoritatively absent before it lets the
 	// clearing member land (mqttRefutedCancellation).
@@ -234,7 +234,7 @@ func mqttIsAckPhaseAdvance(cur, rec *mqttInflightRecord) bool {
 // a pending fence is not an exchange's identity carrier, so nothing advances or acquires it, and
 // a cleared body carries neither Cancelled nor its provenance.
 func mqttClearsCancellation(cur, rec *mqttInflightRecord) bool {
-	return cur != nil && rec != nil && cur.State == mqttInflightPublish && cur.Cancelled && !cur.Retired &&
+	return cur != nil && rec != nil && cur.State == mqttInflightPublish && cur.Cancelled &&
 		cur.CancelOrigin == mqttCancelOriginOccupant && !rec.Cancelled && rec.CancelOrigin == _EMPTY_
 }
 
@@ -341,7 +341,7 @@ func mqttAdvanceExchangeAckTransition(prev *mqttOutboundAuthority, prevSeq uint6
 		return nil, fmt.Errorf("advancing exchange %q: the register it names is a pending cancellation "+
 			"fence, which no acknowledgement advances", cur.Nonce)
 	}
-	if reg.State == mqttInflightPublish && reg.Cancelled && !reg.Retired {
+	if reg.State == mqttInflightPublish && reg.Cancelled {
 		next.Cancelled, next.CancelOrigin = false, _EMPTY_
 	}
 	// A SELF-CONTAINED PUBREC ARROW CREATES ITS CANONICAL PUBREL in this batch. At Publish origin a

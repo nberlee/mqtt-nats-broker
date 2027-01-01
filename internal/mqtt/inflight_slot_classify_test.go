@@ -45,7 +45,7 @@ func testSlotIntent() mqttAllocationIntent {
 // A shared base is what makes each case's difference the thing under test.
 func testSlotOccupant() *mqttInflightRecord {
 	return &mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: testSlotOurDur, Seq: testSlotOurSeq, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: testSlotOurDur, Seq: testSlotOurSeq, QoS: 1,
 		Nonce: "nonce-occupant", Lin: "nonce-occupant",
 		SourceAckReply: testInflightAckSubject(testSlotOurDur, testSlotOurSeq, 1),
 	}
@@ -158,7 +158,6 @@ func TestSlotClassifierAnswersEveryArm(t *testing.T) {
 			name: "a pending cancellation fence is reaped by provenance",
 			obs: func() mqttSlotObservation {
 				cur := testSlotOccupant()
-				cur.QoS = 1
 				cur.Claim = "custody"
 				cur.Cancelled, cur.CancelOrigin = true, mqttCancelOriginPendingCreate
 				return testSlotPresent(cur) // cancelMarker left unprobed: a fence takes no probe
@@ -170,7 +169,6 @@ func TestSlotClassifierAnswersEveryArm(t *testing.T) {
 			name: "an occupant cancellation with the sparse body is not a fence",
 			obs: func() mqttSlotObservation {
 				cur := testSlotOccupant()
-				cur.QoS = 1
 				cur.Claim = "custody"
 				cur.Cancelled, cur.CancelOrigin = true, mqttCancelOriginOccupant
 				return testSlotPresent(cur)
@@ -185,24 +183,6 @@ func TestSlotClassifierAnswersEveryArm(t *testing.T) {
 				return testSlotPresent(cur)
 			}(),
 			disp: mqttSlotDispTerminalCleanupWithdraw,
-		},
-		{
-			name: "a retired past-PUBREC slot refuses",
-			obs: func() mqttSlotObservation {
-				cur := testSlotOccupant()
-				cur.Retired, cur.State = true, mqttInflightPubRelIntended
-				return testSlotPresent(cur)
-			}(),
-			disp: mqttSlotDispRefuse,
-		},
-		{
-			name: "a retirement for this source is adopted",
-			obs: func() mqttSlotObservation {
-				cur := testSlotOccupant()
-				cur.Retired = true
-				return testSlotPresent(cur)
-			}(),
-			disp: mqttSlotDispAdoptRetirement,
 		},
 		{
 			name: "a same-delivery occupant that is ours is replaced",
@@ -275,7 +255,7 @@ func TestSlotClassifierAnswersEveryArm(t *testing.T) {
 	}
 }
 
-// TestSlotClassifierPrecedenceIsTheLadders pins the three orderings that are load-bearing.
+// TestSlotClassifierPrecedenceIsTheLadders pins the orderings that are load-bearing.
 //
 // Each case is a record that satisfies TWO arms at once. An implementation with every arm
 // correct and the order wrong passes the table above and fails here, which is the whole reason
@@ -298,34 +278,6 @@ func TestSlotClassifierPrecedenceIsTheLadders(t *testing.T) {
 		got := mqttClassifyInflightSlot(obs, want)
 		if got.disposition != mqttSlotDispReapCancelledThenRetry {
 			t.Fatalf("a cancellation tombstone for our own source classified as %d (%s)",
-				int(got.disposition), got.why)
-		}
-	})
-
-	t.Run("a RETIRED cancellation tombstone is not reaped", func(t *testing.T) {
-		// The precedence rule's other half: a record carrying BOTH was transmitted, so
-		// reaping it would free an identifier the client holds.
-		cur := testSlotOccupant()
-		cur.Cancelled, cur.Retired = true, true
-		cur.CancelOrigin = mqttCancelOriginOccupant
-		got := mqttClassifyInflightSlot(testSlotPresent(cur), want)
-		if got.disposition == mqttSlotDispReapCancelledThenRetry {
-			t.Fatalf("a retired tombstone was reaped, freeing an identifier the client holds")
-		}
-		if got.disposition != mqttSlotDispAdoptRetirement {
-			t.Fatalf("a retired tombstone classified as %d (%s)", int(got.disposition), got.why)
-		}
-	})
-
-	t.Run("a terminal publish is cleaned up even when RETIRED is set", func(t *testing.T) {
-		// Satisfies both the terminal arm and the retirement arm. A completed exchange is
-		// not a retirement to adopt: adopting it would install a source suppression for an
-		// exchange that is already complete.
-		cur := testSlotOccupant()
-		cur.State, cur.Retired = mqttInflightPublishTerminal, true
-		got := mqttClassifyInflightSlot(testSlotPresent(cur), want)
-		if got.disposition != mqttSlotDispTerminalCleanupWithdraw {
-			t.Fatalf("a terminal publish carrying a retirement classified as %d (%s)",
 				int(got.disposition), got.why)
 		}
 	})
@@ -354,7 +306,6 @@ func TestSlotMarkerIsAskedForExactlyOneDisposition(t *testing.T) {
 		mqttSlotDispRefuse, mqttSlotDispCreate, mqttSlotDispReplace,
 		mqttSlotDispAdoptLandedWrite,
 		mqttSlotDispReapCancelledThenRetry, mqttSlotDispTerminalCleanupWithdraw,
-		mqttSlotDispAdoptRetirement,
 		mqttSlotDispReapCompleteThenRetry, mqttSlotDispAbandon,
 	}
 	for _, d := range all {
@@ -390,7 +341,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		}
 		subject := e.regSubject(pi)
 		plant(e, subject, pi)
-		return e, subject, e.sess.testStoreRegister(e.c, pi, 2, dur, 7700, nonce)
+		return e, subject, e.sess.testStoreRegister(e.c, pi, 1, dur, 7700, nonce)
 	}
 
 	t.Run("an unreadable occupant is refused and left alone", func(t *testing.T) {
@@ -420,7 +371,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		var planted uint64
 		e, subject, ok := drive(t, "slot-live-mismatch", func(e *testInflightEnv, subject string, pi uint16) {
 			seq, err := e.asm.jsa.storeInflightCAS(subject, 0, freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: pi + 1, Dur: e.sess.idHash + "_x", Seq: 7700, QoS: 2,
+				State: mqttInflightPublish, PI: pi + 1, Dur: e.sess.idHash + "_x", Seq: 7700, QoS: 1,
 				Nonce: mqttNewInflightNonce(),
 			}))
 			if err != nil {
@@ -441,7 +392,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		var planted uint64
 		e, subject, ok := drive(t, "slot-live-other", func(e *testInflightEnv, subject string, pi uint16) {
 			seq, err := e.asm.jsa.storeInflightCAS(subject, 0, freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: pi, Dur: e.sess.idHash + "_live", Seq: 9100, QoS: 2,
+				State: mqttInflightPublish, PI: pi, Dur: e.sess.idHash + "_live", Seq: 9100, QoS: 1,
 				Nonce: mqttNewInflightNonce(),
 			}))
 			if err != nil {

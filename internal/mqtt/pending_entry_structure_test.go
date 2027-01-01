@@ -622,16 +622,16 @@ func pendingStructureProductionConfig() pendingStructureConfig {
 
 // pendingStructureAnySites: the only places the writer may overwrite whatever is resident.
 var pendingStructureAnySites = map[string]int{
-	"bindActionToPubRelLocked": 1, // validated the resident itself, under the same lock (§3.4)
-	"retrackPublishLocked":     1, // puts back the exact entry its caller removed
+	// validated the resident itself, under the same lock (§3.4)
+	"retrackPublishLocked": 1, // puts back the exact entry its caller removed
 }
 
 // pendingStructureActs: the enforcement set (§3.7) and how many kind references each makes.
 var pendingStructureActs = map[string]int{
 	"beginSendLocked":            3, // the action path, and the fast path's licence mint (one frame per allocation per binding)
 	"mqttPendingRedeliverable":   1,
-	"resendPendingRedelivery":    2, // and the replay hint's validation, which a fast allocation's hint does not take
-	"mqttProcessPublishReceived": 7, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
+	"resendPendingRedelivery":    1, // and the replay hint's validation, which a fast allocation's hint does not take
+	"mqttProcessPublishReceived": 4, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
 	"drainClaimEligibleLocked":   1,
 	"pubRelWriteKindLocked":      2, // the PUBREL callback's exact-kind check at write entry
 }
@@ -849,7 +849,7 @@ var pendingStructureFieldWrites = map[string]int{
 	"endSendCore|sendSettle|RESIDENT":                               1,
 	"intendPubRelSlot|slot.acq|RESIDENT":                            1,
 	"intendPubRelSlot|slot.seq|RESIDENT":                            1,
-	"intendPubRelSlot|slot.state|RESIDENT":                          2,
+	"intendPubRelSlot|slot.state|RESIDENT":                          1,
 	"markRecoveredCustodyLocked|custody|RESIDENT":                   2,
 	"mqttNewBoundOpaque|ev|CONSTRUCTOR":                             1,
 	"mqttNewBoundOpaque|jsDur|CONSTRUCTOR":                          1,
@@ -913,11 +913,10 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttReactivate|regForeign|CONSTRUCTOR":                         1,
 	"mqttReactivate|regRecoveryDemoted|CONSTRUCTOR":                 1,
 	"mqttRecoveredPending|kind|CONSTRUCTOR":                         1,
-	"mqttRecoveredPending|markerOpaque|CONSTRUCTOR":                 2,
-	"mqttRecoveredPending|markerSeq|CONSTRUCTOR":                    2,
-	"mqttRecoveredPending|regRecoveryPlaceholder|CONSTRUCTOR":       1,
+	"mqttRecoveredPending|markerOpaque|CONSTRUCTOR":                 1,
+	"mqttRecoveredPending|markerSeq|CONSTRUCTOR":                    1,
 	"mqttRecoveredPending|slot|CONSTRUCTOR":                         1,
-	"mqttRecoveredPending|transmitted|CONSTRUCTOR":                  2,
+	"mqttRecoveredPending|transmitted|CONSTRUCTOR":                  1,
 	"mqttRecoveredRetainedPending|markerSeq|CONSTRUCTOR":            1,
 	"mqttRecoveredRetainedPending|retainedInc|CONSTRUCTOR":          1,
 	"mqttRecoveredRetainedPending|retainedReplay|CONSTRUCTOR":       1,
@@ -927,9 +926,6 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttWithRetainedReplay|streamOrder|CONSTRUCTOR":                1,
 	"mqttWithRetainedReplay|transmitted|CONSTRUCTOR":                1,
 	"openAdmissionCustodyLocked|custody|RESIDENT":                   1,
-	"phaseSlotToPubRelReady|regSeq|RESIDENT":                        1,
-	"phaseSlotToPubRelReady|slot.seq|RESIDENT":                      1,
-	"phaseSlotToPubRelReady|slot.state|RESIDENT":                    1,
 	"recoverInflightRegistersOnce|transmitted|RESIDENT":             1, // issue #90 Site 4 (ii): a send outcome — same-allocation resident (recoveredResidentEligibleLocked), monotone false->true, under sess.mu; marker debt untouched
 	"resolvePubRelIntent|slot.acq|RESIDENT":                         1,
 	"resolvePubRelIntent|slot.seq|RESIDENT":                         1,
@@ -952,7 +948,7 @@ var pendingStructureFieldWrites = map[string]int{
 	"excludeRestoredHintLocked|fast.hintExcluded|RESIDENT":       1,
 	"maybeCompleteFastRecoveryLocked|fast.hintExcluded|DETACHED": 1, // copied from its record before the install
 	"maybeCompleteFastRecoveryLocked|fast.hintReply|DETACHED":    1,
-	"rearmRefusedRestoredHintLocked|fast.hintReply|RESIDENT":     1, // the refused re-offer's own reply
+	"armOfferedHintLocked|fast.hintReply|RESIDENT":               1, // the reply of an offer that was not sent
 	// An entry's replay hint (replay_hint.go), under sess.mu: armed at the custody-gated register
 	// install or at the resume's allowance cut, claimed per binding, ended by an offer or the exclusion.
 	"armRegisterHintLocked|replayHint|RESIDENT":           1,
@@ -973,13 +969,11 @@ var pendingStructureEscapes = map[string]int{
 	"admitRetainedCopyOnce|ARG setPendingLocked":                    1,
 	"advanceResidentAfterClearanceLocked|INLIT":                     2,
 	"applyDisposalRecoveryLocked|STORE h.entry":                     1,
-	"attemptOwedMaterialization|ARG phaseSlotToPubRelReady":         1,
 	"attempt|ARG continueAbandonedRetainedPubRel":                   1,
 	"attempt|ARG delete":                                            1,
 	"attempt|ARG intendPubRelSlot":                                  1,
-	"attempt|ARG resolvePubRelIntent":                               2,
+	"attempt|ARG resolvePubRelIntent":                               1,
 	"attempt|ARG retrackPublishLocked":                              1,
-	"bindActionToPubRelLocked|ARG setPendingLocked":                 1,
 	"bindRecoveryOpaqueLocked|ARG mqttExpectExactly":                1,
 	"bindRecoveryOpaqueLocked|ARG mqttNewBoundOpaque":               1,
 	"bindRecoveryOpaqueLocked|ARG mqttRecoveryPendingMatches":       1,
@@ -1014,13 +1008,14 @@ var pendingStructureEscapes = map[string]int{
 	"enrolFloorClaimsLocked|ARG drainClaimDispositionLocked":             1,
 	"cancelRegPendingLocked|ARG admissionNeverOpenedLocked":              1,
 	"forgetVoidedRegLocked|ARG delete":                                   1,
-	"handOffPublishEntryLocked|ARG delete":                               1,
 	"holdCancelledLocked|ARG admissionNeverOpenedLocked":                 1,
 	"holdCancelledLocked|ARG delete":                                     1,
 	"holdCancelledLocked|ARG mqttExpectExactly":                          1,
 	"holdCancelledLocked|ARG setPendingLocked":                           1,
 	"handOffRecoveryPublishLocked|ARG delete":                            1,
 	"handOffRecoveryPublishLocked|ARG mqttRecoveryReservation":           1,
+	"endRecoveryPublishReservationLocked|ARG delete":                     1,
+	"endRecoveryPublishReservationLocked|ARG mqttRecoveryReservation":    1,
 	// issue #90 WP2: an UNANSWERED removal reads the entry's send evidence and builds its AckRoute
 	// from the entry (never from a record read), inside untrackPublishEntry.
 	"installAckRouteForRemovalLocked|ARG mqttEntrySendEvidence":         1,
@@ -1057,7 +1052,6 @@ var pendingStructureEscapes = map[string]int{
 	"mqttNewMarkerOpaque|DEREFCOPY":                                     1,
 	"mqttNewMarkerOpaque|RETURN":                                        1,
 	"mqttNewPoisoned|RETURN":                                            1,
-	"mqttNewPubRelPlaceholder|RETURN":                                   1,
 	"mqttNewPubRelSuccessor|RETURN":                                     1,
 	"mqttNewReleasedDelivery|DEREFCOPY":                                 1,
 	"mqttNewReleasedDelivery|RETURN":                                    1,
@@ -1065,23 +1059,20 @@ var pendingStructureEscapes = map[string]int{
 	"mqttNewTerminalReservation|RETURN":                                 1,
 	"mqttNewUnmintedHold|RETURN":                                        1,
 	"mqttPendingRefs|ARG len":                                           2,
-	"mqttProcessConnect|ARG mqttPendingRefs":                            2,
+	"mqttProcessConnect|ARG mqttPendingRefs":                            1,
 	"mqttProcessPubComp|ARG pubCompConvertLocked":                       1,
 	"mqttProcessPublishReceived|ARG completeAcknowledgedPublish":        3,
 	"mqttProcessPublishReceived|ARG continueAbandonedRetainedPubRel":    1,
-	"mqttProcessPublishReceived|ARG delete":                             3,
+	"mqttProcessPublishReceived|ARG delete":                             1,
 	"mqttProcessPublishReceived|ARG drainOwnsSource":                    1,
 	"mqttProcessPublishReceived|ARG finalizeDrainSource":                1,
 	"mqttProcessPublishReceived|ARG intendPubRelSlot":                   2,
-	"mqttProcessPublishReceived|ARG phaseSlotToPubRelReady":             1,
-	"mqttProcessPublishReceived|ARG pubRecSourceReply":                  1,
-	"mqttProcessPublishReceived|ARG retrackPublishLocked":               3,
+	"mqttProcessPublishReceived|ARG retrackPublishLocked":               1,
 	"mqttProcessPublishReceived|ARG scheduleIntentResolution":           2,
 	"mqttProcessPublishReceived|DEREFCOPY":                              1,
 	"mqttProcessPublishReceived|FUNCVALUE releaseRegister":              4,
 	"mqttPromoteLanded|DEREFCOPY":                                       1,
 	"mqttPromoteLanded|RETURN":                                          1,
-	"mqttPromotePubRelAction|RETURN":                                    1,
 	"mqttPromoteBodyLanded|ARG mqttPromoteRetainedLanded":               1,
 	"mqttPromoteBodyLanded|RETURN":                                      1,
 	"mqttPromoteRetainedLanded|DEREFCOPY":                               1,
@@ -1115,19 +1106,16 @@ var pendingStructureEscapes = map[string]int{
 	"recoverExchangeRouteLocked|ARG delete":                             1,
 	"recoverExchangeRouteLocked|ARG mqttRecoveryPendingMatches":         2,
 	"recoverExchangeRouteLocked|ARG reactivateDemotedLocked":            2,
-	"recoverInflightRegistersOnce|ARG delete":                           2,
+	"recoverInflightRegistersOnce|ARG delete":                           1,
 	"recoverInflightRegistersOnce|ARG make":                             2,
-	"recoverInflightRegistersOnce|ARG mqttExpectCaptured":               3,
+	"recoverInflightRegistersOnce|ARG mqttExpectCaptured":               2,
 	"recoverInflightRegistersOnce|ARG mqttExpectExactly":                3,
 	"recoverInflightRegistersOnce|ARG mqttNewDemoted":                   2,
 	"recoverInflightRegistersOnce|ARG mqttNewPoisoned":                  1,
-	"recoverInflightRegistersOnce|ARG mqttRecoveryPendingMatches":       1,
 	"recoverInflightRegistersOnce|ARG mqttRecoveryReplaceable":          1,
-	"recoverInflightRegistersOnce|ARG reactivateDemotedLocked":          1,
 	"recoverInflightRegistersOnce|ARG recoveredResidentEligibleLocked":  1, // issue #90 Site 4 (i): READ-ONLY eligibility (same allocation, ordinary acting, custody-held, lineage not ended) under sess.mu; writes nothing, no escapes of its own
-	"recoverInflightRegistersOnce|ARG recoveryInstallRefusedLocked":     1,
-	"recoverInflightRegistersOnce|ARG recoveryRestoreRefusedLocked":     3,
-	"recoverInflightRegistersOnce|ARG setPendingLocked":                 11,
+	"recoverInflightRegistersOnce|ARG recoveryRestoreRefusedLocked":     2,
+	"recoverInflightRegistersOnce|ARG setPendingLocked":                 9,
 	"quietVerdictsLocked|INLIT":                                         2, // the two maps, ranged over to read each entry's nonce
 	"recoveryPIHeldLocked|INLIT":                                        2,
 	"recoveryReleaseCurrentLocked|ARG mqttRecoveryReservation":          2,
@@ -1144,7 +1132,7 @@ var pendingStructureEscapes = map[string]int{
 	"replayAllowanceLocked|ARG countsEntry":                             1,
 	"replayAllowanceLocked|ARG ledgerOwnsEntryLocked":                   1,
 	"replayAllowanceLocked|ARG len":                                     2,
-	"resendPendingRedelivery|ARG len":                                   3,
+	"resendPendingRedelivery|ARG len":                                   1,
 	"resendPendingRedelivery|ARG make":                                  1,
 	"resendPendingRedelivery|ARG mqttPendingRedeliverable":              3, // a resume-captured entry, a restored allocation's armed hint, and whether the scan NAKs it or only reads it
 	"resendPendingRedelivery|ARG provenUnsentReleasableLocked":          1,
@@ -1163,7 +1151,6 @@ var pendingStructureEscapes = map[string]int{
 	"scheduleIntentResolution|DEREFCOPY":                                1,
 	"scheduleIntentResolution|STORE r.placeholder":                      1,
 	"settleAbandonedDeliveryLocked|ARG delete":                          1,
-	"sourcePendingPubRelLocked|ARG mqttPendingExchangeSource":           1,
 	"sourceRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"stageDrain|ARG cancelRegPendingLocked":                             1,
 	"stageDrain|ARG drainClaimDispositionLocked":                        1,
@@ -1228,6 +1215,10 @@ var pendingStructureEscapes = map[string]int{
 	"settleUnsentRestoredLocked|ARG setPendingLocked":                   1, // the same replacement, through the writer
 	"resendPendingRedelivery|ARG mqttRestoredUntransmitted":             3, // predicate reads: only a restored, never-sent-here allocation is a hint candidate, at the scan and at the final validation, and every other one is read for its source
 	"resendPendingRedelivery|ARG mqttRestoredHintSubject":               1, // a read: the subject its hint NAKs
+	"resendPendingRedelivery|ARG endReplayHintLocked":                   1, // its source is gone: nothing asks for it
+	"beginSendLocked|ARG sendMayOpenLocked":                             1, // refuses past the send quota, and arms the hint of what it refused
+	"sendMayOpenLocked|ARG owesTrackedResendLocked":                     1,
+	"sendMayOpenLocked|ARG armOfferedHintLocked":                        1, // an offer out of its turn: the hint has it asked for later
 	"resendPendingRedelivery|ARG claimRestoredHintLocked":               1, // claims a surviving hint under the lock its allowance was computed in
 	"armedRestoredHintsLocked|ARG mqttRestoredUntransmitted":            1, // a predicate read
 	"armedRestoredHintsLocked|INLIT":                                    1, // a selector candidate, never stored beyond the call
@@ -1235,11 +1226,21 @@ var pendingStructureEscapes = map[string]int{
 	"beginSendLocked|ARG observedExclusionAdmitsLocked":                 1, // a predicate read: is this the allocation the survivor exclusion observed
 	"claimRestoredHintLocked|ARG mqttRestoredHintSubject":               1, // a read
 	"maybeCompleteFastRecoveryLocked|ARG armRestoredHintLocked":         1, // arms what it installs
-	"rearmRefusedRestoredHintLocked|ARG armRestoredHintLocked":          1,
+	"rearmRefusedRestoredHintLocked|ARG armOfferedHintLocked":           1,
+	"armOfferedHintLocked|ARG armRestoredHintLocked":                    1,
 	"rearmRefusedRestoredHintLocked|ARG mqttRestoredUntransmitted":      1, // a predicate read
 	"takeRestoredHintsLocked|ARG claimRestoredHintLocked":               1,
 	"takeRestoredHintsLocked|ARG make":                                  1, // the replay set's capacity
 	"takeRestoredHintsLocked|ARG replayAllowanceLocked":                 1, // the allowance of exactly the selected set
+	// The order of the resends (resend_order.go): predicate reads, and the two hints armed or claimed under the
+	// caller's sess.mu for an entry looked up there.
+	"owesTrackedResendLocked|ARG mqttRestoredUntransmitted": 1,
+	"owesTrackedResendLocked|ARG mqttPendingRedeliverable":  1,
+	"resendTurnsLocked|ARG owesTrackedResendLocked":         1,
+	"stillResendsLocked|ARG owesTrackedResendLocked":        1,
+	"askForResendsLocked|ARG resendHintReadyLocked":         1,
+	"resendHintReadyLocked|ARG replayHintSelectableLocked":  1,
+	"askForResendsLocked|ARG claimRestoredHintLocked":       1,
 	// The replay hint (replay_hint.go): predicate and subject reads, the selector's candidates, and the
 	// transitions that arm, claim or end it under the caller's sess.mu.
 	"recoverInflightRegistersOnce|ARG armRegisterHintLocked":    1, // arms what the custody-gated install installed

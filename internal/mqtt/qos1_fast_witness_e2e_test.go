@@ -2201,13 +2201,13 @@ func TestQoS1FastOrderWaitIsBoundedByTheDurablesAckWait(t *testing.T) {
 					sess.deferred = make(map[mqttDeferredKey]string)
 				}
 				if sess.deferredFast == nil {
-					sess.deferredFast = make(map[mqttDeferredKey]struct{})
+					sess.deferredFast = make(map[mqttDeferredKey]bool)
 				}
 				if sess.deferredAt == nil {
 					sess.deferredAt = make(map[mqttDeferredKey]time.Time)
 				}
 				sess.deferred[k] = "ack.500"
-				sess.deferredFast[k] = struct{}{}
+				sess.deferredFast[k] = false
 				sess.deferredAt[k] = at
 			}
 			got := sess.earlierWithheldLocked(dur, k.sseq+1)

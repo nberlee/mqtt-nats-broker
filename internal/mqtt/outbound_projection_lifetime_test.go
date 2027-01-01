@@ -80,7 +80,7 @@ func TestMQTTRecoveryProjectionLivesOnlyWhileCustodyHoldsItsLineage(t *testing.T
 	} {
 		t.Run(route.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "lifetime-"+route.name, 2)
+			f := testWithdrawAdmitted(t, "lifetime-"+route.name, 1)
 			if !testRestoredProjection(t, f) {
 				t.Fatal("fixture: the resume must install the delivery's projection")
 			}
@@ -119,7 +119,7 @@ func TestMQTTRecoveryProjectionLivesOnlyWhileCustodyHoldsItsLineage(t *testing.T
 // holds, and the identifier is free for new work.
 func TestMQTTRecoveryInstallGateRefusesAReleasedLineage(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-before-apply", 2)
+	f := testWithdrawAdmitted(t, "lifetime-before-apply", 1)
 	testCustodyRM1(t, f.e.sess)
 	testRestart(f.e)
 	var loads atomic.Int32
@@ -153,7 +153,7 @@ func TestMQTTRecoveryInstallGateRefusesAReleasedLineage(t *testing.T) {
 // shape validator rejects a lineage-less ordinary register first), so it is tested directly.
 func TestMQTTInstallGateRefusesAnEmptyLineage(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-empty-lineage", 2)
+	f := testWithdrawAdmitted(t, "lifetime-empty-lineage", 1)
 	cur, _ := f.register(t)
 	rec := *cur
 	rec.Lin = _EMPTY_
@@ -199,7 +199,7 @@ func TestMQTTRecoveryUncertainExchangeKeepsItsDelivery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "uncertain-delivery", 2)
+			f := testWithdrawAdmitted(t, "uncertain-delivery", 1)
 			lostSourceHook(f.e, mqttInflightSourceLive)
 			if tc.restart {
 				testRestart(f.e)
@@ -226,7 +226,7 @@ func TestMQTTRecoveryUncertainExchangeKeepsItsDelivery(t *testing.T) {
 			})
 			f.e.sess.mu.Lock()
 			present := f.e.sess.pendingPublish[f.pi] != nil && f.e.sess.pendingPublish[f.pi].ev.lin == f.lin
-			_, mapped := f.e.sess.cpending[testRealPubRelSrcDur][f.sseq]
+			_, mapped := f.e.sess.cpending[testSharedSrcDur][f.sseq]
 			f.e.sess.mu.Unlock()
 			if tc.ended {
 				if present || mapped {
@@ -241,7 +241,7 @@ func TestMQTTRecoveryUncertainExchangeKeepsItsDelivery(t *testing.T) {
 				t.Fatalf("resolved live: the delivery must be restored with its mapping: present=%v mapped=%v", present, mapped)
 			}
 			f.e.sess.mu.Lock()
-			pi, isNew := f.e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2), mqttOfferOrigin{})
+			pi, isNew := f.e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, f.sseq, 2), mqttOfferOrigin{})
 			f.e.sess.mu.Unlock()
 			if pi != f.pi || isNew {
 				t.Fatalf("resolved live: the redelivery must return the original identifier %d, got %d (new=%v)", f.pi, pi, isNew)
@@ -295,7 +295,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			f := testWithdrawAdmitted(t, "duty-hole-delivery", 2)
+			f := testWithdrawAdmitted(t, "duty-hole-delivery", 1)
 			dutySubject, restore := testBreakDuty(t, f)
 			testRestart(f.e)
 			if _, err := f.e.sess.recoverInflightRegisters(f.e.c); err != nil {
@@ -316,7 +316,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 			})
 			testObserveAllTargets(f)
 			f.e.sess.mu.Lock()
-			_, mapped := f.e.sess.cpending[testRealPubRelSrcDur][f.sseq]
+			_, mapped := f.e.sess.cpending[testSharedSrcDur][f.sseq]
 			f.e.sess.mu.Unlock()
 			present := testProjectionPresent(f)
 			if ended {
@@ -332,7 +332,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 				t.Fatalf("resolved live: present=%v mapped=%v", present, mapped)
 			}
 			f.e.sess.mu.Lock()
-			pi, isNew := f.e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2), mqttOfferOrigin{})
+			pi, isNew := f.e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, f.sseq, 2), mqttOfferOrigin{})
 			f.e.sess.mu.Unlock()
 			if pi != f.pi || isNew {
 				t.Fatalf("resolved live: the redelivery must return identifier %d, got %d (new=%v)", f.pi, pi, isNew)
@@ -350,7 +350,7 @@ func TestMQTTRecoveryDutyHoleKeepsItsDelivery(t *testing.T) {
 // is restored as work.
 func TestMQTTRecoveryAcceptedEndingVetoesAProvisionalHold(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "veto-provisional", 2)
+	f := testWithdrawAdmitted(t, "veto-provisional", 1)
 	_, restore := testBreakDuty(t, f)
 	testRestart(f.e)
 	var loads atomic.Int32
@@ -386,25 +386,23 @@ func TestMQTTRecoveryAcceptedEndingVetoesAProvisionalHold(t *testing.T) {
 
 // T20: a delivery the client answered with PUBREC while the resume was between its walk and its
 // apply is never re-offered as a PUBLISH. The walk captured the register at publish; the successful
-// PUBREC advance moved the register and the exchange together; apply must not install the captured
-// PUBLISH as sendable work.
+// PUBREC advance moved the register and the exchange together; the captured PUBLISH must not reach
+// the wire, whatever apply installed from it. Only a stored delivery takes a PUBREC on a register.
 func TestMQTTRecoveryNeverRetransmitsPastAPubRecLandedDuringTheWalk(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "pubrec-during-walk", 2)
-	f.e.transmit(t, f.pi, testRealPubRelSrcDur, f.sseq, true)
+	f := testAbandonStored(t, "pubrec-during-walk")
 	testRestart(f.e)
+	wire := testRow2Wire(f.e)
 	var loads atomic.Int32
 	var advanced error
 	f.e.asm.mu.Lock()
 	f.e.asm.testResumeAuthorityLoad = func(id string) mqttAuthorityLoad {
 		if loads.Add(1) == 2 {
-			// As the PUBREC handler does: the canonical PUBREL is stored before the advance.
-			testStoreCanonical(t, f.e, f.pi, f.nonce, f.sseq)
 			cur, seq := f.register(t)
 			_, advanced = f.e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 				ID: f.e.sess.id, Epoch: f.e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-ack",
 				Gen: f.gen, Nonce: f.lin, To: mqttExchangePubRecObserved, Acq: cur.Acq,
-				Register: cur, RegisterSeq: seq,
+				Register: cur, RegisterSeq: seq, RelID: mqttNewInflightNonce(),
 			})
 		}
 		return f.e.asm.jsa.loadOutboundAuthority(id, f.e.asm.sessStreamEpoch)
@@ -427,24 +425,24 @@ func TestMQTTRecoveryNeverRetransmitsPastAPubRecLandedDuringTheWalk(t *testing.T
 	// durable slot, which it can only do against the register it names.
 	f.e.sess.mu.Lock()
 	ack := f.e.sess.pendingPublish[f.pi]
-	var tok mqttSendToken
-	var opened bool
-	if ack != nil && ack.regNonce == f.nonce {
-		tok, opened = f.e.sess.beginSendLocked(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq)
-	}
 	f.e.sess.mu.Unlock()
-	if opened {
-		acquired := f.e.sess.acquirePublishAction(f.e.c, f.pi, &tok)
-		f.e.sess.endPublishSend(f.e.c, f.pi, tok, mqttIntentNone, false)
-		if acquired {
-			t.Fatal("a delivery answered with PUBREC must never be re-offered as a PUBLISH: the durable acquisition landed")
+	if ack != nil && ack.regNonce == f.nonce {
+		if ack.retainedReplay == nil {
+			t.Fatalf("fixture: the restored PUBLISH carries nothing to replay: %+v", ack)
 		}
+		f.e.sess.transmitRetained(f.e.c, nil, mqttRetainedFrame{pi: f.pi, nonce: f.nonce, qos: 2}, ack.retainedReplay, false)
+	}
+	f.e.c.mu.Lock()
+	written := len(wire.written)
+	f.e.c.mu.Unlock()
+	if written != 0 {
+		t.Fatal("a delivery answered with PUBREC must never be re-offered as a PUBLISH: it reached the wire")
 	}
 	if cur, _ := f.register(t); cur == nil || !mqttInflightPastPubRec(cur.State) || cur.ActionToken != _EMPTY_ {
 		t.Fatalf("the past-PUBREC slot must be untouched by the stale PUBLISH: %+v", cur)
 	}
 	// Liveness: any stale PUBLISH projection continues the exchange's OWN lineage, so the
-	// exchange's ending (the PUBREL delivered from the canonical record, then PUBCOMP) removes it
+	// exchange's ending (the PUBREL sent from the canonical record, then PUBCOMP) removes it
 	// through the release path, and it never outlives the obligation.
 	f.e.sess.mu.Lock()
 	stale := f.e.sess.pendingPublish[f.pi]
@@ -455,26 +453,26 @@ func TestMQTTRecoveryNeverRetransmitsPastAPubRecLandedDuringTheWalk(t *testing.T
 }
 
 // T15n (M34 behavioural half, consult 90's no-new-population obligation): after a resume over the
-// §3.2 populations together — an admitted live delivery, a pubrel_ready slot, an unreached
-// register, a pre-admission tombstone, a PUBREL record alone, and a withdrawn exchange — every
-// ORDINARY entry the resume leaves actionable carries a lineage the custody ledger holds.
-// Non-actionable reservations (placeholder, opaque, foreign) confer nothing and are skipped; the
-// lineage-less placeholder promotion is the next checkpoint's.
+// §3.2 populations together - an admitted live delivery, a pubrel_ready slot, an unreached
+// register, a canonical PUBREL alone, and a withdrawn exchange - every entry the resume leaves
+// actionable carries a lineage the custody ledger holds. Non-actionable reservations (opaque,
+// foreign) confer nothing and are skipped.
 func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 	t.Parallel()
-	e, _, relSubject, _, _ := testPubRelReadyWorld(t, "no-new-population")
-	_ = relSubject
-	live := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+1, 2)
-	gone := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+2, 2)
+	e := testNewInflightEnv(t, "no-new-population")
+	testReadyForRealPubRelDelivery(t, e)
+	ready := testSeedRealPubRelReady(t, e)
+	live := testWithdrawAdmitMore(t, e, testSharedSrcSeq+1, 1)
+	gone := testWithdrawAdmitMore(t, e, testSharedSrcSeq+2, 1)
 	testEndExchangeRemotely(t, gone)
 	gen := e.sess.gen
-	// An unreached register and a PUBREL record alone.
+	// An unreached register and a canonical PUBREL alone.
 	if _, err := e.asm.jsa.storeInflightCAS(mqttInflightSubject(e.sess.idHash, gen, 40), 0, freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 40, Dur: testRealPubRelSrcDur, Seq: testRealPubRelSrcSeq + 9, QoS: 1, Nonce: mqttNewInflightNonce(),
+		State: mqttInflightPublish, PI: 40, Dur: testSharedSrcDur, Seq: testSharedSrcSeq + 9, QoS: 1, Nonce: mqttNewInflightNonce(),
 	})); err != nil {
 		t.Fatalf("plant the unreached register: %v", err)
 	}
-	testStoreCanonical(t, e, 41, mqttNewInflightNonce(), testRealPubRelSrcSeq+10)
+	testStoreLoneCanonical(t, e, 41)
 	testRestart(e)
 	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatalf("recoverInflightRegisters: %v", err)
@@ -483,11 +481,11 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 	defer e.sess.mu.Unlock()
 	check := func(kind string, m map[uint16]*mqttPending) {
 		for pi, p := range m {
-			if p == nil || p.regRecoveryPlaceholder || p.regRecoveryOpaque || p.regForeign || p.markerOpaque {
+			if p == nil || p.regRecoveryOpaque || p.regForeign || p.markerOpaque {
 				continue
 			}
 			if p.ev.lin == _EMPTY_ || !e.sess.custody.hasExchange(gen, p.ev.lin) {
-				t.Errorf("%s entry %d is actionable ordinary work with an unheld lineage %q: %+v", kind, pi, p.ev.lin, p)
+				t.Errorf("%s entry %d is actionable work with an unheld lineage %q: %+v", kind, pi, p.ev.lin, p)
 			}
 		}
 	}
@@ -495,6 +493,9 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 	check("PUBREL", e.sess.pendingPubRel)
 	if p := e.sess.pendingPublish[live.pi]; p == nil || p.ev.lin != live.lin {
 		t.Errorf("control: the live admitted delivery must be restored: %+v", p)
+	}
+	if p := e.sess.pendingPubRel[ready.pi]; p == nil || p.ev.lin != ready.lin {
+		t.Errorf("control: the exchange past PUBREC must be restored: %+v", p)
 	}
 }
 
@@ -504,7 +505,7 @@ func TestMQTTRecoveryLeavesNoUnheldActionableEntry(t *testing.T) {
 // the identifier come back.
 func TestMQTTRecoveryGateDrivenPassObservesARemoteCompletion(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "lifetime-remote-completion", 2)
+	f := testWithdrawAdmitted(t, "lifetime-remote-completion", 1)
 	testCustodyRM1(t, f.e.sess)
 	if !testRestoredProjection(t, f) {
 		t.Fatal("fixture: the resume must install the delivery")
@@ -515,7 +516,7 @@ func TestMQTTRecoveryGateDrivenPassObservesARemoteCompletion(t *testing.T) {
 	}
 	// New traffic: the allocator withholds and asks for a pass.
 	f.e.sess.mu.Lock()
-	pi, _ := f.e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, f.sseq+50, 1), mqttOfferOrigin{})
+	pi, _ := f.e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, f.sseq+50, 1), mqttOfferOrigin{})
 	f.e.sess.mu.Unlock()
 	if pi != 0 {
 		t.Fatalf("fixture: at Receive Maximum 1 with the old charge held, new traffic must be withheld, got %d", pi)

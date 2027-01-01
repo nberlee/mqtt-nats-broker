@@ -50,7 +50,6 @@ package mqtt
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -471,14 +470,11 @@ func (d *mqttDrain) persisted() *mqttPersistedDrain {
 
 // mqttDrainFromPersisted rebuilds a drain from the session record. Restored drains
 // start uncharged (matching restored consumers, so no refund returns anything and
-// an adoption cannot double-charge) and every phase starts at drainPublish —
-// recovery reconstructs the real phase from the persisted intent plus the stored
-// PUBREL records, BEFORE any source interest exists.
+// an adoption cannot double-charge) and every phase starts at drainPublish.
 // An intent with no usable exchange identity is RESTORED, and marked non-finalizable
 // rather than refused, and the reason is worth stating because I got it wrong first.
 //
-// Such a record cannot have been written by this broker — recordPubRelIntent validates the
-// identity before it saves, and jsa.storeInflightCAS validates every register write — so it
+// Such a record cannot have been written by this broker: no drain records an intent any more. It
 // only exists if something else produced it. The documented answer for an unsupported
 // persisted shape is a read-only refusal of the WHOLE session record (issue #61's shape), and I
 // implemented it here by returning nil.
@@ -584,7 +580,7 @@ func (s mqttPersistedDrainSeq) ownerNonceUsable() bool {
 // register — never the subscription's maximum, which describes a first transmission and
 // says nothing about an exchange already started.
 //
-// IDENTITY-MATCHED, exactly as drainOwesPubRelLocked matches: a packet identifier is
+// IDENTITY-MATCHED: a packet identifier is
 // reused by later exchanges, so an entry naming a different durable or a different
 // sequence is a different exchange and answers a question that was not asked. A zero qos
 // is "no evidence" and reads as unknown, which is the same meaning the send section gives
@@ -674,9 +670,8 @@ const (
 // drainClaimDispositionLocked classifies ONE eligible, non-nil PUBLISH entry.
 //
 // Eligibility is the CALLER's, not this function's, and that split is load-bearing: no
-// single *mqttPending can carry the phase, because a recovered PUBREL reserves its SOURCE
-// under the same cpending map while pendingPublish[pi] is nil for it, and a recovered PUBREL
-// entry may carry a nonzero QoS. A caller that has not established eligibility must not ask.
+// single *mqttPending can carry the phase, because an exchange past PUBREC can hold its SOURCE
+// under the same cpending map while pendingPublish[pi] is nil for it. A caller that has not established eligibility must not ask.
 // See drainClaimEligibleLocked.
 //
 // sess.mu must be held.
@@ -1204,6 +1199,9 @@ func (sess *mqttSession) commitDrains() (withdrawn []mqttVoidedReg) {
 			continue
 		}
 		d.staged = false
+		if d.cc != nil {
+			sess.withdrawWindowLocked(d.cc.Durable)
+		}
 		// The withdrawn never-transmitted pairs are the caller's to delete now that the
 		// verdicts naming them are durable in this packet's record (N-7.7).
 		withdrawn = append(withdrawn, d.withdrawn...)
@@ -1726,11 +1724,8 @@ func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uin
 		unconfirmed := st != nil && st.unclaimUnconfirmed
 		sess.mu.Unlock()
 		if unconfirmed {
-			// This delivery IS a retry clock, and for a QoS 2 exchange it may be the
-			// ONLY one: the source consumer's interest can be withheld (the barrier
-			// adds an unresolved durable to its skip set), leaving PUBREL redeliveries
-			// as the sole recurring event on the session. Retry the readback here or
-			// such a drain never resolves.
+			// This delivery IS a retry clock, and it may be the ONLY recurring event on
+			// the session. Retry the readback here or such a drain may never resolve.
 			sess.resolveUncertainNow(c)
 			return true
 		}
@@ -1942,8 +1937,8 @@ func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uin
 			"more than one in-flight register names it, so none may be released", sseq, sess.id)
 		return true
 	}
-	// The guard goes on WITH the mutation, not after the save. A delivery or a
-	// duplicate PUBREL callback can run at any point during the save, and would
+	// The guard goes on WITH the mutation, not after the save. A delivery callback
+	// can run at any point during the save, and would
 	// otherwise observe claimed=false with no guard set — reading a removal whose
 	// outcome is not yet known as durable, and acking or forwarding on it.
 	sess.mu.Lock()
@@ -2138,8 +2133,7 @@ func (sess *mqttSession) disposeRetiredDrainConsumer(c *client, durable string, 
 // what makes the durable unreferenced before it is deleted (I3).
 //
 // Deleting the durable also discards any still-unacked copy of an
-// already-finalized sequence. That is intended: those exchanges are complete, or
-// are completing through their own stored PUBREL.
+// already-finalized sequence. That is intended: those exchanges are complete.
 //
 // Retirement is now two halves. retireDrainLocked releases the sid and closes the delivery
 // barrier together under one sess.mu hold, so nothing that was already dispatched can
@@ -2345,111 +2339,6 @@ func (sess *mqttSession) finalizeDrainSource(c *client, removed *mqttPending) bo
 	return sess.finalizeDrainDelivery(c, removed.jsDur, removed.sseq, removed.jsAckSubject)
 }
 
-// drainOwesPubRelLocked reports whether this drain owes PUBREL handling: recreating a
-// PUBREL, establishing PUBREL delivery on resume, or being withheld when that fails.
-//
-// The drain's own qos is a SUBSCRIPTION fact and cannot answer the question on its own.
-// A re-SUBSCRIBE can lower it below the QoS of exchanges already started under it --
-// stageDrain copies whatever sub.mqtt.qos says at staging time -- so a QoS 1 drain
-// routinely holds a QoS 2 exchange. Gating on d.qos alone is what stopped a QoS 2
-// exchange past PUBREC inside such a drain from ever having its PUBREL recreated: loss,
-// not a wrong header byte.
-//
-// Three terms, none redundant:
-//
-//   - d.qos >= 2 covers the ordinary case and needs no per-sequence evidence.
-//   - a persisted intent proves an ACCEPTED PUBREC obligation, and only a QoS 2 exchange
-//     can be past PUBREC. It is sound conservative evidence for ENABLING the PUBREL path,
-//     not a substitute for the register's QoS -- recordPubRelIntent validates identity
-//     rather than QoS.
-//   - a recovered PUBLISH entry whose register says QoS 2 covers the exchange that is
-//     transmitted but NOT yet past PUBREC, which carries no intent. Without it, a resume
-//     that fails to establish PUBREL delivery would not withhold such a drain, and source
-//     delivery would be restored with no path for the PUBREL the client is about to owe.
-//     Sourceable here because register recovery runs, and aborts CONNECT on failure,
-//     before any of this runs.
-//
-// The third term is inert for recreation specifically -- recoverDrainPubRels re-tests
-// st.intent per sequence inside its loop -- so admitting a drain on it there widens the
-// outer gate and claims nothing extra. One predicate is used at all three sites rather
-// than two spellings of the same fact.
-//
-// sess.mu must be held.
-func (sess *mqttSession) drainOwesPubRelLocked(d *mqttDrain) bool {
-	if d == nil {
-		return false
-	}
-	if d.qos >= 2 {
-		return true
-	}
-	for sseq, st := range d.seqs {
-		if st == nil {
-			continue
-		}
-		if st.intent {
-			return true
-		}
-		if st.pi == 0 || d.cc == nil {
-			continue
-		}
-		// Identity-matched, not merely present: the identifier is reused by later
-		// exchanges, so an entry that names a different durable or sequence is another
-		// exchange and says nothing about this one. Every claimed exchange is QoS 2 (an
-		// ordinary QoS 1 delivery is the fast path's and never claimed; a shared
-		// subscription is never drained), so its standing entry owes a PUBREL path.
-		if ack := sess.pendingPublish[st.pi]; ack != nil &&
-			ack.jsDur == d.cc.Durable && ack.sseq == sseq {
-			return true
-		}
-	}
-	return false
-}
-
-// qos2DrainDurables lists the draining durables that may owe a PUBREL. It is both
-// the test for "does this resume need the PUBREL path" and, when establishing that
-// path fails, exactly the set whose source interest must be withheld: without
-// PUBREL delivery a QoS 2 drain cannot complete an exchange, and must not be given
-// the chance to start resending one.
-//
-// No lock held on entry.
-func (sess *mqttSession) qos2DrainDurables() []string {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	var out []string
-	for _, d := range sess.drains {
-		if d.cc != nil && sess.drainOwesPubRelLocked(d) {
-			out = append(out, d.cc.Durable)
-		}
-	}
-	return out
-}
-
-// needsPubRelDelivery reports whether this resume must re-establish the PUBREL
-// delivery path before anything else touches the second phase.
-//
-// A stored PUBREL alone is enough: pendingPubRel is memory-only, so after a restart
-// nothing else drives ensurePubRelConsumerSubscription and a session carrying only
-// PUBRELs would never deliver them. A QoS 2 drain needs it because the barrier may
-// have to recreate a PUBREL, and $MQTT_out is interest-retained — a store with no
-// consumer succeeds and keeps nothing.
-//
-// No lock held on entry.
-func (sess *mqttSession) needsPubRelDelivery() bool {
-	sess.mu.Lock()
-	if sess.pubRelConsumer != nil {
-		sess.mu.Unlock()
-		return true
-	}
-	for _, d := range sess.drains {
-		if sess.drainOwesPubRelLocked(d) {
-			sess.mu.Unlock()
-			return true
-		}
-	}
-	sess.mu.Unlock()
-	return false
-}
-
 // drainDurablesLocked lists the draining durables, for teardown paths that must delete
 // them alongside the ordinary consumers.
 //
@@ -2498,7 +2387,7 @@ func (sess *mqttSession) restoreDrainsFromRecord(ps *mqttPersistedSession) {
 // that exists.
 //
 // No lock held on entry.
-func (sess *mqttSession) restoreDrains(c *client, skip map[string]bool) {
+func (sess *mqttSession) restoreDrains(c *client) {
 	sess.mu.Lock()
 	if len(sess.drains) == 0 {
 		sess.mu.Unlock()
@@ -2522,13 +2411,6 @@ func (sess *mqttSession) restoreDrains(c *client, skip map[string]bool) {
 		// exists for. See setMQTTTestDrainRestorePreInstallHook.
 		if h := mqttTestDrainRestorePreInstallHookV.Load(); h != nil {
 			(*h)(d.cc.Durable)
-		}
-		if skip[d.cc.Durable] {
-			// The PUBREL recovery could not resolve this drain, so establishing
-			// source interest could resend the payload of an exchange already past
-			// PUBREC. Withhold it for this connection; the next resume retries.
-			c.Warnf("MQTT: withholding source interest for drained consumer %q: its PUBREL state is unresolved", d.cc.Durable)
-			continue
 		}
 		sess.mu.Lock()
 		// Re-check ownership AND retirement, under this lock, before installing anything.
@@ -2599,16 +2481,14 @@ func (sess *mqttSession) restoreDrains(c *client, skip map[string]bool) {
 // memory as if it had.
 //
 // No lock held on entry.
-func (sess *mqttSession) recoverDrains(c *client, skip map[string]bool) {
+func (sess *mqttSession) recoverDrains(c *client) {
 	// The deciding connection's entitlement, read before any session lock: a removal this
 	// transaction marks is that connection's decision (issue #107 7c-lc).
 	removalEnt, _ := c.outboundEntitlement()
 	sess.mu.Lock()
 	drains := make([]*mqttDrain, 0, len(sess.drains))
 	for _, d := range sess.drains {
-		if d.cc == nil || skip[d.cc.Durable] {
-			// Barrier-unresolved: its PUBREL state is unknown, so nothing about it
-			// may be pruned. The next resume retries.
+		if d.cc == nil {
 			continue
 		}
 		drains = append(drains, d)
@@ -2901,777 +2781,10 @@ func (sess *mqttSession) retireEmptyDrains(c *client, drains []*mqttDrain) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// The QoS 2 second phase (I2, I10, I11, I12)
-// ---------------------------------------------------------------------------
-
-// mqttDrainPubRelAttempts bounds how many times one resume will try to recreate a
-// PUBREL whose store keeps being swallowed by deduplication. Exhausting it fails
-// closed — the claim survives and the next resume retries — rather than acking a
-// source whose PUBREL does not exist.
-const mqttDrainPubRelAttempts = 3
-
-// recordPubRelIntent durably records that a drained sequence's exchange has moved
-// past PUBREC, BEFORE its PUBREL is stored.
-//
-// This is the linearization point of the whole second phase. Past it the payload
-// is never resent, and a missing PUBREL is RECREATED rather than read as absence —
-// so recovery is a positive fact rather than an inference from silence (I11).
-//
-// definite reports whether a failure is certain (the fence refused, or the CAS was
-// rejected) as opposed to ambiguous, because the caller must roll back completely
-// in the first case and resolve the sequence in the second.
-//
-// No lock held on entry.
-// ownerNonce is the exchange identity, persisted HERE — before the PUBREL store — for the
-// reason the field's own comment gives: a recreate must be able to name the same exchange
-// the durable owner slot names, and the intent is the only thing that survives to tell it.
-func (sess *mqttSession) recordPubRelIntent(c *client, jsDur string, sseq uint64, pi uint16, ownerNonce string) (attempt uint64, definite bool, err error) {
-	// Validated BEFORE anything is mutated or saved. Persisting an intent with no usable
-	// exchange identity writes the very shape the restore path now refuses, so the session
-	// would be unable to resume — the broker must not be the source of that record.
-	if !mqttValidInflightNonce(ownerNonce) {
-		return 0, true, errMQTTInvalidSession
-	}
-	sess.mu.Lock()
-	d := sess.drainByDur[jsDur]
-	if d == nil {
-		sess.mu.Unlock()
-		return 0, true, nil // not drained: no intent is owed
-	}
-	if st := d.seqs[sseq]; st == nil || !st.claimed {
-		sess.mu.Unlock()
-		return 0, true, nil
-	}
-	sess.mu.Unlock()
-
-	// The fence opens BEFORE the first mutation (I8): a transaction that begins
-	// after the state has already changed cannot make that change invisible to
-	// another writer. The BLOCKING form is the right one here — this is a read-loop
-	// path, and the off-read-loop form's refusal would turn ordinary fence
-	// contention into a dropped connection.
-	tok := sess.beginRecordTx()
-
-	sess.mu.Lock()
-	st := d.seqs[sseq]
-	if st == nil || !st.claimed {
-		// Re-validated after acquiring the fence: it completed while we waited.
-		sess.mu.Unlock()
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		return 0, true, nil
-	}
-	// Set the phase under the lock, so a PUBREL callback that fires the instant the
-	// store lands cannot take the resend path.
-	prevPhase, prevPI, prevIntent, prevOwner := st.phase, st.pi, st.intent, st.ownerNonce
-	st.phase, st.pi, st.intent, st.ownerNonce = drainPubRelUncertain, pi, true, ownerNonce
-	attempt = st.attempt
-	sess.mu.Unlock()
-
-	outcome, err := sess.saveClassified(tok)
-	if outcome == saveDefinitelyFailed {
-		// Nothing landed, so put the session back exactly as it was — inside the
-		// transaction, before any other writer can see (or persist) the intent.
-		sess.rollbackPubRelIntent(d, sseq, prevPhase, prevPI, prevIntent, prevOwner)
-	}
-	if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-		c.Errorf("MQTT: %v", terr)
-	}
-	switch outcome {
-	case saveLanded:
-		return attempt, false, nil
-	case saveMaybeLanded:
-		// The intent MAY have landed, and the phase and the intent STAY: resending the
-		// payload would be wrong if it did, and the resolver settles the write forward
-		// by re-attempting those exact bytes rather than leaving the question open.
-		// Nothing was withheld for want of proof here — the caller's next step is the
-		// PUBREL store, gated on the intent it just set — so there is no landed
-		// continuation to register (I11).
-		return attempt, false, err
-	default:
-		return 0, true, err
-	}
-}
-
-// rollbackPubRelIntent restores a sequence's phase after an intent write that
-// definitively did not land.
-func (sess *mqttSession) rollbackPubRelIntent(d *mqttDrain, sseq uint64, phase drainPhase, pi uint16, intent bool, ownerNonce string) {
-	sess.mu.Lock()
-	if st := d.seqs[sseq]; st != nil {
-		st.phase, st.pi, st.intent, st.ownerNonce = phase, pi, intent, ownerNonce
-	}
-	sess.mu.Unlock()
-}
-
-// drainIntentOwnedBy reports whether the drained sequence's own intent names BOTH owner and
-// pi — or whether this source is not a drained one at all, in which case there is no intent
-// to contradict and the ordinary path applies.
-//
-// A drained sequence with a past-PUBREC intent whose identity does NOT match is refused:
-// the record belongs to another exchange, and nothing about this source may be finalized on
-// it. An intent with no usable identity of its own is refused too, which is what keeps the
-// quarantine on a marker-less intent independent of any scan-derived ambiguity.
-//
-// The IDENTIFIER is part of the same question, and this is the second place it had to be
-// added. Recovery compares it because a record naming the right source and exchange under a
-// foreign identifier would otherwise confirm the intent; PUBREL delivery is ASYNCHRONOUS
-// and races ahead of that comparison, so the same record arriving here would confirm the
-// drain, persist the removal of its source claim, acknowledge the source and forward a
-// PUBREL under the wrong identifier — leaving the client's original exchange with neither
-// its PUBREL nor the evidence to rebuild one. Both readers now ask the whole question.
-//
-// No lock held on entry.
-func (sess *mqttSession) drainIntentOwnedBy(jsDur string, sseq uint64, owner string, pi uint16) bool {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	d := sess.drainByDur[jsDur]
-	if d == nil {
-		return true // not a drained source
-	}
-	st := d.seqs[sseq]
-	if st == nil {
-		return true // this drain does not claim that sequence: not ours to contradict
-	}
-	if !st.intent {
-		// A CLAIMED drain with NO intent is not "no intent to contradict" — it is a
-		// contradiction. The drain says this sequence is still in its PUBLISH phase, and a
-		// stored PUBREL for it says the client answered PUBREC; both cannot be true of the
-		// same exchange, so nothing about this source may be finalized on the strength of
-		// the record.
-		//
-		// Conflating the two was a fail-open path a review round found. Returning true here
-		// let the callback call confirmDrainPubRel immediately, which — while the entry is
-		// still claimed — removes the persisted claim, acknowledges the source and forwards
-		// the PUBREL, with neither the owner nonce nor the identifier compared, because
-		// there was no intent to compare them against. A session-record fork produces
-		// exactly this pair: the surviving record keeps the pre-PUBREC drain state while a
-		// superseded writer's correlated PUBREL survives on $MQTT_out, so another
-		// exchange's record could consume this source and its register.
-		//
-		// An unclaimed entry is different and is permitted: the claim is already released,
-		// so there is nothing left for the record to consume, and confirmDrainPubRel
-		// refuses an unclaimed sequence on its own.
-		return !st.claimed
-	}
-	return mqttValidInflightNonce(st.ownerNonce) && st.ownerNonce == owner && st.pi == pi
-}
-
-// confirmDrainPubRel promotes a sequence to drainPubRelConfirmed. Only DELIVERY of
-// the PUBREL (or finding it present at its sequence) may do this — never a store
-// response, which on an interest-retained stream is returned for a skipped store
-// too (I12).
-//
-// Returns false when the sequence is not (or no longer) a claimed drained one.
-//
-// No lock held on entry.
-func (sess *mqttSession) confirmDrainPubRel(jsDur string, sseq uint64) (*mqttDrain, bool) {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	d := sess.drainByDur[jsDur]
-	if d == nil {
-		return nil, false
-	}
-	st := d.seqs[sseq]
-	if st == nil {
-		return nil, false
-	}
-	st.phase = drainPubRelConfirmed
-	// An UNCONFIRMED removal counts as still claimed here. Its record state is
-	// unknown, so forwarding the PUBREL on the strength of it would let the client
-	// PUBCOMP — and ack the PUBREL record away — while the source may still be
-	// claimed by the stored record, which is precisely the double-delivery the
-	// persist-before-forward ordering exists to prevent (I10).
-	return d, st.claimed || st.unclaimUnconfirmed
-}
-
-// drainPubRelState reports a drained sequence's identifier and attempt, for a
-// PUBREL store that must name them.
-//
-// No lock held on entry.
-func (sess *mqttSession) drainPubRelState(jsDur string, sseq uint64) (pi uint16, attempt uint64, drained bool) {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	d := sess.drainByDur[jsDur]
-	if d == nil {
-		return 0, 0, false
-	}
-	st := d.seqs[sseq]
-	if st == nil {
-		return 0, 0, false
-	}
-	return st.pi, st.attempt, true
-}
-
-// bumpDrainPubRelAttempt records a fresh store-attempt generation for a sequence
-// whose recreate was swallowed by deduplication, and persists it. Without this a
-// poisoned identity could never be escaped: the dedupe entry outlives its message,
-// so re-storing under the same id is accepted while storing nothing.
-//
-// No lock held on entry.
-func (sess *mqttSession) bumpDrainPubRelAttempt(c *client, d *mqttDrain, sseq uint64) (uint64, error) {
-	sess.mu.Lock()
-	st := d.seqs[sseq]
-	if st == nil {
-		sess.mu.Unlock()
-		return 0, nil
-	}
-	if st.attempt == ^uint64(0) {
-		sess.mu.Unlock()
-		// Fail closed rather than wrap into an identity we have already used.
-		return 0, errMQTTDrainAttemptExhausted
-	}
-	sess.mu.Unlock()
-
-	// The fence opens before the counter moves (I8), so no other writer can persist
-	// an attempt this transaction may still roll back.
-	tok := sess.beginRecordTx()
-	sess.mu.Lock()
-	if st = d.seqs[sseq]; st == nil {
-		sess.mu.Unlock()
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		return 0, nil
-	}
-	if st.attempt == ^uint64(0) {
-		sess.mu.Unlock()
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		return 0, errMQTTDrainAttemptExhausted
-	}
-	st.attempt++
-	next := st.attempt
-	sess.mu.Unlock()
-
-	outcome, err := sess.saveClassified(tok)
-	undoBump := func() {
-		sess.mu.Lock()
-		if st := d.seqs[sseq]; st != nil && st.attempt == next {
-			st.attempt--
-		}
-		sess.mu.Unlock()
-	}
-	switch outcome {
-	case saveDefinitelyFailed:
-		// Nothing landed, so the counter goes back — inside the transaction.
-		undoBump()
-	case saveMaybeLanded:
-		// The record may already name this attempt, so keep the bump — reusing the
-		// previous identity would be exactly the poisoned deduplication the counter
-		// exists to escape — and the resolver makes those exact bytes durable, so the
-		// record ends up naming the identity memory holds. Nothing is owed on proof.
-	}
-	if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-		c.Errorf("MQTT: %v", terr)
-	}
-	if err != nil {
-		return 0, err
-	}
-	return next, nil
-}
-
-var (
-	errMQTTDrainAttemptExhausted = errors.New("PUBREL store-attempt counter exhausted")
-	errMQTTDrainPubRelUnverified = errors.New("could not verify a recreated PUBREL record")
-)
-
-// ---------------------------------------------------------------------------
-// The past-PUBREC barrier
-// ---------------------------------------------------------------------------
-
-// recoverDrainPubRels reconstructs each drained QoS 2 sequence's phase BEFORE any
-// source interest exists, and it does so from the PERSISTED INTENT — a positive
-// fact, never an inference from absence.
-//
-// The ordering is forced. The phase is memory-only, so after a restart every claim
-// starts at drainPublish; creating the source delivery subscription establishes
-// interest that can redeliver the pending PUBLISH immediately, which would take
-// the claimed forced-redelivery path and RESEND the payload of an exchange already
-// past PUBREC — before the correlated PUBREL callback ever ran. Registering
-// drainByDur first prevents misclassification but not that resend, and subscribing
-// to PUBREL first does not help either, since its delivery is asynchronous.
-//
-// $MQTT_out is interest-retained, so a PUBREL still present on the session's PUBREL
-// subject has NOT been acked and its exchange is not complete.
-//
-// Fails CLOSED: a scan error, a failed batch save or a failed recreate leaves the
-// affected drains' claims intact and reports which durables must not have their
-// source interest installed for this connection. Denying the whole CONNECT would
-// turn a JetStream hiccup into an outage, so interest is withheld instead.
-//
-// Returns the set of durables whose source subscriptions must be skipped.
-//
-// No lock held on entry. The PUBREL path must already be ready.
-// mqttStoredPubRel is one PUBREL record found on a session's PUBREL subject: its
-// stream sequence, the packet identifier it will be re-sent under, and the source
-// delivery it completes (correlated records only — an uncorrelated one carries no
-// source and srcDur is empty).
-type mqttStoredPubRel struct {
-	seq    uint64
-	pi     uint16
-	srcDur string
-	srcSeq uint64
-	// shapeErr is this record's own decode verdict from mqttDecodeStoredPubRel, non-nil for
-	// a shape this broker does not write. It travels WITH the record because the callers'
-	// dispositions differ: a reader that would act on the record skips it, while terminal
-	// disposal must refuse on one that names its exchange.
-	shapeErr error
-	// owner is the EXCHANGE identity this record belongs to, as a tri-state. Carried here
-	// because every consumer of this scan decides something on the record's behalf — does
-	// an intent's PUBREL exist, which identifiers are past PUBREC — and none of those
-	// decisions is safe on a record whose exchange cannot be established. Absent or
-	// malformed is refused by the consumer, not repaired here.
-	owner mqttPubRelOwner
-}
-
 // mqttPubRelSourceKey keys a source delivery for the indexes built over these
 // records.
 func mqttPubRelSourceKey(dur string, seq uint64) string {
 	return dur + "/" + strconv.FormatUint(seq, 10)
-}
-
-// scanPubRelRecords lists every PUBREL record still on one session incarnation's
-// PUBREL subject. They are unacked by construction — an acked one is removed from the
-// interest-retained $MQTT_out — so each is an exchange past PUBREC and not yet
-// complete.
-//
-// Shared by the drain's past-PUBREC barrier and by the in-flight register recovery,
-// which need the same walk for different questions: "does the PUBREL this intent
-// promised exist?" and "which packet identifiers are already owned by a PUBREL rather
-// than by a register?". ok is false when the walk could not be completed, and a
-// partial walk is NEVER evidence of absence for either caller.
-//
-// Session lock NOT held on entry.
-// Every record is RETURNED, each carrying its own decode verdict in shapeErr, and nothing
-// is filtered out here. That is deliberate and it is the correction to a first attempt that
-// dropped the refused ones.
-//
-// The dispositions genuinely differ per caller, so a refusal that is right for one is wrong
-// for another. Register recovery and drain recovery must not DERIVE anything from an
-// unsupported record — it would suppress a live source as past PUBREC, or confirm an intent
-// — so they skip it. Terminal disposal must SEE it: an unsupported record that names the slot's
-// exchange keeps the slot, and dropping it here would let the slot go first.
-//
-// refused is the count, for the diagnostic a caller emits to an operator.
-func (sess *mqttSession) scanPubRelRecords(pubRelSubject string) (records []mqttStoredPubRel, refused int, ok bool) {
-	if sess.asm != nil {
-		sess.asm.mu.RLock()
-		hook := sess.asm.testInflightPubRelScan
-		sess.asm.mu.RUnlock()
-		if hook != nil {
-			return hook(pubRelSubject)
-		}
-	}
-	if pubRelSubject == _EMPTY_ {
-		return nil, 0, true
-	}
-	for seq := uint64(1); ; {
-		smsg, err := sess.jsa.loadNextMsgFromSeq(mqttOutStreamName, pubRelSubject, seq)
-		if err != nil {
-			if isErrorOtherThan(err, JSNoMessageFoundErr) {
-				return records, refused, false
-			}
-			return records, refused, true
-		}
-		seq = smsg.Sequence + 1
-		// Decoded as ONE shape rather than header by header: a record only some of whose
-		// headers are legal is evidence of nothing to any caller that would act on it.
-		// See mqttDecodeStoredPubRel.
-		//
-		// The verdict TRAVELS with the record rather than removing it, and `ok` stays true
-		// either way — conflating a per-record refusal with an unreadable SCAN would skip
-		// drains that have nothing wrong with them.
-		shape, derr := mqttDecodeStoredPubRel(smsg.Header)
-		if derr != nil {
-			refused++
-		}
-		records = append(records, mqttStoredPubRel{
-			seq: smsg.Sequence, pi: shape.pi, srcDur: shape.srcDur, srcSeq: shape.srcSeq,
-			owner: shape.owner, shapeErr: derr,
-		})
-	}
-}
-
-// pubRelScanHooked reports whether a fixture stages the PUBREL scan's answer.
-func (sess *mqttSession) pubRelScanHooked() bool {
-	if sess.asm == nil {
-		return false
-	}
-	sess.asm.mu.RLock()
-	defer sess.asm.mu.RUnlock()
-	return sess.asm.testInflightPubRelScan != nil
-}
-
-func (sess *mqttSession) recoverDrainPubRels(c *client) map[string]bool {
-	// The deciding connection's entitlement, read before any session lock: a removal this
-	// transaction marks is that connection's decision (issue #107 7c-lc).
-	removalEnt, _ := c.outboundEntitlement()
-	sess.mu.Lock()
-	type claim struct {
-		d          *mqttDrain
-		seq        uint64
-		pi         uint16
-		attempt    uint64
-		ownerNonce string
-	}
-	var claims []claim
-	// Durables whose past-PUBREC intent cannot be attributed at all. They are SKIPPED
-	// rather than claimed: see the branch below.
-	skipUnattributable := map[string]bool{}
-	for _, d := range sess.drains {
-		if !sess.drainOwesPubRelLocked(d) {
-			continue
-		}
-		for seq, st := range d.seqs {
-			// Only a sequence whose INTENT is recorded is past PUBREC. One without
-			// it provably never got a durable PUBREC, so its payload is redelivered
-			// with DUP and the client re-PUBRECs ([MQTT-4.3.3]) — the ordinary
-			// failover-before-PUBREC path, which completes rather than stalls.
-			if !st.claimed || !st.intent {
-				continue
-			}
-			if st.pi == 0 || st.ownerUnusable {
-				// Past PUBREC and UNATTRIBUTABLE. It cannot join the claims below —
-				// there is no identifier to compare a record against, and no identity to
-				// recreate one under — but it must not be silently absent either: this
-				// drain's durable goes into the SKIP set, so recoverDrains does not
-				// restore source interest for it and the payload of an exchange the
-				// client has already answered is never redelivered. The claim stays,
-				// so the source is never acknowledged either.
-				skipUnattributable[d.cc.Durable] = true
-				continue
-			}
-			claims = append(claims, claim{d, seq, st.pi, st.attempt, st.ownerNonce})
-		}
-	}
-	pubRelSubject := sess.pubRelSubject
-	idHash := sess.idHash
-	gen := sess.gen
-	sess.mu.Unlock()
-	if len(claims) == 0 {
-		// Still return the skip set: an unattributable intent with no other claim beside
-		// it is exactly the case where returning nil would let source interest be
-		// restored for it.
-		if len(skipUnattributable) == 0 {
-			return nil
-		}
-		return skipUnattributable
-	}
-
-	// Index every PUBREL record still on this session's subject by the source it
-	// names. An unreadable scan is never evidence of absence.
-	records, refused, scanned := sess.scanPubRelRecords(pubRelSubject)
-	if !scanned {
-		c.Errorf("MQTT: unable to scan the PUBREL records of client %q", sess.id)
-	}
-	if refused > 0 {
-		c.Warnf("MQTT: ignoring %d stored PUBREL record(s) of client %q whose shape this broker "+
-			"does not write: they are never transmitted, never acknowledged and reserve no "+
-			"identifier; remove them from the %s stream", refused, sess.id, mqttOutStreamName)
-	}
-	// Indexed by SOURCE, but carrying the record's exchange identity, because the source
-	// key alone cannot answer the question this index is used for. Two records can name one
-	// source — a superseded broker's late store is a supported shape — and only one of them
-	// belongs to the exchange the intent is about.
-	type foundRel struct {
-		seq   uint64
-		pi    uint16
-		owner mqttPubRelOwner
-	}
-	found := make(map[string]foundRel, len(records))
-	key := mqttPubRelSourceKey
-	for _, r := range records {
-		if r.shapeErr != nil {
-			// Nothing may be DERIVED from an unsupported record. Left in the index it
-			// would satisfy an intent, finalize the claim and let the source be
-			// acknowledged; skipped, the exchange recreates its own record under its own
-			// identity and identifier, and the stray one is left for the operator or
-			// generation cleanup.
-			continue
-		}
-		found[key(r.srcDur, r.srcSeq)] = foundRel{seq: r.seq, pi: r.pi, owner: r.owner}
-	}
-
-	skip := skipUnattributable
-	if !scanned {
-		for _, cl := range claims {
-			skip[cl.d.cc.Durable] = true
-		}
-		return skip
-	}
-
-	var confirmed []claim
-	for _, cl := range claims {
-		// THE INTENT IS DURABLE EVIDENCE OF A PUBREC, and an ordinary owner slot's EXCHANGE may
-		// not have recorded it: the drained PUBREC persists this intent before its exchange
-		// advance, and a crash can land between. Record it through the one PUBREC arrow BEFORE
-		// the confirmation or the recreate below lets a PUBREL reach the client, or that PUBREL's
-		// PUBCOMP could never end the exchange. Unresolved: this drain is not restored on this
-		// resume, exactly as a failed recreate is, and nothing is recreated over an unrecorded
-		// PUBREC.
-		if !sess.recordDrainIntentPubRec(idHash, gen, cl.pi, cl.ownerNonce, cl.d.cc.Durable, cl.seq) {
-			c.Warnf("MQTT: withholding drained sequence %v of client %q: the PUBREC its intent records could "+
-				"not be recorded on its exchange yet", cl.seq, sess.id)
-			skip[cl.d.cc.Durable] = true
-			continue
-		}
-		if fr, ok := found[key(cl.d.cc.Durable, cl.seq)]; ok {
-			// Intent present, record present — but "present" is not enough. The record
-			// must belong to THIS EXCHANGE, proven by an exact owner-identity match
-			// against the identity the intent persisted.
-			//
-			// Matching on the source alone was the defect a holistic review found: a
-			// record naming the right source but a different exchange, or one whose owner
-			// header is absent or malformed, would satisfy the intent and finalize the
-			// drain claim — acknowledging a source on the strength of evidence belonging
-			// to someone else. A mismatch is treated as NO record, which is the safe
-			// reading: the recreate below stores the exchange's own record under its own
-			// identity, and the stray one is left for the operator or generation cleanup.
-			// The IDENTIFIER is part of that proof, and leaving it out was a second
-			// defect of the same kind. The scan parses each record's packet identifier;
-			// discarding it let a record with the right source and the right owner but a
-			// FOREIGN identifier confirm the intent, after which the delivery path would
-			// send a PUBREL under that other identifier — or withhold one entirely — while
-			// this exchange's source was acknowledged and its evidence removed. The
-			// intent persisted the identifier the client is waiting on, so an exact match
-			// is required.
-			if fr.owner.valid() && mqttValidInflightNonce(cl.ownerNonce) &&
-				fr.owner.Nonce == cl.ownerNonce && fr.pi == cl.pi {
-				// The exchange is past PUBREC and its own PUBREL exists. The callback
-				// will forward it; the claim is finalized here rather than waiting on
-				// that asynchronous delivery.
-				confirmed = append(confirmed, cl)
-				continue
-			}
-			c.Warnf("MQTT: the PUBREL found for drained sequence %v of client %q does not belong to "+
-				"this exchange (owner state %v, identifier %d, expected %d); recreating this "+
-				"exchange's own record", cl.seq, sess.id, fr.owner.State, fr.pi, cl.pi)
-		}
-		// Intent present, NO record: the store never landed (skipped for lack of
-		// interest, say) or the record was deleted. Recreate it under the recorded
-		// identifier so the client completes its ORIGINAL exchange.
-		//
-		// An intent that is still present also proves the exchange was not
-		// finalized — the callback removes claim and intent before forwarding — so a
-		// missing record can never mean "already completed".
-		if err := sess.recreateDrainPubRel(c, idHash, pubRelSubject, cl.d, cl.seq, cl.pi, cl.attempt, cl.ownerNonce); err != nil {
-			c.Errorf("MQTT: unable to recreate the PUBREL for drained sequence %v of client %q: %v", cl.seq, sess.id, err)
-			skip[cl.d.cc.Durable] = true
-			continue
-		}
-		confirmed = append(confirmed, cl)
-	}
-
-	if len(confirmed) == 0 {
-		return skip
-	}
-	// One transaction for the batch: every confirmed claim is removed together, and
-	// the fence opens before the first removal (I8).
-	tok := sess.beginRecordTx()
-	sess.mu.Lock()
-	// The sequences this batch is removing, per drain, so the eligibility gate can discount
-	// exactly them and nothing else.
-	removing := make(map[*mqttDrain]map[uint64]bool, len(confirmed))
-	for _, cl := range confirmed {
-		if st := cl.d.seqs[cl.seq]; st != nil {
-			st.phase = drainPubRelConfirmed
-			// Guard set WITH the release; see recoverDrains.
-			st.claimed = false
-			st.unclaimUnconfirmed = true
-		}
-		if removing[cl.d] == nil {
-			removing[cl.d] = make(map[uint64]bool, 1)
-		}
-		removing[cl.d][cl.seq] = true
-	}
-	// THIS save carries the omission for any drain the batch empties, for the same reason
-	// ordinary finalization's does: a second save afterwards would run after the sources
-	// have been acked, with no retry left, and the landed continuation's own retirement
-	// would find an unmarked drain and decline. Marked here, undone below on a definite
-	// failure.
-	marked := make([]*mqttDrain, 0, len(removing))
-	for d, seqs := range removing {
-		if sess.markRemovalIfEligibleLocked(d, seqs, removalEnt) {
-			marked = append(marked, d)
-		}
-	}
-	sess.mu.Unlock()
-
-	outcome, err := sess.saveClassified(tok)
-	switch outcome {
-	case saveLanded:
-		sess.mu.Lock()
-		for _, cl := range confirmed {
-			if st := cl.d.seqs[cl.seq]; st != nil {
-				st.unclaimUnconfirmed = false
-			}
-		}
-		sess.mu.Unlock()
-	case saveDefinitelyFailed:
-		// Nothing landed: restore every claim, inside the transaction, and take back the
-		// omissions this attempt marked — the references stand.
-		sess.mu.Lock()
-		for _, cl := range confirmed {
-			if st := cl.d.seqs[cl.seq]; st != nil {
-				st.claimed = true
-				st.unclaimUnconfirmed = false
-			}
-		}
-		for _, d := range marked {
-			sess.clearRemovalMarkLocked(d)
-		}
-		sess.mu.Unlock()
-	case saveMaybeLanded:
-		// May be durable: keep the removals — the guards are already set — and let the
-		// resolver settle them by re-attempting these exact bytes.
-		batch := confirmed
-		sess.retainOnLanded(
-			func(recordTx) {
-				// Proven durable: clear the markers and discharge the acks and
-				// teardowns the batch withheld for want of proof.
-				for _, cl := range batch {
-					sess.mu.Lock()
-					var ack string
-					if st := cl.d.seqs[cl.seq]; st != nil {
-						st.unclaimUnconfirmed = false
-						ack = st.ack
-					}
-					sess.mu.Unlock()
-					if ack != _EMPTY_ {
-						_, _ = sess.submitSourceAck(ack, false, nil)
-					}
-					sess.finishDrainIfEmptyInTx(c, cl.d)
-				}
-			},
-		)
-	}
-	if terr := sess.endRecordTx(tok); terr != nil {
-		c.Errorf("MQTT: %v", terr)
-	}
-	if err != nil {
-		// Withhold interest either way: an ambiguous batch keeps its removals (the
-		// record may hold them) but must not be acked or delivered from until the
-		// session resolves.
-		sess.mu.Lock()
-		for _, cl := range confirmed {
-			skip[cl.d.cc.Durable] = true
-		}
-		sess.mu.Unlock()
-		c.Errorf("MQTT: unable to persist the PUBREL recovery of client %q: %v", sess.id, err)
-		if outcome == saveMaybeLanded {
-			sess.resolveUncertainNow(c)
-		}
-		return skip
-	}
-	// Persisted: the sources may now be acked, and any emptied drain torn down.
-	for _, cl := range confirmed {
-		sess.mu.Lock()
-		var ack string
-		if st := cl.d.seqs[cl.seq]; st != nil {
-			ack = st.ack
-		}
-		sess.mu.Unlock()
-		if ack != _EMPTY_ {
-			_, _ = sess.submitSourceAck(ack, false, nil)
-		}
-		sess.finishDrainIfEmpty(c, cl.d)
-	}
-	return skip
-}
-
-// recordDrainIntentPubRec records, on an ORDINARY owner slot still at publish, the PUBREC a drain
-// intent proves, and reports whether the drain may proceed: true when the PUBREC is recorded, the
-// slot is already past PUBREC, or no slot of this exchange stands
-// (the drain's own checks decide that case, unchanged); false only when an ordinary exchange's
-// PUBREC could not be recorded.
-//
-// The slot must be the intent's exchange: its nonce, identifier and source. A slot naming another
-// exchange is not evidence about this one and is left alone.
-//
-// No lock held on entry.
-func (sess *mqttSession) recordDrainIntentPubRec(idHash, gen string, pi uint16, ownerNonce, dur string, sseq uint64) bool {
-	if sess.asm == nil || pi == 0 {
-		return true
-	}
-	subject := mqttInflightSubject(idHash, gen, pi)
-	cur, smsg, err := sess.asm.loadInflightRecord(subject)
-	switch {
-	case err != nil || (smsg != nil && cur == nil):
-		return false
-	case smsg == nil:
-		return true
-	case cur.Nonce != ownerNonce || cur.Dur != dur || cur.Seq != sseq || cur.PI != pi:
-		return true
-	case cur.State != mqttInflightPublish:
-		return true
-	}
-	ref := mqttSlotRefFromRecord(subject, smsg.Sequence, cur)
-	if ref == nil {
-		return false
-	}
-	return sess.recordRecoveredPubRec(*ref) == mqttRecoveredPubRecRecorded
-}
-
-// recreateDrainPubRel re-stores a PUBREL the record owes but the stream does not
-// have, and VERIFIES it is really there.
-//
-// Two rules are load-bearing. The PUBREL durable must already exist — $MQTT_out is
-// interest-retained, so a store with no consumer returns success and keeps
-// nothing, and finalizing on that response would ack the source and leave the
-// client waiting forever. And presence is checked at the RETURNED SEQUENCE rather
-// than inferred from the response: a deduplication hit stores nothing, and a
-// no-interest skip is an unflagged success. A record found absent bumps the
-// attempt (a fresh deduplication identity) and retries.
-//
-// No lock held on entry.
-// ownerNonce is the exchange identity from the PERSISTED INTENT, and it is not optional:
-// the recreated record must name the same exchange the durable owner slot does, so minting
-// a fresh one here would produce a record no slot authorizes and which therefore could
-// never act. An intent that carries no valid nonce is an unsupported persisted shape and
-// is refused by the caller before reaching here.
-func (sess *mqttSession) recreateDrainPubRel(c *client, idHash, pubRelSubject string, d *mqttDrain, sseq uint64, pi uint16, attempt uint64, ownerNonce string) error {
-	if !mqttValidInflightNonce(ownerNonce) {
-		return errMQTTDrainPubRelUnverified
-	}
-	for i := 0; i < mqttDrainPubRelAttempts; i++ {
-		msgId := mqttPubRelMsgId(idHash, d.cc.Durable, sseq, attempt)
-		natsMsg, headerLen := mqttNewCorrelatedPubRel(pi, ownerNonce, d.cc.Durable, sseq, msgId)
-		resp, err := sess.jsa.storeMsg(pubRelSubject, headerLen, natsMsg)
-		if err != nil {
-			return err
-		}
-		if resp != nil && resp.Duplicate {
-			// Diagnostic only: a deduplication hit is flagged, but a no-interest skip
-			// is not, so the presence check below runs either way.
-			c.Debugf("MQTT: the PUBREL recreate for sequence %v was deduplicated; verifying", sseq)
-		}
-		// Presence at the returned sequence is the ONLY proof (I12).
-		if resp != nil && resp.Sequence > 0 {
-			if smsg, lerr := sess.jsa.loadMsg(mqttOutStreamName, resp.Sequence); lerr == nil && smsg != nil {
-				// The owner identity is verified alongside the correlation. A record at
-				// this sequence naming the right source but a DIFFERENT exchange is not
-				// the record this intent owes — it is another exchange's, and accepting
-				// it would let the drain finalize against evidence the owner slot does
-				// not authorize.
-				// Through the one decoder, so this verification is at least as strict
-				// as every reader that will act on the record afterwards — including
-				// the IDENTIFIER, which is what the client is waiting on.
-				shape, derr := mqttDecodeStoredPubRel(smsg.Header)
-				if derr == nil && shape.srcDur == d.cc.Durable && shape.srcSeq == sseq &&
-					shape.owner.Nonce == ownerNonce && shape.pi == pi {
-					return nil
-				}
-			}
-		}
-		next, berr := sess.bumpDrainPubRelAttempt(c, d, sseq)
-		if berr != nil {
-			return berr
-		}
-		attempt = next
-	}
-	return errMQTTDrainPubRelUnverified
 }
 
 // adoptDrainLocked reclaims a draining consumer for a re-SUBSCRIBE of the same
@@ -4007,8 +3120,7 @@ func (sess *mqttSession) adoptDrainLocked(sid string) bool {
 	// reached by any ordinary QoS>0 re-SUBSCRIBE (and again by fork repair), and it removes
 	// the drain from both maps and turns its consumer back into a plain membership. That
 	// erased the intent by routine client behaviour — a successful save then omits it
-	// entirely, so a stored PUBREL could take the ordinary non-drain path while the
-	// unacknowledged source, no longer suppressed by any drain, is re-offered at AckWait and
+	// entirely, so the unacknowledged source, no longer suppressed by any drain, is re-offered at AckWait and
 	// sent as a FRESH PUBLISH of an exchange the client has already answered (issue #96).
 	//
 	// Refusing keeps the drain, its consumer and its persisted intent exactly where they
@@ -4425,14 +3537,10 @@ func (sess *mqttSession) finishDowngradeDrains(c *client, conv mqttDowngradeConv
 // lets the existing classification see it — as pre-packet, as packet-created, or as an
 // adopted drain — and act correctly for each.
 //
-// REACHABLE, and the barrier does not prevent it — a claim to the contrary was made here
-// and refuted. mqttSubsBarrier.wait blocks only until every SUBSCRIBE *in flight when it
-// sampled the barrier* finishes, and SUBSCRIBEs entering afterwards are deliberately not
-// waited for. So a publisher that sampled the barrier before this packet started is never
-// blocked by it, and its store can land after the packet's first occurrence creates its
-// DeliverNew consumer — giving that consumer a transmitted delivery for a later occurrence
-// to convert. TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable forces exactly
-// that schedule and fails without this call.
+// REACHABLE for a consumer that stood before the packet and holds a started delivery
+// (TestMQTTQoS0DowngradeRollbackKeepsTheConsumerLive). One the packet itself created holds none:
+// its offers are withheld until the packet commits
+// (TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable).
 //
 // Scoped to THIS conversion's drains rather than every staged one: on this path they are
 // the same set, and naming them makes the disposition provable per drain instead of resting

@@ -27,8 +27,9 @@ import (
 // W2 row D3). Three consumers stand in ONE pass, each unreferenced by any session and aged past
 // the grace window, so the absence of a reference - the sweep's original, wrong authority - would
 // license all three:
-//   - a LIVE name carrying an admitted ordinary (QoS 2) obligation's dependency, which must survive: deleting
-//     it destroys the redelivery the obligation is owed;
+//   - a LIVE name, an ordinary subscription's source consumer, which must survive: the deliveries of
+//     the session's window and of the QoS 1 fast path depend on it and take no edge that says so, so
+//     deleting it destroys the redelivery they are owed;
 //   - a name with NO ownership record, which must survive: a missing record means no claim landed,
 //     never that the name is free;
 //   - a RETIRED name resurrected by a late CREATE, the positive control that must go, so a pass that
@@ -39,19 +40,15 @@ func TestPlainSweepDeletesOnlyARetiredName(t *testing.T) {
 	jsa := &e.asm.jsa
 	epoch := e.asm.sessStreamEpoch
 
-	// LIVE: claimed through the production claim, then depended on by an admitted ordinary (QoS 2) delivery.
+	// LIVE: claimed through the production claim.
 	live := testClaimedSourceConsumer(t, e, "w2.sweep.live")
-	pi := e.trackAdmitted(t, live.name, 1, 2)
-	if pi == 0 {
-		t.Fatal("fixture: the ordinary delivery over the LIVE source was not admitted")
-	}
 	if own, _, oerr := jsa.loadNameOwnershipPhysical(epoch, mqttOwnedStreamMsgs, live.name); oerr != nil ||
 		own == nil || own.State != mqttNameOwnLive || own.OwnerInc != live.inc {
 		t.Fatalf("fixture: the LIVE source name is not LIVE for its incarnation: %+v (%v)", own, oerr)
 	}
 	if r, _, rerr := jsa.loadOutboundResource(e.sess.id, epoch, live.gen, live.inc); rerr != nil || r == nil ||
-		r.State != mqttResourceLive || len(r.Deps) == 0 {
-		t.Fatalf("fixture: the LIVE source carries no admitted dependency: %+v (%v)", r, rerr)
+		r.State != mqttResourceLive {
+		t.Fatalf("fixture: the LIVE source is not LIVE in its inventory: %+v (%v)", r, rerr)
 	}
 
 	// MISSING: a session-shaped durable no claim ever landed for.
@@ -101,7 +98,7 @@ func TestPlainSweepDeletesOnlyARetiredName(t *testing.T) {
 			"deleted nothing, so the survivals below would prove nothing")
 	}
 	if !testConsumerPresent(t, e, live.name) {
-		t.Fatal("the plain sweep deleted a LIVE source consumer an admitted obligation depends on: " +
+		t.Fatal("the plain sweep deleted a LIVE source consumer: " +
 			"an absent reference is not a retired name")
 	}
 	if !testConsumerPresent(t, e, missing) {

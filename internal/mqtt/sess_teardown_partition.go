@@ -75,15 +75,15 @@ func (c mqttTeardownClass) String() string {
 // mqttTeardownOwnership is the classification and what it found.
 type mqttTeardownOwnership struct {
 	Class mqttTeardownClass
-	// Unenrolled names the source, drain or PUBREL durables of a DISCARDING generation that no
+	// Unenrolled names the source or drain durables of a DISCARDING generation that no
 	// resource of the generation names (issue #107 7d). Production claims every such name before its
 	// CREATE, so this is a shape it does not write: the durable is left standing and reported,
 	// never deleted on the strength of a missing record.
 	Unenrolled []string
 }
 
-// transfers applies the classification to the target: a discarding generation's source, drain and
-// PUBREL consumers and its retained registers go to the recovery executor (issue #107 7d).
+// transfers applies the classification to the target: a discarding generation's source and drain
+// consumers and its retained registers go to the recovery executor (issue #107 7d).
 func (o mqttTeardownOwnership) transfers(t *mqttTeardownTarget) {
 	t.transferLogical = o.Class == mqttTeardownOwnerDiscarding || o.Class == mqttTeardownOwnerObsolete
 }
@@ -170,11 +170,7 @@ func (as *mqttAccountSessionManager) classifyTeardownGeneration(id, epoch, gen s
 				named[res[i].Name] = true
 			}
 		}
-		names := append([]string(nil), t.durs...)
-		if t.pubRelDur != _EMPTY_ {
-			names = append(names, t.pubRelDur)
-		}
-		for _, n := range names {
+		for _, n := range t.durs {
 			if !named[n] {
 				out.Unenrolled = append(out.Unenrolled, n)
 			}

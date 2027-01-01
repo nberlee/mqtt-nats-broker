@@ -457,6 +457,8 @@ type mqttAuthorityTransition struct {
 	// created empty by an acceptance installing a generation, rewritten under the new tenure by a
 	// resume at exactly the sequence it read. Legal on acceptance kinds only, checked there.
 	Checkpoint *mqttTransitionMember
+	// Window is the generation's QoS 2 window (qos2_window_store.go), under the same rules.
+	Window *mqttTransitionMember
 
 	// Elections are the shared ownership records this transition writes (outbound_elections.go),
 	// stored after the authority; the last one commits.
@@ -746,7 +748,7 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		}
 		// AND EVERY SLOT MEMBER OF AN ADVANCE IS BOUND TO ITS EXCHANGE ADVANCE (issue #107 rows 3-4).
 		// A register member moving along an acknowledgement arrow (publish_terminal,
-		// pubrel_intended, pubrel_terminal), or a PUBREL holder's token clearance, records one
+		// pubrel_ready, pubrel_terminal), or a PUBREL holder's token clearance, records one
 		// fact beside the exchange member; this validates it against that member and the
 		// exchange's VALIDATED predecessor, and refuses any in-flight member on an advance that
 		// is neither.
@@ -825,7 +827,7 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		if closureBody != nil {
 			total++
 		}
-		for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
+		for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint, t.Window} {
 			if slot != nil {
 				total++
 			}
@@ -866,6 +868,9 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 			}
 			if t.Checkpoint != nil {
 				add(t.Checkpoint.subj, t.Checkpoint.expect, t.Checkpoint.body, false)
+			}
+			if t.Window != nil {
+				add(t.Window.subj, t.Window.expect, t.Window.body, false)
 			}
 			// A session record or the elections follow the authority, and the last member commits.
 			add(authSubject, t.PrevSeq, authBody, t.trailingMembers() == 0)
@@ -1013,9 +1018,8 @@ func mqttCheckDisposalLicence(t *mqttAuthorityTransition, discarding func(gen st
 				"serving one: a decision taken under an entitlement that has moved on is never "+
 				"re-made under its successor", t.Attempt.Txn, r.Inc, r.Disposal.Gen, r.Disposal.Tenure)
 		}
-		// THE TWO SETTLEMENT REASONS ARE A SOURCE CONSUMER'S ONLY (issue #107 7f). The generation's PUBREL
-		// consumer is one stable name a successor reuses, so neither a successor's settlement nor a
-		// subscription repair ever decides it.
+		// THE TWO SETTLEMENT REASONS ARE A SOURCE CONSUMER'S ONLY (issue #107 7f): each says that a
+		// subscription's consumer was superseded, which decides nothing about any other resource.
 		switch r.Disposal.Reason {
 		case mqttDisposalTenureSuperseded, mqttDisposalRepairReplaced:
 			if r.Kind != mqttResourceSourceConsumer {
@@ -1154,7 +1158,7 @@ func mqttKindCarriesMembers(k mqttTransitionKind) bool {
 	case mqttTransitionAdmitExchange, mqttTransitionAcquireAction, mqttTransitionAdvanceExchange,
 		mqttTransitionProvisionResource, mqttTransitionDisposeResource,
 		mqttTransitionMaterializePayload, mqttTransitionWithdrawUnsent, mqttTransitionAbandonDelivery,
-		mqttTransitionTombstoneRegister, mqttTransitionRebindCanonical, mqttTransitionDiscardExchange,
+		mqttTransitionTombstoneRegister, mqttTransitionDiscardExchange,
 		mqttTransitionAdvanceFloor, mqttTransitionReleaseHolds:
 		return true
 	}
@@ -1203,9 +1207,15 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 		if err := mqttCheckAcceptCheckpoint(t); err != nil {
 			return err
 		}
+		if err := mqttCheckAcceptWindow(t); err != nil {
+			return err
+		}
 	default:
 		if t.Checkpoint != nil {
 			return fmt.Errorf("a %s transition carries a QoS 1 checkpoint, which only an acceptance writes", a.Kind)
+		}
+		if t.Window != nil {
+			return fmt.Errorf("a %s transition carries a QoS 2 window, which only an acceptance writes", a.Kind)
 		}
 	}
 	// OWNERSHIP TRANSITIONS CARRY NOTHING, with ONE narrow exception. See
@@ -1634,44 +1644,10 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 		if derr != nil {
 			return fmt.Errorf("a tombstone-register transition carries an unsupported register on %q: %w", e.subj, derr)
 		}
-		// An OVERWRITE may carry Retired: a source retired concurrently is preserved, and
-		// retirement dominates the cancellation wherever it is read. The create-only (pending)
-		// form is never retired: nothing was ever transmitted under it.
-		if !rec.Cancelled || (rec.Retired && e.expect == 0) || rec.State != mqttInflightPublish ||
+		if !rec.Cancelled || rec.State != mqttInflightPublish ||
 			rec.ActionToken != _EMPTY_ || rec.PI != name.pi {
 			return fmt.Errorf("a tombstone-register transition writes %q with a body that is not an ordinary "+
 				"cancellation tombstone at its publish", e.subj)
-		}
-
-	case mqttTransitionRebindCanonical:
-		// A DECISION under one connection's entitlement, exactly as tombstone-register.
-		if t.Prev == nil || t.Prev.State != mqttAuthorityServing || t.Prev.Gen != a.Gen || t.Prev.Tenure != a.Tenure {
-			return fmt.Errorf("a rebind-canonical transition requires the serving authority of its own "+
-				"decision's generation and tenure %q/%q", a.Gen, a.Tenure)
-		}
-		if err := mqttCheckEndingPreservesAuthority(t, "a rebind-canonical"); err != nil {
-			return err
-		}
-		// EXACTLY ONE MEMBER: an OVERWRITE of a register of the deciding generation, whose body is
-		// an ordinary untokened pubrel_ready slot. The register boundary judges it against its
-		// exact occupant and loads the exchange.
-		if len(t.Extra) != 1 || t.Extra[0].expect == 0 {
-			return fmt.Errorf("a rebind-canonical transition carries %d members: it re-binds exactly one "+
-				"standing slot, as one register overwrite", len(t.Extra))
-		}
-		e := t.Extra[0]
-		name, perr := mqttParseInflightSubject(e.subj)
-		if perr != nil || name.gen != a.Gen {
-			return fmt.Errorf("a rebind-canonical transition carries member %q, which is not a register of "+
-				"generation %q", e.subj, a.Gen)
-		}
-		rec, derr := mqttDecodeInflightRecord(e.body)
-		if derr != nil {
-			return fmt.Errorf("a rebind-canonical transition carries an unsupported register on %q: %w", e.subj, derr)
-		}
-		if rec.State != mqttInflightPubRelReady || rec.ActionToken != _EMPTY_ || rec.PubRelStreamSeq == 0 {
-			return fmt.Errorf("a rebind-canonical transition writes %q with a body that is not an ordinary "+
-				"untokened pubrel_ready slot", e.subj)
 		}
 
 	case mqttTransitionFenceSharedRelease:
@@ -1782,7 +1758,7 @@ func mqttTransitionWrittenMembers(t *mqttAuthorityTransition) ([]mqttTransitionM
 		})
 	}
 	members = append(members, t.Extra...)
-	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
+	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint, t.Window} {
 		if slot != nil {
 			members = append(members, *slot)
 		}
@@ -2594,7 +2570,7 @@ func (jsa *mqttJSA) checkPairBindings(a *mqttTransitionAttempt, extra []mqttTran
 		// transition's create-only member records that an allocation whose own store is still in
 		// flight was cancelled: it occupies the subject so that store's create-only CAS fails, and
 		// no obligation stands behind it by construction. Its kind arm admits exactly that shape.
-		if a.Kind == mqttTransitionTombstoneRegister && rec.Cancelled && !rec.Retired {
+		if a.Kind == mqttTransitionTombstoneRegister && rec.Cancelled {
 			continue
 		}
 		return fmt.Errorf("transition %q allocates identifier %d for obligation %q, which "+
@@ -3156,7 +3132,7 @@ func (jsa *mqttJSA) checkPredecessorAgainstStore(a *mqttTransitionAttempt,
 // THE ZERO COUNT MUST BE THE STORED ONE. An authorization is the claim that at the instant of
 // this CAS nothing depended on the resource, and a count read out of the caller's own
 // proposed body is not that claim at all — a caller could supply DELETE_AUTHORIZED with
-// Deps=0 over a resource standing at Deps=1 and authorize deleting the PUBREL consumer an
+// Deps=0 over a resource standing at Deps=1 and authorize deleting the material an
 // outstanding exchange needs to complete. The builder checks this; the builder is optional.
 func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mqttTransitionMember,
 	xchPred map[string]mqttExchangePhase) error {
@@ -3299,7 +3275,7 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 		return nil
 	}
 	// ownedLive answers whether a resource whose NAME is governed by an ownership record (the
-	// source and PUBREL consumers, §5.1) may have a new dependency admitted against it: its
+	// source consumers, §5.1) may have a new dependency admitted against it: its
 	// name must stand LIVE and be owned by exactly this incarnation. A resource kind whose
 	// name the ownership record does not govern (a payload) passes — its
 	// lifecycle is arbitrated elsewhere. The read is client-agnostic-free here: the resource

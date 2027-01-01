@@ -16,6 +16,7 @@
 package mqtt
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"runtime"
@@ -59,8 +60,8 @@ func testAcquireRigUp(t *testing.T, id string, ackWait time.Duration) *testAcqui
 	rig.cp, rig.rp = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id + "-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.cp.Close() })
 	testMQTTReadConnAckV5(t, rig.rp)
-	// QoS 2: the foreground admission and acquisition are the durable path's (QoS 1 takes the fast path).
-	if rc := testMQTTSubV5(t, rig.c, rig.r, 1, []mqttV5SubFilter{{topic: rig.topic, opts: 2}}); len(rc) != 1 || rc[0] != 2 {
+	// A shared group of one: only its deliveries are admitted and acquired through the authority.
+	if rc := testMQTTSubV5(t, rig.c, rig.r, 1, []mqttV5SubFilter{{topic: "$share/fg/" + rig.topic, opts: 1}}); len(rc) != 1 || rc[0] != 1 {
 		t.Fatalf("SUBSCRIBE %s: %v", rig.topic, rc)
 	}
 	rig.sess = testMQTTResidentSession(t, s, id)
@@ -312,7 +313,7 @@ func TestMQTTForegroundAcquireRetainedStaysBackground(t *testing.T) {
 }
 
 // TestMQTTForegroundAcquireUnderTheRetainedReclaim is the RetainHandling schedule, forced: a retained
-// copy's reclaim chain is mid-burst when a live delivery on the same subscription acquires. The
+// copy's reclaim chain is mid-burst when a live delivery of the same session acquires. The
 // background attempt admitted before the acquisition announced costs it exactly one attempt; the
 // next background attempt waits at its admission; no other background attempt is admitted or
 // commits inside the announced window; and the live PUBLISH arrives on its first offer.
@@ -322,10 +323,9 @@ func TestMQTTForegroundAcquireRetainedStaysBackground(t *testing.T) {
 // past its reads would lose its CAS on release and collide with nothing.
 func TestMQTTForegroundAcquireUnderTheRetainedReclaim(t *testing.T) {
 	rig, c, r := testForegroundServer(t, "fgacq-reclaim", map[string][]byte{"lv/a": []byte("aa")})
-	// Granted QoS 2, so the live QoS 2 delivery below acquires in the foreground (a QoS 1 one would
-	// take the fast path); the retained QoS 1 message still arrives at QoS 1.
-	if rc := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "lv/a", opts: 2}}); len(rc) != 1 || rc[0] != 2 {
-		t.Fatalf("SUBSCRIBE lv/a: %v", rc)
+	// The live delivery below is a shared subscription's: an ordinary one acquires nothing.
+	if rc := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "$share/fg/lv/live", opts: 1}, {topic: "lv/a", opts: 1}}); !bytes.Equal(rc, []byte{1, 1}) {
+		t.Fatalf("SUBSCRIBE $share/fg/lv/live and lv/a: %v", rc)
 	}
 	_, pi, _ := testMQTTReadPubV5Raw(t, r, "lv/a", []byte("aa"))
 
@@ -340,8 +340,8 @@ func TestMQTTForegroundAcquireUnderTheRetainedReclaim(t *testing.T) {
 	defer cp.Close()
 	testMQTTReadConnAckV5(t, rp)
 	start := time.Now()
-	testMQTTPubV5Props(t, cp, rp, 2, false, 1, "lv/a", []byte("live"), nil)
-	testMQTTReadPubV5Props(t, c, r, "lv/a", []byte("live"))
+	testMQTTPubV5Props(t, cp, rp, 1, false, 1, "lv/live", []byte("live"), nil)
+	testMQTTReadPubV5Props(t, c, r, "lv/live", []byte("live"))
 	if el := time.Since(start); el >= 10*time.Second {
 		t.Fatalf("the live delivery took %v: it waited for a redelivery", el)
 	}

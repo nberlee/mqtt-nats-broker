@@ -62,9 +62,9 @@ func testContinuityUnended(t *testing.T, e *testInflightEnv, gen, dur string, se
 // admission was accepted.
 func testContinuityOffer(t *testing.T, e *testInflightEnv, deliveries int) (uint16, string, bool) {
 	t.Helper()
-	reply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, deliveries)
+	reply := testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, deliveries)
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, reply, mqttOfferOrigin{})
+	pi, isNew := e.sess.trackPublish(testSharedSrcDur, reply, mqttOfferOrigin{})
 	var nonce string
 	if p := e.sess.pendingPublish[pi]; p != nil {
 		nonce = p.regNonce
@@ -73,7 +73,7 @@ func testContinuityOffer(t *testing.T, e *testInflightEnv, deliveries int) (uint
 	if pi == 0 || !isNew {
 		return 0, _EMPTY_, false
 	}
-	return pi, nonce, e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, nonce, nil)
+	return pi, nonce, e.admitTracked(t, pi, testSharedSrcDur, testSharedSrcSeq, nonce, nil)
 }
 
 // W5a. A DEFINITE admission failure (the batch never leaves; resolution proves it never landed):
@@ -83,7 +83,7 @@ func TestContinuityW5aDefiniteFailureAdmitsOnce(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "f097-w5a")
 	testReadyForRealPubRelDelivery(t, e)
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
+	e.admissionPrerequisites(t, testSharedSrcDur, 1)
 	e.acceptUnderServingAuthority(t)
 	var fail atomic.Bool
 	var failed atomic.Int32
@@ -118,7 +118,7 @@ func TestContinuityW5aDefiniteFailureAdmitsOnce(t *testing.T) {
 	if !ok || pi2 == 0 {
 		t.Fatal("the re-offer must be admitted after a definite failure")
 	}
-	if n, lins := testContinuityUnended(t, e, e.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq); n != 1 {
+	if n, lins := testContinuityUnended(t, e, e.sess.gen, testSharedSrcDur, testSharedSrcSeq); n != 1 {
 		t.Fatalf("committed state holds %d un-ended exchanges for the source delivery, want 1: %v", n, lins)
 	}
 	testDriverP2(t, e.sess, e.s)
@@ -145,7 +145,7 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
+	e.admissionPrerequisites(t, testSharedSrcDur, 1)
 	e.acceptUnderServingAuthority(t)
 	w := &testW5bStanding{e: e, readFault: &atomic.Bool{}, resolveFault: &atomic.Bool{}}
 	w.readFault.Store(true)
@@ -174,14 +174,14 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 		return e.asm.jsa.loadInflightRecord(subject)
 	}
 	e.asm.mu.Unlock()
-	reply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1)
+	reply := testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1)
 	e.sess.mu.Lock()
-	w.pi1, _ = e.sess.trackPublish(testRealPubRelSrcDur, reply, mqttOfferOrigin{})
+	w.pi1, _ = e.sess.trackPublish(testSharedSrcDur, reply, mqttOfferOrigin{})
 	w.nonce1 = e.sess.pendingPublish[w.pi1].regNonce
 	w.firstSubject = mqttInflightSubject(e.sess.idHash, e.sess.gen, w.pi1)
 	firstSubject.Store(w.firstSubject)
 	e.sess.mu.Unlock()
-	admitted1 := e.sess.admitInflightPublish(e.c, w.pi1, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, w.nonce1, nil)
+	admitted1 := e.admitTracked(t, w.pi1, testSharedSrcDur, testSharedSrcSeq, w.nonce1, nil)
 	e.sess.mu.Lock()
 	_, entry1 := e.sess.pendingPublish[w.pi1]
 	e.sess.mu.Unlock()
@@ -206,11 +206,11 @@ func testW5bStandingPopulation(t *testing.T, clientID string) *testW5bStanding {
 	if pi2 != 0 || ok2 {
 		t.Fatalf("the re-offer must be withheld while the first admission is undecided, got %d (nonce %q, admitted %v)", pi2, nonce2, ok2)
 	}
-	if n, lins := testContinuityUnended(t, e, e.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq); n != 1 {
+	if n, lins := testContinuityUnended(t, e, e.sess.gen, testSharedSrcDur, testSharedSrcSeq); n != 1 {
 		t.Fatalf("exactly the first admission's exchange is un-ended for the source, got %d %v", n, lins)
 	}
 	e.sess.mu.Lock()
-	standing := e.sess.admissionContinuityLocked(testRealPubRelSrcDur, testRealPubRelSrcSeq) != nil
+	standing := e.sess.admissionContinuityLocked(testSharedSrcDur, testSharedSrcSeq) != nil
 	e.sess.mu.Unlock()
 	if !standing {
 		t.Fatal("fixture: the continuity record must stand over the withheld re-offer")
@@ -244,7 +244,7 @@ func testMakeSourceDeliveryLive(t *testing.T, e *testInflightEnv, seq uint64) {
 	if _, err := e.asm.jsa.loadMsg(mqttStreamName, seq); err != nil {
 		t.Fatalf("fixture: the source message %d must stand: %v", seq, err)
 	}
-	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testRealPubRelSrcDur)
+	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testSharedSrcDur)
 	if err != nil || ci == nil || ci.AckFloor.Stream >= seq {
 		t.Fatalf("fixture: the source consumer must stand below %d, got %+v (%v)", seq, ci, err)
 	}
@@ -279,7 +279,7 @@ func TestContinuityW5bLandedThenUnreadable(t *testing.T) {
 		if !ok3 || pi3 == 0 {
 			t.Fatal("the re-offer must be admitted once the first admission is decided")
 		}
-		if n, lins := testContinuityUnended(t, e, e.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq); n != 1 {
+		if n, lins := testContinuityUnended(t, e, e.sess.gen, testSharedSrcDur, testSharedSrcSeq); n != 1 {
 			t.Fatalf("committed state must hold exactly one un-ended exchange for the source, got %d %v", n, lins)
 		}
 		testDriverP2(t, e.sess, e.s)
@@ -293,7 +293,7 @@ func TestContinuityW5bLandedThenUnreadable(t *testing.T) {
 		// supersession, by the dispatcher or by the offer, whichever runs first.
 		w := testW5bStandingPopulation(t, "f097-w5b-res")
 		e := w.e
-		testMakeSourceDeliveryLive(t, e, testRealPubRelSrcSeq)
+		testMakeSourceDeliveryLive(t, e, testSharedSrcSeq)
 		w.readFault.Store(false)
 		if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 			t.Fatalf("same-object recovery: %v", err)
@@ -305,14 +305,14 @@ func TestContinuityW5bLandedThenUnreadable(t *testing.T) {
 			t.Fatalf("recovery over a live source must restore the first allocation's acting entry, got %+v", restored)
 		}
 		e.sess.mu.Lock()
-		piR, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 3), mqttOfferOrigin{})
-		left := e.sess.admissionContinuityLocked(testRealPubRelSrcDur, testRealPubRelSrcSeq)
+		piR, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 3), mqttOfferOrigin{})
+		left := e.sess.admissionContinuityLocked(testSharedSrcDur, testSharedSrcSeq)
 		e.sess.mu.Unlock()
 		if piR != w.pi1 || isNew || left != nil {
 			t.Fatalf("the restored entry must serve the offer (got identifier %d new %v, want %d) and the record be retired (%v)",
 				piR, isNew, w.pi1, left != nil)
 		}
-		if n, lins := testContinuityUnended(t, e, e.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq); n != 1 {
+		if n, lins := testContinuityUnended(t, e, e.sess.gen, testSharedSrcDur, testSharedSrcSeq); n != 1 {
 			t.Fatalf("exactly one un-ended exchange for the source, got %d %v", n, lins)
 		}
 		w.resolveFault.Store(false)
@@ -345,7 +345,7 @@ func TestContinuityColdPeerResumeFollowsTheSource(t *testing.T) {
 			x.Phase != mqttExchangeWithdrawnUnsent {
 			t.Fatalf("B's recovery must withdraw the never-sent obligation over a gone source, got %+v (%v)", x, err)
 		}
-		if n, lins := testContinuityUnended(t, b, b.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq); n != 0 {
+		if n, lins := testContinuityUnended(t, b, b.sess.gen, testSharedSrcDur, testSharedSrcSeq); n != 0 {
 			t.Fatalf("no un-ended exchange may remain for the source, got %d %v", n, lins)
 		}
 		b.sess.mu.Lock()
@@ -355,7 +355,7 @@ func TestContinuityColdPeerResumeFollowsTheSource(t *testing.T) {
 				t.Fatalf("B restored identifier %d for the withdrawn allocation: %+v", pi, p)
 			}
 		}
-		_, isNew := b.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 3), mqttOfferOrigin{})
+		_, isNew := b.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 3), mqttOfferOrigin{})
 		b.sess.mu.Unlock()
 		if !isNew {
 			t.Fatal("an offer after the withdrawal must be a fresh allocation")
@@ -365,7 +365,7 @@ func TestContinuityColdPeerResumeFollowsTheSource(t *testing.T) {
 		t.Parallel()
 		w := testW5bStandingPopulation(t, "w5b-cold-live")
 		b := coldPeer(t, w)
-		testMakeSourceDeliveryLive(t, b, testRealPubRelSrcSeq)
+		testMakeSourceDeliveryLive(t, b, testSharedSrcSeq)
 		if _, err := b.sess.recoverInflightRegisters(b.c); err != nil {
 			t.Fatalf("B's recovery: %v", err)
 		}
@@ -376,12 +376,12 @@ func TestContinuityColdPeerResumeFollowsTheSource(t *testing.T) {
 			t.Fatalf("B's recovery must restore the never-sent obligation as an unsent acting entry, got %+v", restored)
 		}
 		b.sess.mu.Lock()
-		piB, isNew := b.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 3), mqttOfferOrigin{})
+		piB, isNew := b.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 3), mqttOfferOrigin{})
 		b.sess.mu.Unlock()
 		if piB != w.pi1 || isNew {
 			t.Fatalf("B's offer must continue the restored obligation (got identifier %d new %v, want %d)", piB, isNew, w.pi1)
 		}
-		n, lins := testContinuityUnended(t, b, b.sess.gen, testRealPubRelSrcDur, testRealPubRelSrcSeq)
+		n, lins := testContinuityUnended(t, b, b.sess.gen, testSharedSrcDur, testSharedSrcSeq)
 		if n != 1 || lins[0] != w.nonce1 {
 			t.Fatalf("exactly the restored obligation is un-ended for the source, got %d %v", n, lins)
 		}

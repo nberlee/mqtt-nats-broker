@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
-
-	"github.com/nats-io/nuid"
+	"time"
 )
 
 // issue #103, route 2. A consumer teardown establishes what the TEARDOWN owes; it never
@@ -47,10 +46,10 @@ func testInflightMints(t *testing.T, sess *mqttSession, pi uint16) bool {
 func TestMQTTTeardownPurgeReservesAPossiblyAttemptedEntry(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-purge-reserve")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 
 	if _, transmitted, _, _ := e.entryState(pi); !transmitted {
@@ -111,9 +110,9 @@ func TestMQTTTeardownStagingVoidsOnlyAProvenUnsentRegister(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "client-stage-"+tc.name)
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			nonce := e.nonceOf(pi)
 			if tc.transmit {
 				e.transmit(t, pi, dur, sseq, true)
@@ -145,10 +144,10 @@ func TestMQTTTeardownStagingVoidsOnlyAProvenUnsentRegister(t *testing.T) {
 func TestMQTTTeardownStillReleasesAProvenUnsentEntry(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-purge-release")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	nonce := e.nonceOf(pi)
 
 	e.sess.mu.Lock()
@@ -203,10 +202,10 @@ func TestMQTTTeardownStillReleasesAProvenUnsentEntry(t *testing.T) {
 func TestMQTTStagedVoidVerdictFencesItsRegisterAgainstASend(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-verdict-fence")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	nonce := e.nonceOf(pi)
 	e.bind()
 
@@ -284,9 +283,9 @@ func TestMQTTTeardownReservesAnOpenSendSectionInEveryOutcome(t *testing.T) {
 				markerHookRestore = func() {}
 			}
 			defer func() { releaseMarkerHook() }()
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			nonce := e.nonceOf(pi)
 
 			tok := e.openSection(t, pi, dur, sseq)
@@ -471,23 +470,27 @@ func TestMQTTTeardownReservesAnOpenSendSectionInEveryOutcome(t *testing.T) {
 	}
 }
 
-// The reserved exchange still COMPLETES, and at HEAD it could not: with the entry deleted a
-// legitimate PUBREC reached mqttNewCorrelatedPubRel with no exchange identity, which returns
-// nil, so the handler rolled back and returned an error out of the parse loop — closing the
-// connection of a conforming client.
+// What a teardown leaves reserved still COMPLETES. A shared consumer goes while two exchanges of its
+// client stand: a delivery of that consumer which may have been attempted, and a self-contained
+// QoS 2 one, which stores its own message. The client's PUBACK ends the first; its PUBREC takes the
+// second past PUBLISH, with the PUBREL it owes stored in the same batch. An answer with no exchange
+// identity left behind it would error out of the parse loop and close a conforming client's
+// connection.
 //
 // Mutation check: collect the reserved entry's register for the teardown's ladder (destroying
-// the owner slot) and the PUBREL admission assertion fails while the reservation assertions
-// still pass.
-func TestMQTTReservedTeardownExchangeStillAnswersAPubRec(t *testing.T) {
+// the owner slot) and the PUBACK's assertion fails while the reservation assertions
+// stay green.
+func TestMQTTReservedTeardownExchangeStillAnswersItsAcknowledgements(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-reserved-pubrec")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	e.subscribePubRel(t)
+	testReadyForRealPubRelDelivery(t, e)
+	e.c.mqtt.proto = mqttProtoLevel5
+	dur := e.sharedDur(t)
 
 	sseq := e.publishSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2)
-	e.transmit(t, pi, dur, sseq, true)
+	attempted := e.track(t, dur, sseq, 1)
+	e.transmit(t, attempted, dur, sseq, true)
+	pi := e.trackStored(t, 2)
 
 	// THE WHOLE TEARDOWN, staging and ladder included, not just the purge. Running the purge
 	// alone would leave nothing that could ever delete the owner slot, so the slot-survival
@@ -505,23 +508,41 @@ func TestMQTTReservedTeardownExchangeStillAnswersAPubRec(t *testing.T) {
 	if len(cancels) != 0 {
 		e.sess.secureRegCancellations(e.c, recordTx{}, cancels, mqttTestLicence(e.sess, nil))
 	}
-	if rec, smsg := e.loadRegister(t, pi); rec == nil || smsg == nil {
-		t.Fatal("the teardown's ladder must not delete the reserved exchange's owner slot")
+	var lin string
+	for _, reserved := range []uint16{attempted, pi} {
+		rec, smsg := e.loadRegister(t, reserved)
+		if rec == nil || smsg == nil {
+			t.Fatalf("the teardown's ladder must not delete the owner slot of reserved exchange %d", reserved)
+		}
+		if reserved == attempted {
+			lin = rec.Lin
+		}
 	}
 
-	// The consumer goes, as a real teardown's tail does. It matters for the PUBCOMP below:
-	// terminal cleanup may only remove the owner slot once the source is provably
-	// non-reofferable, and with the consumer gone the source classifies Lost, which is
-	// exactly the state that permits it. Leaving the consumer alive instead makes PUBCOMP
-	// retain the reservation — correct behaviour, and not the edge under test here.
+	// The consumer goes, as a real teardown's tail does. It matters for the PUBACK below: the
+	// owner slot may only go once the source is provably non-reofferable, and with the consumer
+	// gone the source classifies Lost, which is exactly the state that permits it.
 	if _, err := e.sess.jsa.deleteConsumer(mqttStreamName, dur, true, mqttDeleteForeground); err != nil {
 		t.Fatalf("delete the source consumer: %v", err)
 	}
 
-	e.bind()
-	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess, proto: mqttProtoLevel5}
-	t.Cleanup(func() { e.c.mqtt = nil })
+	if err := e.c.mqttProcessPublishReceived(attempted, false, 0); err != nil {
+		t.Fatalf("a legitimate PUBACK for a reserved exchange must be answered, not error the connection: %v", err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		x, _, err := e.asm.jsa.loadOutboundExchange(e.sess.id, e.asm.sessStreamEpoch, e.sess.gen, lin)
+		if err == nil && x != nil && x.Phase == mqttExchangeTerminal {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the PUBACK left the reserved exchange at %+v (%v), want it terminal", x, err)
+		}
+	}
 
+	// The connection's PUBREL queue is another goroutine's, so the PUBREL itself is not sent here.
+	e.sess.mu.Lock()
+	e.c.mqtt.order.relsOwned = true
+	e.sess.mu.Unlock()
 	if err := e.c.mqttProcessPublishReceived(pi, true, 0); err != nil {
 		t.Fatalf("a legitimate PUBREC for a reserved exchange must be answered, not error the connection: %v", err)
 	}
@@ -538,17 +559,10 @@ func TestMQTTReservedTeardownExchangeStillAnswersAPubRec(t *testing.T) {
 		t.Fatalf("identifier %d is still in flight as a PUBREL exchange", pi)
 	}
 
-	// AND THE SURVIVING SLOT CARRIES WHAT ADMISSION REQUIRES. Stopping at "a PUBREL entry
-	// exists with a slot reference" would be satisfied by a stored PUBREL that admission
-	// refuses forever — precisely what a destroyed slot produces, since admitStoredPubRel
-	// refuses every record no slot answers for.
-	//
-	// So what is asserted is the DURABLE PRECONDITION admission tests: the PUBREC re-phased
-	// the surviving slot to pubrel_ready, recorded the canonical PUBREL sequence on it, and
-	// that record exists on the stream naming THIS exchange. Re-driving admitStoredPubRel
-	// here with a synthetic delivery instead was FLAKY — it races the store's readback, so
-	// it passed alone and failed intermittently in the package, and a flaky oracle is worth
-	// less than none (the admission arrow itself is issue #94's tested territory).
+	// AND THE SURVIVING SLOT CARRIES WHAT THE PUBREL'S SENDING REQUIRES. Stopping at "a PUBREL entry
+	// exists with a slot reference" would be satisfied by one no slot answers for — precisely what a
+	// destroyed slot produces. So what is asserted is the DURABLE PRECONDITION: the PUBREC re-phased
+	// the surviving slot and it names THIS exchange's canonical PUBREL, which exists.
 	slotRec, slotMsg := e.loadRegister(t, pi)
 	if slotRec == nil || slotMsg == nil {
 		t.Fatal("the surviving owner slot is the exchange's transmission authority and must still be there")
@@ -556,17 +570,11 @@ func TestMQTTReservedTeardownExchangeStillAnswersAPubRec(t *testing.T) {
 	if !mqttInflightPastPubRec(slotRec.State) {
 		t.Fatalf("the PUBREC must re-phase the surviving slot past PUBLISH, got state %v", slotRec.State)
 	}
-	if slotRec.PubRelStreamSeq == 0 || slotRec.Nonce != rel.regNonce {
-		t.Fatalf("the slot must name this exchange's canonical PUBREL record, got seq=%d nonce=%q want nonce %q",
-			slotRec.PubRelStreamSeq, slotRec.Nonce, rel.regNonce)
+	if slotRec.RelSubj == _EMPTY_ || slotRec.Nonce != rel.regNonce {
+		t.Fatalf("the slot must name this exchange's canonical PUBREL record, got subject=%q nonce=%q want nonce %q",
+			slotRec.RelSubj, slotRec.Nonce, rel.regNonce)
 	}
-	if canon, err := e.asm.jsa.loadMsg(mqttOutStreamName, slotRec.PubRelStreamSeq); err != nil || canon == nil {
-		t.Fatalf("the canonical PUBREL record the slot names must exist, or nothing can be admitted: %v", err)
+	if !testCanonicalStands(t, e, slotRec.RelSubj) {
+		t.Fatal("the canonical PUBREL record the slot names must exist, or nothing can be sent")
 	}
-	// The test stops here deliberately. Everything past this point — admission's arrow, the
-	// PUBREL transmission, PUBCOMP and the terminal slot — is issue #94's and issue #91's lifecycle
-	// and has its own tests; driving it from here meant racing the live PUBREL delivery and
-	// made this oracle intermittent. What issue #103 owns is that the teardown left an exchange
-	// that CAN complete: the acknowledgement was accepted rather than erroring the
-	// connection, and the durable authority it needs is still there.
 }

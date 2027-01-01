@@ -21,10 +21,9 @@ import (
 
 // Resource retirement (issue #107).
 //
-// THE DEFECT THIS CLOSES, stated plainly: today a teardown deletes the ordinary source
-// consumers and then the PUBREL consumer, and `$MQTT_out` is interest-retained, so deleting
-// that consumer drops the records it carried — the only evidence the client answered PUBREC.
-// An obligation admitted before that teardown is left with no completion route at all. The
+// THE DEFECT THIS CLOSES, stated plainly: a teardown that deletes a consumer on an
+// interest-retained stream drops the records it carried, which may be the only evidence of an
+// obligation admitted before it. That obligation is left with no completion route at all; the
 // register may survive and prove nothing.
 //
 // So destruction stops being something a pass decides and becomes something a resource
@@ -54,10 +53,6 @@ type mqttResourceKind string
 const (
 	// mqttResourceSourceConsumer is an ordinary delivery consumer.
 	mqttResourceSourceConsumer mqttResourceKind = "source"
-	// mqttResourcePubRelConsumer is the PUBREL consumer. Deleting it drops its
-	// interest-retained records, which is exactly why it may not be deleted while an
-	// exchange still depends on it.
-	mqttResourcePubRelConsumer mqttResourceKind = "pubrel"
 	// mqttResourceRetainedPayload is durable replay material for a retained send.
 	mqttResourceRetainedPayload mqttResourceKind = "payload"
 	// A shared-subscription GROUP consumer is deliberately NOT a resource kind. It is the one
@@ -71,7 +66,7 @@ const (
 
 func mqttValidResourceKind(k mqttResourceKind) bool {
 	switch k {
-	case mqttResourceSourceConsumer, mqttResourcePubRelConsumer, mqttResourceRetainedPayload:
+	case mqttResourceSourceConsumer, mqttResourceRetainedPayload:
 		return true
 	}
 	return false
@@ -80,7 +75,7 @@ func mqttValidResourceKind(k mqttResourceKind) bool {
 // mqttResourceLogicalUseKind reports whether a resource kind is arbitrated by the LOGICAL-USE
 // fence rather than by a provisioning SEAL (issue #107 cutover, consult 4).
 //
-// A source or PUBREL consumer's physical CONSUMER.CREATE is a queued request the broker can
+// A source consumer's physical CONSUMER.CREATE is a queued request the broker can
 // neither fence nor retract, so it cannot honestly produce mqttProvisioningSealed's promise
 // that "no delayed materialization can follow". For these kinds the arbiter is the name-keyed
 // ownership record (outbound_name_ownership.go): readiness for USE is a live admission gate, and
@@ -89,7 +84,7 @@ func mqttValidResourceKind(k mqttResourceKind) bool {
 // RETIRED name can gain no dependency. The seal keeps its exact meaning for the retained
 // payload, whose materialization the broker does control.
 func mqttResourceLogicalUseKind(k mqttResourceKind) bool {
-	return k == mqttResourceSourceConsumer || k == mqttResourcePubRelConsumer
+	return k == mqttResourceSourceConsumer
 }
 
 // mqttProvisioningState is whether anything can still MATERIALIZE a resource.
@@ -169,22 +164,18 @@ func mqttResourceWalkFilter(idHash, gen string) string {
 
 // mqttResourceRole is the closed set of reasons an obligation needs a resource.
 //
-// Three roles, and they are not free text: the whole point of a role is that releasing one
-// proves THAT need ended and says nothing about the others. Each is written by exactly one
+// Two roles, and they are not free text: the whole point of a role is that releasing one
+// proves THAT need ended and says nothing about the other. Each is written by exactly one
 // admission route and each is discharged by its exchange's durable ending.
 //
-// THE FOUR FORMER ROLES ARE REFUSED, NOT MIGRATED. output-action, ack-handler,
-// source-settlement and shared-affine were defined but no supported route ever wrote one; a
-// persisted edge carrying one is an unsupported shape, so it meets the same "unsupported role"
+// EVERY FORMER ROLE IS REFUSED, NOT MIGRATED (output-action, ack-handler, source-settlement,
+// shared-affine and canonical-pubrel): a persisted edge carrying one is an unsupported shape, so it meets the same "unsupported role"
 // refusal as any unknown string (the compatibility boundary: refuse, never reinterpret).
 type mqttResourceRole string
 
 const (
 	// mqttRoleSourceReplay: the resource is required for permitted replay.
 	mqttRoleSourceReplay mqttResourceRole = "source-replay"
-	// mqttRoleCanonicalPubRel: the resource carries the release obligation. OWED and STORED are
-	// STATES of this one role, not two roles — the need is the same need either way.
-	mqttRoleCanonicalPubRel mqttResourceRole = "canonical-pubrel"
 	// mqttRoleRetainedMaterial: a retained exchange needs its payload's material to replay its
 	// PUBLISH (issue #107 7c). Released when the exchange can no longer replay: ended, carrying the
 	// retained abandonment fact, or its generation closed with Discard (mqttCheckResourceStep).
@@ -193,7 +184,7 @@ const (
 
 func mqttValidResourceRole(r mqttResourceRole) bool {
 	switch r {
-	case mqttRoleSourceReplay, mqttRoleCanonicalPubRel, mqttRoleRetainedMaterial:
+	case mqttRoleSourceReplay, mqttRoleRetainedMaterial:
 		return true
 	}
 	return false
@@ -230,7 +221,7 @@ const (
 // mqttRoleDischarge reports what evidence releasing this role requires.
 func mqttRoleDischarge(r mqttResourceRole) mqttRoleDischargeEvidence {
 	switch r {
-	case mqttRoleSourceReplay, mqttRoleCanonicalPubRel, mqttRoleRetainedMaterial:
+	case mqttRoleSourceReplay, mqttRoleRetainedMaterial:
 		return mqttDischargeByExchangeEnding
 	}
 	// FAILS CLOSED for anything else. Decoding already refuses every role outside the closed
@@ -319,8 +310,7 @@ type mqttOutboundResource struct {
 	// holds.
 	//
 	// A BARE NONCE WAS NOT ENOUGH EITHER, and that is the later correction. One exchange can
-	// need one resource in several roles at once — a QoS 2 exchange needs the PUBREL consumer
-	// for its canonical record AND for the output that emits it — and with one edge for all of
+	// need one resource in several roles at once, and with one edge for all of
 	// them the edge's release must stand for all of them. What the boundary actually checked
 	// was mqttExchangePhaseEnded, and Terminal is PROTOCOL completion with no outstanding
 	// output: it is not a certificate that source settlement and captured-handler duties
@@ -513,14 +503,14 @@ func mqttValidateOutboundResource(r *mqttOutboundResource, wantID, wantEpoch, wa
 	if r.Disposal != nil {
 		if !mqttResourceLogicalUseKind(r.Kind) {
 			return fmt.Errorf("outbound resource %q of kind %q carries a disposal decision, which only a "+
-				"source or PUBREL consumer is retired by", r.Inc, r.Kind)
+				"source consumer is retired by", r.Inc, r.Kind)
 		}
 		if err := mqttValidateResourceDisposal(r.Disposal); err != nil {
 			return fmt.Errorf("outbound resource %q: %w", r.Inc, err)
 		}
 	}
 	// THE PROVISIONING TENURE BELONGS TO THE LOGICAL-USE KINDS, in both directions (issue #107 7f). A
-	// source or PUBREL record without it could never be settled by a successor tenure, and is an
+	// source record without it could never be settled by a successor tenure, and is an
 	// unsupported shape rather than one to infer a tenure for; any other kind carrying it would
 	// claim a settlement nothing performs.
 	if mqttResourceLogicalUseKind(r.Kind) {
@@ -530,7 +520,7 @@ func mqttValidateOutboundResource(r *mqttOutboundResource, wantID, wantEpoch, wa
 		}
 	} else if r.ProvTenure != _EMPTY_ {
 		return fmt.Errorf("outbound resource %q is of kind %q and carries a provisioning tenure, which "+
-			"only a source or PUBREL consumer is settled by", r.Inc, r.Kind)
+			"only a source consumer is settled by", r.Inc, r.Kind)
 	}
 	if !mqttValidProvisioningState(r.Prov) {
 		return fmt.Errorf("outbound resource carries an unsupported provisioning status %d: a "+

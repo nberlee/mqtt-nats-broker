@@ -87,7 +87,7 @@ func TestLiveSubGateWithholdsQoS12AndRecordsIt(t *testing.T) {
 	// A WITHHELD verdict, which is what every non-owning outcome leaves behind.
 	sess.armSubGate(cc).resolve(mqttSubGateWithheld)
 
-	if got := sess.awaitTransmissionGates(cc); got != mqttTransmissionWithheld {
+	if got := sess.awaitTransmissionGates(cc, nil); got != mqttTransmissionWithheld {
 		t.Fatalf("the QoS 1/2 wait returned %v, want withheld: a live connection's restore "+
 			"gate is already open, so consulting it alone would transmit under interest "+
 			"whose ownership was never proved", got)

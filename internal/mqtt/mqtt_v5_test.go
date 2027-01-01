@@ -7543,6 +7543,12 @@ func testMQTTCheckSubID(t testing.TB, p *mqttProperties, id int) {
 func testMQTTReadPubV5Packet(t testing.TB, r *mqttReader) (byte, string, []byte, uint16, *mqttProperties) {
 	t.Helper()
 	b, pl := testMQTTReadPacket(t, r)
+	return testMQTTParsePubV5Packet(t, r, b, pl)
+}
+
+// testMQTTParsePubV5Packet parses the v5 PUBLISH whose fixed header (b, pl) was just read.
+func testMQTTParsePubV5Packet(t testing.TB, r *mqttReader, b byte, pl int) (byte, string, []byte, uint16, *mqttProperties) {
+	t.Helper()
 	if pt := b & mqttPacketMask; pt != mqttPacketPub {
 		t.Fatalf("Expected PUBLISH (%x), got %x", mqttPacketPub, pt)
 	}

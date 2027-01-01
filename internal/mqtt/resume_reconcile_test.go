@@ -72,7 +72,7 @@ func TestRecoverDrainsUnsettledLookupSkipsOnlyThatDrain(t *testing.T) {
 	sess.asm.jsa.testDropRequest.Store(&drop)
 	t.Cleanup(func() { sess.asm.jsa.testDropRequest.Store(nil) })
 
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 
 	for _, s := range seqsA {
 		if st := drainSeqState(sess, dA, s); !st.claimed {
@@ -96,7 +96,7 @@ func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 	m := o.mark()
 	done := make(chan struct{})
 	go func() {
-		sess.recoverDrains(c, nil)
+		sess.recoverDrains(c)
 		close(done)
 	}()
 	if !o.waitSends(m, 1, testSubjectIs(testConsumerInfoSubject(durA)), 2*time.Second) {
@@ -130,10 +130,10 @@ func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 func testPendingFixture(t *testing.T) (*testInflightEnv, string, []uint16, map[mqttPendingRef]struct{}) {
 	t.Helper()
 	e := testNewInflightEnv(t, "client-redeliver-"+nuid.Next())
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	var pis []uint16
 	for _, seq := range []uint64{910, 911, 912} {
-		pis = append(pis, e.track(t, dur, seq, 2))
+		pis = append(pis, e.track(t, dur, seq, 1))
 	}
 	e.sess.mu.Lock()
 	snapshot := mqttPendingRefs(e.sess.pendingPublish)
@@ -152,7 +152,7 @@ func TestRedeliveryIndeterminateLoadKeepsItsDelivery(t *testing.T) {
 	}
 	e.asm.jsa.testDropRequest.Store(&drop)
 	t.Cleanup(func() { e.asm.jsa.testDropRequest.Store(nil) })
-	e.sess.resendPendingRedelivery(e.c, snapshot, nil)
+	e.sess.resendPendingRedelivery(e.c, snapshot)
 
 	e.sess.mu.Lock()
 	ack := e.sess.pendingPublish[pis[1]]

@@ -37,10 +37,9 @@ import (
 // reasons are structural rather than stylistic:
 //
 //   - a per-subscription flag cannot be armed before the subscription exists,
-//     and ensurePubRelConsumerSubscription installs its delivery subscription
-//     with a bare c.processSub whose NATS handler goes live BEFORE processSub
-//     returns — so a queued PUBREL can enter its callback before any
-//     per-subscription metadata has been attached at all;
+//     and c.processSub makes the NATS handler live BEFORE it returns — so a
+//     queued delivery can enter its callback before any per-subscription
+//     metadata has been attached at all;
 //   - a per-subscription gate that has been RELEASED is indistinguishable from
 //     one that never existed, so a refusal cannot express "woken, and still not
 //     allowed to transmit" that way.

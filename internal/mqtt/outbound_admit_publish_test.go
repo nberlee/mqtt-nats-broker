@@ -87,10 +87,12 @@ func testPlantResourceProv(t *testing.T, e *testOutboundEnv, inc string, kind mq
 	return r, resp.Sequence
 }
 
+// testAdmission composes the admission of one QoS 1 delivery that names its source. A QoS 2 exchange
+// stores its own message and names no source (testAdmitQoS).
 func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint64,
 	txn string, pi uint16, deps []mqttResourceDependency) *mqttPublishAdmission {
 	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	// THE STANDING LEDGER. An admission allocates its obligation's duty ordinal from it, so a
@@ -105,7 +107,7 @@ func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint
 			// THE EXCHANGE NONCE IS THE REGISTER'S LINEAGE, not an independent mint: Lin is
 			// per-obligation where the register's own Nonce is per-allocation.
 			ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: reg.Lin,
-			PI: pi, QoS: 2, Phase: mqttExchangePublish,
+			PI: pi, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: txn, Tenure: auth.Tenure,
 		},
 		Register: reg,
@@ -114,25 +116,23 @@ func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint
 	}
 }
 
-// TestPublishAdmissionIsOneTransaction is the checkpoint Codex named: the ordinary QoS 2
-// admission carrying its register, its marker, its exchange and its dependency increments in
-// ONE transition.
+// TestPublishAdmissionIsOneTransaction: an admission carries its register, its marker, its exchange
+// and every dependency increment in ONE transition.
 //
-// Today the register lands on its own, so a teardown can delete the consumer carrying an
-// obligation's PUBREC evidence without ever knowing the obligation depended on it. Here the
-// dependency is incremented in the same batch that admits the obligation, so there is no
-// interval in which one exists without the other.
+// A register landing on its own would let a teardown delete a consumer the obligation needs without
+// ever knowing it depended on it. The dependencies are incremented in the batch that admits the
+// obligation, so there is no interval in which one exists without the other.
 func TestPublishAdmissionIsOneTransaction(t *testing.T) {
 	e, done := testNewEnv(t, "f105-admitpub")
 	defer done()
 
 	auth, authSeq := e.bootstrap(t, "txn-1")
 	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	rel, relSeq := testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
+	other, otherSeq := testPlantResource(t, e, "inc-other", mqttResourceSourceConsumer)
 
 	adm := testAdmission(e, auth, authSeq, "txn-p1", 7, []mqttResourceDependency{
 		{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay},
-		{Resource: rel, Seq: relSeq, Role: mqttRoleCanonicalPubRel},
+		{Resource: other, Seq: otherSeq, Role: mqttRoleSourceReplay},
 	})
 	tr, err := mqttAdmitPublishTransition(adm)
 	if err != nil {
@@ -158,7 +158,7 @@ func TestPublishAdmissionIsOneTransaction(t *testing.T) {
 	if _, derr := mqttDecodeOutboundExchange(xmsg.Data, e.id, e.epoch, testGen, adm.Exchange.Nonce); derr != nil {
 		t.Fatalf("the exchange does not decode: %v", derr)
 	}
-	for _, inc := range []string{"inc-src", "inc-rel"} {
+	for _, inc := range []string{"inc-src", "inc-other"} {
 		rmsg, rerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
 			mqttResourceSubject(getHash(e.id), testGen, inc))
 		if rerr != nil {
@@ -262,7 +262,7 @@ func TestPublishAdmissionRefusesWithoutAuthority(t *testing.T) {
 		t.Fatalf("an exchange and register allocating different identifiers were admitted")
 	}
 	bad = testAdmission(e, auth, authSeq, "txn-q", 7, nil)
-	bad.Exchange.QoS = 1
+	bad.Exchange.QoS = 2
 	if _, err := mqttAdmitPublishTransition(bad); err == nil {
 		t.Fatalf("an exchange and register carrying different QoS were admitted")
 	}
@@ -292,7 +292,7 @@ func TestPublishAdmissionNeverReplacesARegister(t *testing.T) {
 	// looks free to anything reasoning from the marker's absence.
 	regSubj := mqttInflightSubject(getHash(e.id), testGen, 7)
 	prior := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	priorSeq, err := e.asm.jsa.storeInflightCAS(regSubj, 0, prior)
@@ -324,7 +324,7 @@ func TestPublishAdmissionNeverReplacesARegister(t *testing.T) {
 	// already hold. See outbound_replace_register_test.go for both modes and every arm.
 	hand := testAdmitNothing(e, auth, authSeq, "txn-hand")
 	body, merr := json.Marshal(freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 2, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 2, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	}))
 	if merr != nil {
@@ -386,7 +386,7 @@ func TestCreateAdmissionRefusesAnotherLineage(t *testing.T) {
 		t.Fatalf("the authority does not load back: status %v", al.status)
 	}
 	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	other := mqttNewInflightNonce()
@@ -488,8 +488,7 @@ func TestExchangeNonceIsTheRegisterLineage(t *testing.T) {
 // testAdmissionRole is the role an admission takes on a resource of this KIND.
 //
 // Derived from the resource rather than passed in, because at ADMISSION the role is not a
-// choice: a delivery consumer is needed so the delivery can be replayed, and the PUBREL
-// consumer is needed to carry the release obligation. The one remaining role,
+// choice: a delivery consumer is needed so the delivery can be replayed. The other role,
 // retained-material, is taken by the retained admission route on the payload it replays, and a
 // fixture that wanted it would name it explicitly.
 //
@@ -504,8 +503,6 @@ func testAdmissionRole(t *testing.T, e *testOutboundEnv, inc string) mqttResourc
 		t.Fatalf("the fixture cannot read resource %q to say why it is needed: %v", inc, err)
 	}
 	switch res.Kind {
-	case mqttResourcePubRelConsumer:
-		return mqttRoleCanonicalPubRel
 	case mqttResourceSourceConsumer, mqttResourceRetainedPayload:
 		return mqttRoleSourceReplay
 	}
@@ -522,7 +519,7 @@ func testAdmissionRole(t *testing.T, e *testOutboundEnv, inc string) mqttResourc
 func testAdmitOn(t *testing.T, e *testOutboundEnv, txn string, pi uint16, incs ...string) string {
 	t.Helper()
 	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
@@ -545,16 +542,18 @@ func testAdmitOn(t *testing.T, e *testOutboundEnv, txn string, pi uint16, incs .
 	return reg.Lin
 }
 
-// testFinishExchange walks one QoS 2 exchange to TERMINAL durably, through the operation
-// surface.
+// testFinishExchange walks one exchange to TERMINAL durably, through the operation surface: a
+// PUBACK at QoS 1, a PUBREC and a PUBCOMP at QoS 2.
 //
 // Every step is an arbitrated transition. A test that reached terminal by writing the record
 // would be asserting the very thing a dependency release is required to PROVE.
 func testFinishExchange(t *testing.T, e *testOutboundEnv, nonce string) {
 	t.Helper()
-	for _, to := range []mqttExchangePhase{
-		mqttExchangePubRecObserved, mqttExchangeTerminal,
-	} {
+	phases := []mqttExchangePhase{mqttExchangeTerminal}
+	if x, _ := testLoadExchange(t, e, testGen, nonce); x.QoS == 2 {
+		phases = []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminal}
+	}
+	for _, to := range phases {
 		if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, to); err != nil {
 			t.Fatalf("advancing %q to %d was refused: %v", nonce, to, err)
 		}

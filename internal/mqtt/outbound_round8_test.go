@@ -39,8 +39,11 @@ func TestRefusedPublishReceivedHasAnEndingOfItsOwn(t *testing.T) {
 	defer done()
 
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	const inc = "inc-txn-adm" // the stored copy it depends on
+	if res, _ := testBoundaryLoadResource(t, e, inc); len(res.Deps) != 1 {
+		t.Fatalf("fixture: the copy names %v, want its one obligation", res.Deps)
+	}
 
 	// THE REFUSAL ENDS IT, straight from the publish, through the write boundary.
 	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
@@ -60,11 +63,15 @@ func TestRefusedPublishReceivedHasAnEndingOfItsOwn(t *testing.T) {
 		t.Fatalf("the refused exchange stands at phase %d, want rejected", end.Phase)
 	}
 
-	// AND IT IS AN ENDING: the resource it depends on is released over it, exactly as over a
-	// completion, because nothing further can be emitted for it (issue #107 7c-lc: release-owed,
-	// then released by a release-holds batch over the stored ending).
-	testReleaseOwed(t, e, nonce)
-	res, _ := testBoundaryLoadResource(t, e, "inc-src")
+	// AND IT IS AN ENDING: the copy it depends on is released over it, exactly as over a
+	// completion, because nothing further can be emitted for it: the copy's reclamation closes the
+	// manifest, then releases the edge over the stored ending.
+	for range 2 {
+		if step, err := e.asm.jsa.reclaimRetainedPayloadStep(e.asm, e.id, e.epoch, testGen, inc); step != mqttReclaimProgress {
+			t.Fatalf("the refused delivery's copy is not reclaimed: %v (%v)", step, err)
+		}
+	}
+	res, _ := testBoundaryLoadResource(t, e, inc)
 	if len(res.Deps) != 0 {
 		t.Fatalf("the resource still names %v after its only obligation was refused", res.Deps)
 	}
@@ -112,8 +119,7 @@ func TestRefusedPublishReceivedWaitsForItsDrain(t *testing.T) {
 	defer done()
 
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 2, "inc-src")
+	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 2)
 	jsa := &e.asm.jsa
 
 	// A retransmission this broker acquired is still executing.
@@ -152,7 +158,7 @@ func TestRefusedPublishReceivedWaitsForItsDrain(t *testing.T) {
 		t.Fatalf("a refused refusal moved the exchange to phase %d", x.Phase)
 	}
 	// The dependency stays held: nothing ended.
-	if err := testReleaseDependency(t, e, "inc-src", nonce, "txn-early"); err == nil {
+	if err := testReleaseDependency(t, e, "inc-txn-adm", nonce, "txn-early"); err == nil {
 		t.Fatalf("a refusal that was never recorded released its dependency")
 	}
 
@@ -263,7 +269,7 @@ func TestMarkerMembersAreShapedAndCreateOnly(t *testing.T) {
 	if derr != nil {
 		t.Fatalf("the committed register does not decode: %v", derr)
 	}
-	if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, standing.Lin, mqttExchangeRejected); err != nil {
+	if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, standing.Lin, mqttExchangeTerminal); err != nil {
 		t.Fatalf("ending the standing obligation was refused: %v", err)
 	}
 	// The ending re-phased the register in its own batch: delete it at the sequence it stands at.

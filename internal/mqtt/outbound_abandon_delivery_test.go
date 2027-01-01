@@ -45,17 +45,17 @@ func testAbandonAdmitted(t *testing.T, clientID string, qos byte) *testAbandonFi
 	}
 	f.e.sess.mu.Lock()
 	ent := f.e.sess.pendingPublish[f.pi]
-	mapped := f.e.sess.cpending[testRealPubRelSrcDur][f.sseq] == f.pi
+	mapped := f.e.sess.cpending[testSharedSrcDur][f.sseq] == f.pi
 	f.e.sess.mu.Unlock()
 	if ent == nil || ent.ev.lin != f.lin || !mapped {
 		t.Fatalf("fixture: the restored entry and mapping must stand: %+v mapped=%v", ent, mapped)
 	}
 	testCustodyRM1(t, f.e.sess)
-	return &testAbandonFix{testWithdrawFix: f, reply: testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2)}
+	return &testAbandonFix{testWithdrawFix: f, reply: testInflightAckSubject(testSharedSrcDur, f.sseq, 2)}
 }
 
 func (f *testAbandonFix) deny() mqttAbandonResult {
-	return f.e.sess.releaseTransmittedIdentifier(f.e.c, testRealPubRelSrcDur, f.reply)
+	return f.e.sess.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, f.reply)
 }
 
 func (f *testAbandonFix) requireAbandoned(t *testing.T) {
@@ -76,7 +76,7 @@ func (f *testAbandonFix) requireAbandoned(t *testing.T) {
 // Mutation M25a: the ordinary arm skipped (HEAD untrack only) -> the exchange stays Publish.
 func TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-basic", 2)
+	f := testAbandonAdmitted(t, "abandon-basic", 1)
 	if r := f.deny(); r != mqttAbandonDone {
 		t.Fatalf("the deny established %v, want the abandonment", r)
 	}
@@ -84,8 +84,8 @@ func TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier(t *testing.T) {
 	sess := f.e.sess
 	sess.mu.Lock()
 	_, ent := sess.pendingPublish[f.pi]
-	_, mapped := sess.cpending[testRealPubRelSrcDur][f.sseq]
-	suppressed := sess.sourceRetiredLocked(testRealPubRelSrcDur, f.sseq)
+	_, mapped := sess.cpending[testSharedSrcDur][f.sseq]
+	suppressed := sess.sourceRetiredLocked(testSharedSrcDur, f.sseq)
 	sess.mu.Unlock()
 	if ent || mapped || !suppressed {
 		t.Fatalf("memory after the abandonment: entry=%v mapping=%v suppressed=%v", ent, mapped, suppressed)
@@ -105,7 +105,7 @@ func TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier(t *testing.T) {
 // Mutation M26: the census adopts no DeliveryAbandoned exchange.
 func TestAbandonedIdentifierSurvivesColdReconstruction(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-cold", 2)
+	f := testAbandonAdmitted(t, "abandon-cold", 1)
 	if r := f.deny(); r != mqttAbandonDone {
 		t.Fatalf("deny: %v", r)
 	}
@@ -134,16 +134,13 @@ func TestAbandonedIdentifierSurvivesColdReconstruction(t *testing.T) {
 	}
 }
 
-// T27. A QoS 2 restored PUBLISH whose PUBREC was lost is abandoned the same way and its
+// T27. A stored QoS 2 PUBLISH whose PUBREC was lost is abandoned the same way and its
 // identifier is held.
 //
 // Mutation M27: releasing the charge also drops the identifier hold -> handed out.
 func TestAbandonedQoS2IdentifierIsHeld(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-qos2", 2)
-	if r := f.deny(); r != mqttAbandonDone {
-		t.Fatalf("deny: %v", r)
-	}
+	f := testAbandonedDelivery(t, "abandon-qos2", 2)
 	f.requireAbandoned(t)
 	testCustodyEventually(t, "the charge released", func() bool { return testCustodyCapacity(f.e.sess) == 1 })
 	if got := testCustodyMints(f.e.sess, f.pi); got == f.pi {
@@ -172,13 +169,13 @@ func TestAbandonVetoesACurrentConnectionAcquisition(t *testing.T) {
 	if e.sess.cpending == nil {
 		e.sess.cpending = map[string]map[uint64]uint16{}
 	}
-	if e.sess.cpending[testRealPubRelSrcDur] == nil {
-		e.sess.cpending[testRealPubRelSrcDur] = map[uint64]uint16{}
+	if e.sess.cpending[testSharedSrcDur] == nil {
+		e.sess.cpending[testSharedSrcDur] = map[uint64]uint16{}
 	}
-	e.sess.cpending[testRealPubRelSrcDur][testRealPubRelSrcSeq] = pi
+	e.sess.cpending[testSharedSrcDur][testSharedSrcSeq] = pi
 	e.sess.mu.Unlock()
-	r := e.sess.releaseTransmittedIdentifier(e.c, testRealPubRelSrcDur,
-		testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 2))
+	r := e.sess.releaseTransmittedIdentifier(e.c, testSharedSrcDur,
+		testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 2))
 	if r != mqttAbandonPending {
 		t.Fatalf("a delivery acquired under this connection's tenure was %v, want pending", r)
 	}
@@ -198,7 +195,7 @@ func TestAbandonVetoesACurrentConnectionAcquisition(t *testing.T) {
 // moved register.
 func TestAbandonIsFencedByTheRegister(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-fence", 2)
+	f := testAbandonAdmitted(t, "abandon-fence", 1)
 	var moved atomic.Bool
 	var attempts atomic.Int32
 	f.e.asm.mu.Lock()
@@ -253,7 +250,7 @@ func TestAbandonBoundaryRefusesForgedBatches(t *testing.T) {
 				reg.Lin = mqttNewInflightNonce()
 				return true, false
 			}},
-		{name: "cancelled on the successor", want: "cancellation or retirement mark",
+		{name: "cancelled on the successor", want: "a canonical PUBREL, or a cancellation",
 			mutate: func(_ *mqttAuthorityTransition, reg *mqttInflightRecord, _ *mqttOutboundExchange) (bool, bool) {
 				// issue #90: with its provenance, so the forgery reaches the abandonment rule.
 				reg.Cancelled, reg.CancelOrigin = true, mqttCancelOriginOccupant
@@ -302,7 +299,7 @@ func TestAbandonBoundaryRefusesForgedBatches(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testAbandonAdmitted(t, "abandon-forged-"+strings.ReplaceAll(tc.name, " ", "-"), 2)
+			f := testAbandonAdmitted(t, "abandon-forged-"+strings.ReplaceAll(tc.name, " ", "-"), 1)
 			jsa := &f.e.asm.jsa
 			auth, authSeq, err := jsa.servingAuthority(f.e.sess.id, f.e.asm.sessStreamEpoch)
 			if err != nil {
@@ -354,7 +351,7 @@ func TestAbandonBoundaryRefusesForgedBatches(t *testing.T) {
 // Mutation M31: unresolved treated as abandoned -> the entry is untracked.
 func TestAbandonUnresolvedIsPending(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-unresolved", 2)
+	f := testAbandonAdmitted(t, "abandon-unresolved", 1)
 	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		if tr.Attempt.Kind == mqttTransitionAbandonDelivery {
 			return 0, errors.New("test: the batch's response was lost")
@@ -373,7 +370,7 @@ func TestAbandonUnresolvedIsPending(t *testing.T) {
 	}
 	f.e.sess.mu.Lock()
 	_, ent := f.e.sess.pendingPublish[f.pi]
-	_, mapped := f.e.sess.cpending[testRealPubRelSrcDur][f.sseq]
+	_, mapped := f.e.sess.cpending[testSharedSrcDur][f.sseq]
 	f.e.sess.mu.Unlock()
 	if !ent || !mapped {
 		t.Fatalf("an unresolved abandonment untracked the delivery: entry=%v mapping=%v", ent, mapped)
@@ -389,9 +386,9 @@ func TestAbandonUnresolvedIsPending(t *testing.T) {
 // Mutation M32c: the same-object removal skipped.
 func TestAbandonedDeliveryRecovery(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-recovery", 2)
+	f := testAbandonAdmitted(t, "abandon-recovery", 1)
 	// The batch lands, but memory is left exactly as it was (the crash after the commit).
-	ev := mqttDenyEvidence{Gen: f.gen, Subject: f.subject, Dur: testRealPubRelSrcDur, Seq: f.sseq, Nonce: f.nonce,
+	ev := mqttDenyEvidence{Gen: f.gen, Subject: f.subject, Dur: testSharedSrcDur, Seq: f.sseq, Nonce: f.nonce,
 		Lin: f.lin, PI: f.pi, Reason: mqttAbandonReasonACLDeny, Reply: f.reply}
 	ent, ok := f.e.c.outboundEntitlement()
 	if !ok {
@@ -413,8 +410,8 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 	}
 	f.e.sess.mu.Lock()
 	_, entB := f.e.sess.pendingPublish[f.pi]
-	_, mappedB := f.e.sess.cpending[testRealPubRelSrcDur][f.sseq]
-	supB := f.e.sess.sourceRetiredLocked(testRealPubRelSrcDur, f.sseq)
+	_, mappedB := f.e.sess.cpending[testSharedSrcDur][f.sseq]
+	supB := f.e.sess.sourceRetiredLocked(testSharedSrcDur, f.sseq)
 	f.e.sess.mu.Unlock()
 	if entB || mappedB || !supB {
 		t.Fatalf("same-object recovery: entry=%v mapping=%v suppressed=%v", entB, mappedB, supB)
@@ -430,8 +427,8 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 	}
 	restored.mu.Lock()
 	_, entA := restored.pendingPublish[f.pi]
-	_, mappedA := restored.cpending[testRealPubRelSrcDur][f.sseq]
-	supA := restored.sourceRetiredLocked(testRealPubRelSrcDur, f.sseq)
+	_, mappedA := restored.cpending[testSharedSrcDur][f.sseq]
+	supA := restored.sourceRetiredLocked(testSharedSrcDur, f.sseq)
 	restored.mu.Unlock()
 	if entA || mappedA || !supA {
 		t.Fatalf("cold recovery: entry=%v mapping=%v suppressed=%v", entA, mappedA, supA)
@@ -444,7 +441,7 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 // Mutation M33: abandonment invoked from deleteInflightRegisterFor.
 func TestAbandonmentOnlyForTheOrdinaryTerminalDeny(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "abandon-controls", 2)
+	f := testWithdrawAdmitted(t, "abandon-controls", 1)
 	ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 	_ = f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true)
 	cur, seq := f.register(t)
@@ -470,7 +467,7 @@ func TestAbandonmentOnlyForTheOrdinaryTerminalDeny(t *testing.T) {
 	}
 	// The GENERIC register delete (source completion's route, among others), driven for a
 	// transmitted ordinary delivery with its connection bound: it deletes, it never abandons.
-	g := testAbandonAdmitted(t, "abandon-controls-generic", 2)
+	g := testAbandonAdmitted(t, "abandon-controls-generic", 1)
 	g.e.sess.mu.Lock()
 	g.e.sess.c = g.e.c
 	ent := g.e.sess.pendingPublish[g.pi]
@@ -488,7 +485,7 @@ func TestAbandonmentOnlyForTheOrdinaryTerminalDeny(t *testing.T) {
 // Mutation M34: condemn-and-ack as HEAD -> the entry is untracked.
 func TestAbandonWaitsForAnOpenSection(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-section", 2)
+	f := testAbandonAdmitted(t, "abandon-section", 1)
 	f.e.sess.mu.Lock()
 	f.e.sess.pendingPublish[f.pi].sendNonce = mqttNewInflightNonce()
 	f.e.sess.mu.Unlock()
@@ -655,13 +652,13 @@ func TestRegisterOnlyReplacementKeepsItsAcquisitionHistory(t *testing.T) {
 	e.sess.mu.Lock()
 	e.sess.pendingPublish[pi].regNonce = fresh.Nonce
 	e.sess.pendingPublish[pi].ev.lin = after.Lin
-	if e.sess.cpending[testRealPubRelSrcDur] == nil {
-		e.sess.cpending[testRealPubRelSrcDur] = map[uint64]uint16{}
+	if e.sess.cpending[testSharedSrcDur] == nil {
+		e.sess.cpending[testSharedSrcDur] = map[uint64]uint16{}
 	}
-	e.sess.cpending[testRealPubRelSrcDur][testRealPubRelSrcSeq] = pi
+	e.sess.cpending[testSharedSrcDur][testSharedSrcSeq] = pi
 	e.sess.mu.Unlock()
-	if r := e.sess.releaseTransmittedIdentifier(e.c, testRealPubRelSrcDur,
-		testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)); r != mqttAbandonPending {
+	if r := e.sess.releaseTransmittedIdentifier(e.c, testSharedSrcDur,
+		testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 2)); r != mqttAbandonPending {
 		t.Fatalf("the deny after a register-only replacement returned %v: the current-tenure acquisition "+
 			"was lost with the counter", r)
 	}
@@ -685,7 +682,7 @@ func testAbandonRegisterAt(t *testing.T, e *testInflightEnv, subject string) (*m
 // Mutation M38: the classifier keeps its enumerated list -> Withheld.
 func TestAbandonedExchangeDutyResolves(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-duty", 2)
+	f := testAbandonAdmitted(t, "abandon-duty", 1)
 	if r := f.deny(); r != mqttAbandonDone {
 		t.Fatalf("deny: %v", r)
 	}
@@ -775,17 +772,17 @@ func TestDrainClaimedDeliveryIsNotAbandoned(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			f := testAbandonAdmitted(t, "abandon-drain-"+tc.name, 2)
+			f := testAbandonAdmitted(t, "abandon-drain-"+tc.name, 1)
 			sess := f.e.sess
 			sess.mu.Lock()
 			sess.restoreDrainLocked("sid-"+tc.name, mqttDrainFromPersisted(&mqttPersistedDrain{
-				Cons: &ConsumerConfig{Durable: testRealPubRelSrcDur}, QoS: tc.drainQoS,
+				Cons: &ConsumerConfig{Durable: testSharedSrcDur}, QoS: tc.drainQoS,
 				Started: []mqttPersistedDrainSeq{{Seq: f.sseq, PI: f.pi}},
 			}))
 			if tc.drainsOnly {
-				delete(sess.drainByDur, testRealPubRelSrcDur)
+				delete(sess.drainByDur, testSharedSrcDur)
 			}
-			st := sess.drainSeqLocked(testRealPubRelSrcDur, f.sseq)
+			st := sess.drainSeqLocked(testSharedSrcDur, f.sseq)
 			sess.mu.Unlock()
 			if st == nil || !st.claimed {
 				t.Fatal("fixture: the drain must claim the restored delivery")
@@ -798,13 +795,13 @@ func TestDrainClaimedDeliveryIsNotAbandoned(t *testing.T) {
 	}
 	t.Run("restored-before-deny", func(t *testing.T) {
 		t.Parallel()
-		f := testAbandonAdmitted(t, "abandon-drain-cold", 2)
+		f := testAbandonAdmitted(t, "abandon-drain-cold", 1)
 		restored, _, err := f.e.asm.createOrRestoreSession(f.e.sess.id, f.e.s.getOpts())
 		if err != nil || restored == f.e.sess {
 			t.Fatalf("createOrRestoreSession: %v", err)
 		}
 		restored.restoreDrainsFromRecord(&mqttPersistedSession{Drains: map[string]*mqttPersistedDrain{
-			"sid-cold": {Cons: &ConsumerConfig{Durable: testRealPubRelSrcDur}, QoS: 1,
+			"sid-cold": {Cons: &ConsumerConfig{Durable: testSharedSrcDur}, QoS: 1,
 				Started: []mqttPersistedDrainSeq{{Seq: f.sseq, PI: f.pi}}},
 		}})
 		if _, err := restored.recoverInflightRegisters(f.e.c); err != nil {
@@ -814,7 +811,7 @@ func TestDrainClaimedDeliveryIsNotAbandoned(t *testing.T) {
 		restored.mu.Lock()
 		restored.c = f.e.c
 		restored.mu.Unlock()
-		if r := restored.releaseTransmittedIdentifier(f.e.c, testRealPubRelSrcDur, f.reply); r != mqttAbandonNone {
+		if r := restored.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, f.reply); r != mqttAbandonNone {
 			t.Fatalf("a record-restored drain claim was abandoned: %v", r)
 		}
 		if x := f.exchange(t); x.Phase != mqttExchangePublish {
@@ -855,7 +852,7 @@ func testAbandonRequireHeldNotAbandoned(t *testing.T, f *testAbandonFix) {
 //
 // Mutation M44: drainClaimEligibleLocked ignores the in-flight mark -> eligible.
 func TestAbandoningDeliveryIsNotDrainEligible(t *testing.T) {
-	f := testAbandonAdmitted(t, "abandon-drain-owner", 2)
+	f := testAbandonAdmitted(t, "abandon-drain-owner", 1)
 	w := testUnitCInstallDisposal(t, f)
 	f.e.sess.mu.Lock()
 	defer f.e.sess.mu.Unlock()
@@ -871,7 +868,7 @@ func TestAbandoningDeliveryIsNotDrainEligible(t *testing.T) {
 // Mutation M32d: the callback's suppression check removed -> a fresh identifier is allocated.
 func TestAbandonedSourceReofferIsSuppressedAtTheCallback(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-callback", 2)
+	f := testAbandonAdmitted(t, "abandon-callback", 1)
 	if r := f.deny(); r != mqttAbandonDone {
 		t.Fatalf("deny: %v", r)
 	}
@@ -886,12 +883,12 @@ func TestAbandonedSourceReofferIsSuppressedAtTheCallback(t *testing.T) {
 	rmsg := append(append([]byte(nil), hdr...), "abandoned"...)
 	pc := &client{kind: JETSTREAM}
 	pc.pa.hdr = len(hdr)
-	sub := &subscription{client: f.e.c, mqtt: &mqttSub{qos: 1, jsDur: testRealPubRelSrcDur}}
+	sub := &subscription{client: f.e.c, mqtt: &mqttSub{qos: 1, jsDur: testSharedSrcDur}}
 	mqttDeliverMsgCbQoS12(sub, pc, nil, mqttStreamSubjectPrefix+"foo.bar", f.reply, rmsg)
 	sess.mu.Lock()
 	after := len(sess.pendingPublish)
 	afterPI := sess.last_pi
-	_, mapped := sess.cpending[testRealPubRelSrcDur][f.sseq]
+	_, mapped := sess.cpending[testSharedSrcDur][f.sseq]
 	sess.mu.Unlock()
 	if after != before || afterPI != lastPI || mapped {
 		t.Fatalf("the abandoned source was re-offered into a delivery: entries %d->%d, last_pi %d->%d, mapped=%v",
@@ -918,7 +915,7 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 	t.Parallel()
 	t.Run("in-flight-then-settled", func(t *testing.T) {
 		t.Parallel()
-		f := testAbandonAdmitted(t, "abandon-fence-settled", 2)
+		f := testAbandonAdmitted(t, "abandon-fence-settled", 1)
 		var eligibleInFlight atomic.Bool
 		f.e.asm.mu.Lock()
 		f.e.asm.testAbandonDelivery = func(req *mqttAbandonDeliveryRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -942,7 +939,7 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 	})
 	t.Run("unresolved-keeps-the-fence", func(t *testing.T) {
 		t.Parallel()
-		f := testAbandonAdmitted(t, "abandon-fence-unresolved", 2)
+		f := testAbandonAdmitted(t, "abandon-fence-unresolved", 1)
 		var fault atomic.Bool
 		fault.Store(true)
 		hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
@@ -980,7 +977,7 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 	})
 	t.Run("overlapping-deny", func(t *testing.T) {
 		t.Parallel()
-		f := testAbandonAdmitted(t, "abandon-fence-overlap", 2)
+		f := testAbandonAdmitted(t, "abandon-fence-overlap", 1)
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var writes atomic.Int32
@@ -1020,7 +1017,7 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 // Mutation M46c: a LANDED retained handle is not taken as the answer -> the retry issues a new op.
 func TestUnsettledAbandonmentOutlivesAFailedRetry(t *testing.T) {
 	t.Parallel()
-	f := testAbandonAdmitted(t, "abandon-unsettled-retry", 2)
+	f := testAbandonAdmitted(t, "abandon-unsettled-retry", 1)
 	var unresolved, readFault atomic.Bool
 	unresolved.Store(true)
 	var commits atomic.Int32

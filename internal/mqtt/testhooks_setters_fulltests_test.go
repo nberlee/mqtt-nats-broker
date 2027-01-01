@@ -68,18 +68,6 @@ func setMQTTTestForcedLeaveCommitHook(h func()) func() {
 	return mqttTestRestoreOnce(func() { mqttTestForcedLeaveCommitHookV.Store(prev) })
 }
 
-// setMQTTTestPubRelSubFailHook installs (or, with nil, clears) the PUBREL
-// subscription failure hook and returns a function that restores the previous value.
-func setMQTTTestPubRelSubFailHook(h func() error) func() {
-	prev := mqttTestPubRelSubFailHookV.Load()
-	if h == nil {
-		mqttTestPubRelSubFailHookV.Store(nil)
-	} else {
-		mqttTestPubRelSubFailHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPubRelSubFailHookV.Store(prev) })
-}
-
 // setMQTTTestDeliveryOfferedHook installs (or, with nil, clears) the delivery offer hook and
 // returns a function that restores the previous value.
 func setMQTTTestDeliveryOfferedHook(h func(sub *subscription, reply string)) func() {
@@ -146,46 +134,6 @@ func setMQTTTestSessRecordBodyHook(h func(sess *mqttSession, body []byte)) func(
 		mqttTestSessRecordBodyHookV.Store(&h)
 	}
 	return mqttTestRestoreOnce(func() { mqttTestSessRecordBodyHookV.Store(prev) })
-}
-
-func setMQTTTestPubRelPreForwardHook(h func()) func() {
-	prev := mqttTestPubRelPreForwardHookV.Load()
-	if h == nil {
-		mqttTestPubRelPreForwardHookV.Store(nil)
-	} else {
-		mqttTestPubRelPreForwardHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPubRelPreForwardHookV.Store(prev) })
-}
-
-func setMQTTTestPublishDrainedPause(h func(pi uint16)) func() {
-	prev := mqttTestPublishDrainedPauseV.Load()
-	if h == nil {
-		mqttTestPublishDrainedPauseV.Store(nil)
-	} else {
-		mqttTestPublishDrainedPauseV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPublishDrainedPauseV.Store(prev) })
-}
-
-func setMQTTTestPubRelDeliveryDelay(h func()) func() {
-	prev := mqttTestPubRelDeliveryDelayV.Load()
-	if h == nil {
-		mqttTestPubRelDeliveryDelayV.Store(nil)
-	} else {
-		mqttTestPubRelDeliveryDelayV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPubRelDeliveryDelayV.Store(prev) })
-}
-
-func setMQTTTestPubRelDeliveryDoneHook(h func(sub *subscription, reply string)) func() {
-	prev := mqttTestPubRelDeliveryDoneHookV.Load()
-	if h == nil {
-		mqttTestPubRelDeliveryDoneHookV.Store(nil)
-	} else {
-		mqttTestPubRelDeliveryDoneHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPubRelDeliveryDoneHookV.Store(prev) })
 }
 
 func setMQTTTestMixedSiteFrame(h func(c *client, site string, frame []byte)) func() {
@@ -278,4 +226,14 @@ func setMQTTTestShutdownBeforeQuitHook(h func(s *Server)) func() {
 		mqttTestShutdownBeforeQuitV.Store(&h)
 	}
 	return mqttTestRestoreOnce(func() { mqttTestShutdownBeforeQuitV.Store(prev) })
+}
+
+func setMQTTTestPublishDrainedPause(h func(pi uint16)) func() {
+	prev := mqttTestPublishDrainedPauseV.Load()
+	if h == nil {
+		mqttTestPublishDrainedPauseV.Store(nil)
+	} else {
+		mqttTestPublishDrainedPauseV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestPublishDrainedPauseV.Store(prev) })
 }

@@ -21,8 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // T36's LIFECYCLE rows (issue #90 plan rev 20, consult C6 rows 1-17): every cancellation runs
@@ -57,7 +55,7 @@ func t36FailedSaveRows() []t36Row {
 	}
 }
 
-// t36Fix is one ordinary (QoS 2) allocation, tracked as a delivery callback tracks it, with its
+// t36Fix is one shared QoS 1 allocation, tracked as a delivery callback tracks it, with its
 // admission's prerequisites standing.
 type t36Fix struct {
 	e       *testInflightEnv
@@ -73,7 +71,7 @@ type t36Fix struct {
 func newT36Fix(t *testing.T, clientID string) *t36Fix {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
-	f := &t36Fix{e: e, dur: e.sess.idHash + "_" + nuid.Next(), qos: 2}
+	f := &t36Fix{e: e, dur: e.sharedDur(t), qos: 1}
 	f.sseq = e.publishSource(t, f.dur)
 	e.admissionPrerequisites(t, f.dur, f.qos)
 	e.acceptUnderServingAuthority(t)
@@ -126,13 +124,13 @@ func (f *t36Fix) cancelUnderReservation(t *testing.T) {
 		}
 	}
 	f.e.asm.mu.Unlock()
-	if f.admit() || !once.Load() {
+	if f.admit(t) || !once.Load() {
 		t.Fatalf("fixture: the admission must be cancelled under its reservation (cancelled=%v)", once.Load())
 	}
 }
 
-func (f *t36Fix) admit() bool {
-	return f.e.sess.admitInflightPublish(f.e.c, f.pi, f.qos, f.dur, f.sseq, f.nonce, nil)
+func (f *t36Fix) admit(t *testing.T) bool {
+	return f.e.admitTracked(t, f.pi, f.dur, f.sseq, f.nonce, nil)
 }
 
 func (f *t36Fix) register(t *testing.T) (*mqttInflightRecord, *StoredMsg) {
@@ -183,9 +181,9 @@ func (f *t36Fix) disposeFence(t *testing.T) {
 // every row requires preserved.
 func (f *t36Fix) independent(t *testing.T) (uint16, string) {
 	t.Helper()
-	dur := f.e.sess.idHash + "_" + nuid.Next()
+	dur := f.e.sharedDur(t)
 	sseq := f.e.publishSource(t, dur)
-	pi := f.e.trackAdmitted(t, dur, sseq, 2)
+	pi := f.e.track(t, dur, sseq, 1)
 	return pi, f.e.nonceOf(pi)
 }
 
@@ -257,7 +255,7 @@ func t36Row01PreWriteCancellation(t *testing.T) {
 		}
 	}
 	f.e.asm.mu.Unlock()
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be admitted")
 	}
 	if !reached.Load() {
@@ -311,7 +309,7 @@ func t36Row02FenceWins(t *testing.T) {
 				f.e.asm.jsa.testTransitionCommit.Store(&hook)
 				t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
 			}
-			if f.admit() {
+			if f.admit(t) {
 				t.Fatal("a cancelled allocation must not be admitted")
 			}
 			if fseq == 0 {
@@ -360,7 +358,7 @@ func t36Row03AdmissionWins(t *testing.T) {
 		return out, err
 	}
 	f.e.asm.mu.Unlock()
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be released for sending")
 	}
 	if !once.Load() {
@@ -402,7 +400,7 @@ func t36UnresolvedAdmission(t *testing.T, f *t36Fix) (release func()) {
 		return 0, false
 	}
 	f.e.asm.mu.Unlock()
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be released for sending")
 	}
 	if !once.Load() {
@@ -440,7 +438,7 @@ func t36Row04UnresolvedHandle(t *testing.T) {
 // recovery's genuine-cancellation arm withdraws the UNMARKED register on its standing marker.
 func t36Row07FailedOccupantMarkingThenCrash(t *testing.T) {
 	f := newT36Fix(t, "f088-t36-07")
-	if !f.admit() {
+	if !f.admit(t) {
 		t.Fatal("fixture: the admission must land")
 	}
 	if rec, _ := f.register(t); rec == nil || rec.Cancelled {
@@ -520,7 +518,7 @@ func t36Row09DisposalContinuationIdentity(t *testing.T) {
 			f, n, seq := r.fence("f", 110)
 			r.exclude(r.e.sess, X, f, n)
 			successor := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 110, Dur: r.dur,
-				Seq: 99, QoS: 2, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 99, 1)})
+				Seq: 99, QoS: 1, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 99, 1)})
 			var newInst uint64
 			r.afterDelete = func(s uint64, err error) {
 				if s != seq || err != nil {
@@ -598,9 +596,9 @@ func t36Row11ColdTakeover(t *testing.T) {
 		t.Fatal("fixture: the pending fence must stand")
 	}
 	// Another delivery, landed with its marker standing: ordinary recovery restores it.
-	dur2 := f.e.sess.idHash + "_" + nuid.Next()
+	dur2 := f.e.sharedDur(t)
 	sseq2 := f.e.publishSource(t, dur2)
-	pi2 := f.e.trackAdmitted(t, dur2, sseq2, 2)
+	pi2 := f.e.track(t, dur2, sseq2, 1)
 	if err := testSessSave(t, f.e.sess); err != nil {
 		t.Fatalf("persist the session record: %v", err)
 	}
@@ -677,7 +675,7 @@ func t36Row13SuccessorPreservation(t *testing.T) {
 	f, n, seq := r.fence("f", 110)
 	r.exclude(r.e.sess, X, f, n)
 	successor := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 110, Dur: r.dur,
-		Seq: 98, QoS: 2, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 98, 1)})
+		Seq: 98, QoS: 1, Nonce: mqttNewInflightNonce(), SourceAckReply: testInflightAckSubject(r.dur, 98, 1)})
 	r.fenceFound = func(uint16, string) {
 		if _, err := r.e.asm.jsa.storeInflightCAS(f, seq, successor); err != nil {
 			t.Errorf("replacing the fence with its successor: %v", err)
@@ -777,7 +775,7 @@ func t36Row15RecoveryWithoutCoverage(t *testing.T) {
 		t.Fatal("recovery must not manufacture a coverage obligation for a disposed fence")
 	}
 	// A late landing of the same allocation, then ordinary recovery.
-	f.e.landAdmission(t, f.pi, 2, f.dur, f.sseq, f.nonce)
+	f.e.landAdmission(t, f.pi, 1, f.dur, f.sseq, f.nonce)
 	again := f.coldResumeUnsaved(t)
 	if x := f.exchange(); x == nil || x.Phase != mqttExchangePublish {
 		t.Fatalf("ordinary recovery fabricates nothing for the late landing, got %+v", x)
@@ -813,7 +811,7 @@ func t36Row16UncancelledAdmission(t *testing.T) {
 	}
 	f.e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("fixture: the admission must be refused")
 	}
 	if rec, smsg := f.register(t); smsg != nil {
@@ -863,7 +861,7 @@ func t36Row17CrashAfterDisposalNoVerdict(t *testing.T) {
 	}
 	f.e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be admitted")
 	}
 	if held == nil {

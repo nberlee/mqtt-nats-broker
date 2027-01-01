@@ -32,11 +32,10 @@ import (
 // A live connection has no such window — its restore gate is already open — so the ownership
 // write needs a gate of its own, scoped to the packet that owes it.
 //
-// WHY NOT A PER-SUBSCRIPTION FLAG. A SUBSCRIBE that carries a QoS 2 filter provisions the PUBREL
-// subscription BEFORE its shared filters are processed, and ensurePubRelConsumerSubscription installs
-// its delivery subscription with a bare c.processSub whose NATS handler goes live BEFORE
-// processSub returns. There is no subscription to hang a flag on. That is issue #54's first
-// refutation and it applies here unchanged; do not re-propose an mqttSub field.
+// WHY NOT A PER-SUBSCRIPTION FLAG. c.processSub makes a subscription's NATS handler live BEFORE it
+// returns, so a delivery can enter its callback before there is a subscription to hang a flag on.
+// That is issue #54's first refutation and it applies here unchanged; do not re-propose an mqttSub
+// field.
 //
 // WHY NOT THE RESTORE GATE'S SHAPE. Two differences are load-bearing:
 //
@@ -86,7 +85,7 @@ type mqttSubArbitration struct {
 // would withhold its own traffic to protect nobody.
 //
 // Read from the PARSED filters before anything is installed, which is what lets the arm
-// happen before ensurePubRelConsumerSubscription. A filter already marked failed at parse
+// happen before the first delivery subscription. A filter already marked failed at parse
 // time still counts: it costs only a gate that opens on the quiet path, and excluding it
 // would make the arming decision depend on per-filter outcomes that are not known yet.
 func mqttFiltersCarryShared(filters []*mqttFilter) bool {
@@ -332,16 +331,12 @@ func (sess *mqttSession) subGateFor(cc *client) *mqttSubGate {
 // QoS 0 does not call this — it has no redelivery, so parking a NATS delivery goroutine for
 // it would buy nothing; it consults restoreGateBlocksQoS0, and for a shared subscription
 // subGateBlocksQoS0, instead.
-func (sess *mqttSession) awaitTransmissionGates(cc *client) mqttTransmissionVerdict {
-	return sess.awaitTransmissionGatesThen(cc, nil)
-}
-
-// awaitTransmissionGatesThen is awaitTransmissionGates with beforeWait, when non-nil, run once,
-// outside any lock, at the first point the loop decides to WAIT rather than answer: the QoS 1/2
-// delivery callback flushes the deliveries it collected there, so they are not held behind this
-// offer's wait. beforeWait reporting false (the callback's lifecycle ended during that flush)
-// answers WITHHELD without waiting.
-func (sess *mqttSession) awaitTransmissionGatesThen(cc *client, beforeWait func() bool) mqttTransmissionVerdict {
+//
+// beforeWait, when non-nil, runs once, outside any lock, at the first point the loop decides to
+// WAIT rather than answer: the QoS 1/2 delivery callback flushes the deliveries it collected there,
+// so they are not held behind this offer's wait. beforeWait reporting false (the callback's lifecycle
+// ended during that flush) answers WITHHELD without waiting.
+func (sess *mqttSession) awaitTransmissionGates(cc *client, beforeWait func() bool) mqttTransmissionVerdict {
 	deadline := time.Now().Add(mqttPhaseGateWaitFor(cc))
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()

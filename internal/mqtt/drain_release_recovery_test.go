@@ -39,9 +39,9 @@ import (
 func TestMQTTRecoveredDrainReleaseSettlesWithoutADelivery(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "rel-recovered")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, _, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {
@@ -138,9 +138,9 @@ func TestMQTTDrainFinalizeKeepsItsRequestAcrossAFailedClaimRemoval(t *testing.T)
 	// NOT parallel: the save hook below is process-global, and a hook that outlives its test
 	// or runs beside another one fails the whole binary rather than one case.
 	e := testNewInflightEnv(t, "rel-rebind")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, smsg, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {
@@ -229,9 +229,9 @@ func TestMQTTDrainFinalizeKeepsItsRequestAcrossAFailedClaimRemoval(t *testing.T)
 func TestMQTTDrainFinalizeSettlesItselfAfterADefiniteRemovalFailure(t *testing.T) {
 	// NOT parallel: the save hook below is process-global.
 	e := testNewInflightEnv(t, "rel-definite")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	cur, _, err := e.asm.jsa.loadInflightRecord(subject)
 	if err != nil || cur == nil {

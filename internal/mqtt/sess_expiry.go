@@ -1017,7 +1017,6 @@ func (as *mqttAccountSessionManager) expireSessionFromRecord(s *Server, idHash s
 	sess.acqReleases = mqttAcqReleaseSet(ps.AcqReleases)
 	sess.voidedRegsRev, sess.voidedRegsSavedRev, sess.voidedRegsHandoffRev = 0, 0, 0
 	sess.restoreDrainsFromRecord(ps)
-	sess.pubRelConsumer = ps.PubRel
 	// clear()'s late-uncertainty refusal is UNREACHABLE here, so no recovery is written
 	// for it: seqUncertain is armed only by a failed save on this very object
 	// (saveWithDetail), and this object is transient — mqttSessionCreate starts no

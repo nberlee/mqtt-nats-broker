@@ -26,6 +26,104 @@ import (
 	"time"
 )
 
+// testAbandonStored admits one stored QoS 2 delivery an earlier send may have put on the wire: its
+// unsent marker is gone, its entry transmitted, its exchange unanswered. A successful PUBREC answers
+// only such a delivery, so the abandoned exchange a PUBREC reaches is a stored one.
+func testAbandonStored(t *testing.T, clientID string) *testAbandonFix {
+	t.Helper()
+	e := testNewInflightEnv(t, clientID)
+	testReadyForRealPubRelDelivery(t, e)
+	return testAbandonStoredOn(t, e)
+}
+
+// testAbandonStoredOn is testAbandonStored on a session already serving.
+func testAbandonStoredOn(t *testing.T, e *testInflightEnv) *testAbandonFix {
+	t.Helper()
+	pi := e.trackStored(t, 2)
+	e.sess.mu.Lock()
+	subject, gen := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi), e.sess.gen
+	e.sess.mu.Unlock()
+	cur, _, err := e.asm.loadInflightRecord(subject)
+	if err != nil || cur == nil || cur.State != mqttInflightPublish || !cur.selfContained() {
+		t.Fatalf("the fixture must be a stored delivery's publish register: %+v (%v)", cur, err)
+	}
+	ml := e.asm.jsa.loadOccupantMarkerLoad(subject)
+	if err := e.asm.deleteInflightMarker(mqttMarkerCallerSender, subject, ml.seq, true); err != nil {
+		t.Fatalf("deleting the marker (the transmission's intent delete): %v", err)
+	}
+	e.sess.mu.Lock()
+	ent := e.sess.pendingPublish[pi]
+	if ent != nil {
+		ent.transmitted = true
+	}
+	e.sess.mu.Unlock()
+	if ent == nil || ent.ev.lin != cur.Lin {
+		t.Fatalf("fixture: the stored delivery's entry must stand: %+v", ent)
+	}
+	testCustodyRM1(t, e.sess)
+	return &testAbandonFix{testWithdrawFix: &testWithdrawFix{
+		e: e, pi: pi, subject: subject, gen: gen, lin: cur.Lin, nonce: cur.Nonce}}
+}
+
+// storedAbandonment is the abandonment decision of a testAbandonStored delivery, as its driver owns it.
+func (f *testAbandonFix) storedAbandonment(t *testing.T) *mqttRetainedAbandonment {
+	t.Helper()
+	ent, ok := f.e.c.outboundEntitlement()
+	reg, _ := f.register(t)
+	if !ok || reg == nil {
+		t.Fatalf("fixture: nothing to abandon under: entitled=%v register=%+v", ok, reg)
+	}
+	f.e.sess.mu.Lock()
+	inc := f.e.sess.pendingPublish[f.pi].retainedInc
+	f.e.sess.mu.Unlock()
+	return &mqttRetainedAbandonment{c: f.e.c, inc: inc, ev: mqttDenyEvidence{
+		Gen: f.gen, Tenure: ent.Tenure, Subject: f.subject, Nonce: f.nonce, Lin: f.lin, PI: f.pi,
+		Reason: mqttAbandonReasonACLDeny, Payload: reg.Payload}}
+}
+
+// denyStored abandons a testAbandonStored delivery through the production steps, on this goroutine.
+func (f *testAbandonFix) denyStored(t *testing.T) {
+	t.Helper()
+	a := f.storedAbandonment(t)
+	testCustodyEventually(t, "the stored delivery's abandonment settled", func() bool {
+		step := f.e.sess.stepRetainedAbandonment(a)
+		if step == mqttRetainedAbandonPassed {
+			t.Fatal("fixture: the abandonment passed to another owner")
+		}
+		return step == mqttRetainedAbandonSettled
+	})
+	f.requireAbandoned(t)
+	testAwaitReclaimIdle(t, f.e.sess)
+}
+
+// testAwaitReclaimIdle waits until the session's copy reclamation has nothing left to do: its steps
+// write the authority record, which a test that composes a transition itself must not race.
+func testAwaitReclaimIdle(t *testing.T, sess *mqttSession) {
+	t.Helper()
+	testCustodyEventually(t, "the copies' reclamation is idle", func() bool {
+		rc := &sess.retainedReclaim
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		return !rc.running && len(rc.pending) == 0
+	})
+}
+
+// testAbandonedDelivery is an abandoned, unanswered delivery at qos: a shared one, whose source its
+// member handed back, at QoS 1, and a stored one at QoS 2.
+func testAbandonedDelivery(t *testing.T, clientID string, qos byte) *testAbandonFix {
+	t.Helper()
+	if qos == 2 {
+		f := testAbandonStored(t, clientID)
+		f.denyStored(t)
+		return f
+	}
+	f := testAbandonAdmitted(t, clientID, qos)
+	if f.deny() != mqttAbandonDone {
+		t.Fatal("fixture: the deny did not land")
+	}
+	return f
+}
+
 func testUnitCAbandonedBinding(t *testing.T, f *testAbandonFix) *mqttAllocationAckBinding {
 	t.Helper()
 	f.e.sess.mu.Lock()
@@ -40,14 +138,14 @@ func testUnitCAbandonedBinding(t *testing.T, f *testAbandonFix) *mqttAllocationA
 // M-C4: installation after removal loses the observable handoff invariant.
 // M-C12: nonce/lineage/PI/QoS/acquisition mismatch must fail before a downstream CAS.
 func TestUnitCAbandonedAckBindingHandoff(t *testing.T) {
-	f := testAbandonAdmitted(t, "c2-binding", 2)
+	f := testAbandonAdmitted(t, "c2-binding", 1)
 	sess := f.e.sess
 	seen := false
 	sess.mu.Lock()
 	sess.testAbandonedAckInstalled = func() {
 		seen = true
 		if sess.pendingPublish[f.pi] == nil ||
-			sess.cpending[testRealPubRelSrcDur][f.sseq] != f.pi ||
+			sess.cpending[testSharedSrcDur][f.sseq] != f.pi ||
 			sess.abandonedAcks[mqttAbandonedAckIndex{gen: f.gen, pi: f.pi}] == nil {
 			t.Error("binding must be installed while both scheduling links still stand")
 		}
@@ -61,7 +159,7 @@ func TestUnitCAbandonedAckBindingHandoff(t *testing.T) {
 	for _, change := range []func(*mqttInflightRecord){
 		func(r *mqttInflightRecord) { r.Nonce = mqttNewInflightNonce() },
 		func(r *mqttInflightRecord) { r.Lin = mqttNewInflightNonce() },
-		func(r *mqttInflightRecord) { r.QoS = 1 },
+		func(r *mqttInflightRecord) { r.QoS = 2 },
 		func(r *mqttInflightRecord) { r.PI++ },
 		func(r *mqttInflightRecord) { r.Seq++ },
 	} {
@@ -79,7 +177,7 @@ func TestUnitCAbandonedAckBindingHandoff(t *testing.T) {
 	for _, change := range []func(*mqttAllocationAckBinding){
 		func(v *mqttAllocationAckBinding) { v.nonce = mqttNewInflightNonce() },
 		func(v *mqttAllocationAckBinding) { v.ev.lin = mqttNewInflightNonce() },
-		func(v *mqttAllocationAckBinding) { v.qos = 1 },
+		func(v *mqttAllocationAckBinding) { v.qos = 2 },
 		func(v *mqttAllocationAckBinding) { v.name.pi++ },
 		func(v *mqttAllocationAckBinding) { v.acq++ },
 		func(v *mqttAllocationAckBinding) { v.epoch += "-other" },
@@ -116,16 +214,14 @@ func TestUnitCAbandonedAckHandler(t *testing.T) {
 		reason byte
 		phase  mqttExchangePhase
 	}{
-		// No "puback" row: an abandoned ordinary delivery is QoS 2 (an ordinary QoS 1 delivery takes
-		// no register, so nothing is abandoned for a PUBACK to end).
+		// The PUBACK answers a shared delivery, whose source stays handed back to its group; the
+		// PUBRECs answer a stored one, which has no source.
+		{"puback", 1, false, mqttReasonSuccess, mqttExchangeTerminal},
 		{"failed-pubrec", 2, true, 0x80, mqttExchangeRejected},
 		{"pubrec", 2, true, mqttReasonSuccess, mqttExchangePubRecObserved},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testAbandonAdmitted(t, "c2-handler-"+tc.name, tc.qos)
-			if f.deny() != mqttAbandonDone {
-				t.Fatal("deny did not land")
-			}
+			f := testAbandonedDelivery(t, "c2-handler-"+tc.name, tc.qos)
 			b := testUnitCAbandonedBinding(t, f)
 			var advanced atomic.Int32
 			f.e.asm.mu.Lock()
@@ -167,13 +263,10 @@ func TestUnitCAbandonedAckHandler(t *testing.T) {
 // M-C12 is measured at the binding decision and at handler entry, without a
 // downstream transition guard masking acceptance of the wrong allocation.
 //
-// The abandoned delivery is ordinary, so QoS 2: the QoS-mismatched acknowledgement is a PUBACK, and
+// The abandoned delivery is a stored QoS 2 one: the QoS-mismatched acknowledgement is a PUBACK, and
 // the one its binding answers is a PUBREC (a refused one, which would end it).
 func TestUnitCAbandonedAckRefusesReuse(t *testing.T) {
-	f := testAbandonAdmitted(t, "c2-reuse", 2)
-	if f.deny() != mqttAbandonDone {
-		t.Fatal("deny did not land")
-	}
+	f := testAbandonedDelivery(t, "c2-reuse", 2)
 	b := testUnitCAbandonedBinding(t, f)
 	if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
 		t.Fatal(err)
@@ -239,14 +332,11 @@ func TestUnitCAbandonedAckRefusesReuse(t *testing.T) {
 
 // M-C6: terminal release must enter the acknowledged-terminal arrow from abandoned.
 // M-C7: direct intent must enter the successful-PUBREC arrow from abandoned.
-// An abandoned ordinary delivery is QoS 2, so its terminal release is the refused-PUBREC arrow
+// The abandoned delivery is a stored QoS 2 one, so its terminal release is the refused-PUBREC arrow
 // (Rejected); each arrow is taken on a fixture of its own.
 func TestUnitCAbandonedAckDirectArrows(t *testing.T) {
 	for _, terminal := range []bool{true, false} {
-		f := testAbandonAdmitted(t, "c2-direct-"+map[bool]string{true: "terminal", false: "intent"}[terminal], 2)
-		if f.deny() != mqttAbandonDone {
-			t.Fatal("deny did not land")
-		}
+		f := testAbandonedDelivery(t, "c2-direct-"+map[bool]string{true: "terminal", false: "intent"}[terminal], 2)
 		ack := mqttAckSnapshot(testUnitCAbandonedBinding(t, f))
 		if terminal {
 			if !f.e.sess.attemptTerminalRegisterRelease(f.e.c, f.pi, ack.slot, true) ||
@@ -263,10 +353,7 @@ func TestUnitCAbandonedAckDirectArrows(t *testing.T) {
 // M-C8 retries a positively unanswered abandoned origin. M-C44 retains the exact
 // resolver on refusal; M-C46 retains it after a failed shutdown-final attempt.
 func TestUnitCIntentRefusalAndFinalSettlement(t *testing.T) {
-	f := testAbandonAdmitted(t, "c2-owed", 2)
-	if f.deny() != mqttAbandonDone {
-		t.Fatal("deny did not land")
-	}
+	f := testAbandonedDelivery(t, "c2-owed", 2)
 	ack := mqttAckSnapshot(testUnitCAbandonedBinding(t, f))
 	f.e.s.closeWillDispatch() // Inject admission refusal without stopping JetStream.
 	var failing atomic.Bool
@@ -326,13 +413,13 @@ func TestUnitCIntentRefusalAndFinalSettlement(t *testing.T) {
 	}
 	rec, _ := f.register(t)
 	if rec == nil || rec.State != mqttInflightPubRelReady {
-		t.Fatal("shutdown did not hand durable intent to canonical materialization")
+		t.Fatal("shutdown did not record the owed intent with its canonical PUBREL")
 	}
 	f.e.s.owedIntentsMu.Lock()
 	_, retained = f.e.s.owedIntents[owner.key]
 	f.e.s.owedIntentsMu.Unlock()
 	if retained {
-		t.Fatal("completed materialization did not remove the exact resolver")
+		t.Fatal("the recorded intent did not remove the exact resolver")
 	}
 }
 
@@ -376,10 +463,7 @@ func TestUnitCShutdownSettlesIntentResolvers(t *testing.T) {
 // M-C8's classification entrance, independently of retry dispatch. A successor or
 // terminal record must not be mistaken for an unanswered abandoned origin.
 func TestUnitCAbandonedIntentClassification(t *testing.T) {
-	f := testAbandonAdmitted(t, "c2-classify", 2)
-	if f.deny() != mqttAbandonDone {
-		t.Fatal("deny did not land")
-	}
+	f := testAbandonedDelivery(t, "c2-classify", 2)
 	b := testUnitCAbandonedBinding(t, f)
 	rec, seq := f.register(t)
 	f.e.s.closeWillDispatch()
@@ -389,7 +473,10 @@ func TestUnitCAbandonedIntentClassification(t *testing.T) {
 		want   mqttPubRelIntentOutcome
 	}{
 		{"unanswered", func(*mqttInflightRecord) {}, mqttPubRelIntentStillOwed},
-		{"intended", func(r *mqttInflightRecord) { r.State = mqttInflightPubRelIntended }, mqttPubRelIntentConfirmed},
+		{"recorded", func(r *mqttInflightRecord) {
+			r.State = mqttInflightPubRelReady
+			r.RelSubj, r.RelID = mqttRetainedRelSubject(f.e.sess.idHash, f.gen, f.lin), mqttNewInflightNonce()
+		}, mqttPubRelIntentConfirmed},
 		{"terminal", func(r *mqttInflightRecord) { r.State = mqttInflightPublishTerminal }, mqttPubRelIntentEnded},
 		{"successor", func(r *mqttInflightRecord) { r.Nonce = mqttNewInflightNonce() }, mqttPubRelIntentOther},
 		{"acquisition", func(r *mqttInflightRecord) { r.Acq++ }, mqttPubRelIntentOther},
@@ -444,10 +531,7 @@ func TestUnitCIntentResolverExactCompletion(t *testing.T) {
 func TestUnitCAbandonedRegisterAdvancesOnlyUnderTheAckKind(t *testing.T) {
 	for _, k := range []mqttTransitionKind{mqttTransitionAdmitExchange, mqttTransitionAcquireAction} {
 		t.Run(string(k), func(t *testing.T) {
-			f := testAbandonAdmitted(t, "c2-bnd-"+string(k), 2)
-			if f.deny() != mqttAbandonDone {
-				t.Fatal("fixture: the deny did not land")
-			}
+			f := testAbandonedDelivery(t, "c2-bnd-"+string(k), 2)
 			jsa := &f.e.asm.jsa
 			auth, authSeq, err := jsa.requireAuthority(f.e.sess.id, f.e.asm.sessStreamEpoch)
 			if err != nil {
@@ -490,7 +574,7 @@ func TestUnitCAbandonedRegisterAdvancesOnlyUnderTheAckKind(t *testing.T) {
 //
 // Mutation M-Cwip2: resetForReuseLocked keeps abandonedAcks -> the binding survives the re-mint.
 func TestUnitCAbandonedAckBindingsGoWithTheGeneration(t *testing.T) {
-	f := testAbandonAdmitted(t, "c2-reuse", 2)
+	f := testAbandonAdmitted(t, "c2-reuse", 1)
 	if f.deny() != mqttAbandonDone {
 		t.Fatal("fixture: the deny did not land")
 	}
@@ -514,10 +598,7 @@ func TestUnitCAbandonedAckOwnerLifecycle(t *testing.T) {
 	for _, route := range []string{"immediate", "resolver"} {
 		for _, exit := range []string{"foreign", "absent", "unreadable", "failed attempt", "epoch", "connection close", "generation discard"} {
 			t.Run(route+"/"+exit, func(t *testing.T) {
-				f := testAbandonAdmitted(t, "binding-lifecycle", 2)
-				if f.deny() != mqttAbandonDone {
-					t.Fatal("fixture: abandonment did not land")
-				}
+				f := testAbandonedDelivery(t, "binding-lifecycle", 2)
 				b := testUnitCAbandonedBinding(t, f)
 				ack := mqttAckSnapshot(b)
 				f.e.s.closeWillDispatch()
@@ -614,55 +695,9 @@ func TestUnitCAbandonedAckOwnerLifecycle(t *testing.T) {
 	}
 }
 
-// M-C55-intent-admission: return done for PubRelIntended even though the
-// materializer's admission was refused during a non-final resolver attempt.
-func TestUnitCIntentResolverKeepsUnmaterializedHandoff(t *testing.T) {
-	f := testAbandonAdmitted(t, "intent-handoff-owner", 2)
-	if f.deny() != mqttAbandonDone {
-		t.Fatal("fixture: abandonment did not land")
-	}
-	ack := mqttAckSnapshot(testUnitCAbandonedBinding(t, f))
-	f.e.s.closeWillDispatch()
-	f.e.sess.scheduleIntentResolution(nil, f.pi, ack)
-	f.e.s.owedIntentsMu.Lock()
-	var owner *mqttIntentResolution
-	for _, r := range f.e.s.owedIntents {
-		owner = r
-	}
-	f.e.s.owedIntentsMu.Unlock()
-	if owner == nil {
-		t.Fatal("no refused-admission owner")
-	}
-	f.e.asm.mu.Lock()
-	f.e.asm.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) {
-		return nil, 0, false
-	}
-	f.e.asm.mu.Unlock()
-	done := owner.attempt(false) // A timer admitted before admission closed.
-	owner.finish(done)
-	f.e.s.owedIntentsMu.Lock()
-	retained := f.e.s.owedIntents[owner.key] == owner
-	f.e.s.owedIntentsMu.Unlock()
-	r, _ := f.register(t)
-	if done || !retained || r.State != mqttInflightPubRelIntended {
-		t.Fatal("unmaterialized PUBREC lost its live resolver")
-	}
-	f.e.asm.mu.Lock()
-	f.e.asm.testInflightPubRelScan = nil
-	f.e.asm.mu.Unlock()
-	f.e.s.finishOwedIntents()
-	f.e.s.owedIntentsMu.Lock()
-	left := len(f.e.s.owedIntents)
-	f.e.s.owedIntentsMu.Unlock()
-	r, _ = f.register(t)
-	if left != 0 || r.State != mqttInflightPubRelReady {
-		t.Fatal("healthy final pass failed the canonical PUBREL handoff")
-	}
-}
-
 // M-C55-source-only: discharge an unanswered ACK binding on source completion alone.
 func TestUnitCSourceCompletionPreservesUnansweredBinding(t *testing.T) {
-	f := testAbandonAdmitted(t, "binding-source-only", 2)
+	f := testAbandonAdmitted(t, "binding-source-only", 1)
 	if f.deny() != mqttAbandonDone {
 		t.Fatal("fixture: abandonment did not land")
 	}

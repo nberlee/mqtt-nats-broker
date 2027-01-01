@@ -50,7 +50,7 @@ func TestOperationsCarryOneObligationEndToEnd(t *testing.T) {
 		t.Fatalf("provisioning the backing resource was refused: %v", err)
 	}
 	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
@@ -68,7 +68,7 @@ func TestOperationsCarryOneObligationEndToEnd(t *testing.T) {
 	if xerr != nil {
 		t.Fatalf("the admitted exchange does not load back: %v", xerr)
 	}
-	if x.PI != 7 || x.QoS != 2 || x.Phase != mqttExchangePublish || x.AdmitTxn != "txn-adm" {
+	if x.PI != 7 || x.QoS != 1 || x.Phase != mqttExchangePublish || x.AdmitTxn != "txn-adm" {
 		t.Fatalf("the derived exchange is %+v", x)
 	}
 	res, _, rerr := jsa.loadOutboundResource(e.id, e.epoch, testGen, "inc-src")
@@ -85,14 +85,10 @@ func TestOperationsCarryOneObligationEndToEnd(t *testing.T) {
 		t.Fatalf("a deletion was authorized while an obligation still named the resource")
 	}
 
-	// (4) ADVANCE, one step at a time, each reading the exchange as it stands. The terminal
-	// advance is the ending, and it leaves the hold release-owed (issue #107 7c-lc).
-	for _, to := range []mqttExchangePhase{
-		mqttExchangePubRecObserved, mqttExchangeTerminal,
-	} {
-		if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, reg.Lin, to); err != nil {
-			t.Fatalf("advancing to %d was refused: %v", to, err)
-		}
+	// (4) ADVANCE, reading the exchange as it stands. The PUBACK's terminal advance is the ending, and
+	// it leaves the hold release-owed (issue #107 7c-lc).
+	if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, reg.Lin, mqttExchangeTerminal); err != nil {
+		t.Fatalf("advancing to the ending was refused: %v", err)
 	}
 
 	// (5) THE RELEASE-HOLDS BATCH RELEASES THE OWED HOLD, so nothing names the resource; and no

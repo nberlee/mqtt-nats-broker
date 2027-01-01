@@ -16,6 +16,9 @@
 package mqtt
 
 import (
+	"encoding/json"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +26,7 @@ import (
 
 // THE PUBLISH SEND BARRIER (issue #100).
 //
-// A QoS 1/2 PUBLISH send section takes a DURABLE action on its exchange's slot and ends it
+// The send section of a register-backed PUBLISH takes a DURABLE action on its exchange's slot and ends it
 // by draining that action, which is a JetStream write. A graceful shutdown that tore
 // JetStream down while a section was open left a live token on the record — and no later
 // start can tell that token from a peer's, because nothing durable says the holder's
@@ -54,12 +57,12 @@ func TestMQTTPublishSendBarrierWaitsForAnOpenSection(t *testing.T) {
 		}
 	}()
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b1"}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectFor(t, "$share/b1/b1/topic", &mqttConnInfo{clientID: "barrier-b1"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	// QoS 2: the durable action a section holds is the durable path's (an ordinary QoS 1 delivery
-	// takes the fast path, which acquires none).
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b1/topic", qos: 2}}, []byte{2})
+	// SHARED: the durable action a section holds is the register path's (an ordinary delivery takes
+	// the session's checkpoint or window, which acquire none).
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "$share/b1/b1/topic", qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
 
 	// HELD INSIDE THE SECTION, with the durable action already acquired: that is the
@@ -91,7 +94,7 @@ func TestMQTTPublishSendBarrierWaitsForAnOpenSection(t *testing.T) {
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b1-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 2, false, false, "b1/topic", 1, []byte("payload"))
+	testMQTTPublish(t, pc, pr, 1, false, false, "b1/topic", 1, []byte("payload"))
 
 	var pi uint16
 	select {
@@ -158,6 +161,29 @@ func TestMQTTPublishSendBarrierWaitsForAnOpenSection(t *testing.T) {
 	}
 }
 
+// testFailPublishDrainWrites returns a store hook that fails EXACTLY the write that drains
+// a PUBLISH action, and counts how often it did.
+//
+// A drain is the one register REWRITE that clears the token of a transmission that was already
+// counted: the counter is at least one (C-I), the token is empty, and the subject is the register
+// rather than its marker sibling. The register's first store and the marker match a wider test.
+func testFailPublishDrainWrites(blocking *atomic.Bool, hits *atomic.Int32) func(subject string, hdrLen int, msg []byte) error {
+	return func(subject string, hdrLen int, msg []byte) error {
+		if !blocking.Load() || !strings.HasPrefix(subject, mqttInflightStreamSubjectPrefix) ||
+			strings.HasSuffix(subject, "."+mqttInflightMarkerSuffix) {
+			return nil
+		}
+		var rec mqttInflightRecord
+		if err := json.Unmarshal(msg[hdrLen:], &rec); err != nil || rec.ActionToken != _EMPTY_ || rec.Acq == 0 {
+			return nil
+		}
+		if hits != nil {
+			hits.Add(1)
+		}
+		return errors.New("test: the drain's write could not be confirmed")
+	}
+}
+
 // B2: A DRAIN THAT FAILED WHILE THE STORAGE WAS UNAVAILABLE IS STILL FINISHED, as long as
 // the storage recovers before the teardown.
 //
@@ -184,11 +210,11 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 		}
 	}()
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2"}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectFor(t, "$share/b2/b2/topic", &mqttConnInfo{clientID: "barrier-b2"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	// QoS 2, as B1.
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "b2/topic", qos: 2}}, []byte{2})
+	// Shared, as B1.
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "$share/b2/b2/topic", qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
 
 	// ONLY THE DRAIN FAILS: its write is the one carrying an empty action token.
@@ -234,8 +260,8 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 2, false, false, "b2/topic", 1, []byte("payload"))
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, "b2/topic", mqttPubQoS2, []byte("payload"))
+	testMQTTPublish(t, pc, pr, 1, false, false, "b2/topic", 1, []byte("payload"))
+	pi := testMQTTCheckPubMsgNoAck(t, c, r, "b2/topic", mqttPubQos1, []byte("payload"))
 	for deadline := time.Now().Add(10 * time.Second); drainFailures.Load() < mqttInflightStoreAttempts; {
 		if time.Now().After(deadline) {
 			t.Fatalf("the drain failed %d times, want its whole bounded budget (%d): the obligation "+
@@ -279,17 +305,17 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 			"survived the shutdown", after.ActionToken)
 	}
 	since := time.Now()
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "barrier-b2"}, o2.MQTT.Host, o2.MQTT.Port)
+	c2, r2 := testMQTTConnectFor(t, "$share/b2/b2/topic", &mqttConnInfo{clientID: "barrier-b2"}, o2.MQTT.Host, o2.MQTT.Port)
 	defer c2.Close()
 	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-	gotPI := testMQTTCheckPubMsgNoAck(t, c2, r2, "b2/topic", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, c2, r2, "b2/topic", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if gotPI != pi {
 		t.Fatalf("the redelivery used packet identifier %d, want the held %d", gotPI, pi)
 	}
 	// The source consumer re-offers on the first server's AckWait, the shorter of the two.
-	repeats := testCompleteQoS2PastRetransmissions(t, c2, r2, testMQTTResidentSession(t, s2, "barrier-b2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "b2/topic",
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, gotPI)
+	testFlushPastRetransmissions(t, c2, r2, &testRetransmitted{qos: 1, pi: gotPI, topic: "b2/topic",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, c2, r2, repeats)
 }
 
 // B3: A PEER'S TOKEN IS NEVER TOUCHED by the shutdown pass.
@@ -304,9 +330,19 @@ func TestMQTTPublishSendBarrierFinishesADrainTheTimerCouldNotRetry(t *testing.T)
 func TestMQTTPublishSendBarrierLeavesAPeersToken(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "barrier-b3")
-	testReadyForPubRelDelivery(t, e)
-	const pi = uint16(3)
-	subject := testRedriveSlot(t, e, pi, "a-peers-live-action-token")
+	testReadyForRealPubRelDelivery(t, e)
+	subject := testSeedRealPubRelReady(t, e).subject
+	seeded, at, err := e.asm.loadInflightRecord(subject)
+	if err != nil || seeded == nil || at == nil {
+		t.Fatalf("loading the slot to seed: rec=%+v err=%v", seeded, err)
+	}
+	peers := *seeded
+	peersToken := mqttNewInflightNonce()
+	peers.ActionToken = peersToken
+	peers.ActionClaim, peers.ActionClaimSeq = seeded.Claim, seeded.ClaimSeq
+	if _, err := e.asm.jsa.storeInflightCAS(subject, at.Sequence, &peers); err != nil {
+		t.Fatalf("installing the peer's action token: %v", err)
+	}
 
 	cur, smsg, err := e.asm.loadInflightRecord(subject)
 	if err != nil || cur == nil || smsg == nil {
@@ -328,7 +364,7 @@ func TestMQTTPublishSendBarrierLeavesAPeersToken(t *testing.T) {
 	if aerr != nil || after == nil {
 		t.Fatalf("reloading the slot: rec=%+v err=%v", after, aerr)
 	}
-	if after.ActionToken != "a-peers-live-action-token" {
+	if after.ActionToken != peersToken {
 		t.Fatalf("the shutdown pass cleared a token it does not hold: %q", after.ActionToken)
 	}
 }

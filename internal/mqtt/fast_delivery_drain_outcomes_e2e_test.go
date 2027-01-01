@@ -321,8 +321,8 @@ func TestMQTTRestoreDrainingNotAllowedOverAFastDeliveryHoldsItsIdentifier(t *tes
 // SUBSCRIBE turns No Local on while the client still holds the delivery, and (drained) an
 // UNSUBSCRIBE then drains the subscription. Its AckWait re-offers are the delivery's standing
 // resend, never a first delivery: the No Local arm must not acknowledge its source before the
-// client answers, and the client's PUBACK settles it. Like its register-backed twin
-// (TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange) it detects the COMBINED regression: the
+// client answers, and the client's PUBACK settles it. Like its QoS 2 twin
+// (TestMQTTNoLocalDoesNotAckAwayAStartedDrainedExchange) it detects the COMBINED regression: the
 // standing-resend exemption removed AND the arm judging by the live option, since the message's
 // ownership-time stamp alone never excludes it.
 func TestMQTTNoLocalDoesNotAckAwayAStandingFastDelivery(t *testing.T) {

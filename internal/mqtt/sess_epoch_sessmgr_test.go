@@ -158,7 +158,7 @@ func TestSessionManagerEpochCreateRaceAdoptsWinner(t *testing.T) {
 
 	// A "winner" replica got there first and provisioned the WHOLE BUNDLE, which is
 	// what a broker that completes initialization leaves behind — and, since the
-	// six streams are one recreation unit, the only shape an arriving manager may
+	// five streams are one recreation unit, the only shape an arriving manager may
 	// admit at all. Pre-creating $MQTT_sess alone (as this fixture used to) is now
 	// a proper subset and is refused by the preflight before any of this is
 	// reached, so it would no longer test adoption.
@@ -262,7 +262,7 @@ func TestSessionManagerEpochConcurrentCreateRace(t *testing.T) {
 		t.Fatalf("race must converge on one valid epoch, got %q and %q", epochs[0], epochs[1])
 	}
 	// And the convergence reaches the WHOLE BUNDLE, not just the two managers'
-	// in-memory fields: all six streams must carry that one epoch. Two racing
+	// in-memory fields: all five streams must carry that one epoch. Two racing
 	// brokers each stamp the five non-minting streams they create, so a manager
 	// that adopted the epoch it ASKED for rather than the one that exists would
 	// leave the bundle split — and the two in-memory values above would still
@@ -284,7 +284,7 @@ func TestSessionManagerEpochConcurrentCreateRace(t *testing.T) {
 }
 
 // TestSessionManagerEpochRecreationYieldsDifferentEpoch (plan test 14e): resetting
-// the WHOLE six-stream bundle and bringing up a fresh manager produces a different
+// the WHOLE five-stream bundle and bringing up a fresh manager produces a different
 // recovery epoch, so sequences from the old incarnation are never numerically
 // comparable.
 //

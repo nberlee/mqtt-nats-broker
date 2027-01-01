@@ -31,7 +31,7 @@ import (
 //
 //	discard-exchange     an obligation that has not released its holds -> Discarded, its holds
 //	                     released in the same batch; an ENDED obligation keeps its own ending
-//	generation-discarded the disposal decision on a source or PUBREL consumer of that generation,
+//	generation-discarded the disposal decision on a source consumer of that generation,
 //	                     after which the ordinary retirement (authorize, delete, complete) applies
 
 // errMQTTExchangeAlreadyReleased reports that the obligation already released its holds — an
@@ -115,7 +115,7 @@ func (jsa *mqttJSA) opDiscardExchange(id, epoch, txn, gen, nonce string) (mqttOp
 	return jsa.commitOp(tr)
 }
 
-// opDisposeDiscarded records that a source or PUBREL consumer of a discarded generation is ended:
+// opDisposeDiscarded records that a source consumer of a discarded generation is ended:
 // the `generation-discarded` decision, licensed at the boundary by the closure and carrying no
 // tenure. Idempotent on any decision already standing — a route's own, taken while the generation
 // still served, is the one carried, and is never re-requested.

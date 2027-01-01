@@ -98,20 +98,23 @@ func TestOrdinaryPubAckAdvancesExchangeToTerminal(t *testing.T) {
 	})
 }
 
-// testQoS2Delivered drives one ordinary QoS 2 delivery to the point where its PUBREC can
-// arrive, and returns the subscriber, its session, the identifier and the exchange nonce the
-// admission co-created with the register.
+// testQoS2Delivered drives one stored QoS 2 delivery, a retained message's copy, to the point where its
+// PUBREC can arrive, and returns the subscriber, its session, the identifier and the exchange nonce the
+// admission co-created with the register. An ordinary QoS 2 delivery has neither record: it is in the
+// session window.
 func testQoS2Delivered(t *testing.T, o *Options, s *Server, clientID string) (net.Conn, *mqttReader,
 	*mqttSession, uint16, string) {
 	t.Helper()
-	sub, subr := testInflightSubscriber(t, o, clientID, 2)
-	t.Cleanup(func() { sub.Close() })
-
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
-	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 2, false, true, "foo", 1, []byte("payload"))
+
+	sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { sub.Close() })
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
+	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagRetain, []byte("payload"))
 
 	asm := testMQTTGetAccountSessionManager(t, s, clientID)
 	asm.mu.RLock()
@@ -152,7 +155,7 @@ func testExchangePhaseIs(t *testing.T, sess *mqttSession, nonce string, want mqt
 	})
 }
 
-// A successful PUBREC advances the ordinary QoS 2 exchange to PUBREC-observed together with its
+// A successful PUBREC advances the stored QoS 2 exchange to PUBREC-observed together with its
 // slot, and recovery then reads the obligation as a RELEASE owed, never a delivery.
 //
 // The verdict is what is asserted, deliberately: the recovery executor withholds both deliver
@@ -162,7 +165,7 @@ func testExchangePhaseIs(t *testing.T, sess *mqttSession, nonce string, want mqt
 //
 // Mutation M1: route the PUBREC's exchange arm back to a CAS of the slot alone, and the exchange stays
 // at PUBLISH and the verdict is deliver.
-func TestOrdinaryPubRecAdvancesExchangeToPubRecObserved(t *testing.T) {
+func TestStoredPubRecAdvancesExchangeToPubRecObserved(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
@@ -200,7 +203,7 @@ func TestOrdinaryPubRecAdvancesExchangeToPubRecObserved(t *testing.T) {
 //
 // Mutation M4: a single advance attempt, and the PUBREC is rolled back — no PUBREL, the
 // connection closes.
-func TestOrdinaryPubRecReattemptsALostBatch(t *testing.T) {
+func TestStoredPubRecReattemptsALostBatch(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)

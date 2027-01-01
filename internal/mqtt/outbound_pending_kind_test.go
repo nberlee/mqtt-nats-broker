@@ -16,8 +16,8 @@
 package mqtt
 
 import (
+	"bytes"
 	"testing"
-	"time"
 )
 
 // The behavioural half of the pending-entry closure (issue #107 cutover checkpoint; plan §6.1). The
@@ -51,18 +51,6 @@ func testMappedTo(e *testInflightEnv, pi uint16) bool {
 	return false
 }
 
-// testPlantPlaceholder installs the scan's lineage-less PUBREL placeholder for the seeded exchange
-// through production's constructor and writer, as the resume's PUBREL scan does.
-func testPlantPlaceholder(t *testing.T, e *testInflightEnv, pi uint16, nonce string, sseq uint64) {
-	t.Helper()
-	e.sess.mu.Lock()
-	defer e.sess.mu.Unlock()
-	if !e.sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectEmpty(),
-		mqttNewPubRelPlaceholder(testRealPubRelSrcDur, sseq, nonce)) {
-		t.Fatal("fixture: the placeholder was not installed")
-	}
-}
-
 // testCompleteRemotely records the exchange's PUBCOMP durably the way another broker that captured
 // it would: the owner-independent authority batch alone (op-ack-advance to the terminal phase),
 // with none of this session's local finalization, so nothing here observes the ending until the
@@ -94,14 +82,19 @@ func testCompleteRemotely(t *testing.T, e *testInflightEnv, ref mqttInflightSlot
 	}
 }
 
-// T1 — the round-5 schedule (P7b-5), both acquisition routes. An ordinary PUBREL whose resident
-// entry is the scan's LINEAGE-LESS placeholder is delivered; the acquired action must become an
-// Ordinary entry carrying the ACTION's evidence, and when the exchange completes elsewhere and the
-// ending is observed here, that entry, its mapping, its identifier and its Receive Maximum charge
-// must all go. At f6e7feb the entry kept an empty lineage and survived the release.
+// testWirePubRels counts pi's PUBREL frames on the env's wire.
+func testWirePubRels(w *testInflightWire, pi uint16) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Count(w.written, testRow2PubRelFrame(pi))
+}
+
+// T1. A stored exchange's PUBREL is emitted, the exchange completes elsewhere, and the ending is observed
+// here: the entry, its identifier and its Receive Maximum charge must all go, except that the identifier
+// waits for the PUBCOMP this connection is still owed.
 //
-// Mutations M2 (the callback's in-place attach restored) and M2b (the promotion takes the
-// resident's evidence): the "Ordinary with the record's lineage" assertion.
+// Mutation M2b (the promotion takes the resident's evidence): the "Retained with the record's lineage"
+// assertion.
 func TestPendingClosureDeliveredPubRelGoesWithItsLineage(t *testing.T) {
 	// Not parallel: it drives a process-wide test seam, which any concurrent test would reach.
 	for _, route := range []struct {
@@ -115,108 +108,75 @@ func TestPendingClosureDeliveredPubRelGoesWithItsLineage(t *testing.T) {
 			e.sess.rebuildCustodyForResume(gen)
 		}},
 	} {
-		for _, acq := range []string{"ready acquisition", "direct arrow"} {
-			route, acq := route, acq
-			t.Run(acq+"/"+route.name, func(t *testing.T) {
-				e := testNewInflightEnv(t, "pending-t1")
-				testReadyForRealPubRelDelivery(t, e)
-				testWireInflightEnv(t, e) // its PUBREL is transmitted, so its PUBCOMP is owed (issue #118)
-				var pi uint16
-				var nonce, lin string
-				var canon uint64
-				if acq == "ready acquisition" {
-					seed := testSeedRealPubRelReady(t, e)
-					pi, nonce, lin, canon = seed.pi, seed.nonce, seed.lin, seed.canon
-				} else {
-					// The direct arrow: the slot is still at `publish` and a canonical PUBREL
-					// exists (a PUBREC whose phase CAS lost).
-					pi = e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
-					e.sess.mu.Lock()
-					subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-					e.sess.mu.Unlock()
-					cur, _, err := e.asm.loadInflightRecord(subject)
-					if err != nil || cur == nil || cur.State != mqttInflightPublish {
-						t.Fatalf("fixture: the admitted slot is %+v (%v), want publish", cur, err)
-					}
-					lin = cur.Lin
-					nonce = e.nonceOf(pi)
-					canon = testStoreCanonical(t, e, pi, nonce, testRealPubRelSrcSeq)
-				}
-				// The resume's scan leaves only the lineage-less placeholder (the in-memory state
-				// is forgotten; custody keeps the lineage, as the inventory rebuild would).
-				e.forgetInMemory()
-				testPlantPlaceholder(t, e, pi, nonce, testRealPubRelSrcSeq)
-				testCustodyRM1(t, e.sess)
-				if rel := testPendingPubRel(e, pi); rel == nil || rel.kind != mqttPendingHold || rel.ev.lin != _EMPTY_ {
-					t.Fatalf("fixture: the resident must be the lineage-less placeholder: %+v", rel)
-				}
-				if !testCustodyHasExchange(e.sess, lin) {
-					t.Fatal("fixture: custody must hold the exchange's lineage")
-				}
-				writes := testCountPubRelWrites(t, e, func() {
-					testDeliverPubRelAs(t, e, pi, testInflightAckSubject(e.sess.pubRelDurable(), canon, 1), nonce)
-				})
-				rel := testPendingPubRel(e, pi)
-				if rel == nil || rel.kind != mqttPendingOrdinary || rel.ev.lin != lin {
-					t.Fatalf("the acquired action must become an Ordinary entry with the record's lineage %q: %+v", lin, rel)
-				}
-				if writes != 1 {
-					t.Fatalf("the PUBREL must be emitted exactly once, got %d", writes)
-				}
-				// The delivery gives its durable action back once the write returns; the client's
-				// PUBCOMP, captured by another broker, arrives after that.
-				testActionDrained(t, e, pi)
-				e.sess.mu.Lock()
-				gen, ref := e.sess.gen, rel.slot
-				e.sess.mu.Unlock()
-				testCompleteRemotely(t, e, ref, lin)
-				if testPendingPubRel(e, pi) == nil {
-					t.Fatal("fixture: nothing local may observe the remote ending before the route under test")
-				}
-				route.observe(e, gen, lin)
-				// The ending REVOKES the entry's authority: what remains is the released
-				// delivery, a Hold kept only because this connection transmitted the PUBREL and
-				// still owes the client's PUBCOMP (consult 97). It acts for nothing, and the
-				// ledger charge it keeps means Receive Maximum reopens at once.
-				rel = testPendingPubRel(e, pi)
-				if rel == nil || rel.kind != mqttPendingHold || rel.awaitingPubCompOwner == 0 ||
-					rel.jsAckSubject == _EMPTY_ || !rel.custody {
-					t.Fatalf("the %s must leave a released-delivery Hold keeping its ACK subject and charge: %+v", route.name, rel)
-				}
-				if got := testCustodyCapacity(e.sess); got != 1 {
-					t.Fatalf("Receive Maximum 1 must reopen once the exchange ended, capacity %d", got)
-				}
-				e.sess.mu.Lock()
-				held := e.sess.custody.holdsPI(pi)
-				e.sess.mu.Unlock()
-				if held {
-					t.Fatal("custody must not still hold the ended exchange's identifier")
-				}
-				// The IDENTIFIER is this connection's to hold until its answer can no longer
-				// come: once the connection is no longer the session's, the released delivery is
-				// retired (at the next allocation) and no pending entry, mapping or custody hold
-				// names the identifier. What still reserves it is exactly the durable slot's
-				// exclusion — the terminal slot stands until its cleanup, which the completing
-				// broker owns — and nothing the closure owns.
-				e.sess.mu.Lock()
-				e.sess.c = &client{cid: e.c.cid + 1000}
-				e.sess.mu.Unlock()
-				testCustodyMints(e.sess, pi)
-				e.sess.mu.Lock()
-				_, inPub := e.sess.pendingPublish[pi]
-				_, inRel := e.sess.pendingPubRel[pi]
-				heldNow := e.sess.custody.holdsPI(pi)
-				h := e.sess.sendsInFlight[pi]
-				onlyExclusion := h == nil || (h.token == _EMPTY_ && !e.sess.pubCompHeldLocked(h) && !actionHeldLocked(h) &&
-					h.terminalOwed == _EMPTY_ && !e.sess.retainedHeldLocked(h))
-				e.sess.c = e.c
-				e.sess.mu.Unlock()
-				if inPub || inRel || heldNow || testMappedTo(e, pi) || !onlyExclusion {
-					t.Fatalf("with its owner gone nothing the closure owns may name the identifier: publish %v pubrel %v custody %v mapped %v, only the slot exclusion %v",
-						inPub, inRel, heldNow, testMappedTo(e, pi), onlyExclusion)
-				}
-			})
-		}
+		t.Run(route.name, func(t *testing.T) {
+			e := testNewInflightEnv(t, "pending-t1")
+			testReadyForRealPubRelDelivery(t, e)
+			testWireInflightEnv(t, e) // its PUBREL is transmitted, so its PUBCOMP is owed (issue #118)
+			seed := testSeedRealPubRelReady(t, e)
+			pi, lin := seed.pi, seed.lin
+			testCustodyRM1(t, e.sess)
+			if !testCustodyHasExchange(e.sess, lin) {
+				t.Fatal("fixture: custody must hold the exchange's lineage")
+			}
+			writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
+			rel := testPendingPubRel(e, pi)
+			if rel == nil || rel.kind != mqttPendingRetained || rel.ev.lin != lin {
+				t.Fatalf("the acquired action must leave a Retained entry with the record's lineage %q: %+v", lin, rel)
+			}
+			if writes != 1 {
+				t.Fatalf("the PUBREL must be emitted exactly once, got %d", writes)
+			}
+			// The delivery gives its durable action back once the write returns; the client's
+			// PUBCOMP, captured by another broker, arrives after that.
+			testActionDrained(t, e, pi)
+			e.sess.mu.Lock()
+			gen, ref := e.sess.gen, rel.slot
+			e.sess.mu.Unlock()
+			testCompleteRemotely(t, e, ref, lin)
+			if testPendingPubRel(e, pi) == nil {
+				t.Fatal("fixture: nothing local may observe the remote ending before the route under test")
+			}
+			route.observe(e, gen, lin)
+			// The ending takes the entry with it, and Receive Maximum reopens at once.
+			if rel := testPendingPubRel(e, pi); rel != nil {
+				t.Fatalf("the %s must take the ended exchange's entry: %+v", route.name, rel)
+			}
+			if got := testCustodyCapacity(e.sess); got != 1 {
+				t.Fatalf("Receive Maximum 1 must reopen once the exchange ended, capacity %d", got)
+			}
+			e.sess.mu.Lock()
+			held := e.sess.custody.holdsPI(pi)
+			owed := e.sess.pubCompHeldLocked(e.sess.sendsInFlight[pi])
+			e.sess.mu.Unlock()
+			if held {
+				t.Fatal("custody must not still hold the ended exchange's identifier")
+			}
+			if !owed || testCustodyMints(e.sess, pi) == pi {
+				t.Fatalf("the identifier must wait for the PUBCOMP this connection is owed (owed %v)", owed)
+			}
+			// The IDENTIFIER is this connection's to hold until its answer can no longer
+			// come: once the connection is no longer the session's, no pending entry, mapping or
+			// custody hold names the identifier. What still reserves it is exactly the durable
+			// slot's exclusion — the terminal slot stands until its cleanup, which the completing
+			// broker owns — and nothing the closure owns.
+			e.sess.mu.Lock()
+			e.sess.c = &client{cid: e.c.cid + 1000}
+			e.sess.mu.Unlock()
+			testCustodyMints(e.sess, pi)
+			e.sess.mu.Lock()
+			_, inPub := e.sess.pendingPublish[pi]
+			_, inRel := e.sess.pendingPubRel[pi]
+			heldNow := e.sess.custody.holdsPI(pi)
+			h := e.sess.sendsInFlight[pi]
+			onlyExclusion := h == nil || (h.token == _EMPTY_ && !e.sess.pubCompHeldLocked(h) && !actionHeldLocked(h) &&
+				h.terminalOwed == _EMPTY_ && !e.sess.retainedHeldLocked(h))
+			e.sess.c = e.c
+			e.sess.mu.Unlock()
+			if inPub || inRel || heldNow || testMappedTo(e, pi) || !onlyExclusion {
+				t.Fatalf("with its owner gone nothing the closure owns may name the identifier: publish %v pubrel %v custody %v mapped %v, only the slot exclusion %v",
+					inPub, inRel, heldNow, testMappedTo(e, pi), onlyExclusion)
+			}
+		})
 	}
 }
 
@@ -224,46 +184,17 @@ func TestPendingClosureDeliveredPubRelGoesWithItsLineage(t *testing.T) {
 func TestPendingClosurePromotionTakesTheActionsEvidence(t *testing.T) {
 	t.Parallel()
 	act := &mqttSendAction{lin: "lin-1", slot: mqttInflightSlotRef{
-		name: mqttInflightName{gen: "g1", pi: 3}, nonce: "nonce-1", dur: "SRC", sseq: 41, seq: 7,
+		name: mqttInflightName{gen: "g1", pi: 3}, nonce: "nonce-1", seq: 7,
 	}}
-	next := mqttPromotePubRelAction(act, "PUBREL", 9, "reply")
-	if next.kind != mqttPendingOrdinary || next.ev != (mqttPendingEvidence{gen: "g1", lin: "lin-1", nonce: "nonce-1"}) {
+	prev := &mqttPending{kind: mqttPendingRetained, ev: mqttPendingEvidence{gen: "g0", lin: "lin-0", nonce: "nonce-0"},
+		regNonce: "nonce-0", regSeq: 5}
+	next := mqttPromoteRetainedPubRelAction(prev, act)
+	if next.kind != mqttPendingRetained || next.ev != (mqttPendingEvidence{gen: "g1", lin: "lin-1", nonce: "nonce-1"}) {
 		t.Fatalf("the promotion must carry the action's evidence, got kind %d ev %+v", next.kind, next.ev)
 	}
-	if next.regNonce != "nonce-1" || next.slot.seq != 7 || next.jsAckSubject != "reply" {
-		t.Fatalf("the promotion must carry the action's slot and the delivery: %+v", next)
+	if next.regNonce != "nonce-1" || next.slot.seq != 7 || next.regSeq != 7 || next.jsAckSubject != _EMPTY_ {
+		t.Fatalf("the promotion must carry the action's slot and no source delivery: %+v", next)
 	}
-}
-
-// testPubRelWorld builds, for acquisition route acq, an ordinary exchange whose canonical PUBREL
-// is stored and whose only resident entry is the scan's lineage-less placeholder, with custody
-// holding the lineage and Receive Maximum 1.
-func testPubRelWorld(t *testing.T, name, acq string) (e *testInflightEnv, pi uint16, nonce, lin string, canon uint64) {
-	t.Helper()
-	e = testNewInflightEnv(t, name)
-	testReadyForRealPubRelDelivery(t, e)
-	if acq == "ready acquisition" {
-		seed := testSeedRealPubRelReady(t, e)
-		pi, nonce, lin, canon = seed.pi, seed.nonce, seed.lin, seed.canon
-	} else {
-		pi = e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
-		e.sess.mu.Lock()
-		subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-		e.sess.mu.Unlock()
-		cur, _, err := e.asm.loadInflightRecord(subject)
-		if err != nil || cur == nil || cur.State != mqttInflightPublish {
-			t.Fatalf("fixture: the admitted slot is %+v (%v), want publish", cur, err)
-		}
-		lin, nonce = cur.Lin, e.nonceOf(pi)
-		canon = testStoreCanonical(t, e, pi, nonce, testRealPubRelSrcSeq)
-	}
-	e.forgetInMemory()
-	testPlantPlaceholder(t, e, pi, nonce, testRealPubRelSrcSeq)
-	testCustodyRM1(t, e.sess)
-	if !testCustodyHasExchange(e.sess, lin) {
-		t.Fatal("fixture: custody must hold the exchange's lineage")
-	}
-	return e, pi, nonce, lin, canon
 }
 
 // testReleaseLineageLocked is an accepted ending of lin as acceptExchangeObservationLocked applies
@@ -291,63 +222,61 @@ func testActionDrained(t *testing.T, e *testInflightEnv, pi uint16) {
 	})
 }
 
-// T2 — a promotion the session may not make changes nothing: three residents, both acquisition
-// routes. The seam sits between the unlocked acquisition and the locked promotion.
+// T2 — a promotion the session may not make changes nothing: three residents. The seam sits between the
+// unlocked acquisition and the locked promotion.
 //
 // Mutations M1 (the custody condition removed) and M6 (any resident accepted).
 func TestPendingClosureRefusedPromotionChangesNothing(t *testing.T) {
 	// Not parallel: it drives a process-wide test seam, which any concurrent test would reach.
-	for _, acq := range []string{"ready acquisition", "direct arrow"} {
-		for _, resident := range []string{"absent, released", "incompatible", "compatible, released"} {
-			acq, resident := acq, resident
-			t.Run(acq+"/"+resident, func(t *testing.T) {
-				e, pi, nonce, lin, canon := testPubRelWorld(t, "pending-t2", acq)
-				var planted *mqttPending
-				restore := mqttSetTestSeam(&mqttTestBeforePubRelPromotionV, func() {
-					e.sess.mu.Lock()
-					defer e.sess.mu.Unlock()
-					switch resident {
-					case "absent, released":
-						e.sess.untrackPubRel(pi)
-						testReleaseLineageLocked(e.sess, lin)
-					case "incompatible":
-						cur := e.sess.pendingPubRel[pi]
-						planted = mqttNewPubRelPlaceholder(testRealPubRelSrcDur, testRealPubRelSrcSeq, "another-exchange")
-						e.sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectExactly(cur), planted)
-					case "compatible, released":
-						planted = e.sess.pendingPubRel[pi]
-						testReleaseLineageLocked(e.sess, lin)
-					}
-				})
-				t.Cleanup(restore)
-				mappedBefore := testMappedTo(e, pi)
-				writes := testCountPubRelWrites(t, e, func() {
-					testDeliverPubRelAs(t, e, pi, testInflightAckSubject(e.sess.pubRelDurable(), canon, 1), nonce)
-				})
-				restore()
-				if writes != 0 {
-					t.Fatalf("a refused promotion must write nothing, got %d PUBREL writes", writes)
-				}
-				rel := testPendingPubRel(e, pi)
+	for _, resident := range []string{"absent, released", "incompatible", "compatible, released"} {
+		t.Run(resident, func(t *testing.T) {
+			e := testNewInflightEnv(t, "pending-t2")
+			testReadyForRealPubRelDelivery(t, e)
+			seed := testSeedRealPubRelReady(t, e)
+			pi, lin := seed.pi, seed.lin
+			var planted *mqttPending
+			var before mqttPending
+			testAfterAcquisition(t, e, func() {
+				e.sess.mu.Lock()
+				defer e.sess.mu.Unlock()
+				cur := e.sess.pendingPubRel[pi]
 				switch resident {
 				case "absent, released":
-					if rel != nil || testMappedTo(e, pi) {
-						t.Fatalf("no entry and no mapping may appear: entry %+v, mapped %v", rel, testMappedTo(e, pi))
-					}
-				default:
-					if rel != planted {
-						t.Fatalf("the resident must be the same pointer, untouched: got %+v want %+v", rel, planted)
-					}
-					if rel.kind != mqttPendingHold || rel.jsAckSubject != _EMPTY_ || rel.slot.slotOK() {
-						t.Fatalf("the resident's delivery facts must be unchanged: %+v", rel)
-					}
-					if testMappedTo(e, pi) != mappedBefore {
-						t.Fatal("the resident's mapping changed")
-					}
+					testReleaseLineageLocked(e.sess, lin)
+				case "incompatible":
+					// The same entry of another allocation: only its nonce tells them apart.
+					other := *cur
+					other.regNonce, other.slot.nonce = "another-exchange", "another-exchange"
+					planted = &other
+					e.sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectExactly(cur), planted)
+				case "compatible, released":
+					// The ledger alone lets the lineage go; its entry is not removed yet.
+					planted = cur
+					e.sess.custody.releaseExchange(lin, e.sess.custody.heldExchanges[lin])
+					e.sess.custody.drainReleased()
 				}
-				testActionDrained(t, e, pi)
+				if planted != nil {
+					before = *planted
+				}
 			})
-		}
+			writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
+			if writes != 0 {
+				t.Fatalf("a refused promotion must write nothing, got %d PUBREL writes", writes)
+			}
+			rel := testPendingPubRel(e, pi)
+			if rel != planted {
+				t.Fatalf("the resident must be the same pointer, untouched: got %+v want %+v", rel, planted)
+			}
+			// The acquisition may refresh its own exchange's phase in the resident, and nothing else (T25).
+			if rel != nil && (rel.kind != before.kind || rel.ev != before.ev || rel.regNonce != before.regNonce ||
+				rel.slot.name != before.slot.name || rel.slot.nonce != before.slot.nonce) {
+				t.Fatalf("the resident's facts must be unchanged: got %+v want %+v", rel, before)
+			}
+			if testMappedTo(e, pi) {
+				t.Fatal("a stored exchange's PUBREL maps no source")
+			}
+			testActionDrained(t, e, pi)
+		})
 	}
 }
 
@@ -376,8 +305,8 @@ func TestPendingClosureAHoldActsForNothing(t *testing.T) {
 	admitted := func(t *testing.T, name string) (*testInflightEnv, uint16, uint64) {
 		e := testNewInflightEnv(t, name)
 		testReadyForRealPubRelDelivery(t, e)
-		pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
-		return e, pi, testRealPubRelSrcSeq
+		pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
+		return e, pi, testSharedSrcSeq
 	}
 	for _, hold := range []bool{false, true} {
 		hold := hold
@@ -389,7 +318,7 @@ func TestPendingClosureAHoldActsForNothing(t *testing.T) {
 				testHoldCopy(t, e, mqttPendingPublishMap, pi)
 			}
 			e.sess.mu.Lock()
-			tok, ok := e.sess.beginSendLocked(e.c, pi, testRealPubRelSrcDur, sseq)
+			tok, ok := e.sess.beginSendLocked(e.c, pi, testSharedSrcDur, sseq)
 			if ok {
 				e.sess.mu.Unlock()
 				e.sess.endSend(e.c, pi, tok.token)
@@ -407,7 +336,7 @@ func TestPendingClosureAHoldActsForNothing(t *testing.T) {
 				testHoldCopy(t, e, mqttPendingPublishMap, pi)
 			}
 			e.sess.mu.Lock()
-			got, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 2), mqttOfferOrigin{})
+			got, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, sseq, 2), mqttOfferOrigin{})
 			e.sess.mu.Unlock()
 			if isNew || (got == pi) == hold {
 				t.Fatalf("a redelivery onto a %s tracked pi %d (new %v)", label, got, isNew)
@@ -436,55 +365,39 @@ func TestPendingClosureAHoldActsForNothing(t *testing.T) {
 				t.Fatalf("drainClaimEligibleLocked eligible=%v for a %s", eligible, label)
 			}
 		})
-		t.Run("PUBREL resume loop/"+label, func(t *testing.T) {
+		t.Run("resume replay/"+label, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "pending-t3-resume")
 			testReadyForRealPubRelDelivery(t, e)
+			wire := testWireInflightEnv(t, e)
 			seed := testSeedRealPubRelReady(t, e)
-			reply := testInflightAckSubject(seed.pubRel, seed.canon, 1)
-			testDeliverPubRelAs(t, e, seed.pi, reply, seed.nonce)
-			rel := testPendingPubRel(e, seed.pi)
-			if rel == nil || rel.jsAckSubject != reply {
-				t.Fatalf("fixture: the delivered entry must carry its ACK subject: %+v", rel)
-			}
 			if hold {
 				testHoldCopy(t, e, mqttPendingPubRelMap, seed.pi)
 			}
-			sub, err := e.s.nrc.SubscribeSync(reply)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = sub.Unsubscribe() }() // cleanup; the connection closes with the test
-			e.sess.resendPendingRedelivery(e.c, nil,
-				map[mqttPendingRef]struct{}{{seed.pi, rel.sseq, rel.jsDur}: {}})
-			_, nerr := sub.NextMsg(testPendingNakWait)
-			if (nerr == nil) == hold {
-				t.Fatalf("the resume NAKed=%v the PUBREL of a %s", nerr == nil, label)
+			e.sess.replayRecoveredRetained(e.c)
+			if got := testWirePubRels(wire, seed.pi); (got == 1) == hold || got > 1 {
+				t.Fatalf("the resume sent %d PUBRELs of a %s", got, label)
 			}
 		})
-		t.Run("duplicate-PUBREC NAK/"+label, func(t *testing.T) {
+		t.Run("duplicate PUBREC/"+label, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "pending-t3-dupnak")
 			testReadyForRealPubRelDelivery(t, e)
+			wire := testWireInflightEnv(t, e)
 			seed := testSeedRealPubRelReady(t, e)
-			reply := testInflightAckSubject(seed.pubRel, seed.canon, 1)
-			testDeliverPubRelAs(t, e, seed.pi, reply, seed.nonce)
+			testEmitPubRel(e, seed)
+			testActionDrained(t, e, seed.pi)
+			first := testWirePubRels(wire, seed.pi)
+			if first != 1 {
+				t.Fatalf("fixture: the PUBREL must be on the wire once, got %d", first)
+			}
 			if hold {
 				testHoldCopy(t, e, mqttPendingPubRelMap, seed.pi)
 			}
-			sub, err := e.s.nrc.SubscribeSync(reply)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = sub.Unsubscribe() }() // cleanup; the connection closes with the test
 			_ = e.c.mqttProcessPublishReceived(seed.pi, true, mqttReasonSuccess)
-			_, nerr := sub.NextMsg(testPendingNakWait)
-			if (nerr == nil) == hold {
-				t.Fatalf("a duplicate PUBREC NAKed=%v the PUBREL of a %s", nerr == nil, label)
+			if got := testWirePubRels(wire, seed.pi) - first; (got == 1) == hold || got > 1 {
+				t.Fatalf("a duplicate PUBREC was answered by %d PUBRELs of a %s", got, label)
 			}
 		})
 	}
 }
-
-// testPendingNakWait bounds how long a test waits to see a NAK that must, or must not, be sent.
-const testPendingNakWait = 500 * time.Millisecond

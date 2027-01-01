@@ -20,12 +20,14 @@
 //
 // # Why a subject space of its own
 //
-// $MQTT_out cannot carry it: that stream is interest-retained, so a store with no
-// consumer succeeds and keeps nothing, and a register has no consumer by design (it
-// is read by direct subject lookup and by a bounded walk, never delivered). The
-// session record cannot carry it either — a record write per delivery would put
-// every outbound QoS 1/2 message behind the record CAS and the record fence, which
-// is the one lock the delivery path must not contend on.
+// The session record cannot carry it: a record write per delivery would put every register-backed
+// QoS 1/2 message behind the record CAS and the record fence, which is the one lock the delivery
+// path must not contend on. A register has no consumer by design; it is read by direct subject
+// lookup and by a bounded walk, never delivered.
+//
+// WHAT TAKES A REGISTER: a shared-group delivery and a retained one. An ordinary (non-shared) QoS 1
+// delivery is the session's checkpoint's (qos1_fast.go), an ordinary QoS 2 one its window's
+// (qos2_window.go); neither has a register.
 //
 // # Invariants
 //
@@ -50,33 +52,24 @@
 //	duplicate-(Dur,Seq) rule reserves both and fails closed rather than guessing.
 //
 // R2 ONE DURABLE AUTHORITY FOR THE WHOLE EXCHANGE. The slot owns the identifier from
-// PUBLISH until terminal cleanup. PUBREC re-phases that same slot to pubrel_ready only
-// after an exact read proves the correlated PUBREL record exists; the record is evidence
-// and payload, not a second identifier claimant. Admission then CAS-acquires an action on
-// the slot before any slot-backed PUBREL write, and PUBCOMP advances it to terminal before
-// disposal. A retained exchange obeys R2 from its admission on: it is register-backed, and
-// its PUBREL is acquired on its own slot (issue #107 7c).
-// Recovery completes a publish-state handoff only from a PRESENT record matching the
-// slot's PI, nonce and source. Source-only correlation proves no exchange
-// and is quarantined. A complete source does not finish an exchange whose PUBREL still
-// exists—the client may still owe PUBCOMP.
+// PUBLISH until terminal cleanup. A register-backed QoS 2 exchange stores its own message (a
+// retained copy or a shared delivery's body), and its PUBREC re-phases that same slot to
+// pubrel_ready in the batch that creates its canonical PUBREL: the record is evidence and payload,
+// not a second identifier claimant. A PUBREL is written only under an action CAS-acquired on the
+// slot, and PUBCOMP advances it to terminal before disposal.
 //
-// R3 RESERVE BEFORE INTEREST. On resume every identifier named by a register or by a
-// PUBREL record is reserved in the pending maps BEFORE any source interest exists.
-// This also closes a pre-existing hazard: pendingPubRel was empty until the PUBREL
-// callback replayed a record, so a fresh bumpPI could mint an identifier an
-// unreplayed PUBREL still owned.
+// R3 RESERVE BEFORE INTEREST. On resume every identifier named by a register is reserved in the
+// pending maps BEFORE any source interest exists, so no fresh bumpPI can mint an identifier an
+// unanswered exchange still owns.
 //
 //	An incomplete identifier space does NOT deny the CONNECT. It sets
 //	piSpaceIncomplete, which stops bumpPI ALLOCATING anything new while leaving
-//	everything else working: QoS 0 flows, exchanges already reserved complete, and the
-//	drain barrier's PUBREL recreation still runs under its RECORDED identifiers.
+//	everything else working: QoS 0 flows and exchanges already reserved complete.
 //	Withholding allocation is the precise remedy, because allocation is the only
 //	operation an unknown identifier space makes unsafe — a withheld QoS 1/2 delivery is
 //	redelivered by AckWait, exactly as it is at the in-flight cap. Denying the CONNECT
 //	was considered and rejected: it would take a whole session offline over a transient
-//	scan failure, and it contradicts the drain barrier's contract, which withholds a
-//	durable's interest rather than the connection (recoverDrainPubRels).
+//	scan failure.
 //
 //	The conditions that set it are all the same condition wearing different clothes:
 //	the identifier space cannot be fully accounted for. They include:
@@ -88,8 +81,6 @@
 //	 3. TWO registers naming ONE source on different identifiers — we see both
 //	    identifiers but cannot say which one the client holds, because a stream
 //	    sequence orders the writes and not the sends.
-//	 4. A PUBREL and PUBLISH slot that name one source but not one whole exchange, or
-//	    an exact handoff whose phase CAS cannot be proved.
 //
 //	In each case reserving identifiers is necessary but NOT sufficient: what remains
 //	dangerous is issuing a new one, or re-sending a source under a guess. Only
@@ -104,8 +95,8 @@
 //
 // R5 NO SILENT SURVIVORS. Every terminal path that releases an identifier also settles
 // its slot: PUBACK, a failed PUBREC, Message Expiry and Maximum Packet Size delete a
-// PUBLISH slot; PUBCOMP moves a QoS 2 slot to terminal, disposes every matching PUBREL
-// record, then exact-deletes it. A failed or uncertain terminal delete keeps an in-memory
+// PUBLISH slot; PUBCOMP moves a QoS 2 slot to terminal, deletes its canonical PUBREL, then
+// exact-deletes it. A failed or uncertain terminal delete keeps an in-memory
 // reservation and retries—it may delay reuse, but it never silently frees an identifier
 // whose durable owner may survive.
 //
@@ -122,13 +113,11 @@
 //
 // # Cost
 //
-// One atomic-batch round trip per FIRST transmission of every outbound QoS 1/2 message
+// One atomic-batch round trip per FIRST transmission of every register-backed message
 // (the register and its unsent marker together), plus a marker delete at the transmission
-// and a register delete at completion, plus (QoS 2 only) the phase/action CASes and a
-// confirmed source ack. The marker delete is fire-and-forget: nothing waits on it, a lost
+// and a register delete at completion, plus (QoS 2 only) the phase/action CASes. The marker delete is fire-and-forget: nothing waits on it, a lost
 // one is retried by the next transmission or terminal pass and reaped by the sweep.
-// Recovery custody refresh and a route-B handoff also rewrite selected QoS 2 slots;
-// ordinary redelivery does not create a second register. The pair is one batch by
+// An ordinary redelivery does not create a second register. The pair is one batch by
 // necessity, not preference: the marker must be as durable as the register and share its
 // fate exactly, and the earlier note that "batching would delay first transmissions" was
 // measured against a different design — this batch IS the first transmission's store. The
@@ -182,12 +171,8 @@ const (
 // identifier, so a sequence proves nothing (R4) and only the nonce proves a record is
 // the one this session wrote.
 //
-// Retired is the durable half of an in-memory SOURCE retirement: the client answered
-// PUBREC, but acknowledgement of the source could not be proven, so a re-offer must be
-// acknowledged away rather than transmitted again. It is not a slot phase. In particular,
-// a crash can leave State at publish even though Retired landed; only a present exact
-// PUBREL lets recovery advance that slot to pubrel_ready. See retireSourceLocked and
-// mqttSession.srcAckOwed.
+// Dur and Seq are set for a shared QoS 1 delivery only; a self-contained exchange names its stored
+// message instead (Payload and Digest, or Body).
 type mqttInflightRecord struct {
 	PI    uint16 `json:"pi"`
 	Dur   string `json:"dur"`
@@ -260,7 +245,6 @@ type mqttInflightRecord struct {
 	// or refreshes a stamp.
 	Claim    string `json:"claim,omitempty"`
 	ClaimSeq uint64 `json:"claimseq,omitempty"`
-	Retired  bool   `json:"retired,omitempty"`
 	// Cancelled records a DECISION to stop delivering this allocation: it was withdrawn — by a
 	// packet staging a drain (an UNSUBSCRIBE, or a QoS 0 downgrade), a discard, a takeover —
 	// typically while its store was still in flight.
@@ -335,20 +319,6 @@ type mqttInflightRecord struct {
 	// regClaim plus a live $MQTT_sess acceptance read.
 	ActionClaim    string `json:"actclaim,omitempty"`
 	ActionClaimSeq uint64 `json:"actclaimseq,omitempty"`
-	// PubRelDurable and PubRelStreamSeq name the CANONICAL PUBREL record: the consumer
-	// durable and the exact $MQTT_out sequence.
-	//
-	// Decided ONCE — on the live path from the confirmed store readback, and in recovery
-	// from the lowest matching sequence over a COMPLETE candidate scan — and never
-	// replaced merely because another record was delivered first. The sequence comes from
-	// the actual message or an exact readback, never from Nats-Msg-Id, a drain attempt
-	// counter or the source sequence.
-	//
-	// Mandatory in every past-PUBREC state and forbidden in `publish`, where no record
-	// exists yet.
-	PubRelDurable   string `json:"preldur,omitempty"`
-	PubRelStreamSeq uint64 `json:"prelseq,omitempty"`
-
 	// Payload and Digest are the RETAINED arm of the register's source (issue #107 7c): a retained
 	// delivery has no source consumer and no sequence, so it names the materialization it
 	// replays from instead. The two arms are EXCLUSIVE and exactly one is present — Dur/Seq for
@@ -365,9 +335,7 @@ type mqttInflightRecord struct {
 	// RelSubj and RelID are a self-contained QoS 2 exchange's CANONICAL PUBREL: the in-flight arm of
 	// the canonical reference, an exchange-specific record in the $MQTT.inflight. space written in the same
 	// batch as the PUBREC advance. The identity is carried beside the subject because a subject
-	// locates an address and only the identity says the record there is this exchange's. They
-	// take the place PubRelDurable/PubRelStreamSeq hold for an ordinary exchange, and the two
-	// canonical arms follow the source arms.
+	// locates an address and only the identity says the record there is this exchange's.
 	RelSubj string `json:"rel_subj,omitempty"`
 	RelID   string `json:"rel_id,omitempty"`
 }
@@ -405,15 +373,10 @@ func (r *mqttInflightRecord) source() *mqttObligationSource {
 
 // canonical is the register's canonical PUBREL reference, or nil while it names none.
 func (r *mqttInflightRecord) canonical() *mqttCanonicalRef {
-	switch {
-	case r == nil:
+	if r == nil || (r.RelSubj == _EMPTY_ && r.RelID == _EMPTY_) {
 		return nil
-	case r.RelSubj != _EMPTY_ || r.RelID != _EMPTY_:
-		return &mqttCanonicalRef{Kind: mqttCanonicalInflight, Subject: r.RelSubj, Identity: r.RelID}
-	case r.PubRelDurable != _EMPTY_ || r.PubRelStreamSeq != 0:
-		return &mqttCanonicalRef{Kind: mqttCanonicalConsumer, Consumer: r.PubRelDurable, Seq: r.PubRelStreamSeq}
 	}
-	return nil
+	return &mqttCanonicalRef{Kind: mqttCanonicalInflight, Subject: r.RelSubj, Identity: r.RelID}
 }
 
 // mqttRecoveredInflightReg is one readable register and the exact stream sequence
@@ -425,8 +388,8 @@ type mqttRecoveredInflightReg struct {
 	seq     uint64
 	foreign bool
 	// send is the entry's send state as recovery's marker phase derived it from the pair
-	// (rows 4-9, 12, 14). Undecided for a record no marker phase reached — a past-PUBREC
-	// or Retired slot needs none, and a live PUBLISH-phase one installs fail-closed.
+	// (rows 4-9, 12, 14). Undecided for a record no marker phase reached — a past-PUBREC slot
+	// needs none, and a live PUBLISH-phase one installs fail-closed.
 	send mqttRecoveredSend
 	// srcRouted is this register's source classification AS ROUTED for PUBLISH-phase
 	// cleanup — a routing decision, NOT a restatement of what the source cache says.
@@ -479,7 +442,7 @@ func mqttRecoveredProvenUnsent(rv mqttRecoveredInflightReg) bool {
 // an output token: an acquisition whose holder may still record intent and write. The token is
 // committed atomically under the acquirer's accepted entitlement.
 func mqttRecoveredOutputAuthority(rec *mqttInflightRecord) bool {
-	return rec != nil && rec.State == mqttInflightPublish && !rec.Retired && rec.ActionToken != _EMPTY_
+	return rec != nil && rec.State == mqttInflightPublish && rec.ActionToken != _EMPTY_
 }
 
 // errInflightReclassify is the resume pass asking to be RE-RUN: an authoritative reread
@@ -1089,7 +1052,7 @@ func mqttRecoveredPending(idHash, gen string, pi uint16, rv mqttRecoveredInfligh
 		// every stored record, so this never seeds a zero.
 		qos: rv.rec.QoS,
 		// The send state the marker phase derived (rows 4-9, 12, 14). CLASS DISPATCH
-		// comes first: a slot past PUBREC, or a Retired one, was answered by the client and
+		// comes first: a slot past PUBREC was answered by the client and
 		// is transmitted whatever a marker says; a live PUBLISH-phase register takes what
 		// the marker phase decided, and one it never reached is installed marker-opaque —
 		// fail closed, never "registered therefore transmitted". The two fields are copied
@@ -1100,19 +1063,14 @@ func mqttRecoveredPending(idHash, gen string, pi uint16, rv mqttRecoveredInfligh
 		markerSeq:    rv.send.markerSeq,
 		markerOpaque: rv.send.opaque,
 	}
-	if rv.rec.Retired || mqttInflightPastPubRec(rv.rec.State) {
-		e.regRecoveryPlaceholder = true
-		e.transmitted, e.markerSeq, e.markerOpaque = true, 0, false
-	} else if !rv.send.decided {
+	if !rv.send.decided {
 		e.transmitted, e.markerSeq, e.markerOpaque = false, 0, true
 	}
 	// THE KIND FOLLOWS THE RECORD'S PHASE. A PUBLISH-phase register whose send state was
 	// decided restores an acting entry, Ordinary, which setPendingLocked installs only while
-	// custody holds the lineage. A past-PUBREC or
-	// Retired one is the PUBREL-side reservation an acquired action later promotes, and a
-	// marker-opaque one reserves the identifier: both act for nothing, and both keep the
-	// record's evidence so the lineage's release takes them.
-	if !e.regRecoveryPlaceholder && !e.markerOpaque {
+	// custody holds the lineage. A marker-opaque one reserves the identifier: it acts for nothing,
+	// and keeps the record's evidence so the lineage's release takes it.
+	if !e.markerOpaque {
 		e.kind = mqttPendingOrdinary
 	}
 	if name, err := mqttParseInflightSubject(mqttInflightSubject(idHash, gen, pi)); err == nil {
@@ -1149,8 +1107,7 @@ func (as *mqttAccountSessionManager) loadInflightRecordIn(jsa *mqttJSA, subject 
 // and never wedges an identifier.
 //
 // Zero is a no-op, which lets pre-store cancellation and retained sends call this
-// unconditionally. Slot-backed exchanges recovered from PUBREL records are different:
-// their whole-life owner slot is finalized through the gated terminal path.
+// unconditionally.
 func (as *mqttAccountSessionManager) deleteInflightRegister(seq uint64) {
 	if seq == 0 {
 		return
@@ -1455,7 +1412,7 @@ func (as *mqttAccountSessionManager) releaseBoundInflightRegister(c *client, ses
 		// the subject, and deletes the very successor this arm just preserved.
 		return mqttInflightAlreadyGone
 	}
-	if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) || cur.Retired {
+	if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) {
 		// NOT THIS PATH'S TO RELEASE, and NOT undecided — reporting UNDECIDED here stalls
 		// the drain for the life of the session.
 		//
@@ -1463,8 +1420,7 @@ func (as *mqttAccountSessionManager) releaseBoundInflightRegister(c *client, ses
 		// drain's obligation is discharged. Past PUBREC it is PUBCOMP's terminal path.
 		// `publish_terminal` is the same statement for the PUBLISH side (issue #100): the
 		// acknowledgement recorded the exchange terminal and owes only the delete, which
-		// its own continuation performs. Retired is the same source-side proof in the crash
-		// cut where State is still PUBLISH; it is not itself a phase transition.
+		// its own continuation performs.
 		return mqttInflightReleased
 	}
 	if !mqttSlotAdmitsDisposition(cur, mqttSlotRefFromRecord(subject, smsg.Sequence, cur),
@@ -1480,7 +1436,7 @@ func (as *mqttAccountSessionManager) releaseBoundInflightRegister(c *client, ses
 	// identifier and the register is the only durable evidence of that.
 	//
 	// PRESERVED, and the drain's obligation is nonetheless DISCHARGED. That is the reading
-	// this function already gives past-PUBREC, terminal and Retired slots directly above:
+	// this function already gives past-PUBREC and terminal slots directly above:
 	// the slot has an owner that will release it, so the drain's source-side progress —
 	// claim removal, source acknowledgement, consumer delete — proceeds. Reporting Undecided
 	// instead would stall this drain for the life of the session (see the comment above),
@@ -1567,7 +1523,7 @@ func (as *mqttAccountSessionManager) releaseBoundInflightRegister(c *client, ses
 		}
 		// The SAME identity at a new sequence: a rewrite of our own record — a mark, a custody
 		// write. Follow it through the same property.
-		if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) || cur.Retired {
+		if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) {
 			// NOT THIS PATH'S TO RELEASE, for the reason given on the first edge above. A
 			// pre-check at the caller cannot substitute: the slot can be advanced by the
 			// PUBREC handler between that check and this reread.
@@ -2260,20 +2216,6 @@ func (sess *mqttSession) recoveredResidentEligibleLocked(ack *mqttPending, rv mq
 		!ack.markerOpaque && !ack.regRecoveryDemoted && !ack.regForeign && !ack.regCancelled &&
 		sess.ordinaryProjectionHeldLocked(sess.gen, rv.rec) &&
 		!sess.custody.lineageEnded(sess.gen, rv.rec.Lin)
-}
-
-// mqttSplitNewlyRetired separates the registers carrying Retired from the ones that are still
-// PUBLISH-phase deliveries. The walk keeps every drain-owned register together whatever it
-// carries, and Retired is source-side suppression that only the retirement path installs.
-func mqttSplitNewlyRetired(in []mqttRecoveredInflightReg) (live, newlyRetired []mqttRecoveredInflightReg) {
-	for _, fr := range in {
-		if fr.rec != nil && fr.rec.Retired {
-			newlyRetired = append(newlyRetired, fr)
-			continue
-		}
-		live = append(live, fr)
-	}
-	return live, newlyRetired
 }
 
 // reapRegisterWithVerdict deletes a register at its exact sequence and, where a
@@ -3876,153 +3818,8 @@ func (sess *mqttSession) settleAbandonedDeliveryLocked(ev mqttDenyEvidence, rec 
 	// are allowed it. The held binding is what stands in its place (outbound_source_ack_gate.go).
 	// A SELF-CONTAINED delivery has no source to retire (issue #107 7c).
 	if !ev.selfContained() && !mqttIsSharedDurable(ev.Dur) {
-		sess.retireSourceLocked(ev.Dur, ev.Seq, &mqttRetiredSource{pi: ev.PI, nonce: ev.Nonce, durable: true})
+		sess.retireSourceLocked(ev.Dur, ev.Seq, &mqttRetiredSource{pi: ev.PI, nonce: ev.Nonce})
 	}
-	return true
-}
-
-// markInflightRegisterRetired rewrites a register as RETIRED, in place, by a CAS at its
-// exact sequence, and reports the sequence it now occupies.
-//
-// This is what makes a retirement survive a restart. The in-memory entry covers the
-// current process; without this record the next resume sees an ordinary PUBLISH-phase
-// register over a live source and re-sends a payload the client has already completed.
-// Same nonce, so it stays the same record; the CAS is at the exact sequence, so a
-// register a peer has since replaced is left alone (R4).
-//
-// Bounded and reconciled like every other CAS here rather than attempted once: a
-// rejection under clustered contention (10164) is transient and says nothing about the
-// subject, so it is resolved by re-reading. A record that ALREADY carries our nonce and
-// the retirement is treated as ours — that is the ambiguous-write case, and its response
-// being lost must not be read as a failure.
-//
-// A false return is not the end of the matter. Its caller does not shrug: the exchange's
-// PUBREL record is still durable evidence that the source is past PUBREC, so the PUBREL
-// is not acknowledged away until this has succeeded (see mqttProcessPubComp).
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) markInflightRegisterRetired(c *client, pi uint16, dur string, sseq, regSeq uint64,
-	nonce string) (uint64, bool) {
-	as := sess.asm
-	if as == nil || pi == 0 || regSeq == 0 || nonce == _EMPTY_ {
-		return 0, false
-	}
-	sess.mu.Lock()
-	idHash, gen, regClaim, regClaimSeq := sess.idHash, sess.gen, sess.regClaim, sess.seq
-	sess.mu.Unlock()
-	if idHash == _EMPTY_ || gen == _EMPTY_ {
-		return 0, false
-	}
-	subject := mqttInflightSubject(idHash, gen, pi)
-	// The mark is applied by LOADING the slot and setting one field, never by rebuilding
-	// the record from these arguments. Rebuilding was safe only while a register held
-	// nothing but the delivery's identity; now it would drop the exchange's phase, its
-	// canonical PUBREL identity and any live action token — erasing a claim this caller
-	// does not own. casInflightSlot also applies the phase gate, which permits this mark
-	// from any supported state — "retired" is a fact about the SOURCE, not about the slot's
-	// phase, and the tree records it on a PUBLISH slot today.
-	name, perr := mqttParseInflightSubject(subject)
-	if perr != nil {
-		return 0, false
-	}
-	// The reference names the state the slot is in NOW, which is `publish`: the retired
-	// mark is a fact about the SOURCE and the pre-existing design records it while the
-	// register is still in its PUBLISH shape. An earlier revision named a past-PUBREC state
-	// here, describing where the design is going rather than where the slot is, which the
-	// gate would now refuse outright.
-	ref := mqttInflightSlotRef{
-		name: *name, seq: regSeq, nonce: nonce,
-		state: mqttInflightPublish, dur: dur, sseq: sseq,
-		claim: regClaim, claimSeq: regClaimSeq,
-	}
-	// ONE path, and no fallback. The mark is applied by loading the slot and setting one
-	// field; there is deliberately no rebuild-from-arguments arm any more.
-	//
-	// The removed fallback was actively harmful once the slot carried a phase: it wrote a
-	// record reconstructed from these few arguments, which for a past-PUBREC state means a
-	// PUBREL phase with NO canonical record identity — a shape the validator refuses, so
-	// the mark appeared to land and then read back as unreadable.
-	//
-	// A refusal here is not a failure to handle: the caller's contract keeps the exchange's
-	// PUBREL, which is durable evidence that the source is past PUBREC, so nothing is lost
-	// and the next pass retries. The phase gate itself permits this source fact from every
-	// supported state; identity, shape or CAS movement can still refuse the rewrite.
-	// No expected predecessor: the retirement mark is legal from any known state, because
-	// it records a fact about the SOURCE rather than the slot's phase.
-	seq, ok := sess.casInflightSlot(c, ref, _EMPTY_, mqttSlotMarkRetired, func(next *mqttInflightRecord) {
-		next.Retired = true
-	})
-	if !ok {
-		return 0, false
-	}
-	return seq, true
-}
-
-// resolveRetiredSource drops a retirement whose source is PROVABLY complete, and reports
-// whether it did.
-//
-// A retirement is created because a source acknowledgement could not be CONFIRMED — but
-// an unproven acknowledgement is ambiguous, and the likeliest case is that it landed and
-// only its confirmation was lost. Then nothing will ever re-offer the source, so nothing
-// will ever settle the retirement: it and its register would persist for the life of the
-// session, be re-established from the register by every later resume, and accumulate one
-// entry per such failure. Bounded by failures rather than traffic, but never converging,
-// which is not good enough.
-//
-// So the ambiguity is resolved the same way an ambiguous register write is — by READING
-// the authoritative state. A source that is acknowledged, or authoritatively absent while
-// its consumer still holds interest, has nothing left to suppress. Unknown or live keeps
-// the retirement, which is the safe direction.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) resolveRetiredSource(c *client, key mqttDeferredKey) bool {
-	as := sess.asm
-	if as == nil {
-		return false
-	}
-	sess.mu.Lock()
-	rs := sess.srcAckOwed[key]
-	sess.mu.Unlock()
-	if rs == nil {
-		return true // already settled
-	}
-	if as.inflightSourceState(&mqttInflightRecord{Dur: key.jsDur, Seq: key.sseq}) != mqttInflightSourceComplete {
-		return false
-	}
-	sess.mu.Lock()
-	cur := sess.srcAckOwed[key]
-	if cur != rs {
-		sess.mu.Unlock()
-		return false
-	}
-	sess.wakeRetainedTerminalCleanupLocked(cur.nonce, key.jsDur, key.sseq) // before the owner leaves
-	delete(sess.srcAckOwed, key)
-	sess.mu.Unlock()
-	if cur != nil && cur.regSeq != 0 {
-		// A retirement settle owes any attached void verdict its proof (issue #89
-		// WP3): the Retired-dominates precedence routes a record carrying both here.
-		//
-		// PHASE-GATED (census C05b). Settling the source is this path's business; the
-		// exchange's slot is not, and past PUBREC it is the identifier's only claimant.
-		// The reference is built from the retirement itself, which carries the identifier
-		// and the exchange nonce for exactly this kind of exact addressing.
-		var slot *mqttInflightSlotRef
-		sess.mu.Lock()
-		idHash, gen := sess.idHash, sess.gen
-		sess.mu.Unlock()
-		if idHash != _EMPTY_ && gen != _EMPTY_ && cur.pi != 0 {
-			if nm, perr := mqttParseInflightSubject(mqttInflightSubject(idHash, gen, cur.pi)); perr == nil {
-				slot = &mqttInflightSlotRef{
-					name: *nm, seq: cur.regSeq, nonce: cur.nonce,
-					state: mqttInflightPublish, dur: key.jsDur, sseq: key.sseq,
-				}
-			}
-		}
-		// No licence: a retired register is past PUBREC, never an unsent obligation.
-		sess.reapRegisterWithVerdictGated(cur.regSeq, false, slot, mqttSlotDeleteComplete, mqttDestroyLicence{})
-	}
-	c.Debugf("MQTT: retirement of QoS 2 source %s/%d for client %q resolved: the acknowledgement had landed after all",
-		key.jsDur, key.sseq, sess.id)
 	return true
 }
 
@@ -4215,7 +4012,7 @@ func (sess *mqttSession) markInflightRegisterCancelled(c *client, pi uint16, jsD
 		}
 
 		// Carry every field the current owner wrote and mutate only this writer's fact.
-		// In particular, Retired and custody survive a concurrent source settlement.
+		// In particular, custody survives a concurrent settlement.
 		next := *cur
 		// A CAS over the occupant: the cancellation is an OCCUPANT cancellation (issue #90, consult
 		// C4), and can never mint a pending fence, whatever the occupant's body looks like.
@@ -4234,45 +4031,6 @@ func (sess *mqttSession) markInflightRegisterCancelled(c *client, pi uint16, jsD
 		lastErr = fmt.Errorf("could not mark in-flight register %q cancelled", subject)
 	}
 	return mqttRegCancelRefused, lastErr
-}
-
-// secureRetiredSource makes a retirement durable, and reports whether it now is.
-//
-// Called both where the retirement is created and again at PUBCOMP, because PUBCOMP is
-// about to destroy the other evidence. While the whole-life slot is durably past PUBREC,
-// recovery can infer source suppression from its phase; once terminal cleanup removes
-// that slot and its PUBREL records, an unresolved retirement needs its own durable mark.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) secureRetiredSource(c *client, key mqttDeferredKey) bool {
-	sess.mu.Lock()
-	rs := sess.srcAckOwed[key]
-	sess.mu.Unlock()
-	if rs == nil || rs.durable {
-		return true // nothing owed, or already durable
-	}
-	seq, ok := sess.markInflightRegisterRetired(c, rs.pi, key.jsDur, key.sseq, rs.regSeq, rs.nonce)
-	if !ok {
-		return false
-	}
-	sess.mu.Lock()
-	// Only while the retirement is still outstanding: a redelivery may have settled it
-	// meanwhile, and reviving it would resurrect a completed retirement.
-	if cur := sess.srcAckOwed[key]; cur != nil {
-		cur.durable = true
-		if seq != 0 {
-			cur.regSeq = seq
-		}
-	}
-	sess.mu.Unlock()
-	return true
-}
-
-// confirmInflightSourceAck acknowledges the source delivery of a QoS 2 exchange that
-// has moved into its PUBREL phase, WITH confirmation, honoring an instance-scoped test
-// seam. Routed separately from every other ack so a test can fail this one alone.
-func (sess *mqttSession) confirmInflightSourceAck(ackSubject string) error {
-	return sess.confirmInflightSourceAckFor(ackSubject, nil)
 }
 
 // confirmInflightSourceAckFor is confirmInflightSourceAck for a continuation whose ownership the
@@ -4312,12 +4070,12 @@ func (sess *mqttSession) confirmInflightSourceAckFor(ackSubject string, owner mq
 }
 
 // sharedRecordUnsupported reports whether a recovered shared register is a shape this broker does
-// not write: not QoS 1, retired, or not beside an exchange that states exactly its dependency (a
+// not write: not QoS 1, or not beside an exchange that states exactly its dependency (a
 // fresh point read; an unreadable exchange is not a supported pair either).
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) sharedRecordUnsupported(as *mqttAccountSessionManager, gen string, rec *mqttInflightRecord) bool {
-	if rec == nil || rec.QoS != 1 || rec.Retired {
+	if rec == nil || rec.QoS != 1 {
 		return true
 	}
 	if as == nil {
@@ -4542,13 +4300,11 @@ func (sess *mqttSession) voidRegistrationsLocked(durable string, lic mqttDestroy
 	// before issue #103 it was called `transmitted` and carried exactly the entries whose
 	// verdict it had no right to record.
 	var abandoned []string
-	// RETIRED QoS 2 sources (srcAckOwed) are deliberately NOT voided here. Retired proves
-	// the source crossed PUBREC, so a void verdict would falsely say the delivery was never
+	// Sources whose acknowledgement is owed (srcAckOwed) are deliberately NOT voided here: the
+	// client answered them, so a void verdict would falsely say the delivery was never
 	// transmitted and license identifier reuse. purgeConsumerPendingLocked removes the
 	// source-side suppression when this consumer goes, but deliberately leaves the slot for
-	// phase-aware recovery or terminal cleanup. A crash before the consumer delete is safe
-	// in the other direction too: recovery sees the surviving Retired fact, suppresses the
-	// payload, and never re-sends it.
+	// phase-aware recovery or terminal cleanup.
 	//
 	// The cancel arm above already removed every regPending entry from cpending, so what is
 	// left here is every CONFIRMED allocation of this durable — proven-unsent and
@@ -4902,6 +4658,7 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 		// Owed recovery records of it can never be offered again, mapped or not (a record not
 		// installed has no source mapping at all).
 		sess.fastRecoveryTeardownLocked(durable)
+		sess.withdrawWindowLocked(durable)
 	}
 	if seqPis := sess.cpending.entries(durable); seqPis != nil {
 		surviving := mode == mqttPurgeSurvivingDisconnect
@@ -5027,10 +4784,8 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 		if key.jsDur != durable {
 			continue
 		}
-		// Only the source-side suppression goes with its consumer. The slot remains the
-		// packet identifier's durable owner until PUBCOMP; queuing rs.regSeq into the raw
-		// teardown delete would bypass the phase gate and strand a stored PUBREL with no
-		// admission authority.
+		// Only the source-side suppression goes with its consumer; the slot remains the packet
+		// identifier's durable owner.
 		delete(sess.srcAckOwed, key)
 	}
 	// last_pi stays monotonic (see untrackPublishEntry); do not reset here.
@@ -5228,8 +4983,7 @@ func (sess *mqttSession) markInflightRegisterCancelledPending(c *client, rc mqtt
 			}
 			// The store landed. REBUILD from it and set only Cancelled (issue #89 WP1):
 			// re-proposing the sparse create body would erase whatever the store wrote
-			// and whatever a concurrent writer has since proved — a Retired above all,
-			// whose loss re-sends a completed payload.
+			// and whatever a concurrent writer has since proved.
 			rebuilt := *cur
 			// Over an occupant, by CAS: never a fence, whatever the occupant looks like.
 			rebuilt.Cancelled, rebuilt.CancelOrigin = true, mqttCancelOriginOccupant
@@ -5864,7 +5618,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 		// read once (cancelledOccupantMarker). Every other occupant keeps the probe where it was.
 		var cancelledOccupantMarker *mqttMarkerLoad
 		// A PENDING FENCE takes no probe: it has no marker and is classified by its provenance.
-		if cur != nil && smsg != nil && cur.State == mqttInflightPublish && cur.Cancelled && !cur.Retired &&
+		if cur != nil && smsg != nil && cur.State == mqttInflightPublish && cur.Cancelled &&
 			cur.CancelOrigin != mqttCancelOriginPendingCreate && cur.Nonce != rec.Nonce {
 			load := as.loadInflightMarker(mqttMarkerCallerReplace, subject)
 			cancelledOccupantMarker = &load
@@ -5942,13 +5696,8 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			// first transmission the tombstone's freeing licensed, so reap-and-retry is
 			// exactly right — where the takeover arm would instead OVERWRITE the
 			// tombstone, destroying the same evidence without the confirmed delete.
-			//
-			// Retired excluded by the precedence rule (issue #89 WP3): a record carrying both
-			// was transmitted, and reaping it would free an identifier the client holds.
-			// It falls to the arms below.
 			c.Debugf("MQTT: reaping a cancelled in-flight register on %q at sequence %d", subject, smsg.Sequence)
-			// Census C01: gated, and the gate is what makes the precedence rule above
-			// mechanical rather than a comment. A pure cancellation tombstone is
+			// Census C01: gated. A pure cancellation tombstone is
 			// PUBLISH-state by construction, so mqttSlotDeleteNeverTransmitted admits it
 			// and refuses anything past PUBREC — where the identifier is one the client
 			// holds.
@@ -5983,10 +5732,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			// because it is racing this allocation or because it failed. Reached without
 			// a crash at all, so recovery's own branch does not make it unreachable.
 			//
-			// ORDERED ABOVE THE RETIREMENT ARMS and tested INDEPENDENTLY of `Retired`: a
-			// terminal record is not a PUBLISH-side retirement to adopt — adopting it
-			// would install a source suppression for an exchange that is already
-			// complete — and it is not a live occupant to replace either.
+			// A terminal record is not a live occupant to replace.
 			//
 			// The cleanup is attempted through the terminal disposition, identity-bound
 			// and confirmed, and REPLACEMENT IS WITHHELD until it is proven: this
@@ -6006,56 +5752,13 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			}
 			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
-		case mqttSlotDispAdoptRetirement:
-			// The occupant proves THIS identifier's exchange for THIS very source is past
-			// PUBREC — the client answered under this packet identifier. Replacing it
-			// would erase that proof and re-send a completed payload, and abandoning our
-			// allocation would let the source's next offer allocate a second identifier.
-			// So the retirement is ADOPTED: this allocation never transmits, and the
-			// source's suppression answers every later offer (issue #89 WP2).
-			ok := func() bool {
-				sess.mu.Lock()
-				defer sess.mu.Unlock()
-				if sess.gen != gen {
-					// A clear() ran while this reconcile was outside the lock: the maps
-					// are already gone and the generation is new. Installing here would
-					// write the RETIRING generation's suppression into the reused object.
-					// Nothing is installed and nothing is ours to abandon — the retired
-					// generation's register belongs to the generation-retirement reap.
-					return false
-				}
-				// Installed FIRST, so the moment the mapping goes a re-offer meets
-				// sourceRetiredLocked rather than a fresh allocation.
-				sess.retireSourceLocked(jsDur, sseq, &mqttRetiredSource{
-					pi:      pi,
-					regSeq:  smsg.Sequence,
-					nonce:   cur.Nonce,
-					durable: true,
-				})
-				return true
-			}()
-			if ok {
-				c.Debugf("MQTT: adopting the retirement recorded on %q for delivery %s/%d rather than re-sending it",
-					subject, jsDur, sseq)
-				// The post-CAS settle ladder, NOT releaseCancelledReservation, whose
-				// documented proof ("no CAS was ever issued") this loop has already
-				// spent. The ladder covers every residue an ordinary abandon does.
-				sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
-				// The retirement is the client's PUBREC: protocol evidence that the
-				// occupant's PUBLISH was received. Its marker, if one survived, is cleaned
-				// under that operation — reload-acquired, so only a body naming the
-				// occupant's own exchange is deleted (row 22); anything else is left.
-				as.cleanMarkerAfterEvidenceReloaded(c, subject, cur.Nonce,
-					as.loadInflightMarker(mqttMarkerCallerEvidence, subject))
-			}
-			return false
 		case mqttSlotDispReplace:
 			// Someone else recorded exactly what we are recording, for this very delivery.
 			// No claim is compared (issue #107 7b): the replacement batch compares this
 			// connection's accepted entitlement. Take the slot over at its exact sequence so
 			// the record carries OUR nonce, rather than adopting a record whose writer may still delete it. The
 			// CAS at the exact sequence read is what makes this sound: if the occupant
-			// gains Retired or Cancelled after our read, it rejects and the loop rereads
+			// gains Cancelled after our read, it rejects and the loop rereads
 			// into the arms above.
 			gatePassed := mqttSlotAdmitsDisposition(cur,
 				mqttSlotRefFromRecord(subject, smsg.Sequence, cur), mqttSlotReplacePublish)
@@ -6195,10 +5898,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				subject, smsg.Sequence, cur.Dur, cur.Seq)
 			//
 			// Through the verdict property, with confirmation FORCED: this arm's
-			// unconditional confirmation is its own existing semantics, and with the
-			// Retired-dominates precedence in place a different-source record carrying
-			// both bits now reaches this reap — a delete that would otherwise strand an
-			// attached void verdict systematically, no crash required (issue #89).
+			// unconditional confirmation is its own existing semantics (issue #89).
 			// Census C04: gated. A record for a DIFFERENT source whose own source is
 			// provably complete is reapable — but only from a state where reaping frees
 			// nothing the client holds, which is what the disposition asserts.
@@ -6959,8 +6659,7 @@ func (sess *mqttSession) oversizeDisposalAllowed(c *client, pi uint16, tok mqttS
 // recovery could not say what it is — as opposed to one of the positively classified
 // phases.
 //
-// The distinction is the whole of the restriction rule below: a KNOWN phase, including a
-// recovered PUBREL reserving its source, restricts nothing and must be allowed to complete
+// The distinction is the whole of the restriction rule below: a KNOWN phase restricts nothing and must be allowed to complete
 // on its own evidence. Only an entry recovery could not classify can hide an obligation the
 // claim floor therefore failed to reconstruct.
 //
@@ -7228,10 +6927,14 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 		}
 		carried = prev.slotOwed
 	}
+	if !sess.sendMayOpenLocked(cc, pi, ack) {
+		return none, false // a resend out of its turn, or past the client's Receive Maximum
+	}
 	// A per-send token, not a counter: recovery can REPLACE the entry, and a
 	// per-entry counter would restart with it and let a stale endSend match.
 	token := mqttNewInflightNonce()
 	ack.sendNonce = token
+	place := sess.sendQuotaLocked(cc).take(pi, ack.qos, mqttDeferredKey{jsDur: jsDur, sseq: sseq}, ack.fast)
 	if sess.sendsInFlight == nil {
 		sess.sendsInFlight = make(map[uint16]*mqttSendHold, 1)
 	}
@@ -7239,7 +6942,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 		ack.fast.licences++
 		lic := &mqttFastLicence{gen: ack.ev.gen, nonce: ack.regNonce, pi: pi, seq: ack.fast.licences,
 			binding: cc.outBind, alloc: ack.fast, dseq: mqttSourceDeliverySeq(ack.jsAckSubject, ack.jsDur, ack.sseq)}
-		tok := mqttSendToken{token: token, dup: ack.fast.attempted(),
+		tok := mqttSendToken{token: token, place: place, dup: ack.fast.attempted(),
 			out: &mqttPublishOutput{exec: mqttNewExecCell(cc), gen: ack.ev.gen, pi: pi, token: token, fast: lic}}
 		sess.sendsInFlight[pi] = &mqttSendHold{token: token, pubIdent: token, pubOut: tok.out}
 		return tok, true
@@ -7250,7 +6953,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 		// can never publish into a cell that does not exist yet.
 		ack.res = &mqttAckResolution{ref: ack.slot}
 	}
-	tok := mqttSendToken{token: token, dup: ack.transmitted, markerSeq: ack.markerSeq,
+	tok := mqttSendToken{token: token, place: place, dup: ack.transmitted, markerSeq: ack.markerSeq,
 		intentUnresolved: ack.intentUnresolved, slot: ack.slot, res: ack.res,
 		// THE SECTION'S OUTPUT IDENTITY, shared by every copy of this token; its pre-submit tier
 		// fixed now, on the connection that will write (outbound_output_holder.go).
@@ -7270,7 +6973,7 @@ func (sess *mqttSession) beginSendLocked(cc *client, pi uint16, jsDur string, ss
 	// pubIdent NAMES THE PUBLISH SECTION, and it is installed here rather than derived
 	// later because the fact it carries — "a PUBLISH is on the wire under this identifier"
 	// — is not recoverable from the other terms. `token` is set by a PUBREL opener too, so
-	// a reader asking it would refuse a stored PUBREL because a PUBREL was going out.
+	// a reader asking it would take a PUBREL going out for a PUBLISH.
 	//
 	// It is NOT a second reservation. sendReservedLocked remains the one answer to whether
 	// the identifier is held; this answers which KIND of transmission holds it, which is
@@ -7394,6 +7097,8 @@ func (sess *mqttSession) claimAckResolutionLocked(res *mqttAckResolution) (run b
 // the facts captured under the lock that the section consumes without re-reading.
 type mqttSendToken struct {
 	token string
+	// place is the one this section took in the connection's send quota, nil when it took none.
+	place *mqttSendPlace
 	// admit, when set, admits each of the section's authority-transition attempts: a BACKGROUND
 	// section (the retained driver's) yields every acquisition attempt to announced foreground
 	// operations (outbound_foreground_priority.go). Nil for a foreground section.
@@ -8082,20 +7787,7 @@ func (sess *mqttSession) schedulePublishDrainReconcile(c *client, tok mqttSendTo
 		// drainPublishAction re-reads and re-proves the token before acting, and
 		// re-enrols itself if it is still unresolved, so this is one attempt rather than
 		// a loop.
-		//
-		// WAKING BELONGS HERE TOO, and its absence was a hole: on this path the local
-		// section closed long ago — endPublishSend's own wake ran while the token was
-		// still standing and found nothing to release — so a stored PUBREL refused on the
-		// durable half has no other event left. Only a RESOLVED drain wakes: NAKing on an
-		// attempt that changed nothing buys a re-offer, a fresh refusal and a fresh
-		// registration once per reconcile delay, for as long as the fault lasts.
-		// The wake is conditioned on BOTH facts. A resolved drain says only that THIS
-		// captured action is over — a replacement action, or a local section this timer
-		// outran, is still a blocker — so the combined check is what decides whether a
-		// waiter may be consumed.
-		if sess.drainPublishAction(c, tok) {
-			sess.wakePubRelRedriveIfClear(tok.slot.name.pi, tok.slot.name.subject)
-		}
+		sess.drainPublishAction(c, tok)
 	})
 }
 
@@ -8256,10 +7948,10 @@ func (sess *mqttSession) beginPubRelSendLocked(cc *client, pi uint16) (string, b
 		var slotOwed *mqttSlotExclusion
 		if h != nil {
 			action = h.action
-			// CARRIED FOR THE SAME REASON AS THE ACTION, and omitting it was a hole: a
-			// legitimate recovered PUBREL replaces a hold whose owner differs, and a
-			// placeholder starts at owner zero, so the replacement would silently erase an
-			// exclusion protecting an exchange a peer may still be transmitting. Carrying it
+			// CARRIED FOR THE SAME REASON AS THE ACTION: a restored exchange's PUBREL
+			// replaces a hold whose owner differs, and the replacement would otherwise
+			// silently erase an exclusion protecting an exchange a peer may still be
+			// transmitting. Carrying it
 			// blocks no PUBREL custody — the opener does not refuse on this term.
 			slotOwed = h.slotOwed
 		}
@@ -8419,9 +8111,6 @@ func (sess *mqttSession) consumePubRelAckLocked(c *client, pi uint16) {
 		return
 	}
 	h.pubCompOwed--
-	if h.pubCompOwed == 0 {
-		h.answerOwed = false // the exchange is answered: no PUBREL is owed to anyone any more
-	}
 	// The shared predicate, NOT a hand-written "token empty and no debt". Re-spelling the
 	// condition is what made this mutator blind to the retained term: a PUBCOMP would
 	// have deleted the whole hold and with it a buffered retained PUBLISH's only
@@ -9042,17 +8731,7 @@ func (sess *mqttSession) endPublishSend(c *client, pi uint16, tok mqttSendToken,
 	if h := mqttTestPublishDrainedPauseV.Load(); h != nil {
 		(*h)(pi)
 	}
-	// AFTER BOTH HALVES, wake any stored PUBREL that admission refused while this
-	// transmission was live. Deferred so it runs after endSendWith has released the local
-	// hold too: waking between the durable drain and the local release just earns a second
-	// refusal from beginPubRelSendLocked.
-	//
-	// CONDITIONED, not unconditional. This section ending is not proof that the identifier
-	// is clear — an unresolved drain leaves the durable token standing, and a replacement
-	// transmission may already have opened — and a waiter is one-shot, so consuming it here
-	// on a blocked identifier spends the very wake the refusal was promised.
-	defer sess.wakePubRelRedriveIfClear(pi, tok.slot.name.subject)
-	sess.endSendWith(c, pi, tok.token, func(ack *mqttPending) {
+	freed := sess.endSendWith(c, pi, tok, wrote, func(ack *mqttPending) {
 		// On the WRITE, not on intent: an intent whose write never happened leaves this
 		// connection without the PUBLISH, so its next offer here is the first one it receives.
 		if wrote && c != nil {
@@ -9071,6 +8750,9 @@ func (sess *mqttSession) endPublishSend(c *client, pi uint16, tok mqttSendToken,
 			}
 		}
 	})
+	if tok.place != nil {
+		sess.afterSendPlace(freed)
+	}
 }
 
 // endPubRelSend ends a PUBREL send section. possiblyEmitted is false only when the attempt's
@@ -9080,25 +8762,34 @@ func (sess *mqttSession) endPublishSend(c *client, pi uint16, tok mqttSendToken,
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) endPubRelSend(c *client, pi uint16, token string, possiblyEmitted bool) {
-	sess.endSendCore(c, pi, token, nil, !possiblyEmitted)
-}
-
-// endSendWith is the shared core of endSend and endPublishSend. onEntry, when non-nil,
-// runs under the lock on the entry whose section this token names, before the section is
-// released and before any parked continuation is extracted.
-func (sess *mqttSession) endSendWith(c *client, pi uint16, token string,
-	onEntry func(ack *mqttPending)) {
-	sess.endSendCore(c, pi, token, onEntry, false)
-}
-
-// endSendCore is endSendWith with one more fact: unemitted says this section was a PUBREL
-// attempt whose frame provably never left, so its PUBCOMP unit is cancelled.
-func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
-	onEntry func(ack *mqttPending), unemitted bool) {
 	if pi == 0 || token == _EMPTY_ {
 		return
 	}
 	sess.mu.Lock()
+	sess.endSendCore(c, pi, token, nil, !possiblyEmitted)
+}
+
+// endSendWith ends the section of tok, a PUBLISH's, and reports whether its place in the send quota became free.
+// THE PLACE ENDS WITH THE TOKEN, in one critical section: between the two another section of the delivery could
+// open under the place this one is about to give back (send_quota.go).
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) endSendWith(c *client, pi uint16, tok mqttSendToken, wrote bool,
+	onEntry func(ack *mqttPending)) (freed bool) {
+	sess.mu.Lock()
+	freed = tok.place.close(wrote)
+	sess.endSendCore(c, pi, tok.token, onEntry, false)
+	return freed
+}
+
+// endSendCore is the shared core of endSendWith and endPubRelSend. onEntry, when non-nil,
+// runs under the lock on the entry whose section this token names, before the section is
+// released and before any parked continuation is extracted. unemitted says this section was a
+// PUBREL attempt whose frame provably never left, so its PUBCOMP unit is cancelled.
+//
+// Session lock held on entry; released on return.
+func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
+	onEntry func(ack *mqttPending), unemitted bool) {
 	h := sess.sendsInFlight[pi]
 	if h == nil || h.token != token {
 		sess.mu.Unlock()
@@ -9125,15 +8816,6 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 			if p := sess.pendingPubRel[pi]; p != nil && p.awaitingPubCompOwner == h.owner {
 				sess.retireReleasedDeliveryLocked(pi, p)
 			}
-		}
-	}
-	// THE ANSWER THIS ATTEMPT TOOK is owed again when its frame provably never left: the
-	// duplicate PUBREC it answers is still unanswered (bindPubRelAnswerLocked). Behind the same
-	// exact-token match, so it is restored onto the hold that token named and nowhere else.
-	if h.answering {
-		h.answering = false
-		if unemitted && h.pubCompOwed > 0 {
-			h.answerOwed = true
 		}
 	}
 	// The hold goes only when it reserves nothing more. A PUBREL transmitted under this
@@ -9481,47 +9163,20 @@ func (sess *mqttSession) warnPISpaceIncomplete(c *client, why string) {
 		"Deliveries already in flight are unaffected and allocation resumes on a resume that completes the scan.", sess.id, why)
 }
 
-// ordinaryExchangeEnded reports whether an ORDINARY slot's exchange durably reads Terminal for
-// exactly this obligation — the session's epoch, the slot's generation, its lineage, identifier
-// and QoS. Anything else — pending drain, PUBREC-observed, an unreadable, absent or mismatched
-// exchange — is false: the slot keeps its reservation.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) ordinaryExchangeEnded(rec *mqttInflightRecord) bool {
-	if rec == nil || sess.asm == nil {
-		return false
-	}
-	sess.mu.Lock()
-	gen := sess.gen
-	sess.mu.Unlock()
-	x, _, err := sess.jsa.loadOutboundExchange(sess.id, sess.asm.sessStreamEpoch, gen, rec.Lin)
-	if err != nil || x == nil || x.Nonce != rec.Lin || x.PI != rec.PI || x.QoS != rec.QoS {
-		return false
-	}
-	return x.Phase == mqttExchangeTerminal
-}
-
 // recoverInflightRegisters rebuilds this session's outbound in-flight identifier
 // space from durable state, and MUST run before any source interest exists (R3).
 //
 // It is the whole point of the feature: after it returns, cpending names every
 // started delivery, so the redelivery that follows finds its ORIGINAL identifier
 // instead of allocating a fresh one, and bumpPI cannot hand out an identifier that a
-// register or an unreplayed PUBREL record still owns.
+// register still owns. (Ordinary deliveries have no register: restoreWindow and
+// restoreFastCheckpoint do the same for them.)
 //
-// Two durable sources, with one authority and one phase-evidence stream (R2):
-//
-//   - a PUBREL record on this incarnation's PUBREL subject is evidence that an exchange
-//     is PAST PUBREC. Its identifier is reserved in pendingPubRel exactly as
-//     trackAsPubRel(pi, _EMPTY_) would, and — where the record names its source — the
-//     source is entered in cpending too, so the usedForPubRel guard suppresses a
-//     re-PUBLISH of a payload the client has already answered.
-//   - a register is the whole-life owner slot. A PUBLISH-phase slot is source-classified:
-//     a provably complete source means that phase finished, while a live or unprovable
-//     one is reserved in pendingPublish with no ack subject, waiting for redelivery.
-//     A past-PUBREC slot is never restored as PUBLISH; it is reserved in pendingPubRel,
-//     custody-refreshed when actionable, or terminalized only from positive completion
-//     evidence.
+// A register is the whole-life owner slot (R2). A PUBLISH-phase slot is source-classified: a
+// provably complete source means that phase finished, while a live or unprovable one is reserved
+// in pendingPublish with no ack subject, waiting for redelivery. A past-PUBREC slot is never
+// restored as PUBLISH; it is reserved in pendingPubRel, custody-refreshed when actionable, or
+// terminalized only from positive completion evidence.
 //
 // It fails closed WITHOUT denying the CONNECT (R3): an incomplete scan leaves the
 // identifier space unknown, so the session is marked piSpaceIncomplete and bumpPI
@@ -9728,7 +9383,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// under it, and a completed apply records it as the provenance watermark.
 	sess.inflightWalks++
 	walkID := sess.inflightWalks
-	idHash, gen, pubRelSubject := sess.idHash, sess.gen, sess.pubRelSubject
+	idHash, gen := sess.idHash, sess.gen
 	recoveryReservations := sess.captureRecoveryReservationsLocked()
 	// The standing void verdicts this incarnation carries, restored from the record. A
 	// verdict is a decision, never transmission evidence (issue #90): a register it names is
@@ -9772,29 +9427,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			sess.continueRecoveredRetainedTerminals(retainedRecovered)
 		}
 	}()
-	// quarantinedPublishConflicts names PUBLISH slots that recovery cannot safely route
-	// because their exact route-B handoff failed or a PUBREL names the same source but a
-	// different exchange. These identities are needed during apply to demote a same-object
-	// resident PUBLISH entry; an opaque reservation
-	// alone would lose to the existing map entry and leave the refused payload sendable.
-	var quarantinedPublishConflicts []mqttRecoveredInflightReg
-	// pastPubRec holds re-phased slots: readable, legal, and owning an exchange the
-	// client has already answered with PUBREC. They are neither ordinary PUBLISH
-	// registers nor opaque — reserving them as opaque would withhold the session's whole
-	// outbound flow, and restoring them as PUBLISH entries could retransmit an answered
-	// payload — so they get their own disposition (the past-PUBREC classification below,
-	// before the in-memory apply).
-	var pastPubRec []mqttRecoveredInflightReg
-	// routeB is the cross-stream crash cut in which the exact PUBREL record landed but
-	// the owner slot did not yet move out of PUBLISH. It is paired with the record now,
-	// while the completed scan is available, and re-phased before source classification
-	// can mistake source completion for permission to delete it.
-	type mqttRecoveryRouteB struct {
-		reg mqttRecoveredInflightReg
-		rel mqttStoredPubRel
-	}
-	var routeB []mqttRecoveryRouteB
-	// An unusable pair cannot borrow authority from a separate PUBREL scan.
+	// The identifiers whose register this pass may not act on.
 	quarantinedPairs := make(map[uint16]bool)
 	// The inventory census is MANDATORY (issue #107 7b): nil is a failed census, never an empty one.
 	censusIncomplete := census == nil || len(census.uncertain) != 0
@@ -9907,87 +9540,11 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		}
 	}
 
-	// (2) The PUBREL records: identifiers already past PUBREC.
-	//
-	// SCANNED AFTER EVERY REGISTER BATCH ABOVE, never before, and the ordering is the
-	// protocol fact rather than a detail of this function. A record is evidence ABOUT a
-	// register, so an absence of one may only be read against a register observed EARLIER
-	// than the scan. Read first, the scan answers "is there a record for this exchange"
-	// from a moment before the exchange's own register was looked at — and a peer that
-	// stored the PUBREL and re-phased the slot in between then had its record reasoned
-	// away as absent, the slot declared finished, and the client's PUBREL deleted with no
-	// PUBCOMP ever sent (issue #101). This is the same rule the marker phase states below: the
-	// register enumeration runs FIRST and the per-exchange evidence second, never the
-	// other way round (N-5.6).
-	//
-	// What the ordering does NOT give, because a stronger reading of it would be false.
-	// The scan is a forward cursor over PRESENTLY RETAINED records, not history, so a
-	// record created and deleted before the cursor reached it is absent from it. And it
-	// excludes no FUTURE store: a record stored after the scan is the next resume's to see.
-	//
-	// UNSUPPORTED RECORDS ARE ALREADY GONE, refused by mqttDecodeStoredPubRel inside the
-	// scan, and a holistic review found this was the gap that made the rest of the
-	// identity work decorative.
-	//
-	// A record whose shape this broker does not write cannot be attributed to any exchange,
-	// so it must not decide anything on one's behalf. Left in, it fed source evidence —
-	// suppressing a matching PUBLISH source as "past PUBREC" — and became a pendingPubRel
-	// reservation, holding a packet identifier that the delivery callback then refuses to
-	// transmit or acknowledge. With a Receive Maximum of 1 that stalls the session's QoS
-	// 1/2 delivery entirely, and it contradicted the documented claim that such a record
-	// costs stream space rather than an identifier.
-	//
-	// Filtered here, at the single point every later consumer of THIS function reads from,
-	// rather than at each consumer. The predicate widened from the owner alone to the
-	// whole shape when the one decoder landed.
-	rels, refused, ok := sess.scanPubRelRecords(pubRelSubject)
-	if !ok {
-		// Fails closed BEFORE any classification or apply, exactly as it did when this ran
-		// ahead of the enumeration. The enumeration and the batch reads have now already
-		// happened, so a register-read failure reports first and this one is reached only
-		// when the registers were readable; the identifier space is withheld either way.
-		sess.setPISpaceIncomplete(c, "the PUBREL records could not be scanned")
-		return nil, nil
-	}
-	if refused > 0 {
-		c.Warnf("MQTT: ignoring %d stored PUBREL record(s) of client %q whose shape this broker "+
-			"does not write: they are never transmitted, never acknowledged and reserve no "+
-			"identifier; remove them from the %s stream", refused, sess.id, mqttOutStreamName)
-	}
-	supported := make([]mqttStoredPubRel, 0, len(rels))
-	for _, r := range rels {
-		if r.shapeErr != nil {
-			continue
-		}
-		supported = append(supported, r)
-	}
-	rels = supported
-	// canonicalPubRelPresent is whether the slot's NAMED canonical record — the exact stream
-	// sequence its tuple carries — is among the records the scan found. An identity match at
-	// another sequence (a non-canonical duplicate, such as a re-materialisation candidate that
-	// never became canonical) is not the canonical record (holistic review H7b-2).
-	canonicalPubRelPresent := func(rec *mqttInflightRecord) bool {
-		for _, rel := range rels {
-			if rel.seq == rec.PubRelStreamSeq && mqttStoredPubRelMatchesSlot(rel, rec) {
-				return true
-			}
-		}
-		return false
-	}
-	findExactPubRel := func(rec *mqttInflightRecord) (mqttStoredPubRel, bool) {
-		for _, rel := range rels {
-			if mqttStoredPubRelMatchesSlot(rel, rec) {
-				return rel, true // scan order: the lowest matching stream sequence
-			}
-		}
-		return mqttStoredPubRel{}, false
-	}
-
 	// The pending cancellation fences the walk diverts before any classification (issue #90).
 	var pendingFences []mqttRecoveredInflightReg
 	// Every source-naming register the walk reads, for the drain grouping (see where it is taken).
 	var drainCensus []mqttRecoveredInflightReg
-	// (3) Classification, from registers observed before the scan above.
+	// (2) Classification.
 	for _, smsg := range loaded {
 		name, perr := mqttParseInflightSubject(smsg.Subject)
 		if perr != nil {
@@ -10173,7 +9730,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// There is no legacy population to serve: pre-alpha, no releases anywhere, so an
 		// unsupported persisted shape is REFUSED rather than migrated or tolerated. A
 		// developer stream carrying older records resets, which is the documented boundary
-		// (the six broker-owned streams are one recreation unit, issue #70).
+		// (the five broker-owned streams are one recreation unit, issue #70).
 		if !mqttInflightStateKnown(rec.State) {
 			// A state this broker genuinely does not write. Opaque: the identifier is
 			// reserved, nothing acts on the record, and the identifier space is
@@ -10246,77 +9803,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			})
 			continue
 		}
-		if mqttInflightPastPubRec(rec.State) {
-			// PAST PUBREC, and it must NOT join `regs`. The classification chain below
-			// installs a `pendingPublish` entry, and beginSendLocked does not inspect slot
-			// state — so a past-PUBREC slot restored as an ordinary PUBLISH entry could
-			// RETRANSMIT the payload of an exchange the client has already answered. That
-			// hazard is the reason the single-state check existed, and it is real; what was
-			// wrong was refusing the record rather than routing it.
-			pastPubRec = append(pastPubRec, mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence})
-			continue
-		}
-		fr := mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence}
-		// PUBLISH plus a PRESENT exact PUBREL is recovery route B, not ordinary
-		// source-completion evidence. Pick the lowest matching stream sequence from the
-		// complete, ordered scan; later exact records are duplicates of that canonical
-		// choice. A record naming only the same source is not enough—the PI and nonce
-		// are part of the exchange.
-		sourceNamed := false
-		exact, exactFound := findExactPubRel(rec)
-		for i := range rels {
-			rel := &rels[i]
-			if rel.srcDur != rec.Dur || rel.srcSeq != rec.Seq {
-				continue
-			}
-			sourceNamed = true
-		}
-		switch {
-		case exactFound:
-			routeB = append(routeB, mqttRecoveryRouteB{reg: fr, rel: exact})
-			continue
-		case sourceNamed:
-			// Source-only evidence used to flow into relBySource and could delete this
-			// slot as a completed handoff even though the PUBREL belonged to another
-			// identifier or exchange. Reserve and keep it; the conflict needs an
-			// operator, not an inferred winner.
-			c.Warnf("MQTT: reserving packet identifier %d for client %q: a stored PUBREL "+
-				"names its source %s/%d but not the same exchange", rec.PI, sess.id, rec.Dur, rec.Seq)
-			quarantinedPublishConflicts = append(quarantinedPublishConflicts, fr)
-			opaque = append(opaque, mqttRecoveredInflightReg{
-				rec: &mqttInflightRecord{PI: rec.PI}, seq: smsg.Sequence,
-			})
-			continue
-		default:
-			regs = append(regs, fr)
-		}
-	}
-
-	// An independent PUBREL scan cannot authorize an inconsistent pair.
-	keptRels := rels[:0]
-	for _, rel := range rels {
-		if !quarantinedPairs[rel.pi] {
-			keptRels = append(keptRels, rel)
-		}
-	}
-	rels = keptRels
-
-	// Complete route B before asking what happened to the source. The slot transition
-	// preserves its custody stamp.
-	for _, handoff := range routeB {
-		phased, ok := sess.phaseRecoveredPublishSlotToReady(c, handoff.reg, handoff.rel)
-		if !ok {
-			// A failed or raced CAS proves no state. Keep the identifier and the slot, and
-			// withhold new allocation rather than letting source classification free it.
-			c.Warnf("MQTT: reserving packet identifier %d for client %q: recovery could not "+
-				"complete its stored PUBREL handoff", handoff.reg.rec.PI, sess.id)
-			quarantinedPublishConflicts = append(quarantinedPublishConflicts, handoff.reg)
-			opaque = append(opaque, mqttRecoveredInflightReg{
-				rec: &mqttInflightRecord{PI: handoff.reg.rec.PI}, seq: handoff.reg.seq,
-			})
-			continue
-		}
-		pastPubRec = append(pastPubRec, phased)
+		regs = append(regs, mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence})
 	}
 
 	// (3) Classify each register, mutating no session state yet: a JetStream lookup
@@ -10327,12 +9814,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// message reads, rather than two round trips per record before the CONNACK. Duplicate
 	// registers naming one source share the result.
 	srcCache := as.newInflightSourceCache()
-	if len(regs)+len(pastPubRec) > 0 {
-		all := make([]*mqttInflightRecord, 0, len(regs)+len(pastPubRec))
+	if len(regs) > 0 {
+		all := make([]*mqttInflightRecord, 0, len(regs))
 		for _, fr := range regs {
-			all = append(all, fr.rec)
-		}
-		for _, fr := range pastPubRec {
 			all = append(all, fr.rec)
 		}
 		srcCache.resolve(all)
@@ -10402,17 +9886,8 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	}
 	var dropByNonce []cancelledDrop
 
-	// A register a DRAIN claims is the drain's, and recovery must not touch the record.
-	// The reason is I2b, NOT the drain's release addressing: finalizeDrainDelivery
-	// (unsub_drain.go) remembers no register sequence and releases by IDENTITY through
-	// releaseInflightRegisterByIdentity, following a rewrite, so a moved sequence would not
-	// by itself strand it (N-11). What retiring the record here WOULD do is duplicate the
-	// drain's own suppression, which I2b governs: only a CONFIRMED PUBREL may release a
-	// drained claim, so recovery re-phasing or dropping the record would let a source be
-	// re-offered or acked that the drain still owes a PUBREL for.
-	//
-	// So the register is left alone here. The identifier is still reserved: past PUBREC by
-	// the PUBREL loop below, and otherwise by the ordinary live-register path.
+	// A register a DRAIN claims is the drain's, and recovery must not touch the record. The
+	// identifier is still reserved, by the ordinary live-register path.
 	// A drain entry names ONE register per claimed delivery, the one its packet identifier
 	// addresses, so more than one register naming a drained source cannot be represented:
 	// releasing the addressed one would leave the others surviving its consumer as phantoms.
@@ -10442,18 +9917,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		}
 	}
 
-	// Source retirements suppress a payload whose exchange is known past PUBREC while its
-	// source may still be re-offered. The Retired bit is not itself a slot phase: a crash
-	// may leave State at publish, and only a present exact PUBREL licenses route B's phase
-	// transition. Such a publish-shaped retirement still reserves its known identifier as
-	// a non-actionable PUBREL-side entry in the apply phase; it is not made deliverable and
-	// it does not make the otherwise reconstructed identifier space opaque.
-	var retired []mqttRecoveredInflightReg
-	// occupancyOwed names the registers this pass PRESERVES while consuming their source:
-	// the durable record stays, and its identifier must be excluded from allocation in the
-	// apply phase whether or not an in-memory entry is resident to carry the obligation. A
-	// cold resume has no such entry, which is exactly the case the exclusion exists for.
-	var occupancyOwed []mqttRecoveredInflightReg
 	live := make([]mqttRecoveredInflightReg, 0, len(regs))
 	for _, fr := range regs {
 		// A CANCELLATION IS NOT DECIDED HERE (issue #90, WP3 edit 4). A cancellation — the tombstone
@@ -10465,48 +9928,14 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// this allocation is a genuine never-transmitted cancellation and takes the cancellation
 		// disposition there (the GENUINE CANCELLATION arm after the marker phase); an absent marker makes it
 		// possibly-attempted, served exactly like an uncancelled marker-absent register; an
-		// unreadable marker reserves it opaque. Retired still dominates: such a record routes
-		// to the retirement arms, suppression and nothing freed.
+		// unreadable marker reserves it opaque.
 		if drainAmbiguous[mqttPubRelSourceKey(fr.rec.Dur, fr.rec.Seq)] {
 			continue // already routed to opaque above: reserved, kept, never released
 		}
 		if drainOwned[mqttPubRelSourceKey(fr.rec.Dur, fr.rec.Seq)] {
 			// The drain owns this record (see above): neither rewritten nor deleted here.
-			// Its identifier is reserved by the PUBREL loop when the exchange is past PUBREC,
-			// and by the live path otherwise.
-			// An exact PUBREL was removed into route B before this loop, while a
-			// same-source mismatch was quarantined. What remains is still PUBLISH-side.
+			// Its identifier is reserved by the live path.
 			live = append(live, fr)
-			continue
-		}
-		if fr.rec.Retired {
-			// A retirement CONVERGES here: its source may have been acknowledged since (the
-			// unproven acknowledgement that created it may simply have landed), and a
-			// retirement whose source is provably complete has nothing left to suppress. Without
-			// this every resume would re-establish it from its own record, forever.
-			if srcCache.state(fr.rec) == mqttInflightSourceComplete {
-				// Proven COMPLETE, not merely non-reofferable: a retirement is past-PUBREC
-				// evidence, so Lost never licenses dropping one and the test stays exact.
-				//
-				// THE SOURCE IS CONSUMED; THE REGISTER IS NOT DROPPED (issue #100, consult D-7).
-				// This arm used to stage a complete-delete, and under C-IV that is a release
-				// this record can never obtain authority for: `Retired` is backed by the
-				// client's own PUBREC, so arm 4 refuses it whatever the marker or a
-				// cancellation says, and `publish` is not a terminal phase, so arm 3 does not
-				// apply either. Staging it anyway produced the worst of both — the delete was
-				// refused, the durable record survived, and nothing reserved its identifier,
-				// so a COLD resume (no resident entry to carry the obligation) left the
-				// register standing with its packet identifier allocatable.
-				//
-				// What the source completion actually settles is the SOURCE. The client's
-				// half of the exchange is untouched by it — that is C-II — so the identifier
-				// stays OCCUPIED and the occupancy obligation is recorded here, to be
-				// installed in the apply phase independently of any resident entry.
-				sourceConsumed = append(sourceConsumed, fr)
-				occupancyOwed = append(occupancyOwed, fr)
-				continue
-			}
-			retired = append(retired, fr)
 			continue
 		}
 		if st := srcCache.state(fr.rec); !mqttInflightSourceMayReoffer(st) {
@@ -10540,12 +9969,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// its exchange's. An absent register is simply not loaded, a pending fence takes its provenance
 	// drop route above, an unreadable or foreign-nonce record is already opaque, and a displaced
 	// CONNECT is refused by the entitlement checks in recoverInflightRegisters.
-	//
-	// Retired is source-side suppression, not a substitute slot phase. A drain-owned register went
-	// to live whatever it carries, so the retired ones leave it here for the retirement path; only
-	// an exact PUBREL can route a slot through route B.
-	live, drainOwnedRetired := mqttSplitNewlyRetired(live)
-	retired = append(retired, drainOwnedRetired...)
 
 	// Group what survives by the source delivery it names. One register per source is
 	// the ordinary case; more than one means a superseded broker wrote a second, on a
@@ -10558,7 +9981,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		unowned bool
 	}
 	var poisoned []mqttRecoveredInflightReg
-	poisoned = append(poisoned, quarantinedPublishConflicts...)
 	bySource := make(map[string][]mqttSourceGroupMember, len(live)+len(unsupportedShared))
 	order := make([]string, 0, len(live))
 	addMember := func(fr mqttRecoveredInflightReg, unowned bool) {
@@ -10650,60 +10072,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			})
 		}
 	}
-
-	// Classify every past-PUBREC slot BEFORE the in-memory apply: a finished one is owed its
-	// cleanup, and every other one keeps its identifier reserved.
-	var pastPubRecFinished []mqttInflightSlotRef
-	pastReservations := make([]mqttRecoveredInflightReg, 0, len(pastPubRec))
-	for _, rv := range pastPubRec {
-		if rv.rec == nil {
-			continue
-		}
-		ref := mqttSlotRefFromRecord(
-			mqttInflightSubject(sess.idHash, sess.gen, rv.rec.PI), rv.seq, rv.rec)
-		if ref == nil {
-			opaque = append(opaque, mqttRecoveredInflightReg{
-				rec: &mqttInflightRecord{PI: rv.rec.PI}, seq: rv.seq,
-			})
-			continue
-		}
-		if mqttInflightSourceMayReoffer(srcCache.state(rv.rec)) {
-			// The PHASE is durable evidence that the source is already past PUBREC, even
-			// when a crash preceded the explicit Retired mark. Install suppression before
-			// source interest opens; otherwise the source can be re-sent after PUBCOMP
-			// removes its pendingPubRel guard.
-			retired = append(retired, rv)
-		}
-		finished := rv.rec.State == mqttInflightPubRelTerminal
-		if !finished && rv.rec.State == mqttInflightPubRelReady {
-			// AN ORDINARY SLOT IS FINISHED ONLY ON ITS EXCHANGE'S WORD. A durably Terminal
-			// exchange is positive evidence the client completed this obligation — PUBCOMP
-			// records it there in the same batch that moves the slot — so a pubrel_ready slot
-			// beside one is a slot whose completion this broker already recorded: the shape a
-			// store that revives a limit-evicted register version produces (MAXMSGSPER-REVIVAL,
-			// docs/known-upstream-issues.md). Reflecting that recorded fact into the slot writes
-			// no exchange and infers nothing from an absence. PUBREC-observed and
-			// terminal-pending-drain are NOT completion: a missing token proves no drain, and the
-			// slot may predate the acquisition (consult 26).
-			finished = sess.ordinaryExchangeEnded(rv.rec)
-		}
-		if finished {
-			pastPubRecFinished = append(pastPubRecFinished, *ref)
-			continue
-		}
-		if rv.rec.State == mqttInflightPubRelReady && rv.rec.Retired {
-			if _, exact := findExactPubRel(rv.rec); exact {
-				// The client is still waiting for this protocol step, and the stored PUBREL is
-				// what continues it: the record installs its own reservation, not this slot.
-				continue
-			}
-		}
-		// A pubrel_intended slot lands here too: its record is OWED and recovery is the
-		// continuation that owes it (issue #100 L1), so the installed reservation is enrolled in
-		// materialization below, once the apply section's lock is released.
-		pastReservations = append(pastReservations, rv)
-	}
-	pastPubRec = pastReservations
 
 	// (3b) THE MARKER PHASE: derive every live PUBLISH-phase register's send state from
 	// its unsent marker (inflight_marker.go). The register enumeration ran FIRST and this
@@ -10871,7 +10239,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			withheld = append(withheld, rv)
 			continue
 		}
-		if cancellationSeam != nil && rv.send.decided && !rv.rec.Retired &&
+		if cancellationSeam != nil && rv.send.decided &&
 			(rv.rec.Cancelled || voidedNonces[rv.rec.Nonce]) {
 			cancellationSeam(rv.rec.PI, rv.rec.Nonce, rv.rec.Cancelled, voidedNonces[rv.rec.Nonce], rv.send.markerSeq)
 		}
@@ -10882,7 +10250,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// any such register does (issue #90). Nor is one whose marker stands beside a recovered output
 		// token: a holder may yet write under it, so it is possibly attempted too, and the
 		// cancellation decided over it cannot have proved otherwise.
-		if mqttRecoveredProvenUnsent(rv) && !rv.rec.Retired &&
+		if mqttRecoveredProvenUnsent(rv) &&
 			(rv.rec.Cancelled || voidedNonces[rv.rec.Nonce]) {
 			subject := mqttInflightSubject(idHash, gen, rv.rec.PI)
 			ref := mqttSlotRefFromRecord(subject, rv.seq, rv.rec)
@@ -10976,7 +10344,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// Counters for the log line only. Nothing here governs a decision — in particular
 	// the piSpaceIncomplete condition below reads len(opaque), what the walk FOUND,
 	// never installedOpaque, what this pass happened to install.
-	var restoredPubs, restoredRels, installedOpaque, skipped int
+	var restoredPubs, installedOpaque, skipped int
 	sess.mu.Lock()
 	// THE LOCAL BINDING, under the lock apply holds (issue #107 7b): a same-object rebind replaces
 	// sess.c before its own accept and boundEnt at its accept, so a walk whose connection is no
@@ -11024,24 +10392,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// or sending under one identifier of a pair whose owner cannot be determined. Every
 	// touch is guarded by the record's own nonce, so an entry a newer allocation owns is
 	// never disturbed.
-	// THE OCCUPANCY OBLIGATION, CARRIED INDEPENDENTLY OF ANY RESIDENT ENTRY (issue #100).
-	//
-	// These registers are PRESERVED with their source consumed, so nothing below will
-	// delete them and nothing else reserves their identifiers. The install is here, above
-	// the reconciliation loop, precisely because that loop can only act through a matching
-	// `pendingPublish` entry — and a cold resume has none, which is how the durable record
-	// came to survive with its identifier allocatable. Recovery runs before restored source
-	// interest and before a successful CONNACK, so this lands before allocation opens.
-	//
-	// Bound by NONCE, so the owning exchange can adopt it back if it is recovered, and so a
-	// later allocation on this identifier cannot inherit it. Idempotent: the bind set
-	// deduplicates, so a repeated recovery pass re-asserts the same restriction rather than
-	// accumulating one per pass.
-	for _, fr := range occupancyOwed {
-		sess.excludeIdentifierLocked(fr.rec.PI,
-			mqttInflightSubject(sess.idHash, sess.gen, fr.rec.PI), fr.rec.Nonce)
-	}
-	// AND EVERY DROP CANDIDATE, on the same terms (holistic review round 1, finding 1).
+	// EVERY DROP CANDIDATE KEEPS ITS IDENTIFIER until its delete is confirmed.
 	//
 	// A staged drop is not a completed one. The drop loops run AFTER this apply phase and
 	// each delete can be REFUSED by the freshness fence — a peer rewrote the slot or
@@ -11117,80 +10468,11 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			sess.setPendingLocked(mqttPendingPublishMap, fr.rec.PI, mqttExpectExactly(ack), mqttNewPoisoned(fr.seq, ack))
 		}
 	}
-	for _, fr := range retired {
-		// Idempotent, and it must be: a same-broker reconnect re-runs this while the
-		// in-memory retirement is still in place. durable reflects the RECORD: a register
-		// already marked needs no further write, while one inferred from a surviving PUBREL
-		// still owes its mark, which secureRetiredSource performs below.
-		sess.retireSourceLocked(fr.rec.Dur, fr.rec.Seq, &mqttRetiredSource{
-			pi:      fr.rec.PI,
-			regSeq:  fr.seq,
-			nonce:   fr.rec.Nonce,
-			durable: fr.rec.Retired,
-		})
-	}
 	reserveSource := func(dur string, sseq uint64, pi uint16) {
 		if mqttRefuseSourcelessAtOrdinarySink(dur, sseq) {
 			return
 		}
 		sess.mapSourceLocked(dur, sseq, pi)
-	}
-	// The install body for a recovered PUBREL, called by the ordinary restore loop below.
-	// The correlated cpending restore is what
-	// keeps a real source re-offer from allocating a second identifier (trackPublish
-	// reaches pendingPubRel only through the mapping), and a filled in-memory entry must
-	// be PRESERVED rather than overwritten by the placeholder.
-	installPubRelLocked := func(r mqttStoredPubRel) {
-		cur := sess.pendingPubRel[r.pi]
-		if cur != nil && cur.jsAckSubject != _EMPTY_ {
-			return // a filled entry is the live authority; the placeholder is not
-		}
-		// The placeholder shape trackAsPubRel(pi, _EMPTY_) writes: the ack subject is
-		// filled in by the PUBREL delivery, and mqttDeliverPubRelCb's duplicate guard
-		// already tolerates an empty one.
-		//
-		// regNonce carries the exchange identity even before delivery fills the ack subject.
-		// Without it a finished-slot cleanup could delete the durable slot while this
-		// nonce-less placeholder lingered forever — installTerminalReservationLocked and
-		// releaseTerminalReservation are both nonce-keyed, so neither could adopt or remove
-		// it, leaking the identifier and its Receive Maximum charge (the issue #95 crash cut a
-		// holistic round caught). With the nonce, the terminal path adopts and releases it.
-		if !sess.setPendingLocked(mqttPendingPubRelMap, r.pi, mqttExpectCaptured(cur),
-			mqttNewPubRelPlaceholder(r.srcDur, r.srcSeq, r.owner.Nonce)) {
-			return
-		}
-		if r.srcDur != _EMPTY_ {
-			// Reserve the SOURCE too, so a redelivery of it hits the usedForPubRel
-			// guard instead of re-sending a payload the client has already PUBREC'd.
-			reserveSource(r.srcDur, r.srcSeq, r.pi)
-		}
-	}
-	for _, r := range rels {
-		if r.pi == 0 {
-			continue
-		}
-		if _, live := sess.pendingPubRel[r.pi]; live {
-			skipped++
-			continue // in-memory state wins
-		}
-		if _, asPub := sess.pendingPublish[r.pi]; asPub {
-			// Can only happen on a same-process reconnect, where the entry is the live
-			// authority: this record is then the one the PUBREC path stored moments ago
-			// and the callback will track it itself.
-			skipped++
-			continue
-		}
-		installPubRelLocked(r)
-		restoredRels++
-	}
-	// Terminal cleanup runs after dropping the lock and performs several storage round
-	// trips. Reserve those identifiers now so an outbound callback cannot re-mint one in
-	// the interval before its confirmed slot deletion.
-	for i := range pastPubRecFinished {
-		ref := pastPubRecFinished[i]
-		if sess.installTerminalReservationLocked(ref) {
-			sess.handOffRecoveryPublishLocked(ref)
-		}
 	}
 	for _, rv := range reserve {
 		if ack, live := sess.pendingPublish[rv.rec.PI]; live &&
@@ -11227,7 +10509,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			continue
 		}
 		if _, asRel := sess.pendingPubRel[rv.rec.PI]; asRel {
-			// The identifier is owned by a PUBREL record for a DIFFERENT source. The
+			// The identifier is owned by the PUBREL of a DIFFERENT exchange. The
 			// PUBREL wins (R2) and this register is stale; it cannot be dropped from
 			// here, so it is left for a later pass rather than reserved twice.
 			skipped++
@@ -11315,123 +10597,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	sess.resumeRetainedUnowned = sess.installRecoveredRetainedLocked(census, retainedRecovered)
 	sess.resumeRetainedInstalled = true
 	sess.retainedQuarantined = retainedQuarantined
-	// PAST-PUBREC SLOTS, plus the narrow Retired/publish crash cut. The latter is source
-	// evidence, not permission to manufacture a slot phase, so it receives only the same
-	// non-actionable in-memory reservation; a present exact PUBREL is still required for
-	// route B's durable publish -> pubrel_ready transition.
-	//
-	// Three outcomes, and the middle one is the disclosed residual rather than a bug:
-	//
-	//   - the exchange is PROVABLY FINISHED — terminal, or ready with a complete source
-	//     and no PUBREL record naming it — so the slot is advanced to terminal, deleted,
-	//     and its identifier freed. This is the lost-delete case, and without it a
-	//     re-phased slot holds its identifier for the life of the session.
-	//   - an ACTION IS LIVE. Observing another holder's token proves phase progress, not
-	//     authority, so nothing is advanced, deleted or transmitted: the identifier stays
-	//     reserved and that one exchange is non-actionable until its own holder drains it.
-	//     It does NOT make the identifier space incomplete — the rest of the session
-	//     resumes normally, which is what distinguishes this from opaque.
-	//   - otherwise the exchange is genuinely outstanding: the identifier is reserved as a
-	//     NON-ACTIONABLE pendingPubRel entry, so nothing transmits from it and bumpPI
-	//     cannot re-mint it.
-	// The owed-record reservations installed below, enrolled in materialization once this
-	// section's lock is released: the enrolment arms a timer and must not run under sess.mu.
-	var owedIntended []mqttInflightSlotRef
-	// Ordinary pubrel_ready slots whose canonical record the (forward, present-only) scan did not
-	// find: CANDIDATES for re-materialisation (issue #107 7b). The scan's absence selects them and proves
-	// nothing; the continuation's own point read decides.
-	var rematerialize []*mqttRematerialization
-	pubRelReservations := make([]mqttRecoveredInflightReg, 0, len(pastPubRec)+len(retired))
-	pubRelReservations = append(pubRelReservations, pastPubRec...)
-	for _, rv := range retired {
-		if rv.rec != nil && rv.rec.State == mqttInflightPublish {
-			pubRelReservations = append(pubRelReservations, rv)
-		}
-	}
-	for _, rv := range pubRelReservations {
-		if rv.rec == nil {
-			continue
-		}
-		pi := rv.rec.PI
-		pub := sess.pendingPublish[pi]
-		if pub != nil && (pub.regNonce != rv.rec.Nonce || pub.jsDur != rv.rec.Dur ||
-			pub.sseq != rv.rec.Seq) {
-			skipped++
-			continue // a different in-memory exchange owns this identifier
-		}
-		// RE-MATERIALISATION IS ENROLLED FOR THE SLOT, NOT FOR THE ENTRY (holistic review H7b-2):
-		// an ordinary pubrel_ready slot whose named canonical record is not present is a
-		// candidate whether this pass installs its PUBREL entry, finds one resident (a
-		// same-object reconnect), or finds the scan's placeholder (a crash after a candidate
-		// was published and before its rebind). Enrolling installs nothing; the continuation
-		// re-derives every fact from the store and rebinds only an exchange still PubRecObserved.
-		if rv.rec.State == mqttInflightPubRelReady &&
-			rv.rec.PubRelStreamSeq != 0 && !canonicalPubRelPresent(rv.rec) {
-			if ref := mqttSlotRefFromRecord(mqttInflightSubject(sess.idHash, sess.gen, pi), rv.seq, rv.rec); ref != nil {
-				rematerialize = append(rematerialize, &mqttRematerialization{
-					slot: *ref, oldSeq: rv.rec.PubRelStreamSeq, lin: rv.rec.Lin, lic: mqttLicenceOf(c),
-				})
-			}
-		}
-		if rel := sess.pendingPubRel[pi]; rel != nil {
-			if rel.regRecoveryDemoted && mqttRecoveryPendingMatches(rel, rv.rec, true) &&
-				!sess.recoveryInstallRefusedLocked(rv.rec, rel) {
-				// Reactivation is installation: gated on the lineage the ledger holds (issue #107 7b),
-				// and a replacement of exactly this resident.
-				sess.reactivateDemotedLocked(mqttPendingPubRelMap, pi, rel, rv.rec)
-			}
-			if rv.rec.State == mqttInflightPubRelIntended && rel.regNonce == rv.rec.Nonce {
-				if ref := mqttSlotRefFromRecord(
-					mqttInflightSubject(sess.idHash, sess.gen, pi), rv.seq, rv.rec); ref != nil {
-					owedIntended = append(owedIntended, *ref)
-				}
-			}
-			if pub != nil && rel.regNonce == rv.rec.Nonce {
-				// The PUBREL-side owner is already installed. Complete only the exact
-				// PUBLISH-side half of the same exchange below.
-			} else {
-				skipped++
-				continue
-			}
-		} else {
-			// OWNER FIRST. issue #95 requires the new reservation to exist before the old
-			// PUBLISH entry or source mapping is removed. mqttRecoveredPending also
-			// carries the authoritative slot reference that terminal cleanup needs.
-			e := mqttRecoveredPending(sess.idHash, sess.gen, pi, rv)
-			if e == nil {
-				continue
-			}
-			if sess.recoveryRestoreRefusedLocked(census, rv.rec, e) {
-				// The custody gate refused (issue #107 7b): the ledger does not hold this lineage.
-				// Nothing is installed, as at the PUBLISH site.
-				skipped++
-				continue
-			}
-			if !sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectEmpty(), e) {
-				skipped++
-				continue
-			}
-			restoredRels++
-			if rv.rec.State == mqttInflightPubRelIntended {
-				// Carried with the reference as it stands AFTER custody, so the first
-				// attempt addresses the slot this pass just claimed. Materialization
-				// revalidates custody, identity and any live token on every attempt, so a
-				// withheld or live-token slot is retried rather than acted on, and its
-				// reservation stays either way.
-				owedIntended = append(owedIntended, e.slot)
-			}
-		}
-		if pub != nil {
-			// Source suppression was installed by the retirement loop above whenever
-			// the source may still be offered. With the PUBREL-side owner now resident,
-			// compare-delete the stale PUBLISH half and only its exact mapping. A send
-			// already in progress remains independently reserved by sendsInFlight.
-			delete(sess.pendingPublish, pi)
-			sess.cpending.deleteIf(pub.jsDur, pub.sseq, pi)
-			continue
-		}
-	}
-
 	// The opaque ones reserve their identifier and nothing else: there is no source to
 	// enter in cpending, because the unreadable body is exactly what would have named
 	// it. The entry still carries its register sequence, which is what tells a later
@@ -11445,7 +10610,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		}
 		if _, asRel := sess.pendingPubRel[rv.rec.PI]; asRel {
 			skipped++
-			continue // a PUBREL record proves it is past PUBREC (R2)
+			continue // a PUBREL entry proves it is past PUBREC (R2)
 		}
 		if rv.send.opaque && rv.rec.Nonce != _EMPTY_ {
 			// The MARKER-OPAQUE reservation (N-7.2): a readable register whose marker
@@ -11486,7 +10651,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// no new identifier can be issued safely. The session completes what it already has
 	// and accepts nothing new; QoS 0 is unaffected. It is loud rather than silent, and
 	// an operator removing the corrupt record lifts it on the next resume. Recreating
-	// the stream is NOT an alternative: the six broker-owned streams are one
+	// the stream is NOT an alternative: the five broker-owned streams are one
 	// recreation unit, so the only other route is a whole-bundle reset (issue #70, and
 	// the compatibility boundary in docs/ARCHITECTURE.md).
 	//
@@ -11513,14 +10678,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		sess.inflightApplyCompletedWalk = walkID
 	}
 	if census != nil && !censusIncomplete && !sess.piSpaceIncomplete {
-		relPIs := make(map[uint16]bool, len(rels))
-		for _, rel := range rels {
-			relPIs[rel.pi] = true
-		}
 		for i := range recoveryReservations {
 			rr := &recoveryReservations[i]
-			present := observedPI[rr.pi] || relPIs[rr.pi]
-			if !present && sess.recoveryReleaseCurrentLocked(rr) {
+			if !observedPI[rr.pi] && sess.recoveryReleaseCurrentLocked(rr) {
 				staged = append(staged, mqttStagedRelease{recovery: rr})
 			}
 		}
@@ -11536,148 +10696,10 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	sess.enrolFloorClaimsLocked(disposalHandoffs...)
 	sess.mu.Unlock()
 
-	// RECOVERY'S HALF OF L1'S LIVENESS: every owed-record reservation this pass installed is
-	// enrolled in materialization. The live PUBREC path enrols at the transition that creates
-	// the obligation; a restart loses that timer, and without this the obligation would wait
-	// for traffic that never has to come.
-	for i := range owedIntended {
-		sess.scheduleOwedMaterialization(c, &mqttOwedMaterialization{slot: owedIntended[i]})
-	}
-	// And every candidate for canonical re-materialisation, for the same liveness reason: nothing
-	// else will ever deliver a PUBREL whose record vanished.
-	for _, rm := range rematerialize {
-		sess.scheduleCanonicalRematerialization(c, rm)
-	}
-
-	// The finished past-PUBREC slots, off the lock because each is a CAS and a delete.
-	//
-	// Both steps are needed and in this order: the phase gate refuses a delete from
-	// `pubrel_ready`, deliberately, because a ready slot is the identifier's live durable
-	// claimant. Recovery's completeness proof is what licenses the advance to terminal,
-	// and the advance is what licenses the delete. Neither step alone is sound — an
-	// advance with no delete leaks the slot, and a delete with no advance is the
-	// vacate-a-live-exchange hazard issue #94 exists to close.
-	for i := range pastPubRecFinished {
-		ref := pastPubRecFinished[i]
-		switch sess.advanceFinishedSlotToTerminal(c, &ref) {
-		case mqttSlotAdvanceNotOurs:
-			// An action is live, or the slot moved. Either way it is not ours to finish:
-			// the identifier stays reserved and its own holder converges it.
-			continue
-		case mqttSlotAdvanceUnresolved:
-			// REQUIRED WORK WHOSE OUTCOME IS UNKNOWN, so the resume is refused rather than
-			// completed around it.
-			//
-			// This slot was PROVEN finished, and its identifier is reserved by a terminal
-			// reservation installed moments ago. Continuing here accepted the connection
-			// with that reservation standing and nothing left to retry the advance — a
-			// finite storage blip permanently consuming a Receive Maximum slot on a
-			// session that looks healthy. There is no later event: the source is already
-			// settled, so nothing re-offers it, and no delivery addresses this slot.
-			//
-			// Refusing costs a CONNECT and is self-correcting: the reservation and the
-			// durable slot are preserved, and the next resume re-derives the completion
-			// proof and retries the advance against a working store. The cost is stated in
-			// docs/CONFORMANCE.md — while the store keeps failing this refusal repeats,
-			// which is a storage-progress dependency and not a bounded number of retries.
-			return nil, fmt.Errorf("the terminal advance of a finished past-PUBREC slot for packet "+
-				"identifier %d could not be resolved, so its identifier would stay reserved with "+
-				"nothing left to retry it", ref.name.pi)
-		}
-		switch sess.finalizeTerminalSlot(ref) {
-		case mqttTerminalDone:
-			sess.releaseTerminalReservation(ref)
-		case mqttTerminalRetainedReoffer:
-			// Retained for a re-offerable source: free the reservation and reconcile the
-			// slot independently once the source settles (consult 7). The CAPACITY is
-			// released; the IDENTIFIER is not, because the register is deliberately kept
-			// and nothing has confirmed it gone (issue #100, round 5) — and after a cold resume
-			// there is no send hold left to carry that obligation.
-			sess.releaseRetainedTerminalReservation(c, ref)
-		default:
-			// Unsettled cleanup of a recorded completion: the resume CONTINUES (the refusal above
-			// is the ADVANCE's), and the cleanup goes to its owner, the completion worker,
-			// which a delivered entry cannot displace.
-			sess.ownTerminalCleanup(c, ref)
-		}
-	}
-
 	if len(opaque) > 0 {
 		c.Errorf("MQTT: withholding new outbound QoS 1/2 deliveries for client %q: %d in-flight register(s) are unreadable, "+
 			"so their identifiers are reserved but their deliveries cannot be identified. Deliveries already in flight complete "+
 			"normally and QoS 0 is unaffected; remove the unreadable record(s) to restore allocation.", sess.id, len(opaque))
-	}
-
-	// Make every retirement inferred from a surviving PUBREL durable now, rather than
-	// leaving it to depend on that PUBREL: the client's next PUBCOMP would otherwise
-	// destroy the evidence, and the PUBCOMP path can only withhold its acknowledgement
-	// for a retirement this broker created in the first place.
-	for _, fr := range retired {
-		if fr.rec.Retired {
-			continue
-		}
-		sess.secureRetiredSource(c, mqttDeferredKey{fr.rec.Dur, fr.rec.Seq})
-	}
-
-	// Then re-classify every retirement this pass installed, against the source as it is
-	// NOW rather than as the earlier snapshot saw it — and do it in ONE BATCHED pass.
-	//
-	// Why the re-classification is needed: the entries above were installed from a
-	// snapshot taken earlier in this recovery, and a source can complete in between (a peer's
-	// acknowledgement landing, Message Expiry). The install would then keep a retirement whose
-	// source is already gone, and nothing revisits one afterwards: both other
-	// resolveRetiredSource call sites run only where a retirement is CREATED, and a completed
-	// source is never redelivered. One permanent heap entry per interleaving.
-	//
-	// Why it is BATCHED, and not a per-retirement resolveRetiredSource call: this runs
-	// before the CONNACK, and this function supports 65_535 records. resolveRetiredSource
-	// performs a synchronous consumer lookup and an exact message load per call, which is
-	// exactly the "upwards of 100_000 serial round trips" mqttInflightSourceCache exists
-	// to avoid — and the accumulation-heavy population this item targets is precisely
-	// where the count would be highest, so a per-record loop would make the largest
-	// sessions unable to resume at all. One cache, one lookup per distinct durable, a few
-	// batched message reads.
-	if len(retired) > 0 {
-		fresh := as.newInflightSourceCache()
-		recs := make([]*mqttInflightRecord, 0, len(retired))
-		for _, fr := range retired {
-			recs = append(recs, fr.rec)
-		}
-		fresh.resolve(recs)
-		for _, fr := range retired {
-			if fresh.state(fr.rec) != mqttInflightSourceComplete {
-				continue // live or unknown: the retirement still has something to suppress
-			}
-			// Identity-fenced on the register's own nonce, so a retirement belonging to a
-			// different exchange on the same key is never dropped.
-			key := mqttDeferredKey{fr.rec.Dur, fr.rec.Seq}
-			sess.mu.Lock()
-			cur := sess.srcAckOwed[key]
-			if cur != nil && cur.nonce == fr.rec.Nonce {
-				sess.wakeRetainedTerminalCleanupLocked(cur.nonce, key.jsDur, key.sseq) // before the owner leaves
-				delete(sess.srcAckOwed, key)
-			} else {
-				cur = nil
-			}
-			sess.mu.Unlock()
-			if cur != nil {
-				// The SECOND retirement drop, and it owes the verdict the same proof as
-				// the first: a Retired-and-Cancelled record routes to the retirement
-				// arms by the precedence rule, so a void verdict can name the
-				// very register this drop deletes (issue #89 WP3).
-				// Census C28: gated through the same helper. Recovery proved the source
-				// complete, which licenses dropping the RETIREMENT; the exchange's slot
-				// is a separate question and the gate is what keeps the two apart.
-				sess.reapRegisterWithVerdictGated(cur.regSeq, false,
-					mqttSlotRefFromRecord(mqttInflightSubject(sess.idHash, sess.gen, cur.pi), cur.regSeq,
-						&mqttInflightRecord{PI: cur.pi, Dur: fr.rec.Dur, Seq: fr.rec.Seq,
-							QoS: 2, State: fr.rec.State, Nonce: cur.nonce,
-							Claim: fr.rec.Claim, ClaimSeq: fr.rec.ClaimSeq}),
-					mqttSlotDeleteComplete, mqttLicenceOf(c))
-				c.Debugf("MQTT: dropping the recovered retirement of QoS 2 source %s/%d for client %q: its "+
-					"source is provably complete", fr.rec.Dur, fr.rec.Seq, sess.id)
-			}
-		}
 	}
 
 	for _, rd := range drop {
@@ -11690,10 +10712,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// loop runs AFTER the scan, so a remembered global sequence can by then name an
 		// unrelated record under stream-sequence reuse. The reference carried on the drop
 		// supplies the subject, the occupant identity and the freshness fence.
-		// If the slot has since crossed PUBREC, this PUBLISH-side cleanup is stale and
-		// refuses it. Past-PUBREC completion is classified separately above and goes
-		// through advanceFinishedSlotToTerminal plus finalizeTerminalSlot, including the
-		// complete duplicate scan that an ordinary source-completion reap must not bypass.
 		//
 		// The register is dropped, THEN its marker is met under "reap" (N-9.2), capture
 		// first. Two licenses reach here and they owe different things. A source provably
@@ -11715,27 +10733,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// return, which reads an already-absent sequence as success and so cannot tell a
 		// removal from a same-identity rewrite that landed first.
 		sess.settleRecoveryDropExclusion(rd.ref, rd.nonce, rd.dur, rd.sseq)
-	}
-	// PROTOCOL EVIDENCE consumers (N-8.3 items 4-6): a Retired register, a slot past
-	// PUBREC, and a PUBLISH-shaped slot superseded by its exact PUBREL record were all
-	// answered by the client. Their markers are cleaned under that operation with the
-	// walk's reload-acquired observation: only a body naming the exchange the evidence
-	// names is deleted (row 22); an unattributed one is left to the sweep (row 23).
-	for _, groups := range [][]mqttRecoveredInflightReg{retired, pastPubRec} {
-		for _, rv := range groups {
-			if rv.rec == nil || rv.rec.PI == 0 {
-				continue
-			}
-			subject := mqttInflightSubject(idHash, gen, rv.rec.PI)
-			as.cleanMarkerAfterEvidenceReloaded(c, subject, rv.rec.Nonce, markerFor(subject))
-		}
-	}
-	for _, handoff := range routeB {
-		if handoff.reg.rec == nil || handoff.reg.rec.PI == 0 {
-			continue
-		}
-		subject := mqttInflightSubject(idHash, gen, handoff.reg.rec.PI)
-		as.cleanMarkerAfterEvidenceReloaded(c, subject, handoff.reg.rec.Nonce, markerFor(subject))
 	}
 	// A register the verdict set named is deleted with PROOF, and its verdict released only
 	// against that proof. Forgetting it after a fire-and-forget delete would leave a register
@@ -11766,11 +10763,10 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// Whatever the loops above changed should reach the record. Refused while the
 	// CONNECT holds the fence, which costs nothing: the resume's own save carries it.
 	sess.persistVoidedRegs(c)
-	if restoredPubs+restoredRels+len(opaque)+len(retired)+len(drop)+len(dropByNonce)+skipped > 0 {
-		c.Debugf("MQTT: restored %d in-flight PUBLISH and %d PUBREL identifier(s) for client %q, "+
-			"re-retired %d source(s), found %d unreadable register(s) (%d newly reserved), "+
-			"dropped %d stale (%d cancelled), kept %d in-memory",
-			restoredPubs, restoredRels, sess.id, len(retired), len(opaque), installedOpaque,
+	if restoredPubs+len(opaque)+len(drop)+len(dropByNonce)+skipped > 0 {
+		c.Debugf("MQTT: restored %d in-flight PUBLISH identifier(s) for client %q, found %d unreadable "+
+			"register(s) (%d newly reserved), dropped %d stale (%d cancelled), kept %d in-memory",
+			restoredPubs, sess.id, len(opaque), installedOpaque,
 			len(drop)+len(dropByNonce), len(dropByNonce), skipped)
 	}
 	return staged, nil

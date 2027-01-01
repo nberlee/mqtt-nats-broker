@@ -573,6 +573,7 @@ func (asm *mqttAccountSessionManager) retireBoundIncarnationChecked(sess *mqttSe
 		return nil, nil, perr
 	}
 	capsule.permit = permit
+	sess.releaseWindowConnLocked()
 	sess.mu.Unlock()
 	return capsule, p, nil
 }

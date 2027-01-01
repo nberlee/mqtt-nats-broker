@@ -580,7 +580,7 @@ func TestForcedLeaveRefusalTerminatesTheRestoreVerdict(t *testing.T) {
 			return
 		}
 		go func() {
-			v := sess.awaitTransmissionGates(nil)
+			v := sess.awaitTransmissionGates(nil, nil)
 			mu.Lock()
 			verdict, woke = v, true
 			mu.Unlock()
@@ -1098,8 +1098,8 @@ func TestPreConnackRefusalSignalAtTheLifetimeGrantDisposingArms(t *testing.T) {
 			//
 			// It would be FALSE to generalise that to "no pre-CONNACK write can produce a
 			// delta": processSubs runs BEFORE the CONNACK (issue #54 moved it there), so a resume
-			// restoring a QoS 2 or shared filter DOES provision grant-tracked state that a
-			// later pre-CONNACK save confirms. That route, and the caller-side double-mint
+			// that turns a downgraded filter's consumer into a drain DOES change grant-tracked
+			// state in a pre-CONNACK save. That route, and the caller-side double-mint
 			// mutation it makes detectable, is covered by
 			// TestPreConnackForkMintIsExactlyOncePerVerdict.
 			if n := asm.forkedGrantStores.Load(); n != 0 {
@@ -1116,19 +1116,20 @@ func TestPreConnackRefusalSignalAtTheLifetimeGrantDisposingArms(t *testing.T) {
 // premise I had used to argue it was unreachable.
 //
 // I claimed a pre-CONNACK write could never produce a non-empty candidate delta, because
-// registers and the PUBREL consumer are provisioned "after the CONNACK". **That is false, and
-// this project's own design is why:** issue #54 moved subscription restoration BEFORE the CONNACK,
-// so `processSubs` provisions the PUBREL consumer a QoS 2 filter needs while the CONNACK is
-// still unwritten. A later pre-CONNACK save then confirms a body carrying `PubRel` against an
-// accept body that lacked it — and `buildForkedGrantLocked` reads exactly that as a delta.
+// nothing that forms one is provisioned before the CONNACK. **That is false, and this project's
+// own design is why:** issue #54 moved subscription restoration BEFORE the CONNACK, so
+// `processSubs` converts a consumer a QoS 0 membership still names into a drain while the
+// CONNACK is still unwritten. The save of that conversion confirms a body carrying the drain
+// against an accept body that lacked it — and `buildForkedGrantLocked` reads exactly that as a
+// delta.
 //
 // So the route is live, and this is it, end to end through a real CONNECT:
 //
-//  1. a v5 session takes a plain QoS 2 filter, so its resume must provision a PUBREL
-//     consumer, and disconnects without a clean start;
-//  2. the reconnect's accept save lands a body with no `PubRel`;
-//  3. restoration, still pre-CONNACK, creates the PUBREL consumer, and the next successful
-//     record save adopts a body that has it — the retained pair now differs;
+//  1. a v5 session takes a QoS 2 filter, leaves a delivery on it unanswered, and disconnects
+//     without a clean start; its record then has the filter at QoS 0 over the live consumer;
+//  2. the reconnect's accept save lands a body with the consumer live and no drain;
+//  3. restoration, still pre-CONNACK, converts the consumer into a drain and saves that — the
+//     retained pair now differs;
 //  4. the lifetime grant's save is rejected by a SIBLING record, so the classifier reaches a
 //     forked verdict and mints a capsule whose delta is non-empty.
 //
@@ -1141,51 +1142,51 @@ func TestPreConnackForkMintIsExactlyOncePerVerdict(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	const cid, topic = "fork-mint-once", "fork/mint/q2"
+	const cid, filter, sid, topic = "fork-mint-once", "fork/mint/q2/#", "fork.mint.q2.>", "fork/mint/q2/x"
 	hash := getHash(cid)
 
-	// A QoS 2 filter is what makes the resume provision a PUBREL consumer, which is the
-	// grant-tracked state the delta comes from.
+	// The QoS 2 filter's consumer, holding a delivery the client has not answered, is what the
+	// resume turns into a drain, which is the grant-tracked state the delta comes from.
 	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: cid, cleanStart: true,
 		props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
 	if sp, reason, _ := testMQTTReadConnAckV5(t, r); reason != mqttReasonSuccess || sp {
 		t.Fatalf("v5 CONNACK: sp=%v reason=%x", sp, reason)
 	}
-	// The SHARED filter is not decoration: it is what makes a record save happen AFTER
-	// restoration and before the grant, namely proveSharedMembershipOwnership's own write.
-	// Without it nothing adopts the post-restore body and the retained pair never differs.
-	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{
-		{topic: topic, opts: 2},
-		{topic: "$share/gmint/fork/mint/shared", opts: 1},
-	})
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: 2}})
 	testMQTTFlush(t, c, nil, r)
+	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer pc.Close()
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pc, pr, 2, false, false, topic, 1, []byte("held"))
+	if got, _ := testMQTTReadPublishV5(t, r, topic, []byte("held")); got != 2 {
+		t.Fatalf("fixture: the delivery arrived at QoS %d, want 2", got)
+	}
 	testMQTTDisconnect(t, c, nil)
 	c.Close()
 
 	asm := testMQTTGetGlobalASM(t, s)
 
-	// Strip PubRel from the stored record, out of band. The first connection persisted it,
-	// so without this the reconnect's accept body ALREADY carries it and the restore
-	// provisions nothing new — which is exactly what an earlier version of this fixture
-	// measured as an empty delta. Removing it makes the resume recreate the PUBREL consumer
-	// pre-CONNACK, which is the grant-tracked state the delta is made of.
+	// Lower the filter's membership to QoS 0 in the stored record, out of band, with its consumer
+	// still named: the state a failed re-SUBSCRIBE leaves (testQoS0OverLiveConsRecord). The accept
+	// save of the reconnect carries it as it stands, and the restore, pre-CONNACK, converts the
+	// consumer into a drain, which is the grant-tracked state the delta is made of.
 	func() {
 		smsg, err := asm.jsa.loadSessionMsg(asm.domainTk, hash)
 		if err != nil {
-			t.Fatalf("load the record to strip PubRel: %v", err)
+			t.Fatalf("load the record to lower the membership: %v", err)
 		}
 		ps := &mqttPersistedSession{}
 		if err := json.Unmarshal(smsg.Data, ps); err != nil {
-			t.Fatalf("unmarshal the record to strip PubRel: %v", err)
+			t.Fatalf("unmarshal the record to lower the membership: %v", err)
 		}
-		if ps.PubRel == nil {
-			t.Fatal("the QoS 2 subscription did not persist a PubRel consumer, so this " +
-				"fixture cannot create the delta it needs")
+		if ps.Subs[sid] != 2 || ps.Cons[sid] == nil || len(ps.Drains) != 0 {
+			t.Fatalf("the subscription persisted subs=%v, a consumer: %v and %d drains, so this "+
+				"fixture cannot create the delta it needs", ps.Subs, ps.Cons[sid] != nil, len(ps.Drains))
 		}
-		ps.PubRel = nil
+		ps.Subs[sid] = 0
 		b, _ := json.Marshal(ps)
 		if _, err := asm.jsa.storeMsg(mqttSessStreamSubjectPrefix+asm.domainTk+hash, -1, b); err != nil {
-			t.Fatalf("store the PubRel-stripped record: %v", err)
+			t.Fatalf("store the lowered record: %v", err)
 		}
 	}()
 
@@ -1258,7 +1259,7 @@ func TestPreConnackForkMintIsExactlyOncePerVerdict(t *testing.T) {
 	n := asm.forkedGrantStores.Load()
 	if n == 0 {
 		t.Fatal("the forked verdict minted nothing, so its candidate delta was empty: this " +
-			"fixture can no longer discriminate a second mint, and the pre-CONNACK PUBREL " +
+			"fixture can no longer discriminate a second mint, and the pre-CONNACK consumer " +
 			"provisioning it relies on must have changed")
 	}
 	if n != 1 {

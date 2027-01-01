@@ -245,9 +245,9 @@ func TestAGoneSourcesOwnWithheldOfferLeavesNoMarker(t *testing.T) {
 		}
 		sess.deferredNaked[k] = time.Now()
 		if sess.deferredFast == nil {
-			sess.deferredFast = make(map[mqttDeferredKey]struct{})
+			sess.deferredFast = make(map[mqttDeferredKey]bool)
 		}
-		sess.deferredFast[k] = struct{}{}
+		sess.deferredFast[k] = false
 	})
 	h.replay()
 	h.locked(func(sess *mqttSession) {

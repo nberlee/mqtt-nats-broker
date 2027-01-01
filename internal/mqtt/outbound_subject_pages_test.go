@@ -165,7 +165,7 @@ func testPagesAdmit(t *testing.T, e *testOutboundEnv, txn string, pi uint16) (st
 	}
 	x := &mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: mqttNewInflightNonce(),
-		PI: pi, QoS: 2, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
+		PI: pi, QoS: 1, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
 	}
 	tr, terr := testAdmitExchangeTr(t, e, al.rec, al.seq, txn, "op-"+txn, x)
 	if terr != nil {

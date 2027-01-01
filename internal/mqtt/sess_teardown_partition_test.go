@@ -36,11 +36,10 @@ func TestAVacuousGenerationOwnsItsOwnCleanup(t *testing.T) {
 	// that its records can still stand, never an absence nothing explains.
 	auth, _ := e.bootstrap(t, "txn-1")
 	gen := auth.Gen
-	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), gen)
 
 	target := &mqttTeardownTarget{
 		id: e.id, idHash: getHash(e.id), gen: gen,
-		durs: []string{"src-vacuous"}, pubRelDur: pubRelDur,
+		durs: []string{"src-vacuous"},
 	}
 	own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, gen, target)
 	if err != nil {
@@ -86,7 +85,6 @@ func TestADiscardingClosureTransfersItsEnrolledConsumer(t *testing.T) {
 func TestIndeterminateEvidenceRefusesTheTeardown(t *testing.T) {
 	e, cleanup := testNewEnv(t, "client-f105-part-indeterminate")
 	defer cleanup()
-	_, _, pubRelDur := mqttPubRelNames(getHash(e.id), testGen)
 	e.bootstrap(t, "txn-boot")
 
 	// An inventory, and no closure: the generation allocated an ordinal and nothing has ended it.
@@ -103,7 +101,7 @@ func TestIndeterminateEvidenceRefusesTheTeardown(t *testing.T) {
 
 	target := &mqttTeardownTarget{
 		id: e.id, idHash: getHash(e.id), gen: testGen,
-		durs: []string{"src-a"}, pubRelDur: pubRelDur,
+		durs: []string{"src-a"},
 	}
 	own, err := e.asm.classifyTeardownGeneration(e.id, e.epoch, testGen, target)
 	if err == nil {

@@ -54,25 +54,30 @@ func testDiscardRefused(t *testing.T, err error, why string) {
 	}
 }
 
-// testDiscardHeldQoS2 admits one QoS 2 obligation holding a source and a PUBREL consumer.
-func testDiscardHeldQoS2(t *testing.T, e *testOutboundEnv) *mqttOutboundExchange {
+// testDiscardHeld admits one obligation holding two source consumers.
+func testDiscardHeld(t *testing.T, e *testOutboundEnv) *mqttOutboundExchange {
 	t.Helper()
 	e.bootstrap(t, "txn-1")
 	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2, "inc-src", "inc-rel")
+	testPlantResource(t, e, "inc-other", mqttResourceSourceConsumer)
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src", "inc-other")
 	x, _ := testLoadExchange(t, e, testGen, nonce)
 	testRequireHolds(t, &e.asm.jsa, x, true)
 	return x
 }
 
-// The positive: under a committed discarding closure, every phase that has not released its holds
-// is discarded, and the holds go in the same batch.
+// The positive: under a committed discarding closure, every phase that has not ended is discarded,
+// and the holds of an obligation that has any go in the same batch. A stored QoS 2 obligation holds
+// no source.
 func TestDiscardEndsAnObligationOfADiscardedGeneration(t *testing.T) {
-	for name, steps := range map[string][]mqttExchangePhase{
-		"publish":                nil,
-		"pubrec observed":        {mqttExchangePubRecObserved},
-		"terminal pending drain": {mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain},
+	for name, tc := range map[string]struct {
+		stored bool
+		steps  []mqttExchangePhase
+	}{
+		"publish":                       {},
+		"stored publish":                {stored: true},
+		"stored pubrec observed":        {stored: true, steps: []mqttExchangePhase{mqttExchangePubRecObserved}},
+		"stored terminal pending drain": {stored: true, steps: []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain}},
 		// No "rejected pending drain" row: no batch records that phase (a refusal over a live
 		// PUBLISH token waits for the drain and lands as Rejected beside its slot), so
 		// there is no stored exchange of that phase for a discard to meet.
@@ -80,21 +85,29 @@ func TestDiscardEndsAnObligationOfADiscardedGeneration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			e, done := testNewEnv(t, "f105-discard-"+strings.ReplaceAll(name, " ", "-"))
 			defer done()
-			x := testDiscardHeldQoS2(t, e)
-			for _, to := range steps {
-				if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce, to); err != nil {
+			var nonce string
+			if tc.stored {
+				e.bootstrap(t, "txn-1")
+				nonce, _, _, _ = testAdmitQoS(t, e, "txn-adm", 7, 2)
+			} else {
+				nonce = testDiscardHeld(t, e).Nonce
+			}
+			for _, to := range tc.steps {
+				if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, to); err != nil {
 					t.Fatalf("advancing to %d: %v", to, err)
 				}
 			}
 			testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen)
-			if _, err := e.asm.jsa.opDiscardExchange(e.id, e.epoch, "txn-discard", testGen, x.Nonce); err != nil {
+			if _, err := e.asm.jsa.opDiscardExchange(e.id, e.epoch, "txn-discard", testGen, nonce); err != nil {
 				t.Fatalf("the discard was refused: %v", err)
 			}
-			end, _ := testLoadExchange(t, e, testGen, x.Nonce)
+			end, _ := testLoadExchange(t, e, testGen, nonce)
 			if end.Phase != mqttExchangeDiscarded {
 				t.Fatalf("the exchange stands at %d, want Discarded", end.Phase)
 			}
-			testRequireHolds(t, &e.asm.jsa, end, false)
+			if !tc.stored {
+				testRequireHolds(t, &e.asm.jsa, end, false)
+			}
 		})
 	}
 }
@@ -119,14 +132,14 @@ func TestDiscardBoundaryRefusals(t *testing.T) {
 	t.Run("no closure", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-discard-b-none")
 		defer done()
-		x := testDiscardHeldQoS2(t, e)
+		x := testDiscardHeld(t, e)
 		_, err := e.asm.jsa.commitAuthorityTransition(compose(t, e, x, true))
 		testDiscardRefused(t, err, "only a committed closure licenses")
 	})
 	t.Run("another generation's closure", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-discard-b-other")
 		defer done()
-		x := testDiscardHeldQoS2(t, e)
+		x := testDiscardHeld(t, e)
 		testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen2)
 		_, err := e.asm.jsa.commitAuthorityTransition(compose(t, e, x, true))
 		testDiscardRefused(t, err, "only a committed closure licenses")
@@ -134,7 +147,7 @@ func TestDiscardBoundaryRefusals(t *testing.T) {
 	t.Run("without its hold releases", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-discard-b-norelease")
 		defer done()
-		x := testDiscardHeldQoS2(t, e)
+		x := testDiscardHeld(t, e)
 		testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen)
 		_, err := e.asm.jsa.commitAuthorityTransition(compose(t, e, x, false))
 		testDiscardRefused(t, err, "without releasing its hold")
@@ -144,8 +157,8 @@ func TestDiscardBoundaryRefusals(t *testing.T) {
 		// record is an ending, the proposed one Discarded.
 		e, done := testNewEnv(t, "f105-discard-b-ended")
 		defer done()
-		x := testDiscardHeldQoS2(t, e)
-		if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce, mqttExchangeRejected); err != nil {
+		x := testDiscardHeld(t, e)
+		if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce, mqttExchangeTerminal); err != nil {
 			t.Fatalf("ending the obligation: %v", err)
 		}
 		testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen)
@@ -163,7 +176,7 @@ func TestDiscardBoundaryRefusals(t *testing.T) {
 	t.Run("Discarded written by another kind", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-discard-b-kind")
 		defer done()
-		x := testDiscardHeldQoS2(t, e)
+		x := testDiscardHeld(t, e)
 		testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen)
 		tr := compose(t, e, x, true)
 		tr.Attempt.Kind = mqttTransitionAdvanceExchange
@@ -190,8 +203,8 @@ func TestDiscardBoundaryRefusals(t *testing.T) {
 func TestDiscardPreservesAnEnding(t *testing.T) {
 	e, done := testNewEnv(t, "f105-discard-ended")
 	defer done()
-	x := testDiscardHeldQoS2(t, e)
-	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce, mqttExchangeRejected); err != nil {
+	x := testDiscardHeld(t, e)
+	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce, mqttExchangeTerminal); err != nil {
 		t.Fatalf("ending the obligation: %v", err)
 	}
 	testDiscardPlantClosure(t, &e.asm.jsa, e.id, e.epoch, testGen)
@@ -201,32 +214,56 @@ func TestDiscardPreservesAnEnding(t *testing.T) {
 		t.Fatalf("discarding an ended obligation returned %v, want errMQTTExchangeAlreadyReleased", err)
 	}
 	end, after := testLoadExchange(t, e, testGen, x.Nonce)
-	if end.Phase != mqttExchangeRejected || after != before {
+	if end.Phase != mqttExchangeTerminal || after != before {
 		t.Fatalf("the ending was touched: phase %d, sequence %d -> %d", end.Phase, before, after)
 	}
 }
 
 // T5, the abandonment: a DeliveryAbandoned obligation is discarded with its immutable abandonment
-// fact preserved, and its holds — which the abandonment kept — are released.
+// fact preserved, and the holds the abandonment kept are released.
 func TestDiscardPreservesTheAbandonmentFact(t *testing.T) {
-	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-	for _, qos := range []byte{2} {
-		f := testAbandonAdmitted(t, "f105-discard-abandoned-q"+string('0'+qos), qos)
-		f.deny()
-		f.requireAbandoned(t)
-		x := f.exchange(t)
-		testRequireHolds(t, &f.e.asm.jsa, x, true)
-		jsa, id, epoch := &f.e.asm.jsa, f.e.sess.id, f.e.asm.sessStreamEpoch
-		testDiscardPlantClosure(t, jsa, id, epoch, f.gen)
-		if _, err := jsa.opDiscardExchange(id, epoch, "txn-discard", f.gen, f.lin); err != nil {
-			t.Fatalf("QoS %d: discarding the abandoned obligation was refused: %v", qos, err)
+	discard := func(t *testing.T, jsa *mqttJSA, id, epoch, gen, lin string) *mqttOutboundExchange {
+		t.Helper()
+		x, _, err := jsa.loadOutboundExchange(id, epoch, gen, lin)
+		if err != nil || x == nil || x.Abandoned == nil {
+			t.Fatalf("fixture: the obligation is not abandoned: %+v (%v)", x, err)
 		}
-		end := f.exchange(t)
-		if end.Phase != mqttExchangeDiscarded || end.Abandoned == nil || *end.Abandoned != *x.Abandoned {
-			t.Fatalf("QoS %d: the discard lost or changed the abandonment: phase %d, %+v", qos, end.Phase, end.Abandoned)
+		testDiscardPlantClosure(t, jsa, id, epoch, gen)
+		if _, err := jsa.opDiscardExchange(id, epoch, "txn-discard", gen, lin); err != nil {
+			t.Fatalf("discarding the abandoned obligation was refused: %v", err)
 		}
-		testRequireHolds(t, jsa, end, false)
+		end, _, err := jsa.loadOutboundExchange(id, epoch, gen, lin)
+		if err != nil || end == nil || end.Phase != mqttExchangeDiscarded || end.Abandoned == nil ||
+			*end.Abandoned != *x.Abandoned {
+			t.Fatalf("the discard lost or changed the abandonment: %+v (%v)", end, err)
+		}
+		return end
 	}
+	t.Run("holding its source", func(t *testing.T) {
+		e, done := testNewEnv(t, "f105-discard-abandoned-held")
+		defer done()
+		x := testDiscardHeld(t, e)
+		reg, _, err := e.asm.jsa.loadInflightRecord(mqttInflightSubject(getHash(e.id), testGen, x.PI))
+		if err != nil || reg == nil {
+			t.Fatalf("the admitted register does not load: %v", err)
+		}
+		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
+		if _, err := e.asm.jsa.opAbandonDeniedDelivery(&mqttAbandonDeliveryRequest{
+			ID: e.id, Epoch: e.epoch, Txn: mqttNewInflightNonce(), Op: "op-abandon", VettedAcq: reg.Acq,
+			Evidence: mqttDenyEvidence{Gen: testGen, Tenure: al.rec.Tenure,
+				Subject: mqttInflightSubject(getHash(e.id), testGen, x.PI), Dur: reg.Dur, Seq: reg.Seq,
+				Nonce: reg.Nonce, Lin: reg.Lin, PI: reg.PI, Reason: mqttAbandonReasonACLDeny,
+				Reply: testInflightAckSubject(reg.Dur, reg.Seq, 2)},
+		}); err != nil {
+			t.Fatalf("the abandonment was refused: %v", err)
+		}
+		testRequireHolds(t, &e.asm.jsa, x, true)
+		testRequireHolds(t, &e.asm.jsa, discard(t, &e.asm.jsa, e.id, e.epoch, testGen, x.Nonce), false)
+	})
+	t.Run("stored", func(t *testing.T) {
+		f := testAbandonedDelivery(t, "f105-discard-abandoned-stored", 2)
+		discard(t, &f.e.asm.jsa, f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen, f.lin)
+	})
 }
 
 // T5, the closure-licensed disposal.

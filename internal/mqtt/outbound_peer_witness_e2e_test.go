@@ -32,13 +32,12 @@ import (
 
 // The issue #107 client-visible witnesses (WP-F step 4): an obligation whose PUBREC was taken on one
 // broker, carried to a PEER broker by the client's next CONNECT, through the assembled production
-// route with real clients.
+// route with real clients. The obligation is a stored delivery's, with a register, an exchange and a
+// canonical PUBREL, or an ordinary delivery's, an entry of the session window.
 //
 // The two frontends share one JetStream — one embedded nats-server, two Servers each with its
-// own NATS connection — which is the supported multi-frontend topology. A peer resume is not a
-// same-process reconnect, so the owed PUBREL waits out AckWait there (CONFORMANCE "Outbound
-// in-flight identifiers survive a restart and a failover", the promptness residual); both brokers
-// run with a 1 s AckWait so the witnesses measure survival and completion, not that residual.
+// own NATS connection — which is the supported multi-frontend topology. Both brokers run with a 1 s
+// AckWait, so what an AckWait brings again falls inside every window the witnesses watch.
 
 // testConsumerDeleteWatch observes every consumer delete in two layers.
 //
@@ -192,45 +191,93 @@ func (w *testConsumerDeleteWatch) sawDelete(stream, durable string) bool {
 // testPeerWorld is one QoS 2 obligation past PUBREC on broker A, with broker B a peer frontend on
 // the same JetStream.
 type testPeerWorld struct {
-	oA, oB  *Options
-	sA, sB  *Server
-	cid     string
-	idHash  string
-	epoch   string
-	gen     string
-	nonce   string
-	pi      uint16
-	src     string // the source consumer's durable
-	srcSeq  uint64 // the source delivery's $MQTT_msgs stream sequence, as the register names it
-	pubRel  string // the PUBREL consumer's durable
-	relSubj string // the subject the canonical PUBREL is stored on
+	oA, oB *Options
+	sA, sB *Server
+	cid    string
+	idHash string
+	epoch  string
+	gen    string
+	nonce  string
+	pi     uint16
+	// reg is the stored delivery's register past PUBREC, nil for an ordinary delivery.
+	reg     *mqttInflightRecord
+	src     string // the durable of the session's consumer
+	srcSeq  uint64 // the ordinary delivery's $MQTT_msgs stream sequence, as the window names it
 	srcInc  string
-	relInc  string
 	tenureA mqttOutboundEntitlement
 	deletes *testConsumerDeleteWatch
 	// asmA and asmB are the account's session managers on each broker.
 	asmA, asmB *mqttAccountSessionManager
 }
 
-func testPeerWorldAtPubRec(t *testing.T, cid string) *testPeerWorld {
-	t.Helper()
-	return testPeerWorldAt(t, cid, 0)
-}
-
-// testPeerWorldAt builds the world; a nonzero v5Expiry makes the obligation's client an MQTT 5
-// client with that Session Expiry Interval (seconds) instead of a 3.1.1 persistent session.
+// testPeerWorldAt builds the world over a stored delivery, a retained message's copy; a nonzero
+// v5Expiry makes the obligation's client an MQTT 5 client with that Session Expiry Interval (seconds)
+// instead of a 3.1.1 persistent session.
 func testPeerWorldAt(t *testing.T, cid string, v5Expiry uint32) *testPeerWorld {
 	t.Helper()
-	return testPeerWorldBuild(t, cid, v5Expiry, nil)
+	w := testPeerBrokers(t, cid)
+	var (
+		sub  net.Conn
+		subr *mqttReader
+	)
+	if v5Expiry == 0 {
+		sub, subr, _, w.pi, w.nonce = testQoS2Delivered(t, w.oA, w.sA, cid)
+	} else {
+		testPeerPublish(t, w, true)
+		sub, subr = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: cid, cleanStart: true,
+			props: mqttV5ConnPropsSessionExpiry(v5Expiry)}, w.oA.MQTT.Host, w.oA.MQTT.Port)
+		t.Cleanup(func() { sub.Close() })
+		if present, rc, _ := testMQTTReadConnAckV5(t, subr); rc != mqttConnAckRCConnectionAccepted || present {
+			t.Fatalf("fixture CONNACK: rc %d present %v", rc, present)
+		}
+		testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
+		_, _, _, w.pi, _ = testMQTTReadPubV5Packet(t, subr)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, w.pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, w.pi)
+	w.capture(t)
+	reg, _, err := w.asmA.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, w.gen, w.pi))
+	if err != nil || reg == nil || !reg.selfContained() || (w.nonce != _EMPTY_ && reg.Lin != w.nonce) {
+		t.Fatalf("fixture: the delivery's register is %+v (%v), want exchange %q's self-contained one", reg, err, w.nonce)
+	}
+	w.reg, w.nonce = reg, reg.Lin
+	// The obligation's evidence stands before anything moves.
+	if err := w.evidenceStands(w.asmA); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	sub.Close()
+	return w
 }
 
-// testPeerWorldBuild is testPeerWorldAt with beforePubRec, when non-nil, run against broker A's
-// session manager once the 3.1.1 delivery is admitted and before its PUBREC is sent.
-func testPeerWorldBuild(t *testing.T, cid string, v5Expiry uint32, beforePubRec func(asmA *mqttAccountSessionManager)) *testPeerWorld {
+// testPeerWindowWorld builds the world over an ordinary delivery to a 3.1.1 persistent session.
+func testPeerWindowWorld(t *testing.T, cid string) *testPeerWorld {
 	t.Helper()
-	if beforePubRec != nil && v5Expiry != 0 {
-		t.Fatalf("fixture: beforePubRec is wired for the 3.1.1 delivery only")
+	w := testPeerBrokers(t, cid)
+	sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: cid}, w.oA.MQTT.Host, w.oA.MQTT.Port)
+	t.Cleanup(func() { sub.Close() })
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
+	testMQTTFlush(t, sub, nil, subr)
+	testPeerPublish(t, w, false)
+	w.pi = testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, w.pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, w.pi)
+	w.capture(t)
+	rd, err := w.asmA.jsa.loadQoS2Window(w.idHash, w.gen)
+	if err != nil || len(rd.Body.E) != 1 || rd.Body.E[0].U != w.src || rd.Body.E[0].Q == 0 {
+		t.Fatalf("fixture: the window does not hold the one delivery of source %q: %+v (%v)", w.src, rd, err)
 	}
+	w.nonce, w.srcSeq = rd.Body.E[0].N, rd.Body.E[0].Q
+	if err := w.evidenceStands(w.asmA); err != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	sub.Close()
+	return w
+}
+
+// testPeerBrokers starts the two brokers and the delete observer, with no obligation yet.
+func testPeerBrokers(t *testing.T, cid string) *testPeerWorld {
+	t.Helper()
 	w := &testPeerWorld{cid: cid, idHash: getHash(cid)}
 	w.oA = testMQTTDefaultOptions()
 	w.oA.MQTT.AckWait = time.Second
@@ -248,94 +295,55 @@ func testPeerWorldBuild(t *testing.T, cid string, v5Expiry uint32, beforePubRec 
 	testMQTTCheckConnAck(t, probeR, mqttConnAckRCConnectionAccepted, false)
 	w.asmB = testMQTTGetAccountSessionManager(t, w.sB, cid+"-probe")
 	probe.Close()
-
-	var (
-		sub   net.Conn
-		sessA *mqttSession
-		pi    uint16
-		nonce string
-	)
-	if v5Expiry == 0 {
-		var subr *mqttReader
-		sub, subr, sessA, pi, nonce = testQoS2Delivered(t, w.oA, w.sA, cid)
-		if beforePubRec != nil {
-			beforePubRec(sessA.asm)
-		}
-		testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-		testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	} else {
-		var subr *mqttReader
-		sub, subr = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: cid, cleanStart: true,
-			props: mqttV5ConnPropsSessionExpiry(v5Expiry)}, w.oA.MQTT.Host, w.oA.MQTT.Port)
-		t.Cleanup(func() { sub.Close() })
-		if present, rc, _ := testMQTTReadConnAckV5(t, subr); rc != mqttConnAckRCConnectionAccepted || present {
-			t.Fatalf("fixture CONNACK: rc %d present %v", rc, present)
-		}
-		testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
-		pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, w.oA.MQTT.Host, w.oA.MQTT.Port)
-		testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-		testMQTTPublish(t, pc, pr, 2, false, false, "foo", 1, []byte("payload"))
-		pc.Close()
-		_, _, _, pi, _ = testMQTTReadPubV5Packet(t, subr)
-		testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-		testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-		_, sessA = testResidentSession(t, w.sA, cid)
-		sessA.mu.Lock()
-		g := sessA.gen
-		sessA.mu.Unlock()
-		reg, _, lerr := sessA.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, g, pi))
-		if lerr != nil || reg == nil {
-			t.Fatalf("fixture: the delivered register does not load back: %v", lerr)
-		}
-		nonce = reg.Lin
-	}
-	testExchangePhaseIs(t, sessA, nonce, mqttExchangePubRecObserved)
-	w.pi, w.nonce = pi, nonce
-
-	sessA.mu.Lock()
-	w.gen, w.epoch, w.tenureA = sessA.gen, sessA.asm.sessStreamEpoch, sessA.boundEnt
-	for _, cc := range sessA.cons {
-		w.src = cc.Durable
-	}
-	if sessA.pubRelConsumer != nil {
-		w.pubRel = sessA.pubRelConsumer.Durable
-	}
-	sessA.mu.Unlock()
-	w.relSubj, _, _ = mqttPubRelNames(w.idHash, w.gen)
-	if w.src == _EMPTY_ || w.pubRel == _EMPTY_ {
-		t.Fatalf("fixture: the session holds no source (%q) or PUBREL (%q) consumer", w.src, w.pubRel)
-	}
-	asm := sessA.asm
-	w.asmA = asm
-	for _, n := range []struct {
-		stream mqttOwnedStream
-		name   string
-		inc    *string
-	}{{mqttOwnedStreamMsgs, w.src, &w.srcInc}, {mqttOwnedStreamOut, w.pubRel, &w.relInc}} {
-		own, _, err := asm.jsa.loadNameOwnershipPhysical(w.epoch, n.stream, n.name)
-		if err != nil || own == nil {
-			t.Fatalf("fixture: %q has no ownership record: %v", n.name, err)
-		}
-		*n.inc = own.OwnerInc
-	}
-	// The obligation's evidence stands before anything moves.
-	if err := w.evidenceStands(asm); err != nil {
-		t.Fatalf("fixture: %v", err)
-	}
-	reg, _, err := asm.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, w.gen, w.pi))
-	if err != nil || reg == nil || reg.Dur != w.src || reg.Seq == 0 {
-		t.Fatalf("fixture: the register does not name the source %q at a sequence: %+v (%v)", w.src, reg, err)
-	}
-	w.srcSeq = reg.Seq
-	sub.Close()
 	return w
 }
 
-// evidenceStands reports nil when everything the obligation's completion depends on is intact:
-// the exchange at PubRecObserved, its register past PUBREC, the canonical PUBREL stored under the
-// obligation's identifier, the PUBREL consumer present, and both resources holding the
-// obligation as a dependency.
+// testPeerPublish publishes the obligation's message at broker A.
+func testPeerPublish(t *testing.T, w *testPeerWorld, retain bool) {
+	t.Helper()
+	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: w.cid + "-pub", cleanSess: true}, w.oA.MQTT.Host, w.oA.MQTT.Port)
+	defer pc.Close()
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pc, pr, 2, false, retain, "foo", 1, []byte("payload"))
+}
+
+// capture reads the session's generation, tenure and consumer on broker A.
+func (w *testPeerWorld) capture(t *testing.T) {
+	t.Helper()
+	asmA, sessA := testResidentSession(t, w.sA, w.cid)
+	w.asmA = asmA
+	sessA.mu.Lock()
+	w.gen, w.epoch, w.tenureA = sessA.gen, asmA.sessStreamEpoch, sessA.boundEnt
+	for _, cc := range sessA.cons {
+		w.src = cc.Durable
+	}
+	sessA.mu.Unlock()
+	if w.src == _EMPTY_ {
+		t.Fatal("fixture: the session holds no consumer")
+	}
+	own, _, err := asmA.jsa.loadNameOwnershipPhysical(w.epoch, mqttOwnedStreamMsgs, w.src)
+	if err != nil || own == nil {
+		t.Fatalf("fixture: %q has no ownership record: %v", w.src, err)
+	}
+	w.srcInc = own.OwnerInc
+}
+
+// evidenceStands reports nil when everything the obligation's completion depends on is intact: for a
+// stored delivery its register past PUBREC, its exchange at PubRecObserved and its canonical PUBREL;
+// for an ordinary one its released entry in the stored window. The session's consumer is present.
 func (w *testPeerWorld) evidenceStands(asm *mqttAccountSessionManager) error {
+	if w.reg == nil {
+		rd, err := asm.jsa.loadQoS2Window(w.idHash, w.gen)
+		if err != nil {
+			return fmt.Errorf("the window does not load: %w", err)
+		}
+		for _, e := range rd.Body.E {
+			if e.P == w.pi && e.N == w.nonce && e.S == mqttQoS2WinReleased {
+				return w.consumerStands(asm)
+			}
+		}
+		return fmt.Errorf("the window holds no released exchange %q at identifier %d: %+v", w.nonce, w.pi, rd.Body)
+	}
 	reg, _, err := asm.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, w.gen, w.pi))
 	if err != nil || reg == nil || !mqttInflightPastPubRec(reg.State) || reg.Lin != w.nonce {
 		return fmt.Errorf("the register is not past PUBREC for the obligation: %+v (%v)", reg, err)
@@ -343,78 +351,54 @@ func (w *testPeerWorld) evidenceStands(asm *mqttAccountSessionManager) error {
 	return w.obligationStands(asm)
 }
 
-// obligationStands is evidenceStands without the slot register. A discarding teardown removes the
-// discarded generation's registers as session METADATA; that removal is not the obligation's
-// ending, which only the exchange's own phase records (consult 129).
+// obligationStands is evidenceStands for a stored delivery without its slot register. A discarding
+// teardown removes the discarded generation's registers as session METADATA; that removal is not the
+// obligation's ending, which only the exchange's own phase records (consult 129).
 func (w *testPeerWorld) obligationStands(asm *mqttAccountSessionManager) error {
 	x, _, err := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.nonce)
 	if err != nil || x == nil || x.Phase != mqttExchangePubRecObserved {
 		return fmt.Errorf("the exchange does not stand at PubRecObserved: %+v (%v)", x, err)
 	}
-	recs, _, ok := realPubRelScan(asm, w.relSubj)
-	stored := false
-	for _, r := range recs {
-		stored = stored || r.pi == w.pi
+	if ok, _, reason, rerr := asm.jsa.retainedCanonicalAgrees(w.cid, w.epoch, w.gen, w.reg); rerr != nil || !ok {
+		return fmt.Errorf("no canonical PUBREL of the obligation stands on %q: %s (%v)", w.reg.RelSubj, reason, rerr)
 	}
-	if !ok || !stored {
-		return fmt.Errorf("no canonical PUBREL stored for identifier %d on %q (%d records, ok=%v)", w.pi, w.relSubj, len(recs), ok)
+	return w.consumerStands(asm)
+}
+
+// consumerStands reads the PHYSICAL consumer back: a server-side disappearance issues no delete
+// request an observer could see. Its resource must load too.
+func (w *testPeerWorld) consumerStands(asm *mqttAccountSessionManager) error {
+	if ci, err := asm.jsa.lookupConsumer(mqttStreamName, w.src); err != nil || ci == nil {
+		return fmt.Errorf("consumer %q on %s is gone: %v", w.src, mqttStreamName, err)
 	}
-	// Both PHYSICAL consumers, read back: a dependency record does not prove its consumer exists,
-	// and a server-side disappearance issues no delete request an observer could see.
-	for _, c := range []struct{ stream, durable string }{{mqttOutStreamName, w.pubRel}, {mqttStreamName, w.src}} {
-		if ci, lerr := asm.jsa.lookupConsumer(c.stream, c.durable); lerr != nil || ci == nil {
-			return fmt.Errorf("consumer %q on %s is gone: %v", c.durable, c.stream, lerr)
-		}
-	}
-	for _, inc := range []string{w.srcInc, w.relInc} {
-		r, _, rerr := asm.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, inc)
-		if rerr != nil || r == nil {
-			return fmt.Errorf("resource %q does not load: %v", inc, rerr)
-		}
-		if !testResourceDependsOn(r, w.nonce) {
-			return fmt.Errorf("resource %q no longer holds the obligation: %+v", inc, r.Deps)
-		}
+	if r, _, err := asm.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, w.srcInc); err != nil || r == nil {
+		return fmt.Errorf("resource %q does not load: %v", w.srcInc, err)
 	}
 	return nil
 }
 
-func testResourceDependsOn(r *mqttOutboundResource, nonce string) bool {
-	for _, d := range r.Deps {
-		if d.Nonce == nonce {
-			return true
-		}
-	}
-	return false
-}
-
 // noDurableDeleted drains the named brokers' send queues into the delete observer, then fails the
-// test if either of the obligation's consumers was asked to be deleted through any route.
+// test if the session's consumer was asked to be deleted through any route.
 func (w *testPeerWorld) noDurableDeleted(t *testing.T, when string, brokers ...*mqttAccountSessionManager) {
 	t.Helper()
 	w.deletes.barrier(t, when, brokers...)
-	if w.deletes.sawDelete(mqttStreamName, w.src) || w.deletes.sawDelete(mqttOutStreamName, w.pubRel) {
-		t.Fatalf("%s: a consumer the obligation depends on was deleted", when)
+	if w.deletes.sawDelete(mqttStreamName, w.src) {
+		t.Fatalf("%s: the session's consumer was deleted", when)
 	}
 }
 
-// discardJudge is the provenance rule for a discarded generation's consumers, judged at the
+// discardJudge is the provenance rule for a discarded generation's consumer, judged at the
 // moment each delete is requested: legitimate only once the drivers were released, with the name
 // RETIRED and its resource's deletion authorized (or already completed by a racing executor).
 func (w *testPeerWorld) discardJudge(released *atomic.Bool, asm *mqttAccountSessionManager) func(stream, durable string) error {
 	return func(stream, durable string) error {
-		var owned mqttOwnedStream
-		switch {
-		case stream == mqttStreamName && durable == w.src:
-			owned = mqttOwnedStreamMsgs
-		case stream == mqttOutStreamName && durable == w.pubRel:
-			owned = mqttOwnedStreamOut
-		default:
+		if stream != mqttStreamName || durable != w.src {
 			return nil
 		}
 		if !released.Load() {
 			return fmt.Errorf("deleted while every recovery driver was parked")
 		}
-		own, _, err := asm.jsa.loadNameOwnershipPhysical(w.epoch, owned, durable)
+		own, _, err := asm.jsa.loadNameOwnershipPhysical(w.epoch, mqttOwnedStreamMsgs, durable)
 		if err != nil || own == nil || own.State != mqttNameOwnRetired {
 			return fmt.Errorf("deleted under ownership %+v (%v)", own, err)
 		}
@@ -426,17 +410,14 @@ func (w *testPeerWorld) discardJudge(released *atomic.Bool, asm *mqttAccountSess
 	}
 }
 
-// A QoS 2 obligation whose PUBREC was taken on broker A COMPLETES on peer B after the client
+// A stored QoS 2 delivery whose PUBREC was taken on broker A COMPLETES on peer B after the client
 // resumes there: B takes a new tenure over the SAME generation, every piece of completion
 // evidence survives the takeover and A's eviction, B re-sends the PUBREL under the identifier the
 // client holds, and the client's PUBCOMPs end the exchange.
 //
-// Between the PUBREL and the PUBCOMP the message is never re-sent [MQTT-4.3.3]. The source
-// acknowledgement is CONFIRMED at the PUBREC (mqttProcessPublishReceived's PUBREC arm), so the
-// original source holds no pending delivery JetStream could re-offer: the witness establishes
-// that on A before the takeover and reads the SAME consumer back through B after the resume
-// (consult 132). A fresh redelivery of this source driving a PUBLISH on B is therefore
-// unreachable here; the unconfirmed-acknowledgement route is the sibling witness below.
+// Between the PUBREL and the PUBCOMP the message is never re-sent [MQTT-4.3.3], from the register, the
+// stored copy or the retained message itself. The witness of an ordinary delivery, whose source stays
+// pending meanwhile, is the sibling below.
 //
 // "A peer winning" here is the tenure takeover a persistent resume performs: production writes
 // no closure for a generation that served and is resumed (opFinalizeHandoff closes only on a
@@ -444,108 +425,59 @@ func (w *testPeerWorld) discardJudge(released *atomic.Bool, asm *mqttAccountSess
 // witness asserts.
 //
 // Mutations, each must fail this test:
-//   - WP-1: A's eviction disposes of the PUBREL consumer (a delete in evictDisplacedOnRemotePersist).
-//   - WP-2: B never subscribes the PUBREL consumer on resume (ensurePubRelConsumerSubscription skipped).
+//   - WP-1: A's eviction disposes of the session's consumer (a delete in evictDisplacedOnRemotePersist).
+//   - WP-2: B restores the exchange and never sends its PUBREL.
 //   - WP-3: recovery reads a past-PUBREC register as a delivery owed (PUBLISH where PUBREL is due).
 //   - WP-4: the resumed CONNECT finalizes its handoff with a discarding retire.
 func TestPreservedObligationCompletesOnThePeer(t *testing.T) {
 	// Not parallel: the consumer-delete request seam is process-wide.
-	w := testPeerWorldAtPubRec(t, "f105-peer-preserved")
+	w := testPeerWorldAt(t, "f105-peer-preserved", 0)
 
-	// (1) The PUBREC's source confirmation completed on A before anything moves. Polled: the slot
-	// is re-phased before the confirmation runs, so the PUBREL the fixture read does not order it.
-	var ciA *ConsumerInfo
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		ci, err := w.sourceAckConfirmed(w.asmA)
-		ciA = ci
-		return err
-	})
-
-	cB, rB, asmB, _ := w.resumeOnPeer(t)
+	cB, rB, asmB := w.resumeOnPeer(t)
 	defer cB.Close()
 
-	// (4) B reads back the SAME source consumer, its acknowledgement still covering the delivery.
-	ciB, err := w.sourceAckConfirmed(asmB)
-	if err != nil {
-		t.Fatalf("after the peer takeover, through broker B: %v", err)
-	}
-	if !ciB.Created.Equal(ciA.Created) {
-		t.Fatalf("broker B reads source consumer %q created at %v, broker A read it created at %v: not the same consumer",
-			w.src, ciB.Created, ciA.Created)
-	}
-	t.Logf("source %s/%d through B: NumAckPending %d, AckFloor.Stream %d, NumRedelivered %d (corroboration only)",
-		w.src, w.srcSeq, ciB.NumAckPending, ciB.AckFloor.Stream, ciB.NumRedelivered)
-
-	// (5) B re-sends the PUBREL under the identifier the client holds, then THE PUBCOMP IS
-	// WITHHELD for three AckWaits, every packet B sends consumed meanwhile.
+	// B re-sends the PUBREL under the identifier the client holds, then THE PUBCOMP IS WITHHELD for
+	// three AckWaits, every packet B sends consumed meanwhile.
 	testPeerFirstPubRel(t, w, rB)
 	trace, rels := testPeerHoldingPubRel(t, w, rB, time.Now().Add(3*w.oB.MQTT.AckWait))
 	t.Logf("withheld-PUBCOMP window: %v", trace)
 
-	// (6) and (7): one PUBCOMP per PUBREL held, and every later PUBREL answered, until the
-	// exchange is Terminal and its register and dependency holds are released.
+	// One PUBCOMP per PUBREL held, and every later PUBREL answered, until the exchange is Terminal and
+	// its register and canonical PUBREL are gone.
 	done := testPeerCompleteAnsweringPubRels(t, w, cB, rB, 1+rels, func() error { return w.completed(asmB) })
 	t.Logf("completion: %v", done)
 	w.noDurableDeleted(t, "after completion", w.asmA, asmB)
 }
 
-// A QoS 2 obligation whose PUBREC's source acknowledgement was NOT confirmed on broker A — the
-// real acknowledgement never reached JetStream — still never has its message re-sent on peer B
-// [MQTT-4.3.3]. The original source stays pending until B takes over, so B ENCOUNTERS it, and the
-// encounter is a settlement, never a delivery; the PUBREL exchange completes on B.
+// An ordinary QoS 2 delivery whose PUBREC was taken on broker A, and whose source JetStream still
+// waits for, never has its message re-sent on peer B [MQTT-4.3.3]. A source is acknowledged at its
+// PUBCOMP, so every takeover between the two finds it pending: B ENCOUNTERS it, and the encounter is
+// never a delivery; the PUBREL exchange completes on B and settles the source there.
 //
 // A PUBLISH of the original message here is issue #117 across brokers.
 func TestAnUnconfirmedSourceAckStillNeverResendsThePublishOnThePeer(t *testing.T) {
 	// Not parallel: the delivery offer seam is process-wide.
-	var (
-		mu       sync.Mutex
-		attempts []string
-	)
-	w := testPeerWorldBuild(t, "f105-peer-unconfirmed", 0, func(asmA *mqttAccountSessionManager) {
-		asmA.mu.Lock()
-		// Stands in for JetStream's confirmation AND for the acknowledgement itself: nothing is
-		// sent, so the source genuinely stays pending.
-		asmA.testInflightSourceAck = func(ackSubject string) error {
-			mu.Lock()
-			attempts = append(attempts, ackSubject)
-			mu.Unlock()
-			return fmt.Errorf("test: the source acknowledgement was prevented from landing")
-		}
-		asmA.mu.Unlock()
-	})
-
-	// The targeted confirmation was attempted for THIS source delivery, and failed.
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, a := range attempts {
-			if mqttSourceAckReplyBinds(a, mqttStreamName, w.src, w.srcSeq) {
-				return nil
-			}
-		}
-		return fmt.Errorf("no confirmation of source %s/%d was attempted on A: %v", w.src, w.srcSeq, attempts)
-	})
-
+	w := testPeerWindowWorld(t, "f105-peer-unconfirmed")
 	offers := testPeerWatchSourceOffers(t, w)
 
 	// The original source is still PENDING on A, read immediately before the takeover.
-	if ci, err := w.sourceAckConfirmed(w.asmA); err == nil {
-		t.Fatalf("the prevented acknowledgement of %s/%d landed anyway before B took over: %+v", w.src, w.srcSeq, ci)
-	} else if ci == nil {
+	ciA, err := w.sourceAckConfirmed(w.asmA)
+	if err == nil {
+		t.Fatalf("the source %s/%d was acknowledged before its PUBCOMP: %+v", w.src, w.srcSeq, ciA)
+	} else if ciA == nil {
 		t.Fatalf("before the takeover: %v", err)
-	} else {
-		t.Logf("before the takeover, through A: %v", err)
 	}
+	t.Logf("before the takeover, through A: %v", err)
 
-	cB, rB, asmB, _ := w.resumeOnPeer(t)
+	cB, rB, asmB := w.resumeOnPeer(t)
 	defer cB.Close()
 
 	testPeerFirstPubRel(t, w, rB)
 	trace, rels := testPeerHoldingPubRel(t, w, rB, time.Now().Add(3*w.oB.MQTT.AckWait))
 	t.Logf("withheld-PUBCOMP window: %v", trace)
 
-	// B ENCOUNTERED the pending source: its re-offer reached B's delivery callback, and was settled
-	// rather than delivered.
+	// B ENCOUNTERED the pending source: its re-offer reached B's delivery callback, and no PUBLISH
+	// followed.
 	n := offers()
 	if n == 0 {
 		ci, lerr := asmB.jsa.lookupConsumer(mqttStreamName, w.src)
@@ -553,13 +485,20 @@ func TestAnUnconfirmedSourceAckStillNeverResendsThePublishOnThePeer(t *testing.T
 			w.src, w.srcSeq, ci, lerr, trace)
 	}
 	t.Logf("encounter: %d re-offer(s) of %s/%d reached broker B's delivery callback", n, w.src, w.srcSeq)
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		_, err := w.sourceAckConfirmed(asmB)
-		return err
-	})
 
 	done := testPeerCompleteAnsweringPubRels(t, w, cB, rB, 1+rels, func() error { return w.completed(asmB) })
 	t.Logf("completion: %v", done)
+
+	// The SAME consumer, read back through B, owes the delivery no longer.
+	var ciB *ConsumerInfo
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() (err error) {
+		ciB, err = w.sourceAckConfirmed(asmB)
+		return err
+	})
+	if !ciB.Created.Equal(ciA.Created) {
+		t.Fatalf("broker B reads source consumer %q created at %v, broker A read it created at %v: not the same consumer",
+			w.src, ciB.Created, ciA.Created)
+	}
 	w.noDurableDeleted(t, "after completion", w.asmA, asmB)
 }
 
@@ -581,8 +520,8 @@ func (w *testPeerWorld) sourceAckConfirmed(asm *mqttAccountSessionManager) (*Con
 // resumeOnPeer reconnects the client to broker B with a persistent session and asserts the
 // takeover: B serves the SAME generation under a NEW tenure with no closure, A lets go of its
 // resident session, recovery on both brokers gets its chance, and every piece of completion
-// evidence stands with nothing deleted and B's PUBREL route subscribed.
-func (w *testPeerWorld) resumeOnPeer(t *testing.T) (net.Conn, *mqttReader, *mqttAccountSessionManager, *mqttSession) {
+// evidence stands with nothing deleted.
+func (w *testPeerWorld) resumeOnPeer(t *testing.T) (net.Conn, *mqttReader, *mqttAccountSessionManager) {
 	t.Helper()
 	cB, rB := testInflightReconnect(t, w.oB, w.cid)
 	t.Cleanup(func() { cB.Close() })
@@ -617,21 +556,24 @@ func (w *testPeerWorld) resumeOnPeer(t *testing.T) (net.Conn, *mqttReader, *mqtt
 		t.Fatalf("after the peer takeover: %v", err)
 	}
 	w.noDurableDeleted(t, "after the peer takeover", asmA, asmB)
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		sessB.mu.Lock()
-		subscribed := sessB.pubRelSubscribed
-		sessB.mu.Unlock()
-		if !subscribed {
-			return fmt.Errorf("the resumed session on B never subscribed its PUBREL consumer")
-		}
-		return nil
-	})
-	return cB, rB, asmB, sessB
+	return cB, rB, asmB
 }
 
-// completed reports nil once the exchange is Terminal, its slot register is gone, and neither
-// resource holds the obligation as a dependency any more.
+// completed reports nil once a stored delivery's exchange is Terminal and its slot register and
+// canonical PUBREL are gone, or the stored window names an ordinary one no more.
 func (w *testPeerWorld) completed(asm *mqttAccountSessionManager) error {
+	if w.reg == nil {
+		rd, err := asm.jsa.loadQoS2Window(w.idHash, w.gen)
+		if err != nil {
+			return fmt.Errorf("the window does not load: %w", err)
+		}
+		for _, e := range rd.Body.E {
+			if e.N == w.nonce {
+				return fmt.Errorf("the completed obligation's entry still stands: %+v", e)
+			}
+		}
+		return nil
+	}
 	x, _, err := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.nonce)
 	if err != nil || x == nil || x.Phase != mqttExchangeTerminal {
 		return fmt.Errorf("the exchange is not terminal: %+v (%v)", x, err)
@@ -639,10 +581,20 @@ func (w *testPeerWorld) completed(asm *mqttAccountSessionManager) error {
 	if reg, _, _ := asm.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, w.gen, w.pi)); reg != nil && reg.Lin == w.nonce {
 		return fmt.Errorf("the completed obligation's register still stands: %+v", reg)
 	}
-	for _, inc := range []string{w.srcInc, w.relInc} {
-		if r, _, _ := asm.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, inc); r != nil && testResourceDependsOn(r, w.nonce) {
-			return fmt.Errorf("resource %q still holds the completed obligation", inc)
-		}
+	if _, err := asm.jsa.loadLastMsgFor(mqttSessStreamName, w.reg.RelSubj); err == nil || isErrorOtherThan(err, JSNoMessageFoundErr) {
+		return fmt.Errorf("the completed obligation's canonical PUBREL is not gone from %q: %v", w.reg.RelSubj, err)
+	}
+	return nil
+}
+
+// obligationDiscarded reports nil once the stored delivery's exchange ended as Discarded.
+func (w *testPeerWorld) obligationDiscarded(asm *mqttAccountSessionManager) error {
+	x, _, err := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.nonce)
+	if err != nil || x == nil {
+		return fmt.Errorf("the obligation does not load: %v", err)
+	}
+	if x.Phase != mqttExchangeDiscarded {
+		return fmt.Errorf("the obligation stands at phase %d, want Discarded", x.Phase)
 	}
 	return nil
 }
@@ -889,19 +841,19 @@ func (w *testPeerWorld) liveJSA(asmA, asmB *mqttAccountSessionManager) *mqttJSA 
 //
 // B's finalize closes A's generation with Discard; until a recovery executor acts, the obligation
 // and every piece of its evidence stand. The obligation is then moved to Discarded by EXACTLY ONE
-// committed transition, sent only once that closure stood, and its consumers are deleted only
-// after their deletion was authorized. B never resumes the old exchange.
+// committed transition, sent only once that closure stood, and the session's consumer is deleted only
+// after its deletion was authorized. B never resumes the old exchange.
 //
 // Mutations, each must fail this test:
 //   - WD-1: the boundary and the executor stop requiring the discarding closure (the ending can
 //     land before the closure).
 //   - WD-2: the executor ends the obligation with a non-discard ending.
-//   - WD-3: the clean-start teardown raw-deletes the PUBREL consumer (transferLogical forced false).
+//   - WD-3: the clean-start teardown raw-deletes the session's consumer (transferLogical forced false).
 //   - WD-4: B resumes the old generation's exchange on the clean start.
 func TestDiscardedObligationEndsUnderTheDiscardingClosure(t *testing.T) {
 	// Not parallel: parking the recovery drivers is process-wide.
 	release := testDiscardParkAll(t)
-	w := testPeerWorldAtPubRec(t, "f105-peer-discarded")
+	w := testPeerWorldAt(t, "f105-peer-discarded", 0)
 	asmA, asmB := w.asmA, w.asmB
 	// The test reads what the discard left (the RETIRED names, the CleanupComplete resources),
 	// which the generation's retirement would purge once its root retires.
@@ -931,18 +883,14 @@ func TestDiscardedObligationEndsUnderTheDiscardingClosure(t *testing.T) {
 	// B's finalize closed the old generation with Discard, and B serves a new generation.
 	_, sessB := testResidentSession(t, w.sB, w.cid)
 	sessB.mu.Lock()
-	genB, installedDeliver := sessB.gen, sessB.pubRelDeliverySubject
+	genB, owedB := sessB.gen, len(sessB.pendingPubRel)
 	sessB.mu.Unlock()
 	if genB == w.gen {
 		t.Fatalf("the clean start on the peer kept generation %q", w.gen)
 	}
-	// GENERATION ISOLATION: the PUBREL route the clean-started session installed is its OWN
-	// generation's, so G's stored PUBRELs are never delivered to it (WD-4).
-	_, deliverB, _ := mqttPubRelNames(w.idHash, genB)
-	_, deliverG, _ := mqttPubRelNames(w.idHash, w.gen)
-	if installedDeliver != deliverB || installedDeliver == deliverG {
-		t.Fatalf("the clean-started session installed PUBREL delivery subject %q, want generation %q's %q "+
-			"(the discarded generation's is %q)", installedDeliver, genB, deliverB, deliverG)
+	// GENERATION ISOLATION: the clean-started session owes none of G's PUBRELs (WD-4).
+	if owedB != 0 {
+		t.Fatalf("the clean-started session of generation %q owes %d PUBRELs of the discarded generation %q", genB, owedB, w.gen)
 	}
 	closure, closureSeq, st := asmB.jsa.loadGenClosure(w.cid, w.epoch, w.gen)
 	if st != mqttOutboundValid || closure == nil {
@@ -979,13 +927,12 @@ func TestDiscardedObligationEndsUnderTheDiscardingClosure(t *testing.T) {
 	t.Cleanup(func() { testWD2Armed.Store(false) })
 	release()
 	requireOneDiscardEnding(t, landed, closure.Txn, func() { asmB.sweepOutboundRecovery(w.sB, nil) })
-	f := &testDiscardFix{s: w.sB, asm: asmB, id: w.cid, gen: w.gen, nonce: w.nonce, src: w.src, pubRel: w.pubRel}
+	f := &testDiscardFix{s: w.sB, asm: asmB, id: w.cid, gen: w.gen, src: w.src}
 	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
 		asmB.sweepOutboundRecovery(w.sB, nil)
 		for _, e := range []error{
-			f.obligationDiscarded(t),
+			w.obligationDiscarded(asmB),
 			f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, w.src),
-			f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, w.pubRel),
 			f.certified(t),
 		} {
 			if e != nil {
@@ -1086,7 +1033,7 @@ func testPeerSessionRecordGone(t *testing.T, asm *mqttAccountSessionManager, idH
 // and never sees the old PUBREL; exactly one committed DiscardExchange ends the obligation.
 //
 // Mutations (outcomes recorded in the crosswalk): WDX-1 (B's expiry skips its discard), WDX-2
-// (the expiry teardown raw-deletes the PUBREL consumer), WD-1 and WD-2 run against this arm too.
+// (the expiry teardown raw-deletes the session's consumer), WD-1 and WD-2 run against this arm too.
 func TestExpiredObligationEndsUnderThePeersDiscardingClosure(t *testing.T) {
 	// Not parallel: parking the recovery drivers is process-wide. Both halves are installed before
 	// either manager starts; the per-session expiry timer is not one of them.
@@ -1163,13 +1110,12 @@ func TestExpiredObligationEndsUnderThePeersDiscardingClosure(t *testing.T) {
 	t.Cleanup(func() { testWD2Armed.Store(false) })
 	release()
 	requireOneDiscardEnding(t, landed, closure.Txn, func() { asmB.sweepOutboundRecovery(w.sB, nil) })
-	f := &testDiscardFix{s: w.sB, asm: asmB, id: w.cid, gen: w.gen, nonce: w.nonce, src: w.src, pubRel: w.pubRel}
+	f := &testDiscardFix{s: w.sB, asm: asmB, id: w.cid, gen: w.gen, src: w.src}
 	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
 		asmB.sweepOutboundRecovery(w.sB, nil)
 		for _, e := range []error{
-			f.obligationDiscarded(t),
+			w.obligationDiscarded(asmB),
 			f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, w.src),
-			f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, w.pubRel),
 			f.certified(t),
 		} {
 			if e != nil {
@@ -1244,7 +1190,7 @@ func TestAnOverdueSessionIsNotResumedOnThePeer(t *testing.T) {
 // delayed, is still caught by the per-queue marker barrier and the target comparison.
 func TestTheDeleteObserverCatchesADeleteThatBypassedTheSeam(t *testing.T) {
 	// Not parallel: the publication seam is process-wide.
-	const bypass = testConsumerDeletePrefix + mqttOutStreamName + ".f105_bypass_durable"
+	const bypass = testConsumerDeletePrefix + mqttStreamName + ".f105_bypass_durable"
 	delayPublish := func(_ *Server, subject string) {
 		if subject == bypass {
 			time.Sleep(300 * time.Millisecond)

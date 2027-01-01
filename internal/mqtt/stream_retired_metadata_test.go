@@ -15,6 +15,8 @@ package mqtt
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -171,55 +173,87 @@ func TestMQTTStartupRefusesALayoutHoldingARetiredMetadataStream(t *testing.T) {
 	}
 }
 
-// The leftover $MQTT_qos2assign is decided on the same (info, error) matrix as every retired
-// stream, and its guidance deletes that one stream: nothing in a bundle of this format refers
-// to it, so telling an operator to delete the bundle would destroy state for nothing.
-func TestMQTTStartupRefusesALeftoverQoS2AssignStream(t *testing.T) {
+// Each leftover stream of an earlier format is decided on the same (info, error) matrix as every
+// retired stream, and its guidance deletes the leftovers present and no other stream: nothing in a
+// bundle of this format refers to one, so telling an operator to delete the bundle would destroy
+// state for nothing.
+func TestMQTTStartupRefusesALeftoverStream(t *testing.T) {
 	t.Parallel()
-	info := &StreamInfo{Config: StreamConfig{Name: mqttRetiredQoS2AssignStreamName}}
 	notFound := ApiErrors[JSStreamNotFoundErr]
-	for _, tc := range []struct {
-		name          string
-		si            *StreamInfo
-		err           error
-		refuse, holds bool
-	}{
-		{"absent", nil, notFound, false, false},
-		{"present", info, nil, true, true},
-		{"present with a not-found error", info, notFound, true, true},
-		{"undecided: no info, no error", nil, nil, true, false},
-		{"undecided: some other error", nil, errors.New("no responders"), true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			stub := &stubStreamAPI{lookupResults: []func() (*StreamInfo, error){
-				func() (*StreamInfo, error) { return tc.si, tc.err }}}
-			err := mqttRefuseLeftoverQoS2AssignStream(stub)
-			if tc.refuse != (err != nil) {
-				t.Fatalf("refuse=%v, got %v", tc.refuse, err)
-			}
-			if stub.creates != 0 {
-				t.Fatalf("the check must create nothing, got %d create(s)", stub.creates)
-			}
-			if err == nil {
-				return
-			}
-			if !strings.Contains(err.Error(), mqttRetiredQoS2AssignStreamName) {
-				t.Fatalf("the refusal must name %s, got %v", mqttRetiredQoS2AssignStreamName, err)
-			}
-			if !tc.holds {
-				return
-			}
-			if !strings.Contains(err.Error(), "delete "+mqttRetiredQoS2AssignStreamName+" and no other stream") {
-				t.Fatalf("the refusal must delete that stream alone, got %v", err)
-			}
-			for _, name := range mqttTestBrokerStreamNames {
-				if strings.Contains(err.Error(), name) {
-					t.Fatalf("the refusal names %s, a stream the operator must keep: %v", name, err)
-				}
-			}
-		})
+	leftovers := mqttLeftoverStreamNames()
+	if want := []string{mqttRetiredQoS2AssignStreamName, mqttRetiredOutStreamName}; !slices.Equal(leftovers, want) {
+		t.Fatalf("the start checks %v for leftovers, want %v", leftovers, want)
 	}
+	info := func(name string) *StreamInfo { return &StreamInfo{Config: StreamConfig{Name: name}} }
+	// check runs the refusal against an account answering lookup for each leftover in turn.
+	check := func(t *testing.T, lookup func(name string) (*StreamInfo, error)) error {
+		t.Helper()
+		stub := &stubStreamAPI{}
+		for _, name := range leftovers {
+			stub.lookupResults = append(stub.lookupResults, func() (*StreamInfo, error) { return lookup(name) })
+		}
+		err := mqttRefuseLeftoverStreams(stub)
+		if stub.creates != 0 {
+			t.Fatalf("the check must create nothing, got %d create(s)", stub.creates)
+		}
+		return err
+	}
+	// deletes requires the guidance to delete exactly held.
+	deletes := func(t *testing.T, err error, held ...string) {
+		t.Helper()
+		if !strings.Contains(err.Error(), "delete "+strings.Join(held, " and ")+" and no other stream") {
+			t.Fatalf("the refusal must delete %v alone, got %v", held, err)
+		}
+		for _, name := range append(slices.Clone(mqttTestBrokerStreamNames), leftovers...) {
+			if !slices.Contains(held, name) && strings.Contains(err.Error(), name) {
+				t.Fatalf("the refusal names %s, which is not a stream to delete: %v", name, err)
+			}
+		}
+	}
+	for _, leftover := range leftovers {
+		for _, tc := range []struct {
+			name          string
+			si            *StreamInfo
+			err           error
+			refuse, holds bool
+		}{
+			{"absent", nil, notFound, false, false},
+			{"present", info(leftover), nil, true, true},
+			{"present with a not-found error", info(leftover), notFound, true, true},
+			{"undecided: no info, no error", nil, nil, true, false},
+			{"undecided: some other error", nil, errors.New("no responders"), true, false},
+		} {
+			t.Run(leftover+" "+tc.name, func(t *testing.T) {
+				t.Parallel()
+				err := check(t, func(name string) (*StreamInfo, error) {
+					if name != leftover {
+						return nil, notFound
+					}
+					return tc.si, tc.err
+				})
+				if tc.refuse != (err != nil) {
+					t.Fatalf("refuse=%v, got %v", tc.refuse, err)
+				}
+				if err == nil {
+					return
+				}
+				if !strings.Contains(err.Error(), leftover) {
+					t.Fatalf("the refusal must name %s, got %v", leftover, err)
+				}
+				if tc.holds {
+					deletes(t, err, leftover)
+				}
+			})
+		}
+	}
+	t.Run("both present", func(t *testing.T) {
+		t.Parallel()
+		err := check(t, func(name string) (*StreamInfo, error) { return info(name), nil })
+		if err == nil {
+			t.Fatal("an account holding both leftovers was not refused")
+		}
+		deletes(t, err, leftovers...)
+	})
 }
 
 // Where the leftover is met decides what an operator is told. In a complete store of the format
@@ -228,19 +262,29 @@ func TestMQTTStartupRefusesALeftoverQoS2AssignStream(t *testing.T) {
 // and deleting that one stream is the whole recovery.
 func TestMQTTStartupOrdersTheFormatVerdictBeforeTheLeftoverStream(t *testing.T) {
 	t.Parallel()
-	leftover := jetstream.StreamConfig{
+	assign := jetstream.StreamConfig{
 		Name:     mqttRetiredQoS2AssignStreamName,
 		Subjects: []string{"$MQTT.qos2.assign.>"},
 		Storage:  jetstream.FileStorage,
 	}
+	out := jetstream.StreamConfig{
+		Name:      mqttRetiredOutStreamName,
+		Subjects:  []string{"$MQTT.out.>"},
+		Storage:   jetstream.FileStorage,
+		Retention: jetstream.InterestPolicy,
+	}
 	for _, tc := range []struct {
 		name         string
+		leftover     jetstream.StreamConfig
 		bundleFormat string // empty: no bundle
 		formatFirst  bool
 	}{
-		{"a complete format 4 store", "4", true},
-		{"alone", _EMPTY_, false},
-		{"beside a bundle of this format", mqttStoreFormat, false},
+		{"a complete format 4 store", assign, "4", true},
+		{"the assignment stream alone", assign, _EMPTY_, false},
+		{"the assignment stream beside a bundle of this format", assign, mqttStoreFormat, false},
+		{"a complete format 6 store", out, "6", true},
+		{"the PUBREL stream alone", out, _EMPTY_, false},
+		{"the PUBREL stream beside a bundle of this format", out, mqttStoreFormat, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -254,7 +298,7 @@ func TestMQTTStartupOrdersTheFormatVerdictBeforeTheLeftoverStream(t *testing.T) 
 				}
 				epoch = testCreateBundle(t, nc, restamp)
 			}
-			if _, err := js.CreateStream(ctx, leftover); err != nil {
+			if _, err := js.CreateStream(ctx, tc.leftover); err != nil {
 				t.Fatalf("planting the leftover: %v", err)
 			}
 			_, err := s.getOrCreateMQTTAccountSessionManager(c)
@@ -262,15 +306,15 @@ func TestMQTTStartupOrdersTheFormatVerdictBeforeTheLeftoverStream(t *testing.T) 
 				t.Fatal("an account holding the leftover stream must not initialize")
 			}
 			if tc.formatFirst {
-				if !strings.Contains(err.Error(), "Run a broker release that reads format \"4\"") {
-					t.Fatalf("a format 4 store must be told which release reads it, got %v", err)
+				if !strings.Contains(err.Error(), fmt.Sprintf("Run a broker release that reads format %q", tc.bundleFormat)) {
+					t.Fatalf("a format %s store must be told which release reads it, got %v", tc.bundleFormat, err)
 				}
-				if !strings.Contains(err.Error(), mqttRetiredQoS2AssignStreamName) {
-					t.Fatalf("the reset must also name %s, which that store holds: %v", mqttRetiredQoS2AssignStreamName, err)
+				if !strings.Contains(err.Error(), tc.leftover.Name) {
+					t.Fatalf("the reset must also name %s, which that store holds: %v", tc.leftover.Name, err)
 				}
 				return
 			}
-			if !strings.Contains(err.Error(), "still holds "+mqttRetiredQoS2AssignStreamName) {
+			if !strings.Contains(err.Error(), "still holds "+tc.leftover.Name) {
 				t.Fatalf("the failure must be the leftover's own diagnostic, got %v", err)
 			}
 			if tc.bundleFormat == _EMPTY_ {
@@ -280,7 +324,7 @@ func TestMQTTStartupOrdersTheFormatVerdictBeforeTheLeftoverStream(t *testing.T) 
 					}
 				}
 			}
-			if err := js.DeleteStream(ctx, mqttRetiredQoS2AssignStreamName); err != nil {
+			if err := js.DeleteStream(ctx, tc.leftover.Name); err != nil {
 				t.Fatalf("following the refusal's guidance: %v", err)
 			}
 			asm, err := s.getOrCreateMQTTAccountSessionManager(c)

@@ -15,11 +15,17 @@
 
 package mqtt
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+)
 
 // issue #118: a PUBREL attempt's PUBCOMP unit is taken before its write and given back only when its
 // frame was provably not emitted. The client answers exactly the PUBRELs it received, so a unit
 // kept for one it never received holds the identifier for the connection's life.
+//
+// The unit is taken in the send section that also binds the exchange and enters the write, so what can
+// refuse an attempt lands between its acquisition and that section (testAfterAcquisition).
 //
 // Every test here drives a process-wide seam, so none is parallel.
 
@@ -47,35 +53,43 @@ func testOwed(e *testInflightEnv, pi uint16) int {
 	return testReadHold(e, pi).owed
 }
 
-// testWritten delivers seed's canonical PUBREL as its n-th delivery and requires it written
-// once: the copy whose PUBCOMP a later step owes or answers.
-func testWritten(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed, n int) {
+// testWritten emits seed's PUBREL and requires it written once: the copy whose PUBCOMP a later step owes
+// or answers.
+func testWritten(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed) {
 	t.Helper()
-	writes := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelCorrelated(t, e, seed.pi, seed.reply(n), seed.nonce, testRealPubRelSrcDur, seed.sseq)
-	})
-	if writes != 1 {
-		t.Fatalf("delivery %d of the PUBREL entered its write %d times, want once", n, writes)
+	if writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) }); writes != 1 {
+		t.Fatalf("the PUBREL entered its write %d times, want once", writes)
 	}
 	testActionDrained(t, e, seed.pi)
 }
 
-// testPubCompDebtDeliver delivers seed's canonical PUBREL as its n-th delivery.
-func testPubCompDebtDeliver(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed, n int) {
+// testAfterAcquisition runs fn once, when the next PUBREL acquisition has landed and before its send
+// section opens: the last point at which another goroutine can change the exchange under the attempt.
+func testAfterAcquisition(t *testing.T, e *testInflightEnv, fn func()) {
 	t.Helper()
-	testDeliverPubRelCorrelated(t, e, seed.pi, seed.reply(n), seed.nonce, testRealPubRelSrcDur, seed.sseq)
+	var ran atomic.Bool
+	testObserveAcquisitions(t, e, func(*mqttAuthorityTransition) {
+		if ran.CompareAndSwap(false, true) {
+			fn()
+		}
+	})
+	t.Cleanup(func() {
+		if !ran.Load() && !t.Failed() {
+			t.Error("fixture: no PUBREL acquisition landed, so nothing ran inside one")
+		}
+	})
 }
 
-// testSwapToHoldLocked makes the resident PUBREL entry a Hold copy, which write entry
-// refuses, and returns the original so the caller can put it back.
-//
-// Lock held on entry.
-func testSwapToHoldLocked(e *testInflightEnv, pi uint16) *mqttPending {
-	cur := e.sess.pendingPubRel[pi]
-	h := *cur
-	h.kind = mqttPendingHold
+// testSetResidentKind replaces the resident PUBREL entry by a copy of the given kind and returns the kind
+// it had. A Hold is one that the send section refuses.
+func testSetResidentKind(e *testInflightEnv, pi uint16, kind mqttPendingKind) mqttPendingKind {
+	e.sess.mu.Lock()
+	defer e.sess.mu.Unlock()
+	h := *e.sess.pendingPubRel[pi]
+	prev := h.kind
+	h.kind = kind
 	e.sess.pendingMapLocked(mqttPendingPubRelMap)[pi] = &h
-	return cur
+	return prev
 }
 
 // testIdentifierFree waits until nothing reserves pi: no entry in either map, no live hold.
@@ -90,79 +104,55 @@ func testIdentifierFree(t *testing.T, e *testInflightEnv, pi uint16, what string
 	})
 }
 
-// T1 (the original trigger, staged as issue #118 names it). The client's PUBCOMP for a written
-// copy completes the exchange while a redelivered copy sits between its commit and its write
-// entry; write entry then refuses, nothing is written, and the redelivered attempt's unit is
-// given back, so the identifier is free once the exchange's cleanup is done — no second PUBCOMP,
-// which the client will never send, is needed.
+// T1 (the original trigger, staged as issue #118 names it). The client's PUBCOMP for a written copy
+// completes the exchange while a second emission sits between its acquisition and its send section; that
+// section then refuses, nothing is written, and the attempt's unit is given back, so the identifier is
+// free once the exchange's cleanup is done. No second PUBCOMP, which the client will never send, is
+// needed.
 //
-// Mutations M1 (never cancel), M3 (cancel unconditionally: the written copy's unit goes too, and
-// its PUBCOMP then finds nothing to consume — caught by the owed reading before it).
+// Mutation M1 (never cancel).
 func TestAPubRelRefusedAfterThePubCompOwesNothing(t *testing.T) {
 	e, tc := testExecCellEnv(t, "f116-t1")
 	seed := testSeedRealPubRelReady(t, e)
-	testWritten(t, e, seed, 1)
+	testWritten(t, e, seed)
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("a written, unanswered PUBREL must owe one PUBCOMP, owes %d", got)
 	}
 	written := len(tc.written)
 
-	var midOwed int
-	restore := mqttSetTestSeam(&mqttTestAfterPubRelCommitV, func() {
-		midOwed = testOwed(e, seed.pi)
-		e.c.mqttProcessPubComp(seed.pi)
-	})
-	writes := testCountPubRelWrites(t, e, func() { testPubCompDebtDeliver(t, e, seed, 2) })
-	restore()
+	testAfterAcquisition(t, e, func() { e.c.mqttProcessPubComp(seed.pi) })
+	writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
 
-	if midOwed != 2 {
-		t.Fatalf("with the redelivered attempt open the hold must owe 2 (one written, one open), owed %d", midOwed)
-	}
 	if writes != 0 || len(tc.written) != written {
 		t.Fatalf("a PUBREL whose exchange the PUBCOMP completed must write nothing, entered %d, wire %x",
 			writes, tc.written[written:])
 	}
 	if got := testOwed(e, seed.pi); got != 0 {
-		t.Fatalf("the refused attempt's unit must be given back: owed %d after the callback", got)
+		t.Fatalf("the refused attempt's unit must be given back: owed %d after the emission", got)
 	}
 	testIdentifierFree(t, e, seed.pi, "the completed exchange's identifier is free")
 }
 
 // T1, the entry-swap form beside T12's control: a written PUBREL keeps its unit until its PUBCOMP,
-// and one refused at write entry (its entry swapped to a Hold) gives its unit back.
+// and one refused in its send section (its entry swapped to a Hold) gives its unit back.
 //
-// Mutations M1 (swapped arm), M3 (control arm).
+// Mutations M1 (swapped arm), M3 (cancel unconditionally: control arm).
 func TestAnUnwrittenPubRelGivesItsUnitBackAndAWrittenOneKeepsIt(t *testing.T) {
 	for _, swap := range []bool{false, true} {
-		swap := swap
-		t.Run(map[bool]string{false: "written", true: "refused at write entry"}[swap], func(t *testing.T) {
+		t.Run(map[bool]string{false: "written", true: "refused in its send section"}[swap], func(t *testing.T) {
 			e, _ := testExecCellEnv(t, "f116-t1b")
 			seed := testSeedRealPubRelReady(t, e)
-			var orig *mqttPending
-			restore := mqttSetTestSeam(&mqttTestAfterPubRelCommitV, func() {
-				if !swap {
-					return
-				}
-				e.sess.mu.Lock()
-				orig = testSwapToHoldLocked(e, seed.pi)
-				e.sess.mu.Unlock()
-			})
-			writes := testCountPubRelWrites(t, e, func() { testPubCompDebtDeliver(t, e, seed, 1) })
-			restore()
 			want, wantWrites := 1, 1
 			if swap {
 				want, wantWrites = 0, 0
+				testAfterAcquisition(t, e, func() { testSetResidentKind(e, seed.pi, mqttPendingHold) })
 			}
+			writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
 			if writes != wantWrites {
 				t.Fatalf("entered the write %d times, want %d", writes, wantWrites)
 			}
 			if got := testOwed(e, seed.pi); got != want {
-				t.Fatalf("owed %d after the callback, want %d", got, want)
-			}
-			if swap {
-				e.sess.mu.Lock()
-				e.sess.pendingMapLocked(mqttPendingPubRelMap)[seed.pi] = orig
-				e.sess.mu.Unlock()
+				t.Fatalf("owed %d after the emission, want %d", got, want)
 			}
 		})
 	}
@@ -177,7 +167,7 @@ func TestATornPubRelWriteKeepsItsUnit(t *testing.T) {
 	e, tc := testExecCellEnv(t, "f116-t4")
 	seed := testSeedRealPubRelReady(t, e)
 	tc.failAt = len(tc.written) + 2
-	testPubCompDebtDeliver(t, e, seed, 1)
+	testEmitPubRel(e, seed)
 	if tc.writeErr == nil {
 		t.Fatal("fixture: the PUBREL write did not tear")
 	}
@@ -200,7 +190,7 @@ func TestAPanicAfterTheWriterKeepsTheUnit(t *testing.T) {
 	t.Cleanup(func() { mqttTestTornWriterUnlockedHookV.Store(nil) })
 	recovered := func() (r any) {
 		defer func() { r = recover() }()
-		testPubCompDebtDeliver(t, e, seed, 1)
+		testEmitPubRel(e, seed)
 		return nil
 	}()
 	mqttTestTornWriterUnlockedHookV.Store(nil)
@@ -213,36 +203,38 @@ func TestAPanicAfterTheWriterKeepsTheUnit(t *testing.T) {
 }
 
 // T5b. Only the refused attempt's unit goes: a written copy still unanswered keeps its own, a
-// repeated closer for the refused attempt changes nothing, and the real PUBCOMP then frees the
-// identifier.
+// repeated closer changes nothing, and the real PUBCOMP then frees the identifier.
 //
 // Mutation M7 (two guarded decrements: owed 1 -> 0).
 func TestARefusedAttemptLeavesAnUnansweredCopysUnit(t *testing.T) {
 	e, _ := testExecCellEnv(t, "f116-t5b")
 	seed := testSeedRealPubRelReady(t, e)
-	testWritten(t, e, seed, 1)
+	testWritten(t, e, seed)
 
-	var orig *mqttPending
-	var tok string
-	restore := mqttSetTestSeam(&mqttTestAfterPubRelCommitV, func() {
-		e.sess.mu.Lock()
-		orig = testSwapToHoldLocked(e, seed.pi)
-		tok = e.sess.sendsInFlight[seed.pi].token
-		e.sess.mu.Unlock()
-	})
-	testPubCompDebtDeliver(t, e, seed, 2)
-	restore()
+	var kind mqttPendingKind
+	testAfterAcquisition(t, e, func() { kind = testSetResidentKind(e, seed.pi, mqttPendingHold) })
+	if writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) }); writes != 0 {
+		t.Fatalf("fixture: the second emission must be refused, entered %d", writes)
+	}
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("the unanswered written copy's unit must stay: owed %d, want 1", got)
 	}
-	e.sess.endPubRelSend(e.c, seed.pi, tok, false)
-	if got := testOwed(e, seed.pi); got != 1 {
-		t.Fatalf("a repeated closer must change nothing: owed %d, want 1", got)
-	}
-	e.sess.mu.Lock()
-	e.sess.pendingMapLocked(mqttPendingPubRelMap)[seed.pi] = orig
-	e.sess.mu.Unlock()
+	testSetResidentKind(e, seed.pi, kind)
 	testActionDrained(t, e, seed.pi)
+
+	// The closer itself, repeated for one refused attempt.
+	e.sess.mu.Lock()
+	tok, ok := e.sess.beginPubRelSendLocked(e.c, seed.pi)
+	e.sess.mu.Unlock()
+	if got := testOwed(e, seed.pi); !ok || got != 2 {
+		t.Fatalf("with an attempt open the hold must owe 2 (one written, one open), owed %d (opened %v)", got, ok)
+	}
+	for range 2 {
+		e.sess.endPubRelSend(e.c, seed.pi, tok, false)
+		if got := testOwed(e, seed.pi); got != 1 {
+			t.Fatalf("a refused attempt's closer gives back one unit, once: owed %d, want 1", got)
+		}
+	}
 	e.c.mqttProcessPubComp(seed.pi)
 	if got := testOwed(e, seed.pi); got != 0 {
 		t.Fatalf("the real PUBCOMP must answer the written copy: owed %d", got)
@@ -338,59 +330,69 @@ func testNoReleasedDelivery(t *testing.T, e *testInflightEnv, pi uint16, what st
 	}
 }
 
-// T7. A lineage release while the only open attempt has NOT entered its write makes no released
-// delivery: that attempt can no longer emit, so no PUBCOMP will ever answer one.
+// T7. A lineage release while the only attempt has NOT entered its write makes no released delivery:
+// that attempt can no longer emit, so no PUBCOMP will ever answer one. The release lands before the
+// attempt's send section, or inside it before the write entry.
 //
-// Mutation M8 (the release counts the unentered unit).
+// Mutation M8 (the release counts the unentered unit: the second arm).
 func TestALineageReleaseBeforeEntryMakesNoReleasedDelivery(t *testing.T) {
-	e, tc := testExecCellEnv(t, "f116-t7")
-	seed := testSeedRealPubRelReady(t, e)
-	written := len(tc.written)
-	var released bool
-	restore := mqttSetTestSeam(&mqttTestAfterPubRelCommitV, func() {
-		released, _ = testReleaseLineage(e, seed.pi, seed.lin)
+	t.Run("before the send section", func(t *testing.T) {
+		e, tc := testExecCellEnv(t, "f116-t7")
+		seed := testSeedRealPubRelReady(t, e)
+		written := len(tc.written)
+		var released bool
+		testAfterAcquisition(t, e, func() { released, _ = testReleaseLineage(e, seed.pi, seed.lin) })
+		writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
+		if released {
+			t.Fatal("a release before write entry made a released delivery for a PUBREL that cannot be emitted")
+		}
+		if writes != 0 || len(tc.written) != written {
+			t.Fatalf("a released exchange's PUBREL must not be written: entered %d", writes)
+		}
+		if got := testOwed(e, seed.pi); got != 0 {
+			t.Fatalf("the unentered attempt's unit must be given back: owed %d", got)
+		}
+		testNoReleasedDelivery(t, e, seed.pi, "after the emission")
 	})
-	writes := testCountPubRelWrites(t, e, func() { testPubCompDebtDeliver(t, e, seed, 1) })
-	restore()
-	if released {
-		t.Fatal("a release before write entry made a released delivery for a PUBREL that cannot be emitted")
-	}
-	if writes != 0 || len(tc.written) != written {
-		t.Fatalf("a released exchange's PUBREL must not be written: entered %d", writes)
-	}
-	if got := testOwed(e, seed.pi); got != 0 {
-		t.Fatalf("the unentered attempt's unit must be given back: owed %d", got)
-	}
-	testNoReleasedDelivery(t, e, seed.pi, "after the callback")
+	t.Run("in the open section", func(t *testing.T) {
+		e, _ := testExecCellEnv(t, "f116-t7-open")
+		seed := testSeedRealPubRelReady(t, e)
+		e.sess.mu.Lock()
+		tok, ok := e.sess.beginPubRelSendLocked(e.c, seed.pi)
+		e.sess.mu.Unlock()
+		if h := testReadHold(e, seed.pi); !ok || h.owed != 1 || h.entered {
+			t.Fatalf("fixture: an attempt must be open and not entered: %+v", h)
+		}
+		if released, _ := testReleaseLineage(e, seed.pi, seed.lin); released {
+			t.Fatal("a release before write entry made a released delivery for a PUBREL that cannot be emitted")
+		}
+		e.sess.endPubRelSend(e.c, seed.pi, tok, false)
+		if got := testOwed(e, seed.pi); got != 0 {
+			t.Fatalf("the unentered attempt's unit must be given back: owed %d", got)
+		}
+		testNoReleasedDelivery(t, e, seed.pi, "after the refused attempt")
+	})
 }
 
-// T7b. The same release over a written copy still unanswered DOES make a released delivery — a
-// real PUBCOMP is owed — and the refused attempt's cancellation leaves it; that PUBCOMP then
-// settles through it.
+// T7b. The same release over a written copy still unanswered keeps that copy's unit - a real PUBCOMP is
+// owed - and the refused attempt gives back only its own; that PUBCOMP then answers the copy. The
+// released exchange's entry itself goes: a stored PUBREL has no delivery left to settle.
 //
 // Mutation M8's converse guard: a reader that discounted the written unit too would fail here.
-func TestALineageReleaseBeforeEntryKeepsAWrittenCopysReleasedDelivery(t *testing.T) {
+func TestALineageReleaseBeforeEntryKeepsAWrittenCopysUnit(t *testing.T) {
 	e, _ := testExecCellEnv(t, "f116-t7b")
 	seed := testSeedRealPubRelReady(t, e)
-	testWritten(t, e, seed, 1)
-	var released bool
-	restore := mqttSetTestSeam(&mqttTestAfterPubRelCommitV, func() {
-		released, _ = testReleaseLineage(e, seed.pi, seed.lin)
-	})
-	testPubCompDebtDeliver(t, e, seed, 2)
-	restore()
-	if !released {
-		t.Fatal("a release over an unanswered written copy must make a released delivery")
+	testWritten(t, e, seed)
+	reached := false
+	testAfterAcquisition(t, e, func() { reached = true; testReleaseLineage(e, seed.pi, seed.lin) })
+	testEmitPubRel(e, seed)
+	if !reached {
+		t.Fatal("fixture: the release never ran between the acquisition and the write entry")
 	}
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("the written copy's unit must stay: owed %d", got)
 	}
-	e.sess.mu.Lock()
-	p := e.sess.pendingPubRel[seed.pi]
-	e.sess.mu.Unlock()
-	if p == nil || p.awaitingPubCompOwner != e.c.cid {
-		t.Fatalf("the released delivery must survive the refused attempt: %+v", p)
-	}
+	testNoReleasedDelivery(t, e, seed.pi, "after the release")
 	testActionDrained(t, e, seed.pi)
 	e.c.mqttProcessPubComp(seed.pi)
 	if got := testOwed(e, seed.pi); got != 0 {
@@ -399,38 +401,32 @@ func TestALineageReleaseBeforeEntryKeepsAWrittenCopysReleasedDelivery(t *testing
 	testNoReleasedDelivery(t, e, seed.pi, "after the PUBCOMP")
 }
 
-// testReleaseAtEntry releases lin inside the write block hook — after write entry, before the
-// writer — and limits the client's Maximum Packet Size so the writer refuses the frame. It
-// reports whether the release made a released delivery.
-func testReleaseAtEntry(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed, n int) (released, entered bool) {
+// testReleaseAtEntry releases seed's lineage at the write hook, after write entry and before the writer,
+// and limits the client's Maximum Packet Size so the writer refuses the frame. It reports whether the
+// attempt had entered its write at the release.
+func testReleaseAtEntry(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed) (entered bool) {
 	t.Helper()
-	restore := setMQTTTestPubRelWriteBlock(func() {
+	restore := testHookPubRelWrite(func(*mqttSendAction) {
 		entered = testReadHold(e, seed.pi).entered
-		released, _ = testReleaseLineage(e, seed.pi, seed.lin)
+		testReleaseLineage(e, seed.pi, seed.lin)
 	})
 	prev := testLongLivedMaxPacketSize(e.c, 3)
-	testPubCompDebtDeliver(t, e, seed, n)
+	testEmitPubRel(e, seed)
 	testLongLivedMaxPacketSize(e.c, prev)
 	restore()
-	return released, entered
+	return entered
 }
 
-// T7c. A release after write entry makes a released delivery (the frame could still have gone);
-// when the writer then refuses on size, the attempt's unit is given back and, with nothing left
-// owed, the released delivery goes with it.
+// T7c. A release after write entry, over a frame the writer then refuses on size: the attempt's unit is
+// given back, and nothing is left owed.
 //
-// Mutations M9 (the release discounts an ENTERED attempt: no released delivery), M10 (no
-// retirement at cancellation).
-func TestAnEnteredAttemptRefusedAfterAReleaseRetiresItsReleasedDelivery(t *testing.T) {
+// Mutation M10 (the unit of an entered attempt whose frame never left is kept).
+func TestAnEnteredAttemptRefusedAfterAReleaseGivesItsUnitBack(t *testing.T) {
 	e, tc := testExecCellEnv(t, "f116-t7c")
 	seed := testSeedRealPubRelReady(t, e)
 	written := len(tc.written)
-	released, entered := testReleaseAtEntry(t, e, seed, 1)
-	if !entered {
+	if !testReleaseAtEntry(t, e, seed) {
 		t.Fatal("fixture: the hook must run after write entry")
-	}
-	if !released {
-		t.Fatal("a release after write entry must make a released delivery")
 	}
 	if len(tc.written) != written {
 		t.Fatalf("a PUBREL refused for size put %x on the wire", tc.written[written:])
@@ -441,25 +437,18 @@ func TestAnEnteredAttemptRefusedAfterAReleaseRetiresItsReleasedDelivery(t *testi
 	testNoReleasedDelivery(t, e, seed.pi, "after the size refusal")
 }
 
-// T7d. The same over a written copy still unanswered: its unit stays, so does the released
-// delivery awaiting its PUBCOMP.
+// T7d. The same over a written copy still unanswered: that copy's unit stays until its PUBCOMP.
 //
-// Mutation M11 (retirement at cancellation whatever remains owed).
-func TestAnEnteredAttemptRefusedAfterAReleaseKeepsAWrittenCopysReleasedDelivery(t *testing.T) {
+// Mutation M11 (the refused attempt takes every unit back, whatever remains owed).
+func TestAnEnteredAttemptRefusedAfterAReleaseKeepsAWrittenCopysUnit(t *testing.T) {
 	e, _ := testExecCellEnv(t, "f116-t7d")
 	seed := testSeedRealPubRelReady(t, e)
-	testWritten(t, e, seed, 1)
-	released, _ := testReleaseAtEntry(t, e, seed, 2)
-	if !released {
-		t.Fatal("a release after write entry must make a released delivery")
+	testWritten(t, e, seed)
+	if !testReleaseAtEntry(t, e, seed) {
+		t.Fatal("fixture: the hook must run after write entry")
 	}
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("the written copy's unit must stay: owed %d", got)
 	}
-	e.sess.mu.Lock()
-	p := e.sess.pendingPubRel[seed.pi]
-	e.sess.mu.Unlock()
-	if p == nil || p.awaitingPubCompOwner != e.c.cid {
-		t.Fatalf("the released delivery awaiting the written copy's PUBCOMP must remain: %+v", p)
-	}
+	testNoReleasedDelivery(t, e, seed.pi, "after the size refusal")
 }

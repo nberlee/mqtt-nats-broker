@@ -70,7 +70,7 @@ type mqttQoS1CheckpointEntry struct {
 	Q uint64 `json:"q,omitempty"` // the source stream sequence (open only)
 	// R is the consumer delivery sequence of the offer under which the allocation's frame was first
 	// consumed (open only; 0: none recorded). A resume rebuilds a NAK subject from it, a redelivery hint
-	// that grants nothing (mqttRestoredSourceNakSubject).
+	// that grants nothing (mqttRestoredSourceReply).
 	R uint64 `json:"r,omitempty"`
 }
 
@@ -363,11 +363,20 @@ func (jsa *mqttJSA) closeQoS1Checkpoint(idHash, gen string) error {
 	return fmt.Errorf("closing the QoS 1 checkpoint of %q: still moving after %d attempts", gen, mqttQoS1CheckpointCloseAttempts)
 }
 
-// acceptCheckpointMoved reports whether an acceptance's checkpoint member can no longer land as
-// composed: the subject stands at another sequence than the member expects (or exists, for a
-// creation). An unread result is returned as an error, never as unmoved.
-func (jsa *mqttJSA) acceptCheckpointMoved(t *mqttAuthorityTransition) (bool, error) {
-	ck := t.Checkpoint
+// acceptRecordsMoved reports whether an acceptance's checkpoint or window member can no longer land.
+func (jsa *mqttJSA) acceptRecordsMoved(t *mqttAuthorityTransition) (bool, error) {
+	for _, m := range []*mqttTransitionMember{t.Checkpoint, t.Window} {
+		if moved, err := jsa.acceptMemberMoved(m); err != nil || moved {
+			return moved, err
+		}
+	}
+	return false, nil
+}
+
+// acceptMemberMoved reports whether member ck can no longer land as composed: the subject stands at
+// another sequence than it expects (or exists, for a creation). An unread result is returned as an
+// error, never as unmoved.
+func (jsa *mqttJSA) acceptMemberMoved(ck *mqttTransitionMember) (bool, error) {
 	if ck == nil {
 		return false, nil
 	}

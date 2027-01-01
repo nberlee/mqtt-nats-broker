@@ -80,7 +80,7 @@ func TestNoExchangeFilterReachesThePagedSubjectWalk(t *testing.T) {
 // stay within half the reclaimed positions plus one batch.
 func TestRelocationIsAmortizedOverReclaimedHistory(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t2d", 2)
+	f := testWithdrawAdmitted(t, "f112-t2d", 1)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -142,7 +142,7 @@ func TestRelocationIsAmortizedOverReclaimedHistory(t *testing.T) {
 // the floor unit, which finishes the deletions with no ending, no admission and no manual kick.
 func TestDeletionOwedBelowTheFloorIsFinishedFromALedgerRead(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-t6a", 2)
+	f := testWithdrawAdmitted(t, "f112-t6a", 1)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -223,7 +223,7 @@ func TestAReclaimedLineageReleasesItsBindingAndItsCustody(t *testing.T) {
 // uncertainty was discharged and this one withheld allocation for the generation's life.
 func TestAReclaimedExchangesUncertaintyIsDischarged(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f112-uncx", 2)
+	f := testWithdrawAdmitted(t, "f112-uncx", 1)
 	e := f.e
 	sess := e.sess
 	jsa := &e.asm.jsa
@@ -350,10 +350,10 @@ func TestTheRecoverySweepJumpsTheRetiredPrefix(t *testing.T) {
 // Not parallel: the coordinator event seam is package-global, and every other installer is a
 // sequential test.
 func TestAnAdmissionHoldsBackgroundAuthorityAttemptsBack(t *testing.T) {
-	f := testWithdrawAdmitted(t, "f112-fg", 2)
+	f := testWithdrawAdmitted(t, "f112-fg", 1)
 	sess := f.e.sess
 	id := sess.id
-	const targetSeq = testRealPubRelSrcSeq + 50
+	const targetSeq = testSharedSrcSeq + 50
 
 	type entry struct {
 		what string // "event", "reserved", "presend", "returned" or "released-hook"
@@ -420,7 +420,7 @@ func TestAnAdmissionHoldsBackgroundAuthorityAttemptsBack(t *testing.T) {
 			// Claim 4's second half: the target's pending entry as this hook reads it under sess.mu.
 			sess.mu.Lock()
 			for _, p := range sess.pendingPublish {
-				if p.jsDur == testRealPubRelSrcDur && p.sseq == targetSeq {
+				if p.jsDur == testSharedSrcDur && p.sseq == targetSeq {
 					promoted = p.kind == mqttPendingOrdinary && !p.regPending && p.regSeq != 0
 				}
 			}
@@ -459,7 +459,7 @@ func TestAnAdmissionHoldsBackgroundAuthorityAttemptsBack(t *testing.T) {
 		f.e.asm.mu.Unlock()
 		mqttTestForegroundEventV.Store(prevEv)
 	})
-	testWithdrawAdmitMore(t, f.e, targetSeq, 2)
+	testWithdrawAdmitMore(t, f.e, targetSeq, 1)
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -606,7 +606,7 @@ func testFloorHorizonExecutes(sess *mqttSession) bool {
 //
 // Mutation: the step asks for admission -> nothing is composed and the floor stands.
 func TestTheFloorAdvancesUnderAnAnnouncedForeground(t *testing.T) {
-	f := testWithdrawAdmitted(t, "floor-announced", 2)
+	f := testWithdrawAdmitted(t, "floor-announced", 1)
 	sess := f.e.sess
 	for i := 0; i < 40; i++ {
 		testSessionFloorEnded(t, f, 1700+uint16(i))
@@ -628,7 +628,7 @@ func TestTheFloorAdvancesUnderAnAnnouncedForeground(t *testing.T) {
 //
 // Mutation: every failed advance discards the horizon -> the next step only scans.
 func TestALostFloorAdvanceKeepsItsHorizon(t *testing.T) {
-	f := testWithdrawAdmitted(t, "floor-keeps-horizon", 2)
+	f := testWithdrawAdmitted(t, "floor-keeps-horizon", 1)
 	sess, jsa, epoch := f.e.sess, &f.e.asm.jsa, f.e.asm.sessStreamEpoch
 	for i := 0; i < 40; i++ {
 		testSessionFloorEnded(t, f, 1700+uint16(i))
@@ -664,7 +664,7 @@ type testFloorDriven struct {
 
 func testFloorDrive(t *testing.T, cid string) *testFloorDriven {
 	t.Helper()
-	d := &testFloorDriven{f: testWithdrawAdmitted(t, cid, 2), pi: 1000}
+	d := &testFloorDriven{f: testWithdrawAdmitted(t, cid, 1), pi: 1000}
 	note := func(tr *mqttAuthorityTransition) {
 		if tr.Attempt.Kind != mqttTransitionReleaseHolds {
 			return
@@ -751,6 +751,11 @@ func (d *testFloorDriven) pendingEnded(t *testing.T) int {
 // Mutations: resolved at every scan, or every ending arms the unit -> batches of one duty.
 func TestTheFloorResolvesInBatchesUnderEndingsThatArriveSingly(t *testing.T) {
 	d := testFloorDrive(t, "floor-paced")
+	// Three deliveries stay outstanding, so an advance carries three positions: a full scan then leaves
+	// more than one ending to wait for.
+	for pi := uint16(900); pi < 902; pi++ {
+		testSessionFloorLive(t, d.f, pi)
+	}
 	const endings = 100
 	for i := 0; i < endings; i++ {
 		d.ended(t)

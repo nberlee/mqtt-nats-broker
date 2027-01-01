@@ -99,7 +99,6 @@ func TestSessionRecordDecodeRefusesAnUnsupportedConsumerEntry(t *testing.T) {
 			Cons:        map[string]*ConsumerConfig{"a/b": {Durable: "d", DeliverSubject: "ds"}},
 			SharedSubs:  map[string]mqttSharedMembership{"$share/g/t": testSharedMembership("$share/g/t", 1)},
 			AcqReleases: []mqttSharedAcqRef{{Group: "g", Inc: 2, Acq: "a"}},
-			PubRel:      &ConsumerConfig{Durable: "p"},
 			Gen:         mqttNewSessGen(), WID: mqttNewRecordWID(), PWID: mqttNewRecordWID(), VoidedRegs: []string{"n"},
 			Drains: map[string]*mqttPersistedDrain{"d/e": {Cons: &ConsumerConfig{Durable: "dd"}, Subject: "s",
 				QoS: 1, Started: []mqttPersistedDrainSeq{{Seq: 3}}}},

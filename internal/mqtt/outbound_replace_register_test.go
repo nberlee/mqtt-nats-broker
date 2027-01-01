@@ -43,6 +43,7 @@ type testReplEnv struct {
 	occLin  string
 }
 
+// testNewReplEnv's occupant is a QoS 1 delivery naming its source.
 func testNewReplEnv(t *testing.T, clientID string) (*testReplEnv, func()) {
 	t.Helper()
 	e, done := testNewEnv(t, clientID)
@@ -50,6 +51,7 @@ func testNewReplEnv(t *testing.T, clientID string) (*testReplEnv, func()) {
 
 	const pi = uint16(7)
 	adm := testAdmission(e, auth, authSeq, "txn-occupant", pi, nil)
+	adm.Register.QoS, adm.Exchange.QoS = 1, 1
 	tr, err := mqttAdmitPublishTransition(adm)
 	if err != nil {
 		done()
@@ -59,17 +61,32 @@ func testNewReplEnv(t *testing.T, clientID string) (*testReplEnv, func()) {
 		done()
 		t.Fatalf("the occupant's admission was refused: %v", err)
 	}
+	return testReplEnvOver(t, e, pi), done
+}
+
+// testNewStoredReplEnv's occupant is a stored QoS 2 delivery, the kind that has a PUBREC.
+func testNewStoredReplEnv(t *testing.T, clientID string) (*testReplEnv, func()) {
+	t.Helper()
+	e, done := testNewEnv(t, clientID)
+	e.bootstrap(t, "txn-boot")
+	const pi = uint16(7)
+	testAdmitQoS(t, e, "txn-occupant", pi, 2)
+	return testReplEnvOver(t, e, pi), done
+}
+
+// testReplEnvOver reads the standing occupant of identifier pi back.
+func testReplEnvOver(t *testing.T, e *testOutboundEnv, pi uint16) *testReplEnv {
+	t.Helper()
 	regSubj := mqttInflightSubject(getHash(e.id), testGen, pi)
 	occ, smsg, lerr := e.asm.jsa.loadInflightRecord(regSubj)
 	if lerr != nil || smsg == nil {
-		done()
 		t.Fatalf("the occupant does not load back: %v", lerr)
 	}
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	return &testReplEnv{
 		testOutboundEnv: e, auth: al.rec, authSeq: al.seq, pi: pi,
 		regSubj: regSubj, occ: occ, occSeq: smsg.Sequence, occLin: occ.Lin,
-	}, done
+	}
 }
 
 // holdOccupantAtPublish re-plants the occupant's PUBLISH register over whatever the live advances
@@ -121,7 +138,7 @@ func (r *testReplEnv) replacingRegister(t *testing.T, lin string, qos byte) mqtt
 	rec := &mqttInflightRecord{
 		State: mqttInflightPublish, PI: r.pi, Dur: r.occ.Dur, Seq: r.occ.Seq, QoS: qos,
 		Nonce: mqttNewInflightNonce(), Claim: r.occ.Claim, ClaimSeq: r.occ.ClaimSeq,
-		SourceAckReply: r.occ.SourceAckReply,
+		SourceAckReply: r.occ.SourceAckReply, Payload: r.occ.Payload, Digest: r.occ.Digest,
 	}
 	if lin == _EMPTY_ {
 		rec.Lin = rec.Nonce
@@ -228,12 +245,12 @@ func TestRegisterOnlyReplacementContinuesTheOccupantsObligation(t *testing.T) {
 // TestPairReplacementEndsThePredecessor is the PROVEN-UNSENT mode.
 //
 // A marker naming the occupant is proof nothing ever went out under it, so there is no client
-// obligation to inherit: the identifier goes to a FRESH exchange.
+// obligation to inherit: the identifier goes to a FRESH exchange, and the predecessor is ended as
+// superseded, never as answered.
 //
 // What the batch owes is that the predecessor is VALIDLY ENDED IN THE RESULTING STATE —
 // already ended, or ended by this transaction — not that an ending member appears. That
-// distinction is not pedantic: mqttExchangePhaseEnded (outbound_exchange.go:130) is true only
-// for Terminal and Rejected, so BOTH pending-drain phases still HOLD the identifier, and
+// distinction is not pedantic: mqttExchangePhaseEnded is false for the drains, so BOTH pending-drain phases still HOLD the identifier, and
 // checkIdentifierExclusivity refuses a replacement that leaves one standing. This test ends it
 // here; TestPairReplacementPredecessorDispositions walks the other cases.
 func TestPairReplacementEndsThePredecessor(t *testing.T) {
@@ -252,7 +269,7 @@ func TestPairReplacementEndsThePredecessor(t *testing.T) {
 	}
 	mk := r.freshMarkerFor(t, reg, mseq)
 	admit := r.exchangeMember(t, rec.Lin, mqttExchangePublish, 0, "txn-pair")
-	end := r.exchangeMember(t, r.occLin, mqttExchangeRejected, r.exchangeSeq(t, r.occLin), "txn-occupant")
+	end := r.exchangeMember(t, r.occLin, mqttExchangeSupersededUnsent, r.exchangeSeq(t, r.occLin), "txn-occupant")
 
 	if err := r.submit(t, "txn-pair", reg, mk, admit, end); err != nil {
 		t.Fatalf("a pair replacement ending its predecessor was refused: %v", err)
@@ -269,9 +286,13 @@ func TestPairReplacementEndsThePredecessor(t *testing.T) {
 // TestPairReplacementPredecessorDispositions walks what the predecessor's own phase does
 // to a pair replacement, because "ended" is a narrower set than it reads as.
 //
-// mqttExchangePhaseEnded is true for Terminal and Rejected ONLY. Both pending-drain phases
-// still hold the identifier — an action acquired earlier may still emit under it — so a
-// replacement that leaves one standing is refused even though the phase sounds final.
+// Both pending-drain phases still hold the identifier — an action acquired earlier may still emit
+// under it — so a replacement that leaves one standing is refused even though the phase sounds
+// final.
+//
+// A QoS 1 predecessor has only a live and a terminal phase, and its rows go through the whole
+// boundary. A refused PUBREC and a drain are a stored QoS 2 predecessor's: those rows ask the rule
+// that decides them, checkIdentifierExclusivity, about a fresh obligation on its identifier.
 func TestPairReplacementPredecessorDispositions(t *testing.T) {
 	// pairOver composes a legal pair replacement whose predecessor is first advanced to the
 	// given phase, and returns the boundary's answer.
@@ -280,27 +301,10 @@ func TestPairReplacementPredecessorDispositions(t *testing.T) {
 		r, done := testNewReplEnv(t, clientID)
 		defer done()
 		mseq := r.markerSeq(t)
-		// WALKED, NOT JUMPED. A QoS 2 exchange has a protocol: PUBLISH reaches a terminal
-		// phase only through PUBREC and the owed release, because there is no acknowledgement
-		// that ends it sooner and admitting one would discard a release the client is owed. A
-		// fixture that jumped straight to the target phase was refused by that rule and
-		// tested nothing about replacement.
-		var path []mqttExchangePhase
-		switch phase {
-		case mqttExchangePublish:
-		case mqttExchangeRejected:
-			path = []mqttExchangePhase{phase}
-		case mqttExchangeTerminal, mqttExchangeTerminalPendingDrain:
-			path = []mqttExchangePhase{mqttExchangePubRecObserved, phase}
-		default:
-			t.Fatalf("the fixture has no path to phase %d", int(phase))
-		}
-		for _, step := range path {
-			if _, err := testAdvanceLive(t, &r.asm.jsa, r.id, r.epoch, testGen, r.occLin, step); err != nil {
-				t.Fatalf("advancing the predecessor to phase %d failed: %v", int(step), err)
+		if phase != mqttExchangePublish {
+			if _, err := testAdvanceLive(t, &r.asm.jsa, r.id, r.epoch, testGen, r.occLin, phase); err != nil {
+				t.Fatalf("advancing the predecessor to phase %d failed: %v", int(phase), err)
 			}
-		}
-		if len(path) > 0 {
 			r.holdOccupantAtPublish(t)
 		}
 		reg := r.replacingRegister(t, _EMPTY_, r.occ.QoS)
@@ -314,14 +318,30 @@ func TestPairReplacementPredecessorDispositions(t *testing.T) {
 		}
 		if endInBatch {
 			members = append(members,
-				r.exchangeMember(t, r.occLin, mqttExchangeRejected, r.exchangeSeq(t, r.occLin), "txn-occupant"))
+				r.exchangeMember(t, r.occLin, mqttExchangeSupersededUnsent, r.exchangeSeq(t, r.occLin), "txn-occupant"))
 		}
 		return r.submit(t, "txn-disp", members...)
+	}
+	// claimOver walks a stored QoS 2 predecessor along path and claims its identifier for a fresh
+	// obligation. WALKED, NOT JUMPED: a QoS 2 exchange reaches a drain only through PUBREC and the
+	// owed release.
+	claimOver := func(t *testing.T, clientID string, path ...mqttExchangePhase) error {
+		t.Helper()
+		r, done := testNewStoredReplEnv(t, clientID)
+		defer done()
+		for _, step := range path {
+			if _, err := testAdvanceLive(t, &r.asm.jsa, r.id, r.epoch, testGen, r.occLin, step); err != nil {
+				t.Fatalf("advancing the predecessor to phase %d failed: %v", int(step), err)
+			}
+		}
+		fresh := r.exchangeMember(t, mqttNewInflightNonce(), mqttExchangePublish, 0, "txn-disp")
+		return r.asm.jsa.checkIdentifierExclusivity(r.attempt("txn-disp"),
+			testCoverExchanges(t, r.testOutboundEnv, testGen, []mqttTransitionMember{fresh}))
 	}
 
 	// A predecessor ALREADY ended needs no ending member: it holds the identifier no longer.
 	t.Run("already rejected, nothing ends it in the batch", func(t *testing.T) {
-		if err := pairOver(t, "f105-pred-rejected", mqttExchangeRejected, false); err != nil {
+		if err := claimOver(t, "f105-pred-rejected", mqttExchangeRejected); err != nil {
 			t.Fatalf("a replacement over an already-ended predecessor was refused: %v", err)
 		}
 	})
@@ -334,8 +354,12 @@ func TestPairReplacementPredecessorDispositions(t *testing.T) {
 	// PENDING DRAIN IS NOT ENDED. Output acquired before may still execute under this
 	// identifier, so the obligation still holds it.
 	t.Run("terminal pending drain still holds the identifier", func(t *testing.T) {
-		if err := pairOver(t, "f105-pred-tpd", mqttExchangeTerminalPendingDrain, false); err == nil {
+		err := claimOver(t, "f105-pred-tpd", mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain)
+		if err == nil {
 			t.Fatalf("a replacement landed while a terminal-pending-drain predecessor held the identifier")
+		}
+		if !strings.Contains(err.Error(), "still holds") {
+			t.Fatalf("the refusal did not come from the exclusivity rule: %v", err)
 		}
 	})
 	// No rejected-pending-drain row: no batch records that phase (the companion rule:
@@ -376,9 +400,10 @@ func TestReplacementRequiresARealObligation(t *testing.T) {
 		r, done := testNewReplEnv(t, "f105-repl-endedcont")
 		defer done()
 		r.deleteMarker(t)
-		if _, err := testAdvanceLive(t, &r.asm.jsa, r.id, r.epoch, testGen, r.occLin, mqttExchangeRejected); err != nil {
+		if _, err := testAdvanceLive(t, &r.asm.jsa, r.id, r.epoch, testGen, r.occLin, mqttExchangeTerminal); err != nil {
 			t.Fatalf("ending the obligation failed: %v", err)
 		}
+		r.holdOccupantAtPublish(t)
 		// Rewriting the register of an exchange that ended re-opens a completed obligation
 		// under a new allocation.
 		if err := r.submit(t, "txn-endedcont", r.replacingRegister(t, r.occLin, r.occ.QoS)); err == nil {
@@ -395,17 +420,14 @@ func TestReplacementRequiresARealObligation(t *testing.T) {
 		if err := json.Unmarshal(reg.body, &rec); err != nil {
 			t.Fatalf("reading back the replacing register failed: %v", err)
 		}
-		// mqttInflightPubRelIntended, NOT pubrel_ready: the shape validator refuses a
-		// past-PUBREC slot naming no canonical PUBREL record, and a fixture using one is
-		// refused for that unrelated reason and never reaches the rule under test. This is
-		// the one past-PUBREC phase that legally names none.
-		rec.State = mqttInflightPubRelIntended
+		// An answered QoS 1 slot is a legal shape, so the refusal is not the shape validator's.
+		rec.State = mqttInflightPublishTerminal
 		body, merr := json.Marshal(&rec)
 		if merr != nil {
 			t.Fatalf("marshalling failed: %v", merr)
 		}
 		reg.body = body
-		// A replacement RE-ALLOCATES a PUBLISH. Moving the slot past PUBREC is the business
+		// A replacement RE-ALLOCATES a PUBLISH. Moving the slot past its answer is the business
 		// of the transition that authorizes the advance, and checkPairBindings' PUBLISH rule
 		// does not reach here because no exchange is admitted beside it.
 		if err := r.submit(t, "txn-phasejump", reg); err == nil {
@@ -426,7 +448,7 @@ func TestReplacementRequiresARealObligation(t *testing.T) {
 // so this test drives checkRegisterReplacements DIRECTLY and asserts the gate's own refusal;
 // claiming an end-to-end mutation kill here would be claiming a kill another guard masks.
 func TestReplacementRefusesAPastPubRecOccupant(t *testing.T) {
-	r, done := testNewReplEnv(t, "f105-repl-pastpubrec")
+	r, done := testNewStoredReplEnv(t, "f105-repl-pastpubrec")
 	defer done()
 	r.deleteMarker(t)
 
@@ -437,11 +459,11 @@ func TestReplacementRefusesAPastPubRecOccupant(t *testing.T) {
 			t.Fatalf("advancing the obligation to phase %d failed: %v", int(step), err)
 		}
 	}
-	// The PUBREC re-phased the slot with it, to pubrel_intended: the ONE past-PUBREC phase that
-	// legally names no canonical PUBREL record. Read it back as the occupant.
+	// The PUBREC re-phased the slot with it, to pubrel_ready naming its canonical PUBREL. Read it
+	// back as the occupant.
 	occ, smsg, lerr := r.asm.jsa.loadInflightRecord(r.regSubj)
-	if lerr != nil || smsg == nil || occ.State != mqttInflightPubRelIntended {
-		t.Fatalf("the occupant past PUBREC is %+v (%v), want pubrel_intended", occ, lerr)
+	if lerr != nil || smsg == nil || occ.State != mqttInflightPubRelReady {
+		t.Fatalf("the occupant past PUBREC is %+v (%v), want pubrel_ready", occ, lerr)
 	}
 	r.occ, r.occSeq = occ, smsg.Sequence
 
@@ -456,7 +478,7 @@ func TestReplacementRefusesAPastPubRecOccupant(t *testing.T) {
 	// AND THE OCCUPANT IS UNTOUCHED. A refusal that moved durable state would be a different
 	// defect wearing a passing test.
 	cur, after, lerr := r.asm.jsa.loadInflightRecord(r.regSubj)
-	if lerr != nil || after == nil || after.Sequence != r.occSeq || cur.State != mqttInflightPubRelIntended {
+	if lerr != nil || after == nil || after.Sequence != r.occSeq || cur.State != mqttInflightPubRelReady {
 		t.Fatalf("the refused replacement moved the standing occupant")
 	}
 }
@@ -601,7 +623,7 @@ func TestReplacementRefusalsAreTheBoundarys(t *testing.T) {
 	})
 
 	t.Run("a QoS the occupant does not hold", func(t *testing.T) {
-		r, done := testNewReplEnv(t, "f105-repl-qos")
+		r, done := testNewStoredReplEnv(t, "f105-repl-qos")
 		defer done()
 		r.deleteMarker(t)
 		// The occupant's QoS is the only durable trace of what the client may be holding,
@@ -685,7 +707,7 @@ func TestReplacementRefusalsAreTheBoundarys(t *testing.T) {
 		// which is what its first mutation run showed.
 		if err := r.submit(t, "txn-stray", reg, r.freshMarkerFor(t, reg, nseq),
 			r.exchangeMember(t, rec.Lin, mqttExchangePublish, 0, "txn-stray"),
-			r.exchangeMember(t, r.occLin, mqttExchangeRejected, r.exchangeSeq(t, r.occLin), "txn-occupant")); err == nil {
+			r.exchangeMember(t, r.occLin, mqttExchangeSupersededUnsent, r.exchangeSeq(t, r.occLin), "txn-occupant")); err == nil {
 			t.Fatalf("a pair replacement took a marker naming another allocation as proof " +
 				"its occupant was never transmitted")
 		}
@@ -774,7 +796,7 @@ func TestRegisterOnlyReplacementNeedsAPublishablePhase(t *testing.T) {
 			mqttExchangeTerminalPendingDrain}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, done := testNewReplEnv(t, "f105-repl-phase")
+			r, done := testNewStoredReplEnv(t, "f105-repl-phase")
 			defer done()
 			// No marker: absence means POSSIBLY ATTEMPTED, which is what selects
 			// register-only. The occupant's register is left in PUBLISH throughout — that is

@@ -18,9 +18,9 @@ import (
 	"time"
 )
 
-// The inactivity prerequisite for issue #107 source/PUBREL consumers (cutover, consult 4, §5.1).
+// The inactivity prerequisite for issue #107 source consumers (cutover, consult 4, §5.1).
 //
-// issue #107's invariant is that a source ($MQTT_msgs) or PUBREL ($MQTT_out) consumer a live
+// issue #107's invariant is that a source ($MQTT_msgs) consumer a live
 // obligation depends on is deleted by NOBODY — JetStream's autonomous inactivity timer
 // included. Deleting such a consumer drops its interest-retained records, and those records ARE
 // the obligation's completion evidence; a timer that reaps it is the original issue #107 defect
@@ -33,14 +33,13 @@ import (
 //
 // This is the same disqualification drainingVerdictOf already applies to drains — but the
 // response differs, and the difference is the point. drainingVerdictOf FALLS BACK to an immediate
-// teardown when a limit is present; issue #107 has NO fallback. A source/PUBREL dependency that
+// teardown when a limit is present; issue #107 has NO fallback. A source dependency that
 // cannot establish preservation is REFUSED. "Cannot verify" is treated as unsafe on the same
 // ground drainingVerdictOf treats it so: an unread limit is not a proven-absent one, and admitting
 // a dependency against an unknown limit would rest preservation on an absence.
 //
-// The decision is split into a PURE core (mqttEffectiveInactivitySafe) and a thin store wrapper
-// (consumerInactivitySafe), so the rule is tested without an embedded JetStream and the wrapper
-// is only the lookup drainingVerdictOf already models.
+// The decision is a PURE core (mqttEffectiveInactivitySafe), so the rule is tested without an
+// embedded JetStream; the reads around it are the lookup drainingVerdictOf already models.
 
 // mqttInactivityUnsafe explains why preservation of a depended-on consumer cannot be
 // established, so the issue #107 admission path may name the reason it refuses.
@@ -74,24 +73,7 @@ func mqttEffectiveInactivitySafe(streamLimit, consumerReq time.Duration, streamV
 	return nil
 }
 
-// streamInactivitySafe reports whether streamName imposes no consumer inactivity limit, so a
-// consumer that itself sets none has an effective threshold of zero. A refusal, never a
-// fallback: the caller REFUSES to admit a dependency when this returns an error.
-func (jsa *mqttJSA) streamInactivitySafe(streamName string) error {
-	return jsa.consumerInactivitySafe(streamName, nil)
-}
-
-// consumerInactivitySafe reports whether a consumer created with cfg on streamName would have an
-// effective inactivity threshold of zero. cfg may be nil to ask only about the stream. Both
-// halves matter: the stream limit is substituted only when cfg requests zero, and a cfg that
-// sets its own threshold is reapable regardless of the stream.
-func (jsa *mqttJSA) consumerInactivitySafe(streamName string, cfg *ConsumerConfig) error {
-	si, err := jsa.lookupStream(streamName)
-	return mqttJudgeConsumerInactivity(streamName, si, err, cfg)
-}
-
-// mqttJudgeConsumerInactivity is consumerInactivitySafe's judgment over a stream read however it
-// was issued: alone, or in an admission's readiness round beside the consumer's own lookup.
+// mqttJudgeConsumerInactivity is the judgment over one stream read, however it was issued.
 func mqttJudgeConsumerInactivity(streamName string, si *StreamInfo, err error, cfg *ConsumerConfig) error {
 	if err != nil || si == nil {
 		// Mirror drainingVerdictOf's unverifiable case, but refuse rather than fall back.
@@ -109,15 +91,15 @@ func mqttJudgeConsumerInactivity(streamName string, si *StreamInfo, err error, c
 	return nil
 }
 
-// mqttClearConsumerInactivity zeroes a source/PUBREL consumer config's requested inactivity
+// mqttClearConsumerInactivity zeroes a source consumer config's requested inactivity
 // threshold, so the consumer opts out of any per-consumer timer. It is the safe-config half of
 // the prerequisite; the stream half (no ConsumerLimits.InactiveThreshold) is a stream
-// prerequisite checked by streamInactivitySafe before a dependency is admitted.
+// prerequisite, checked before a delivery depends on the consumer.
 //
-// Every source and PUBREL create (processJSConsumer, ensurePubRelConsumerSubscription, the resume
-// repair) calls it: an enrolled consumer's lifetime is its resource's, not a timer's, so the
-// broker requests an inactivity threshold for none of them. Admission verifies the stream
-// limit and the consumer's effective threshold (readyDependencyInc); the supported-configuration
+// Every source create (processJSConsumer, the resume repair) calls it: an enrolled consumer's
+// lifetime is its resource's, not a timer's, so the broker requests an inactivity threshold for
+// none of them. The source verdict verifies the stream limit and the consumer's effective
+// threshold (fastSourceVerdictLocked, mqttSharedReadinessReads); the supported-configuration
 // boundary (docs/CONFORMANCE.md) states an administrator must not impose one on a depended-on
 // consumer throughout its lifetime.
 func mqttClearConsumerInactivity(cfg *ConsumerConfig) {

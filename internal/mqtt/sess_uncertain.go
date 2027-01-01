@@ -1085,7 +1085,7 @@ func (sess *mqttSession) disposeForeignStateFenced(asm *mqttAccountSessionManage
 	// One critical section for the detach and the action, so no competing disposal can
 	// observe a half-prepared object and claim the same Will.
 	action := sess.takeDeferredDisconnectLocked()
-	sess.c = nil
+	sess.dropConnLocked()
 	sess.seqUncertain, sess.pendingWrite = false, nil
 	// The record is not ours: this object is resumed by nobody (session_abandon.go).
 	abandonNAKs := sess.abandonLocked()
@@ -1243,7 +1243,7 @@ func (sess *mqttSession) deferDisconnectIfUncertain(action *mqttDeferredDisconne
 		return false, true
 	}
 	sess.deferredDisconnect = action
-	sess.c = nil
+	sess.dropConnLocked()
 	return true, true
 }
 
@@ -1312,7 +1312,7 @@ func (sess *mqttSession) parkClose(c *client, action *mqttDeferredDisconnect, un
 		return mqttCloseParkOccupied
 	}
 	sess.deferredDisconnect = action
-	sess.c = nil
+	sess.dropConnLocked()
 	return mqttCloseParked
 }
 

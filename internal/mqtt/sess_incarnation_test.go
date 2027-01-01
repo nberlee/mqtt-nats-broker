@@ -39,24 +39,18 @@ func TestSessGenNamingIsScoped(t *testing.T) {
 		}
 	}
 
-	s1, d1, du1 := mqttPubRelNames(idHash, g1)
-	s2, d2, du2 := mqttPubRelNames(idHash, g2)
-	for _, p := range []struct {
-		what, a, b, unscoped string
-	}{
-		{"pubrel subject", s1, s2, mqttPubRelSubjectPrefix + idHash},
-		{"pubrel delivery subject", d1, d2, mqttPubRelDeliverySubjectPrefix + idHash},
-		{"pubrel durable", du1, du2, mqttPubRelConsumerDurablePrefix + idHash},
+	// The generation's own records on $MQTT_sess: its registers, its QoS 1 checkpoint and its QoS 2
+	// window, each on a name a retired incarnation cannot reach.
+	for _, p := range []struct{ what, a, b string }{
+		{"register subject", mqttInflightSubject(idHash, g1, 7), mqttInflightSubject(idHash, g2, 7)},
+		{"QoS 1 checkpoint subject", mqttQoS1CheckpointSubject(idHash, g1), mqttQoS1CheckpointSubject(idHash, g2)},
+		{"QoS 2 window subject", mqttQoS2WindowSubject(idHash, g1), mqttQoS2WindowSubject(idHash, g2)},
 	} {
 		if p.a == p.b {
 			t.Fatalf("%s is shared across incarnations: %q", p.what, p.a)
 		}
-		if p.a == p.unscoped || p.b == p.unscoped {
-			t.Fatalf("%s collides with the unscoped hash-only name %q", p.what, p.unscoped)
-		}
-		if !strings.HasPrefix(p.a, p.unscoped) {
-			t.Fatalf("%s %q must extend the hash-only name %q so the reserved-namespace prefix checks still match",
-				p.what, p.a, p.unscoped)
+		if !strings.Contains(p.a, g1) || !strings.Contains(p.b, g2) {
+			t.Fatalf("%s %q / %q does not carry its generation", p.what, p.a, p.b)
 		}
 	}
 
@@ -129,12 +123,6 @@ func TestSessGenContinuity(t *testing.T) {
 	if !mqttValidSessGen(gen) {
 		t.Fatalf("a new session must mint a generation, got %q", gen)
 	}
-	wantSubj, wantDeliver, wantDur := mqttPubRelNames(sess.idHash, gen)
-	if sess.pubRelSubject != wantSubj || sess.pubRelDeliverySubject != wantDeliver ||
-		string(sess.pubRelDeliverySubjectB) != wantDeliver {
-		t.Fatalf("session PUBREL names are not derived from its generation: %q/%q",
-			sess.pubRelSubject, sess.pubRelDeliverySubject)
-	}
 	if err := testSessSave(t, sess); err != nil {
 		t.Fatalf("save: %v", err)
 	}
@@ -149,12 +137,6 @@ func TestSessGenContinuity(t *testing.T) {
 	if resumed.gen != gen {
 		t.Fatalf("resume re-minted the generation: %q -> %q", gen, resumed.gen)
 	}
-	if resumed.pubRelSubject != wantSubj || resumed.pubRelDeliverySubject != wantDeliver {
-		t.Fatalf("resumed PUBREL names drifted: %q/%q", resumed.pubRelSubject, resumed.pubRelDeliverySubject)
-	}
-	if _, _, dur := mqttPubRelNames(resumed.idHash, resumed.gen); dur != wantDur {
-		t.Fatalf("resumed PUBREL durable drifted: %q -> %q", wantDur, dur)
-	}
 
 	// A discard re-mints, and everything derived from the generation moves with it.
 	if err := resumed.clear(false); err != nil {
@@ -165,10 +147,6 @@ func TestSessGenContinuity(t *testing.T) {
 	}
 	if !mqttValidSessGen(resumed.gen) {
 		t.Fatalf("clear() minted an invalid generation %q", resumed.gen)
-	}
-	if resumed.pubRelSubject == wantSubj || resumed.pubRelDeliverySubject == wantDeliver ||
-		string(resumed.pubRelDeliverySubjectB) == wantDeliver {
-		t.Fatal("clear() re-minted the generation but left the derived PUBREL names on the retired one")
 	}
 
 	// A record written before generations existed is REJECTED rather than resumed on
@@ -245,65 +223,5 @@ func TestSessGenFromRecordFailsClosed(t *testing.T) {
 	}
 	if testSubjectMatchesFilter(mqttQoS2HoldSubject("HASH", mqttNewSessGen(), 1), f) {
 		t.Fatalf("walk filter %q reaches another incarnation's hold subject", f)
-	}
-}
-
-// TestClearResetsPerConnectionDeliveryFlags pins that clear() leaves no flag
-// claiming a subscription to a subject it has just re-minted.
-//
-// clear() re-mints the incarnation, which changes the PUBREL subject, its delivery
-// subject, and the QoS 2 hold subjects. A "already subscribed" flag surviving that
-// refers to a subscription on the RETIRED delivery subject: the next
-// ensurePubRelConsumerSubscription would skip processSub and then create a consumer
-// delivering where nothing listens, and because $MQTT_out is interest-retained
-// every PUBREL stored afterwards is silently dropped — the client can never
-// complete a QoS 2 exchange for the life of that session.
-//
-// The CONNECT reuse path clears these again after calling clear(), so this is a
-// robustness invariant rather than a live bug through that path. It is asserted
-// here because clear() is what breaks it, is called from five places, and hands its
-// session object back to be REUSED as a fresh session on two of them.
-func TestClearResetsPerConnectionDeliveryFlags(t *testing.T) {
-	t.Parallel()
-	_, nc := runNATS(t)
-	s := testRigServer(t, nc, "node1")
-
-	c := s.createInternalAccountClient()
-	asm, err := s.getOrCreateMQTTAccountSessionManager(c)
-	if err != nil {
-		t.Fatalf("getOrCreateMQTTAccountSessionManager: %v", err)
-	}
-	sess, _, err := asm.createOrRestoreSession("clearflags", s.getOpts())
-	if err != nil {
-		t.Fatalf("createOrRestoreSession: %v", err)
-	}
-
-	// The state a connection that used PUBREL delivery leaves behind.
-	sess.mu.Lock()
-	genBefore := sess.gen
-	pubRelDeliverBefore := sess.pubRelDeliverySubject
-	sess.pubRelSubscribed = true
-	sess.pubRelVerified = true
-	sess.mu.Unlock()
-
-	if err := sess.clear(false); err != nil {
-		t.Fatalf("sess.clear: %v", err)
-	}
-
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.gen == genBefore {
-		t.Fatal("clear() must re-mint the incarnation")
-	}
-	if sess.pubRelDeliverySubject == pubRelDeliverBefore {
-		t.Fatal("re-minting the incarnation must change the PUBREL delivery subject")
-	}
-	if sess.pubRelSubscribed {
-		t.Fatalf("pubRelSubscribed survived clear() while the delivery subject changed from %q to %q: "+
-			"a reused session skips subscribing and its PUBRELs are delivered nowhere",
-			pubRelDeliverBefore, sess.pubRelDeliverySubject)
-	}
-	if sess.pubRelVerified {
-		t.Fatal("pubRelVerified survived clear(): the retired consumer is not evidence for the new incarnation")
 	}
 }

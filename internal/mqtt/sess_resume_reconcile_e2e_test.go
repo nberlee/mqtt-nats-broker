@@ -676,19 +676,15 @@ func TestMQTTReconcileRegisterIdentityInvariant(t *testing.T) {
 // TestMQTTReconcileEnrolledSourceSurvivesBrokerThreshold: the broker option that test set was read
 // by nothing, so it waited out no timer and admitted no dependency.
 
-// The stream-forced ConsumerLimits.InactiveThreshold variant: the limit reaches
-// consumers requesting 0, so the broker's own opt-out does not protect them.
-// TestMQTTReconcileStreamForcedThresholdRefusesAdmission: a stream-level
-// ConsumerLimits.InactiveThreshold is the unsupported deployment config of
-// docs/CONFORMANCE.md's supported-config boundary. Under the issue #107 cutover an
-// ordinary QoS 1/2 delivery is admitted through the outbound obligation authority,
-// and admission proves the source READY for use first (readyForUse
-// -> the stream read). A stream-forced threshold reaches a consumer requesting
-// zero, so a started delivery could be reaped out from under the obligation: the
-// admission is REFUSED, and the message stays with JetStream rather than going out
-// onto a consumer a timer may delete. (This replaces the pre-cutover reap-then-
-// repair behaviour, which admitted onto the reapable consumer and re-repaired it.)
-func TestMQTTReconcileStreamForcedThresholdRefusesAdmission(t *testing.T) {
+// TestMQTTReconcileStreamForcedThresholdWithholdsADelivery: a stream-level
+// ConsumerLimits.InactiveThreshold is the unsupported deployment config of docs/CONFORMANCE.md's
+// supported-config boundary. The limit reaches consumers requesting 0, so the broker's own opt-out
+// does not protect them, and a started delivery's consumer could be reaped out from under it. The
+// source's verdict reads the limit before anything is allocated: the delivery is WITHHELD, and the
+// message stays with JetStream rather than going out from a consumer a timer may delete.
+//
+// QoS 2: the ordinary QoS 1 arm is TestQoS1FastOfferUnderAConsumerInactivityLimitWaitsForItsLift.
+func TestMQTTReconcileStreamForcedThresholdWithholdsADelivery(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
@@ -710,19 +706,8 @@ func TestMQTTReconcileStreamForcedThresholdRefusesAdmission(t *testing.T) {
 		t.Fatalf("could not impose a consumer inactivity limit on %q: %v", mqttStreamName, err)
 	}
 
-	// The refusal is captured so its CAUSE can be read: the stream's limit, found by readiness
-	// (readyForUse -> the stream read) BEFORE the physical consumer is looked
-	// up. The server substitutes the stream limit into the consumer's effective configuration, so
-	// the later consumer-threshold check would refuse too; a refusal for THAT reason means
-	// readiness let a stream-imposed timer through and only the snapshot of one consumer caught it.
-	l := &captureWarnLogger{warn: make(chan string, 4096)}
-	s.SetLogger(l, false, false)
-
-	// The subscription still forms — the source create tolerates the stream limit — but the
-	// delivery is refused at ADMISSION and never reaches the client. QoS 2: a register-backed
-	// delivery is the one admission readiness decides; an ordinary QoS 1 delivery under the same
-	// limit is withheld by its source verdict and never admitted
-	// (TestQoS1FastOfferUnderAConsumerInactivityLimitWaitsForItsLift).
+	// The subscription still forms - the source create tolerates the stream limit - but the
+	// delivery is withheld and never reaches the client.
 	const cid, topic = "sf-reap", "sf/reap"
 	c, r := testReconcileSubscribe(t, o, cid, topic, 2)
 	defer c.Close()
@@ -733,46 +718,23 @@ func TestMQTTReconcileStreamForcedThresholdRefusesAdmission(t *testing.T) {
 	pc.Close()
 	testMQTTExpectNothing(t, r)
 
-	var streamRefusals, consumerRefusals int
-	// The refusal is logged by the delivery's admission, which can trail the publish under load:
-	// wait for the first one, then take everything logged by then.
-	first := ""
-	deadline := time.After(10 * time.Second)
-	for first == "" {
-		select {
-		case w := <-l.warn:
-			if strings.Contains(w, "refusing to admit against") {
-				first = w
-			}
-		case <-deadline:
-			t.Fatal("no admission was refused within 10s")
-		}
+	sess := testMQTTResidentSession(t, s, cid)
+	dur := testReconcileConsDur(t, s, cid, "sf.reap")
+	key := testRequireFastWithheld(t, sess, dur)
+	sess.mu.Lock()
+	v := sess.fastSources[dur]
+	unsafe := v != nil && v.state == mqttFastSourceUnsafe
+	sess.mu.Unlock()
+	if !unsafe {
+		t.Fatalf("the offer was not withheld for the stream's inactivity limit: verdict %+v", v)
 	}
-	l.warn <- first
-	for drained := false; !drained; {
-		select {
-		case w := <-l.warn:
-			if !strings.Contains(w, "refusing to admit against") {
-				continue
-			}
-			if strings.Contains(w, "the stream imposes a consumer inactivity limit") {
-				streamRefusals++
-			}
-			if strings.Contains(w, "the consumer carries an effective inactivity threshold") {
-				consumerRefusals++
-			}
-		default:
-			drained = true
-		}
+	if n := testWindowEntries(sess); n != 0 {
+		t.Fatalf("a withheld delivery has %d window entries", n)
 	}
-	if streamRefusals == 0 {
-		t.Fatal("the admission was not refused for the STREAM's inactivity limit: readiness must " +
-			"name the stream limit before any consumer is looked up")
+	if n := testConsumerAckPending(t, s, dur); n != 1 {
+		t.Fatalf("the consumer has %d message(s) unacknowledged, want the withheld one (%d)", n, key.sseq)
 	}
-	if consumerRefusals != 0 {
-		t.Fatalf("the admission was refused %d time(s) on the consumer's effective threshold: the "+
-			"stream limit must be refused by readiness, before the consumer lookup", consumerRefusals)
-	}
+	testMQTTExpectNothing(t, r)
 }
 
 // Subscribe-before-create (M7) and in-place adoption (M11), pinned as ORDERING
@@ -956,7 +918,7 @@ func TestMQTTReconcileInterestHeldBeforeLookup(t *testing.T) {
 	// The interest held the consumer through the resume — M14 — so the SAME durable survives.
 	// DELIVERY on it, however, is now refused at ADMISSION under the stream-forced threshold
 	// (the supported-config boundary, issue #107 step 5): admission proves the source ready for use
-	// first, streamInactivitySafe fails, and the message stays with JetStream rather than going
+	// first, the stream-forced threshold fails it, and the message stays with JetStream rather than going
 	// out onto a consumer the stream timer could still reap. The M14 ordering keeps the consumer
 	// nameable for the eventual supported config; it does not license a delivery onto a reapable
 	// one.
@@ -2472,8 +2434,7 @@ func TestMQTTReconcileStaleUnmatchedConsEntryResidual(t *testing.T) {
 // T15 — a filter restoration cannot complete: the resume is REFUSED
 // ---------------------------------------------------------------------------
 
-// Restoration cannot complete a collected QoS 2 filter (its PUBREL setup fails on
-// the exhausted MaxAckPending budget after the PUBREL durable was reaped), so the
+// Restoration cannot complete a collected QoS 2 filter (its consumer step fails), so the
 // CONNECT is REFUSED under the pre-CONNACK abort discipline, and now with a reason.
 //
 // **This test was re-aimed by issue #54.** It used to assert the opposite disposition:
@@ -2506,7 +2467,6 @@ func TestMQTTReconcileSkippedFilterRefusesTheResume(t *testing.T) {
 	sess := testMQTTResidentSession(t, s, cid)
 	sess.mu.Lock()
 	dur := sess.cons[sid].Durable
-	pubRelDur := sess.pubRelConsumer.Durable
 	sess.mu.Unlock()
 	// The client leaves s.clients BEFORE its NATS subscriptions are unsubscribed, and a push
 	// still queued on one at that point is discarded without a callback, so it would wait out
@@ -2535,23 +2495,17 @@ func TestMQTTReconcileSkippedFilterRefusesTheResume(t *testing.T) {
 	// resume that finally completes owes it as a first transmission.
 	testReconcileQoS1Publish(t, o, topic, []byte("m1-held"))
 
-	// The PUBREL durable is reaped; its recreation at restore time hits an
-	// exhausted MaxAckPending budget and fails the QoS 2 filter — the natural
-	// "restoration cannot complete a collected filter" lever.
+	// The collected filter's own exit fails, after its verified consumer's step ran: restoration
+	// cannot complete it.
 	asm := testMQTTGetGlobalASM(t, s)
-	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete the PUBREL durable: %v", err)
-	}
-	sess.mu.Lock()
-	sess.tmaxack = mqttMaxAckTotalLimit
-	sess.mu.Unlock()
+	exits := testRestoreFailExit(t, asm, "consumer", errRestoreExitInjected)
 
 	// THE HELD DELIVERY IS PARKED AT THE RESTORE GATE BEFORE THE RESTORE FAILS. The verified
 	// durable pushes it once reconciliation installs its delivery interest, and the refusal's
 	// sweep unsubscribes that interest; a push still queued in the NATS client then is discarded
 	// without a callback, so nothing records it and it waits out AckWait (docs/CONFORMANCE.md).
 	// So the reconciliation lookup, which runs after the interest is installed and before the
-	// PUBREL setup fails, waits bounded until a delivery of this session is about to wait on a gate.
+	// filter's exit fails, waits bounded until a delivery of this session is about to wait on a gate.
 	parked := make(chan struct{})
 	var parkOnce sync.Once
 	defer setMQTTTestGateAboutToWait(func(gs *mqttSession) {
@@ -2610,12 +2564,15 @@ func TestMQTTReconcileSkippedFilterRefusesTheResume(t *testing.T) {
 		t.Fatalf("the refused resume dropped the persisted filter %q", sid)
 	}
 
-	// With the budget sane the next CONNECT completes the restoration and the held
+	// Without the failure the next CONNECT completes the restoration and the held
 	// message is delivered as the FIRST transmission it is: it was never put on the
 	// wire while the filter could not be restored.
-	sess.mu.Lock()
-	sess.tmaxack = 0
-	sess.mu.Unlock()
+	if exits.Load() == 0 {
+		t.Fatal("the filter's consumer exit was never reached, so the refusal is not this test's")
+	}
+	asm.mu.Lock()
+	asm.testRestoreFilterFail = nil
+	asm.mu.Unlock()
 
 	c3, r3 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	defer c3.Close()
@@ -3344,21 +3301,14 @@ func TestMQTTReconcileRefusedResumeStillRecordsAGatedDelivery(t *testing.T) {
 	c, _ := testReconcileSubscribe(t, o, cid, topic, 2)
 	sess := testMQTTResidentSession(t, s, cid)
 	sess.mu.Lock()
-	pubRelDur := sess.pubRelConsumer.Durable
 	dur := sess.cons[sid].Durable
 	sess.mu.Unlock()
 	c.Close()
 	testReconcileClientGone(t, s, cid)
 
-	// The lever that makes restoration fail a collected filter: its PUBREL consumer
-	// is gone and the budget cannot recreate it.
+	// The collected filter's own exit fails, after its verified consumer's step ran.
 	asm := testMQTTGetGlobalASM(t, s)
-	if _, err := asm.jsa.deleteConsumer(mqttOutStreamName, pubRelDur, true, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete the PUBREL durable: %v", err)
-	}
-	sess.mu.Lock()
-	sess.tmaxack = mqttMaxAckTotalLimit
-	sess.mu.Unlock()
+	exits := testRestoreFailExit(t, asm, "consumer", errRestoreExitInjected)
 
 	// Publish from inside the verification, so the message is pushed into the
 	// phase's still-closed subscription — the gated window this test is about.
@@ -3396,14 +3346,17 @@ func TestMQTTReconcileRefusedResumeStillRecordsAGatedDelivery(t *testing.T) {
 		return fmt.Errorf("no never-transmitted marker for the surviving durable %q", dur)
 	})
 
-	// Budget and lookup back to normal; the next CONNECT restores the filter and the
+	// The exit and the lookup back to normal; the next CONNECT restores the filter and the
 	// message is redelivered — as the client's FIRST sight of it.
 	asm.mu.Lock()
 	asm.testResumeReconcileLookup = nil
 	asm.mu.Unlock()
-	sess.mu.Lock()
-	sess.tmaxack = 0
-	sess.mu.Unlock()
+	if exits.Load() == 0 {
+		t.Fatal("the filter's consumer exit was never reached, so the refusal is not this test's")
+	}
+	asm.mu.Lock()
+	asm.testRestoreFilterFail = nil
+	asm.mu.Unlock()
 
 	c3, r3 := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	defer c3.Close()

@@ -156,9 +156,9 @@ func mqttDeliverMsgCbQoS12(sub *subscription, pc *client, _ *Account, subject, r
 }
 
 // mqttDeliveryHoldable reports whether this subscription's offers may be held: a non-shared QoS 1/2
-// subscription, or a shared one granted QoS 1 or 2. Its collected offers are the fresh register-backed
-// deliveries (publish_deliver.go's batchable: a non-shared QoS 2 one, a shared one with its
-// acquisition); a shared QoS 0 delivery and a hand-back flush what was collected before acting.
+// subscription, or a shared one granted QoS 1 or 2. Its collected offers are the fresh deliveries of a
+// shared one (publish_deliver.go's batchable); a shared QoS 0 delivery and a hand-back flush what was
+// collected before acting.
 func mqttDeliveryHoldable(sub *subscription) bool {
 	cc := sub.client
 	if cc == nil || cc.mqtt == nil || cc.mqtt.sess == nil {

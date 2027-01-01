@@ -27,16 +27,49 @@ import (
 	"time"
 )
 
-// The issue #107 PUBCOMP arm: an ordinary QoS 2 exchange ends, durably, with the client's PUBCOMP —
+// The issue #107 PUBCOMP arm: a register-backed QoS 2 exchange ends, durably, with the client's PUBCOMP —
 // the exchange and its slot in one batch — and a live PUBREL action makes that ending
 // pending-drain until the holder's own drain completes both records.
 
-// testPubRelReady drives an ordinary QoS 2 delivery to the state PUBCOMP answers: the client
+// testSharedQoS2Delivered connects a persistent subscriber of a shared subscription and delivers one
+// QoS 2 message to it, unanswered: the register-backed QoS 2 delivery of a live client. An ordinary
+// subscription's is the session window's and has no slot. It returns the exchange's lineage.
+func testSharedQoS2Delivered(t *testing.T, o *Options, s *Server, clientID string) (net.Conn, *mqttReader,
+	*mqttSession, uint16, string) {
+	t.Helper()
+	sub, subr := testMQTTConnectFor(t, "$share/pubcomp/foo", &mqttConnInfo{clientID: clientID}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { sub.Close() })
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "$share/pubcomp/foo", qos: 2}}, []byte{2})
+	testMQTTFlush(t, sub, nil, subr)
+
+	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: clientID + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { pub.Close() })
+	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+
+	asm := testMQTTGetAccountSessionManager(t, s, clientID)
+	asm.mu.RLock()
+	sess := asm.sessions[clientID]
+	asm.mu.RUnlock()
+	if sess == nil {
+		t.Fatal("no resident session for the subscriber")
+	}
+	reg, _, err := asm.loadInflightRecord(testSlotSubject(sess, pi))
+	if err != nil || reg == nil || !reg.selfContained() {
+		t.Fatalf("the delivery's register is %+v (%v), want a self-contained one", reg, err)
+	}
+	testExchangePhaseIs(t, sess, reg.Lin, mqttExchangePublish)
+	return sub, subr, sess, pi, reg.Lin
+}
+
+// testPubRelReady drives a register-backed QoS 2 delivery to the state PUBCOMP answers: the client
 // PUBREC'd, the PUBREL was written, and the slot stands at pubrel_ready with no action live.
 func testPubRelReady(t *testing.T, o *Options, s *Server, clientID string) (net.Conn, *mqttReader,
 	*mqttSession, *client, uint16, string, mqttInflightSlotRef) {
 	t.Helper()
-	sub, subr, sess, pi, nonce := testQoS2Delivered(t, o, s, clientID)
+	sub, subr, sess, pi, nonce := testSharedQoS2Delivered(t, o, s, clientID)
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 	testExchangePhaseIs(t, sess, nonce, mqttExchangePubRecObserved)
@@ -103,50 +136,46 @@ func testVerdict(sess *mqttSession, nonce string) mqttDutyVerdict {
 		&mqttDutyEntry{Kind: mqttDutyExchange, Ref: nonce})
 }
 
-// testPubCompSeams records what the PUBCOMP path did: every canonical-PUBREL ack it sent and
-// every completion-worker enrolment.
+// testPubCompSeams records what the completion worker did: its attempts, detaches and enrolments.
 type testPubCompSeams struct {
-	mu        sync.Mutex
-	acks      []string
-	workerAck int
-	enrolled  int
-	created   int
+	mu       sync.Mutex
+	attempts int
+	detached int
+	enrolled int
+	created  int
 }
 
 func testObservePubComp(t *testing.T, sess *mqttSession) *testPubCompSeams {
 	t.Helper()
 	o := &testPubCompSeams{}
-	asm := sess.asm
-	asm.mu.Lock()
-	asm.testPubCompAck = func(subject string, byWorker bool) {
+	count := func(n *int) {
 		o.mu.Lock()
-		o.acks = append(o.acks, subject)
-		if byWorker {
-			o.workerAck++
-		}
+		*n++
 		o.mu.Unlock()
 	}
-	asm.testPubCompEnrolled = func(pi uint16, created bool) {
-		o.mu.Lock()
-		o.enrolled++
+	asm := sess.asm
+	asm.mu.Lock()
+	asm.testPubCompAttempt = func(*mqttPubCompOwed, bool) { count(&o.attempts) }
+	asm.testPubCompDetached = func(uint16) { count(&o.detached) }
+	asm.testPubCompEnrolled = func(_ uint16, created bool) {
+		count(&o.enrolled)
 		if created {
-			o.created++
+			count(&o.created)
 		}
-		o.mu.Unlock()
 	}
 	asm.mu.Unlock()
 	t.Cleanup(func() {
 		asm.mu.Lock()
-		asm.testPubCompAck, asm.testPubCompEnrolled = nil, nil
+		asm.testPubCompAttempt, asm.testPubCompDetached, asm.testPubCompEnrolled = nil, nil, nil
 		asm.mu.Unlock()
 	})
 	return o
 }
 
-func (o *testPubCompSeams) counts() (acks, byWorker, enrolled, created int) {
+func (o *testPubCompSeams) counts() (attempts, detached, enrolled, created int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return len(o.acks), o.workerAck, o.enrolled, o.created
+	return o.attempts, o.detached, o.enrolled, o.created
 }
 
 // testSetAckAdvance installs the acknowledgement-advance seam for the test's life.
@@ -171,7 +200,7 @@ func testIsPubCompAdvance(req *mqttAdvanceExchangeAckRequest, nonce string) bool
 		req.Register != nil && req.Register.State == mqttInflightPubRelReady
 }
 
-// T1. The client's PUBCOMP ends the ordinary exchange durably: the exchange reaches Terminal, the
+// T1. The client's PUBCOMP ends the exchange durably: the exchange reaches Terminal, the
 // verdict is neither "release owed" nor "drain owed", the slot is disposed, and the identifier is
 // free for the next delivery.
 //
@@ -184,8 +213,12 @@ func TestOrdinaryPubCompEndsTheExchange(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr, sess, _, pi, nonce, _ := testPubRelReady(t, o, s, "f105-pubcomp-ends")
+	sub, subr, sess, _, pi, nonce, ref := testPubRelReady(t, o, s, "f105-pubcomp-ends")
 	seams := testObservePubComp(t, sess)
+	ready, _, err := sess.asm.loadInflightRecord(ref.name.subject)
+	if err != nil || ready == nil || ready.RelSubj == _EMPTY_ {
+		t.Fatalf("the slot names no canonical PUBREL: %+v (%v)", ready, err)
+	}
 
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
@@ -203,8 +236,11 @@ func TestOrdinaryPubCompEndsTheExchange(t *testing.T) {
 		}
 		return nil
 	})
-	if acks, _, enrolled, _ := seams.counts(); acks != 1 || enrolled != 0 {
-		t.Fatalf("an inline completion sent %d acks and enrolled %d workers, want 1 and 0", acks, enrolled)
+	if _, err := sess.jsa.loadLastMsgFor(mqttSessStreamName, ready.RelSubj); err == nil || isErrorOtherThan(err, JSNoMessageFoundErr) {
+		t.Fatalf("the completed exchange's canonical PUBREL reads as %v, want it gone", err)
+	}
+	if attempts, _, enrolled, _ := seams.counts(); attempts != 0 || enrolled != 0 {
+		t.Fatalf("an inline completion enrolled %d workers and made %d worker attempts, want none", enrolled, attempts)
 	}
 }
 
@@ -293,30 +329,21 @@ func TestDrainCompletionFinalizesFromTheSlotSequence(t *testing.T) {
 			if res := sess.mqttTerminalizeOnPubComp(live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
 				t.Fatalf("PUBCOMP over a live action concluded %+v", res)
 			}
-			// A DELIVERED entry stands for the identifier, as a redelivered PUBREL leaves it.
+			// A DELIVERED entry stands for the identifier, as the PUBREL already sent left it.
 			sess.mu.Lock()
-			sess.pendingPubRel[pi] = &mqttPending{jsAckSubject: "$JS.ACK.test.delivered", slot: live}
+			delivered := sess.pendingPubRel[pi]
 			sess.mu.Unlock()
+			if delivered == nil || delivered.kind != mqttPendingRetained {
+				t.Fatalf("fixture: no delivered PUBREL entry stands on %d: %+v", pi, delivered)
+			}
 
 			var armed atomic.Bool
-			var failed atomic.Int32
+			var failed, refused atomic.Int32
 			asm := sess.asm
 			asm.mu.Lock()
 			asm.testDrainComplete = func(req *mqttCompleteExchangeDrainRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 				out, err := write()
 				armed.Store(err == nil)
-				if err == nil && tc.failDisposal {
-					// The finalize's complete PUBREL scan fails ONCE after the batch landed, so
-					// the first finalize is Indeterminate after a good slot read.
-					asm.mu.Lock()
-					asm.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) {
-						asm.mu.Lock()
-						asm.testInflightPubRelScan = nil
-						asm.mu.Unlock()
-						return nil, 0, false
-					}
-					asm.mu.Unlock()
-				}
 				return out, err
 			}
 			asm.testInflightLoad = func(subject string) (*mqttInflightRecord, *StoredMsg, error) {
@@ -325,10 +352,18 @@ func TestDrainCompletionFinalizesFromTheSlotSequence(t *testing.T) {
 				}
 				return asm.jsa.loadInflightRecord(subject)
 			}
+			asm.testInflightDelete = func(seq uint64) error {
+				// The whole of the first finalize's delete is refused, its attempts included, so that
+				// finalize is Indeterminate after a good slot read.
+				if tc.failDisposal && refused.Add(1) <= mqttInflightStoreAttempts {
+					return errors.New("test: the register delete is refused")
+				}
+				return asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
+			}
 			asm.mu.Unlock()
 			t.Cleanup(func() {
 				asm.mu.Lock()
-				asm.testDrainComplete, asm.testInflightLoad, asm.testInflightPubRelScan = nil, nil, nil
+				asm.testDrainComplete, asm.testInflightLoad, asm.testInflightDelete = nil, nil, nil
 				asm.mu.Unlock()
 			})
 

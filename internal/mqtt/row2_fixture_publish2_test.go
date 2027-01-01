@@ -36,14 +36,14 @@ func testRow2OpenSection(t *testing.T, clientID string, qos byte) *testRow2PubSe
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, qos)
+	pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, qos)
 	testInstallPassThroughSeams(e)
 	testStampAcceptedConnection(t, e)
 	tc := &testFrameConn{}
 	e.c.nc, e.c.rawConn = tc, tc
 	e.sess.mu.Lock()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-	tok, ok := e.sess.beginSendLocked(e.c, pi, testRealPubRelSrcDur, testRealPubRelSrcSeq)
+	tok, ok := e.sess.beginSendLocked(e.c, pi, testSharedSrcDur, testSharedSrcSeq)
 	e.sess.mu.Unlock()
 	if !ok || tok.out == nil {
 		t.Fatalf("the section did not open with its output object: ok=%v out=%v", ok, tok.out)

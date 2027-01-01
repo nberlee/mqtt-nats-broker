@@ -17,6 +17,7 @@ package mqtt
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"testing"
 
@@ -114,10 +115,20 @@ func TestForcedLeavePendingDerivationIgnoresPlainDurables(t *testing.T) {
 
 	sharedSeq := e.publishSourceGroup(t, sharedDur, group, filter, filter)
 	_ = e.track(t, sharedDur, sharedSeq, 1)
-	plainSeq := e.publishSource(t, plainDur)
-	_ = e.track(t, plainDur, plainSeq, 2)
+
+	// The plain consumer's own delivery, tracked as the fast path tracks it: an entry, no register.
+	e.sess.mu.Lock()
+	pi, isNew := e.sess.trackPublish(plainDur, testInflightAckSubject(plainDur, 1, 1), mqttOfferOrigin{})
+	e.sess.mu.Unlock()
+	if pi == 0 || !isNew {
+		t.Fatalf("fixture: the plain consumer's delivery was not tracked: pi=%d new=%v", pi, isNew)
+	}
 
 	e.sess.mu.Lock()
+	if !slices.Contains(e.sess.cpending.durables(), plainDur) {
+		e.sess.mu.Unlock()
+		t.Fatal("fixture: the plain consumer has no pending state, so nothing here is ignored")
+	}
 	got := e.sess.sharedPendingDurablesLocked()
 	e.sess.mu.Unlock()
 
@@ -314,17 +325,14 @@ func TestForcedLeaveStagingDoesNotVoidARetirement(t *testing.T) {
 	_, _, retDur := mqttSharedNames(group, filter, 1)
 
 	retSseq := e.publishSourceGroup(t, retDur, group, filter, filter)
-	// A RETIRED shared QoS 2 register is a population 7a made impossible (a supported shared delivery
-	// is QoS 1 and is never retired by a PUBREC). The arm this test pins still exists, so the shape is
-	// seeded through the pre-7a writer to keep exercising it.
-	retPi := e.trackUnsupportedSharedShape(t, retDur, retSseq, 2)
+	retPi := e.track(t, retDur, retSseq, 1)
 	e.sess.mu.Lock()
 	retAck := e.sess.pendingPublish[retPi]
-	retRegSeq, retNonce := retAck.regSeq, retAck.regNonce
+	retNonce := retAck.regNonce
 	e.sess.untrackPublishEntry(retPi, testUntrackNoBinding)
 	delete(e.sess.cpending, retDur)
 	e.sess.retireSourceLocked(retDur, retSseq, &mqttRetiredSource{
-		pi: retPi, regSeq: retRegSeq, nonce: retNonce, durable: true,
+		pi: retPi, nonce: retNonce,
 	})
 	targets := e.sess.sharedPendingDurablesLocked()
 	found := false

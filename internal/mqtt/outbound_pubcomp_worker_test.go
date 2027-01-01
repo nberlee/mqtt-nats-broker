@@ -27,15 +27,16 @@ import (
 )
 
 // The PUBCOMP completion worker (pubcomp_completion.go): a PUBCOMP whose completion cannot be
-// confirmed withholds the canonical PUBREL's ack, and the worker — which owns its record alone —
-// records the completion, sends what it carried, and owns the cleanup until it settles.
+// confirmed keeps the canonical PUBREL stored, and the worker, which owns its record alone,
+// records the completion and owns the cleanup until it settles.
 
-// testPubCompWorld is a real-store env with one seeded exchange delivered once, so a PUBCOMP
-// through the handler has a delivered entry to answer.
+// testPubCompWorld is a real-store env with one seeded exchange whose PUBREL was sent once, so a
+// PUBCOMP through the handler has a delivered entry to answer.
 type testPubCompWorld struct {
-	e    *testInflightEnv
-	seed testRealPubRelSeed
-	obs  *testPubCompObs
+	e       *testInflightEnv
+	seed    testRealPubRelSeed
+	relSubj string // the canonical PUBREL's subject
+	obs     *testPubCompObs
 	// refuse, while true, refuses THIS exchange's PUBCOMP batch without writing.
 	refuse atomic.Bool
 	// allowOnce lets exactly one PUBCOMP batch through while refuse holds.
@@ -43,23 +44,25 @@ type testPubCompWorld struct {
 	refusals  atomic.Int32
 }
 
-// testPubCompObs records every canonical-PUBREL ack the PUBCOMP path sends and every worker
-// enrolment and attempt.
+// testPubCompObs records every worker enrolment and attempt.
 type testPubCompObs struct {
 	mu       sync.Mutex
-	acks     []string
-	byWorker []string
 	enrolled int
 	created  int
-	attempts []bool // member, per attempt
-	byRecord map[*mqttPubCompOwed][]bool
+	byRecord map[*mqttPubCompOwed][]bool // member, per attempt
 }
 
-func (o *testPubCompObs) snapshot() (acks, byWorker []string, enrolled, created int, attempts []bool) {
+func (o *testPubCompObs) snapshot() (enrolled, created int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return append([]string(nil), o.acks...), append([]string(nil), o.byWorker...), o.enrolled, o.created,
-		append([]bool(nil), o.attempts...)
+	return o.enrolled, o.created
+}
+
+// attemptsOf is each attempt rec's worker made, as whether rec was still the map's.
+func (o *testPubCompObs) attemptsOf(rec *mqttPubCompOwed) []bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]bool(nil), o.byRecord[rec]...)
 }
 
 func testNewPubCompWorld(t *testing.T, clientID string) *testPubCompWorld {
@@ -69,17 +72,13 @@ func testNewPubCompWorld(t *testing.T, clientID string) *testPubCompWorld {
 	testReadyForRealPubRelDelivery(t, w.e)
 	testWireInflightEnv(t, w.e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
 	w.seed = testSeedRealPubRelReady(t, w.e)
-	testDeliverPubRelAs(t, w.e, w.seed.pi, w.seed.reply(1), w.seed.nonce)
+	if !testEmitPubRel(w.e, w.seed) {
+		t.Fatal("the seeded exchange's PUBREL was not sent")
+	}
+	testActionDrained(t, w.e, w.seed.pi)
+	w.relSubj = testRealSlot(t, w.e, w.seed).RelSubj
 	asm := w.e.asm
 	asm.mu.Lock()
-	asm.testPubCompAck = func(subject string, byWorker bool) {
-		w.obs.mu.Lock()
-		w.obs.acks = append(w.obs.acks, subject)
-		if byWorker {
-			w.obs.byWorker = append(w.obs.byWorker, subject)
-		}
-		w.obs.mu.Unlock()
-	}
 	asm.testPubCompEnrolled = func(_ uint16, created bool) {
 		w.obs.mu.Lock()
 		w.obs.enrolled++
@@ -90,7 +89,6 @@ func testNewPubCompWorld(t *testing.T, clientID string) *testPubCompWorld {
 	}
 	asm.testPubCompAttempt = func(rec *mqttPubCompOwed, member bool) {
 		w.obs.mu.Lock()
-		w.obs.attempts = append(w.obs.attempts, member)
 		if w.obs.byRecord == nil {
 			w.obs.byRecord = make(map[*mqttPubCompOwed][]bool)
 		}
@@ -107,7 +105,7 @@ func testNewPubCompWorld(t *testing.T, clientID string) *testPubCompWorld {
 	asm.mu.Unlock()
 	t.Cleanup(func() {
 		asm.mu.Lock()
-		asm.testPubCompAck, asm.testPubCompEnrolled, asm.testPubCompAttempt, asm.testAckAdvance = nil, nil, nil, nil
+		asm.testPubCompEnrolled, asm.testPubCompAttempt, asm.testAckAdvance = nil, nil, nil
 		asm.mu.Unlock()
 	})
 	return w
@@ -131,17 +129,33 @@ func (w *testPubCompWorld) owedCount() int {
 	return len(w.e.sess.pubCompOwed)
 }
 
-// recordPresent reports whether the canonical PUBREL still stands on $MQTT_out.
+// recordPresent reports whether the canonical PUBREL is still stored.
 func (w *testPubCompWorld) recordPresent(t *testing.T) bool {
 	t.Helper()
-	smsg, err := w.e.asm.jsa.loadMsg(mqttOutStreamName, w.seed.canon)
-	if err != nil {
-		if IsNatsErr(err, JSNoMessageFoundErr) {
-			return false
+	return testCanonicalStands(t, w.e, w.relSubj)
+}
+
+// holdRegisterDelete refuses every register delete until released, so each finalize stays
+// Indeterminate over a slot it reads well.
+func (w *testPubCompWorld) holdRegisterDelete(t *testing.T) (release func()) {
+	t.Helper()
+	var hold atomic.Bool
+	hold.Store(true)
+	asm := w.e.asm
+	asm.mu.Lock()
+	asm.testInflightDelete = func(seq uint64) error {
+		if hold.Load() {
+			return errors.New("test: the register delete is refused")
 		}
-		t.Fatalf("reading the canonical PUBREL: %v", err)
+		return asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
 	}
-	return smsg != nil
+	asm.mu.Unlock()
+	t.Cleanup(func() {
+		asm.mu.Lock()
+		asm.testInflightDelete = nil
+		asm.mu.Unlock()
+	})
+	return func() { hold.Store(false) }
 }
 
 func (w *testPubCompWorld) pending() (entry *mqttPending, capacity int) {
@@ -154,14 +168,14 @@ func (w *testPubCompWorld) pending() (entry *mqttPending, capacity int) {
 	return entry, w.e.sess.receiveMaxOccupancyLocked()
 }
 
-// T5. An unconfirmed completion withholds the ack, and a redelivery of the canonical PUBREL
-// meanwhile is WITHHELD too: the client has answered this exchange, so the PUBREL is neither
-// re-sent [MQTT-4.3.3] nor acknowledged, and the worker alone records the completion, sends what it
-// carried and finishes the slot ("A PUBREL exchange decided complete is not admitted again").
+// T5. An unconfirmed completion keeps the canonical PUBREL, and a repeat of that PUBREL meanwhile is
+// WITHHELD: the client has answered this exchange, so the PUBREL is not sent again [MQTT-4.3.3], and
+// the worker alone records the completion and finishes the slot ("A PUBREL exchange decided complete
+// is not admitted again").
 //
-// Mutation M5: ack unconditionally again -> an ack is observed before the completion is
-// recorded. M6: the worker does not send what it carries -> no worker ack.
-func TestUnrecordedPubCompWithholdsTheAckAndTheRedelivery(t *testing.T) {
+// Mutation M5: the canonical removed before the completion is recorded -> it is gone while the slot
+// still says pubrel_ready. M6: the reservation admits a PUBREL -> the repeat writes.
+func TestUnrecordedPubCompKeepsThePubRelAndWithholdsItsRepeat(t *testing.T) {
 	// Deliberately NOT t.Parallel(): testCountPubRelWrites counts at a process-global write
 	// hook, so a parallel sibling's PUBREL would be counted here
 	// (TestParallelTestsTouchNoProcessGlobalState).
@@ -173,51 +187,49 @@ func TestUnrecordedPubCompWithholdsTheAckAndTheRedelivery(t *testing.T) {
 	if w.refusals.Load() == 0 {
 		t.Fatal("the PUBCOMP batch was never attempted, so nothing here is under test")
 	}
-	if acks, _, _, created, _ := w.obs.snapshot(); len(acks) != 0 || created != 1 {
-		t.Fatalf("an unconfirmed completion sent %d acks and created %d worker records, want 0 and 1", len(acks), created)
+	if _, created := w.obs.snapshot(); created != 1 {
+		t.Fatalf("an unconfirmed completion created %d worker records, want 1", created)
 	}
 	if !w.recordPresent(t) {
 		t.Fatal("the canonical PUBREL was removed although the completion was never recorded")
 	}
 	rec := w.owedRecord()
-	if rec == nil || len(rec.acks) != 1 || rec.acks[0] != w.seed.reply(1) {
-		t.Fatalf("the worker record does not carry the withheld ack: %+v", rec)
+	if rec == nil || rec.ref.nonce != w.seed.nonce {
+		t.Fatalf("no worker record owns the exchange's completion: %+v", rec)
 	}
 	reservation, _ := w.pending()
-	if reservation == nil || reservation.jsAckSubject != _EMPTY_ || !reservation.answeredByPubComp(w.seed.nonce) {
+	if !testAnsweredHold(reservation, w.seed.nonce) {
 		t.Fatalf("the identifier is not reserved by the terminal reservation: %+v", reservation)
 	}
 	before := testRealSlot(t, w.e, w.seed)
 
-	// THE REDELIVERY: AckWait re-offers the unacked PUBREL while the slot is still pubrel_ready
-	// with no action. It is withheld before admission.
+	// THE REPEAT, by both routes that make one while the slot is still pubrel_ready with no action: an
+	// owed emission and a duplicate PUBREC. Each is withheld before admission.
 	writes := testCountPubRelWrites(t, w.e, func() {
-		testDeliverPubRelAs(t, w.e, w.seed.pi, w.seed.reply(2), w.seed.nonce)
+		testEmitPubRel(w.e, w.seed)
+		_ = w.e.c.mqttProcessPublishReceived(w.seed.pi, true, mqttReasonSuccess)
 	})
 	if writes != 0 {
 		t.Fatalf("the PUBREL of an exchange the client already completed was re-sent %d time(s)", writes)
 	}
 	if after := testRealSlot(t, w.e, w.seed); after == nil || before == nil || after.Acq != before.Acq ||
 		after.ActionToken != _EMPTY_ {
-		t.Fatalf("the withheld redelivery acquired an action: %+v -> %+v", before, after)
+		t.Fatalf("the withheld repeat acquired an action: %+v -> %+v", before, after)
 	}
-	if entry, _ := w.pending(); entry == nil || entry.jsAckSubject != _EMPTY_ || !entry.answeredByPubComp(w.seed.nonce) {
-		t.Fatalf("the redelivery displaced the terminal reservation: %+v", entry)
+	if entry, _ := w.pending(); !testAnsweredHold(entry, w.seed.nonce) {
+		t.Fatalf("the repeat displaced the terminal reservation: %+v", entry)
 	}
-	if again := w.owedRecord(); again != rec || len(again.acks) != 1 {
-		t.Fatalf("the redelivery disturbed the worker's own record: %+v (was %+v)", again, rec)
+	if again := w.owedRecord(); again != rec {
+		t.Fatalf("the repeat disturbed the worker's own record: %+v (was %+v)", again, rec)
 	}
-	if acks, _, _, _, _ := w.obs.snapshot(); len(acks) != 0 || !w.recordPresent(t) {
-		t.Fatalf("the withheld redelivery acknowledged the canonical PUBREL (acks %v)", acks)
+	if !w.recordPresent(t) {
+		t.Fatal("the withheld repeat removed the canonical PUBREL")
 	}
 
-	// The store recovers: the worker ALONE records the completion, sends exactly what it carried,
-	// and finishes the slot. No second PUBCOMP is sent.
+	// The store recovers: the worker ALONE records the completion and finishes the slot. No second
+	// PUBCOMP is sent.
 	w.refuse.Store(false)
 	checkFor(t, 3*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
-		if _, byWorker, _, _, _ := w.obs.snapshot(); len(byWorker) != 1 || byWorker[0] != w.seed.reply(1) {
-			return fmt.Errorf("the worker has sent %v, want exactly the withheld ack", byWorker)
-		}
 		if slot := testRealSlot(t, w.e, w.seed); slot != nil {
 			return fmt.Errorf("the slot still stands: %+v", slot)
 		}
@@ -233,19 +245,19 @@ func TestUnrecordedPubCompWithholdsTheAckAndTheRedelivery(t *testing.T) {
 		t.Fatalf("the worker's completion left the exchange at phase %d", got)
 	}
 	if w.owedCount() != 0 {
-		t.Fatal("the worker did not retire its record once it had sent its acks")
+		t.Fatal("the worker did not retire its record once it had finished the slot")
 	}
-	if acks, byWorker, _, _, _ := w.obs.snapshot(); len(acks) != 1 || len(byWorker) != 1 {
-		t.Fatalf("acks sent %v (worker %v), want only the worker's carried one", acks, byWorker)
+	if len(w.obs.attemptsOf(rec)) == 0 {
+		t.Fatal("the slot was finished without its worker")
 	}
 }
 
-// T5e. An install racing the worker's detach is never lost: an ack installed after the detach
-// starts a NEW record whose worker sends it.
+// T5e. An enrolment racing the worker's detach is never lost: one that comes after the detach
+// starts a NEW record, whose own worker settles it.
 //
-// Mutation M15: the detach splits the snapshot from the removal -> the ack installed in the gap
-// joins a record the worker then removes, and it is never sent.
-func TestWorkerDetachNeverLosesAnInstalledAck(t *testing.T) {
+// Mutation M15: the detach removes the record only after its seam -> the enrolment in the gap joins a
+// record the worker then removes, and no worker ever looks at it.
+func TestWorkerDetachNeverLosesAnEnrolment(t *testing.T) {
 	t.Parallel()
 	w := testNewPubCompWorld(t, "f105-worker-detach")
 	w.refuse.Store(true)
@@ -255,20 +267,16 @@ func TestWorkerDetachNeverLosesAnInstalledAck(t *testing.T) {
 		t.Fatal("no worker record")
 	}
 	ref := rec.ref
-	const second = "$JS.ACK.test.second.install"
 	var installed atomic.Bool
-	var installCreated atomic.Bool
+	var second atomic.Pointer[mqttPubCompOwed]
 	asm := w.e.asm
 	asm.mu.Lock()
 	asm.testPubCompDetached = func(uint16) {
 		if !installed.CompareAndSwap(false, true) {
 			return
 		}
-		before := w.obs.created
-		w.e.sess.enrolPubCompOwed(w.e.c, ref, second)
-		w.obs.mu.Lock()
-		installCreated.Store(w.obs.created > before)
-		w.obs.mu.Unlock()
+		w.e.sess.enrolPubCompOwed(w.e.c, ref)
+		second.Store(w.owedRecord())
 	}
 	asm.mu.Unlock()
 	t.Cleanup(func() {
@@ -279,24 +287,26 @@ func TestWorkerDetachNeverLosesAnInstalledAck(t *testing.T) {
 	w.refuse.Store(false)
 
 	checkFor(t, 4*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
-		_, byWorker, _, _, _ := w.obs.snapshot()
-		if len(byWorker) != 2 {
-			return fmt.Errorf("worker acks sent: %v", byWorker)
+		if !installed.Load() {
+			return fmt.Errorf("the detach seam has not run")
 		}
 		return nil
 	})
-	if !installed.Load() {
-		t.Fatal("the detach seam never ran")
+	checkFor(t, time.Second, 20*time.Millisecond, func() error {
+		if second.Load() == nil {
+			return fmt.Errorf("the enrolment after the detach has no record")
+		}
+		return nil
+	})
+	r2 := second.Load()
+	if r2 == rec {
+		t.Fatal("the enrolment after the detach joined the detached worker's record: the detach did not remove it " +
+			"before it let go of the lock")
 	}
-	if !installCreated.Load() {
-		t.Fatal("the install after the detach joined an existing record: the detach did not remove it " +
-			"in the same critical section it took the acks in")
-	}
-	_, byWorker, _, _, _ := w.obs.snapshot()
-	if byWorker[0] != w.seed.reply(1) || byWorker[1] != second {
-		t.Fatalf("worker acks %v, want the original then the second install, each once", byWorker)
-	}
-	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
+	checkFor(t, 4*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
+		if len(w.obs.attemptsOf(r2)) == 0 {
+			return fmt.Errorf("the second record's worker has not run")
+		}
 		if n := w.owedCount(); n != 0 {
 			return fmt.Errorf("%d worker records remain", n)
 		}
@@ -304,7 +314,7 @@ func TestWorkerDetachNeverLosesAnInstalledAck(t *testing.T) {
 	})
 }
 
-// T5f. A generation change retires the worker: it sends nothing and frees only its placeholder.
+// T5f. A generation change retires the worker: it writes nothing and frees only its placeholder.
 func TestWorkerRetiresOnAGenerationChange(t *testing.T) {
 	t.Parallel()
 	w := testNewPubCompWorld(t, "f105-worker-generation")
@@ -313,6 +323,7 @@ func TestWorkerRetiresOnAGenerationChange(t *testing.T) {
 	if w.owedRecord() == nil {
 		t.Fatal("no worker record")
 	}
+	refusals := w.refusals.Load()
 	w.e.sess.mu.Lock()
 	w.e.sess.gen = mqttNewSessGen()
 	w.e.sess.mu.Unlock()
@@ -323,17 +334,17 @@ func TestWorkerRetiresOnAGenerationChange(t *testing.T) {
 		}
 		return nil
 	})
-	if acks, _, _, _, _ := w.obs.snapshot(); len(acks) != 0 {
-		t.Fatalf("a retired generation's worker sent acks %v", acks)
+	if got := w.refusals.Load(); got != refusals {
+		t.Fatalf("a retired generation's worker attempted the completion again (%d -> %d)", refusals, got)
 	}
 	if entry, _ := w.pending(); entry != nil {
 		t.Fatalf("the worker's placeholder survived its retirement: %+v", entry)
 	}
 }
 
-// T5g(a). A closed worker gate retires the worker with its acks unsent; the canonical PUBREL
-// stays unacked for the resume.
-func TestWorkerGateRefusalLeavesThePubRelUnacked(t *testing.T) {
+// T5g(a). A closed worker gate retires the worker with its completion unrecorded; the canonical PUBREL
+// stays stored for the resume.
+func TestWorkerGateRefusalLeavesThePubRelStored(t *testing.T) {
 	t.Parallel()
 	w := testNewPubCompWorld(t, "f105-worker-gate")
 	w.refuse.Store(true)
@@ -351,17 +362,14 @@ func TestWorkerGateRefusalLeavesThePubRelUnacked(t *testing.T) {
 		}
 		return nil
 	})
-	if acks, _, _, _, _ := w.obs.snapshot(); len(acks) != 0 {
-		t.Fatalf("a gate-refused worker sent acks %v", acks)
-	}
 	if !w.recordPresent(t) {
 		t.Fatal("the canonical PUBREL is gone although no completion was recorded")
 	}
 }
 
 // T5h. A DUPLICATE client PUBCOMP arriving over the terminal reservation (the client answering a
-// PUBREL whose write had already entered) starts no second terminalization, sends no second ack
-// of the stored record and leaves the worker's record alone; the worker completes. It may consume
+// PUBREL whose write had already entered) starts no second terminalization and leaves the worker's
+// record alone; the worker completes. It may consume
 // wire debt the duplicate answers, which the handler does before it looks at the entry.
 func TestDuplicatePubCompOverTheReservationSettlesNothing(t *testing.T) {
 	t.Parallel()
@@ -378,20 +386,23 @@ func TestDuplicatePubCompOverTheReservationSettlesNothing(t *testing.T) {
 	if got := w.refusals.Load(); got != refusals {
 		t.Fatalf("the duplicate PUBCOMP ran a second terminalization (%d -> %d advance attempts)", refusals, got)
 	}
-	if acks, _, _, created, _ := w.obs.snapshot(); len(acks) != 0 || created != 1 {
-		t.Fatalf("the duplicate sent acks %v or created another worker record (%d)", acks, created)
+	if _, created := w.obs.snapshot(); created != 1 {
+		t.Fatalf("the duplicate created another worker record (%d)", created)
 	}
-	if again := w.owedRecord(); again != rec || len(again.acks) != 1 {
+	if !w.recordPresent(t) {
+		t.Fatal("the duplicate removed the canonical PUBREL of an unrecorded completion")
+	}
+	if again := w.owedRecord(); again != rec {
 		t.Fatalf("the duplicate disturbed the worker's record: %+v (was %+v)", again, rec)
 	}
-	if entry, _ := w.pending(); entry == nil || !entry.answeredByPubComp(w.seed.nonce) {
+	if entry, _ := w.pending(); !testAnsweredHold(entry, w.seed.nonce) {
 		t.Fatalf("the duplicate removed the terminal reservation: %+v", entry)
 	}
 
 	w.refuse.Store(false)
 	checkFor(t, 3*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
-		if _, byWorker, _, _, _ := w.obs.snapshot(); len(byWorker) != 1 || byWorker[0] != w.seed.reply(1) {
-			return fmt.Errorf("the worker sent %v", byWorker)
+		if w.recordPresent(t) {
+			return fmt.Errorf("the canonical PUBREL still stands")
 		}
 		if w.owedCount() != 0 {
 			return fmt.Errorf("the worker record remains")
@@ -401,8 +412,8 @@ func TestDuplicatePubCompOverTheReservationSettlesNothing(t *testing.T) {
 		}
 		return nil
 	})
-	if acks, _, _, _, _ := w.obs.snapshot(); len(acks) != 1 {
-		t.Fatalf("the stored record was acknowledged %d times, want once (the worker's)", len(acks))
+	if len(w.obs.attemptsOf(rec)) == 0 {
+		t.Fatal("the exchange was completed without its worker")
 	}
 }
 
@@ -425,25 +436,7 @@ func TestDetachedWorkerKeepsItsCleanupOwnership(t *testing.T) {
 	}
 	ref := rec.ref
 	// Hold every finalize indeterminate until released.
-	var hold atomic.Bool
-	hold.Store(true)
-	asm := w.e.asm
-	asm.mu.Lock()
-	asm.testInflightPubRelScan = func(subject string) ([]mqttStoredPubRel, int, bool) {
-		if hold.Load() {
-			return nil, 0, false
-		}
-		asm.mu.Lock()
-		asm.testInflightPubRelScan = nil
-		asm.mu.Unlock()
-		return w.e.sess.scanPubRelRecords(subject)
-	}
-	asm.mu.Unlock()
-	t.Cleanup(func() {
-		asm.mu.Lock()
-		asm.testInflightPubRelScan = nil
-		asm.mu.Unlock()
-	})
+	release := w.holdRegisterDelete(t)
 	w.refuse.Store(false)
 
 	// W1 records and detaches; its finalize is held.
@@ -454,7 +447,7 @@ func TestDetachedWorkerKeepsItsCleanupOwnership(t *testing.T) {
 		return nil
 	})
 	// A second withheld PUBCOMP starts R2/W2 under the same key.
-	w.e.sess.enrolPubCompOwed(w.e.c, ref, "$JS.ACK.test.overlap.second")
+	w.e.sess.enrolPubCompOwed(w.e.c, ref)
 	r2 := w.owedRecord()
 	if r2 == nil || r2 == rec {
 		t.Fatalf("the second install did not create a new record: %+v", r2)
@@ -462,9 +455,7 @@ func TestDetachedWorkerKeepsItsCleanupOwnership(t *testing.T) {
 	// W1 ITSELF keeps retrying while it is no longer the map's record: at least two attempts
 	// after its detach (one could be a worker that stopped right after looking).
 	checkFor(t, 5*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
-		w.obs.mu.Lock()
-		w1 := append([]bool(nil), w.obs.byRecord[rec]...)
-		w.obs.mu.Unlock()
+		w1 := w.obs.attemptsOf(rec)
 		detached := 0
 		for _, member := range w1 {
 			if !member {
@@ -476,19 +467,12 @@ func TestDetachedWorkerKeepsItsCleanupOwnership(t *testing.T) {
 		}
 		return nil
 	})
-	// R2 is removed only by ITS OWN worker, which detaches it once it records the completion and
-	// sends the ack R2 carried; a removal without that send is the detached worker's doing.
-	if got := w.owedRecord(); got != r2 {
-		_, byWorker, _, _, _ := w.obs.snapshot()
-		sent := false
-		for _, a := range byWorker {
-			sent = sent || a == "$JS.ACK.test.overlap.second"
-		}
-		if !sent {
-			t.Fatalf("the newer record was removed without its own worker sending its ack: %+v", got)
-		}
+	// R2 is removed only by ITS OWN worker, which detaches it once it has seen the completion
+	// recorded; a removal before that worker ran is the detached worker's doing.
+	if got := w.owedRecord(); got != r2 && len(w.obs.attemptsOf(r2)) == 0 {
+		t.Fatalf("the newer record was removed before its own worker ran: %+v", got)
 	}
-	hold.Store(false)
+	release()
 	checkFor(t, 4*mqttActionReconcileDelay, 20*time.Millisecond, func() error {
 		if slot := testRealSlot(t, w.e, w.seed); slot != nil {
 			return fmt.Errorf("the slot still stands at %q", slot.State)
@@ -518,9 +502,7 @@ func TestWorkerLeavesASuccessorOccupantUntouched(t *testing.T) {
 	}
 	succ := *cur
 	succ.Nonce, succ.Lin = mqttNewInflightNonce(), mqttNewInflightNonce()
-	succ.State, succ.PubRelDurable, succ.PubRelStreamSeq = mqttInflightPublish, _EMPTY_, 0
-	succ.Seq = 77
-	testRegisterSourceReply(&succ)
+	succ.State, succ.RelSubj, succ.RelID = mqttInflightPublish, _EMPTY_, _EMPTY_
 	if _, err := w.e.asm.jsa.storeInflightCAS(w.seed.subject, smsg.Sequence, &succ); err != nil {
 		t.Fatalf("installing the successor: %v", err)
 	}
@@ -532,7 +514,7 @@ func TestWorkerLeavesASuccessorOccupantUntouched(t *testing.T) {
 		return nil
 	})
 	after, _, _ := w.e.asm.loadInflightRecord(w.seed.subject)
-	if after == nil || after.Nonce != succ.Nonce || after.State != mqttInflightPublish || after.Seq != 77 {
+	if after == nil || after.Nonce != succ.Nonce || after.Lin != succ.Lin || after.State != mqttInflightPublish {
 		t.Fatalf("the successor was rewritten: %+v", after)
 	}
 	w.e.sess.mu.Lock()
@@ -651,8 +633,9 @@ func TestPubRelDrainCompletionSurvivesALostOrRefusedBatch(t *testing.T) {
 // otherwise-valid composition that breaks one rule — asserted through the complete commit path.
 //
 // Mutation M3: the token/phase agreement check deleted -> the live-token Terminal composition is
-// accepted. M11: the stored-predecessor check deleted -> the two wrong-predecessor compositions
-// are accepted. M13: pubrel_terminal removed from mqttAdvanceKindSlotState -> the accepted
+// accepted. M11: the predecessor check of a token clearance deleted -> the clearance beside a PUBCOMP
+// advance is accepted; the PUBCOMP re-phase beside the drain's advance is refused before the pairing
+// rules, by the pair a stored slot must stand in (checkRetainedAckPredecessor). M13: pubrel_terminal removed from mqttAdvanceKindSlotState -> the accepted
 // compositions are refused.
 func TestBoundaryAdmitsOnlyThePubCompAndDrainPairings(t *testing.T) {
 	type state struct {
@@ -818,7 +801,7 @@ func TestBoundaryAdmitsOnlyThePubCompAndDrainPairings(t *testing.T) {
 		next.State = mqttInflightPubRelTerminal
 		body, _ := json.Marshal(&next)
 		tr.Extra = append(tr.Extra, mqttTransitionMember{subj: w.seed.subject, expect: st.cseq, body: body})
-		mustRefuse(t, commit(st, tr), "beside an exchange standing at phase")
+		mustRefuse(t, commit(st, tr), "its register is at pubrel_ready while its exchange is not past PUBREC")
 	})
 	t.Run("refused: a token clearance beside a PUBCOMP advance", func(t *testing.T) {
 		t.Parallel()
@@ -893,4 +876,9 @@ func testRealExchangePhase(t *testing.T, e *testInflightEnv, s testRealPubRelSee
 		t.Fatalf("reading the exchange: %+v (%v)", x, err)
 	}
 	return x.Phase
+}
+
+// testAnsweredHold reports whether p is the reservation a PUBCOMP left for the exchange nonce names.
+func testAnsweredHold(p *mqttPending, nonce string) bool {
+	return p != nil && p.kind == mqttPendingHold && p.regNonce == nonce && p.slot.nonce == nonce
 }

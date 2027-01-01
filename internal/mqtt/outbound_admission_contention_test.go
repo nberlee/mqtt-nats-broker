@@ -46,11 +46,11 @@ func newTestAdmissionContentionRig(t *testing.T, id string) *testAdmissionConten
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
 	rig := &testAdmissionContentionRig{}
-	rig.sc, rig.sr = testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	const filter = "$share/ac/ac/t" // the admission ladder and its contention are a shared QoS 1 delivery's
+	rig.sc, rig.sr = testMQTTConnectFor(t, filter, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.sc.Close() })
 	testMQTTCheckConnAck(t, rig.sr, mqttConnAckRCConnectionAccepted, false)
-	// QoS 2: the admission ladder and its contention are the durable path's (QoS 1 takes the fast path).
-	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ac/t", qos: 2}}, []byte{2})
+	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: filter, qos: 1}}, []byte{1})
 	testMQTTFlush(t, rig.sc, nil, rig.sr)
 	rig.pc, rig.pr = testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.pc.Close() })
@@ -111,7 +111,13 @@ func (rig *testAdmissionContentionRig) contend(t *testing.T, op string, n, tenur
 		if k == tenureAt {
 			tenure = mqttNewInflightNonce()
 		}
-		if err := rig.bumpAuthority(tenure); err != nil {
+		err := rig.bumpAuthority(tenure)
+		for tenure != _EMPTY_ && mqttIsStaleExpectation(err) {
+			err = rig.bumpAuthority(tenure)
+		}
+		// Overtaken by a write of the session's own (a closing connection's tombstone): that one
+		// landed after the attempt's reads too, and defeats it as well.
+		if err != nil && !mqttIsStaleExpectation(err) {
 			t.Errorf("contending attempt %d of %s: %v", k, op, err)
 		}
 	})
@@ -120,21 +126,20 @@ func (rig *testAdmissionContentionRig) contend(t *testing.T, op string, n, tenur
 
 func (rig *testAdmissionContentionRig) publish(t *testing.T, i int) {
 	t.Helper()
-	testMQTTPublish(t, rig.pc, rig.pr, 2, false, false, "ac/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
+	testMQTTPublish(t, rig.pc, rig.pr, 1, false, false, "ac/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
 }
 
-// checkPub reads the next delivery, answering PUBRELs on the way, requires payload as a first QoS 2
-// transmission, and answers it with PUBREC.
+// checkPub reads the next delivery, requires payload, and answers it with PUBACK.
 func (rig *testAdmissionContentionRig) checkPub(t *testing.T, payload string) {
 	t.Helper()
 	_, pi, _, got := testNextPublishAnsweringPubRel(t, rig.sc, rig.sr)
 	if string(got) != payload {
 		t.Fatalf("received %q, want %q", got, payload)
 	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
 }
 
-// checkPubSettled reads payload's delivery, completes its QoS 2 exchange and waits until the session
+// checkPubSettled reads payload's delivery, acknowledges it and waits until the session
 // holds no PUBLISH or PUBREL entry, so no write of that exchange contends with the next admission.
 func (rig *testAdmissionContentionRig) checkPubSettled(t *testing.T, payload string) {
 	t.Helper()
@@ -142,9 +147,7 @@ func (rig *testAdmissionContentionRig) checkPubSettled(t *testing.T, payload str
 	if string(got) != payload {
 		t.Fatalf("received %q, want %q", got, payload)
 	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.sr, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.sc, pi)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.sc, pi)
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 		rig.sess.mu.Lock()
 		defer rig.sess.mu.Unlock()
@@ -183,9 +186,9 @@ func TestAdmissionContentionKeepsTheSubscriptionsOrder(t *testing.T) {
 }
 
 // testMoveLedgerInsideTheBoundary rewrites the generation ledger of sess's first n admission
-// attempts of operation op, at the sequence it stands at and with the same body, AFTER the
-// attempt's boundary reads were prefetched and before any check runs: the identifier census then
-// reads the prefetched ledger and passes, and the allocation's second read sees it moved. An
+// attempts of operation op, at the sequence it stands at and with the same body, between the attempt's
+// two reads of it: the identifier census has read the ledger the attempt was composed on and passes, and
+// the allocation's own read sees it moved. An
 // attempt that creates its generation's ledger is left alone. Every attempt's commit outcome of
 // that operation is collected by a commit wrapper. A moved attempt that an EARLIER boundary check
 // refused as stale (the session's own concurrent writer moved a member read before the ledger)
@@ -200,11 +203,17 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 	var moved atomic.Int32
 	var movedMu sync.Mutex
 	movedAttempts := map[*mqttAuthorityTransition]bool{}
+	// The attempt whose second read of its ledger is awaited.
+	var armed *mqttAuthorityTransition
+	var ledger *mqttTransitionMember
+	reads := 0
 	window := func(at *mqttAuthorityTransition) {
 		if !admission(at) || moved.Load() >= n {
 			return
 		}
-		var ledger *mqttTransitionMember
+		movedMu.Lock()
+		defer movedMu.Unlock()
+		armed, ledger, reads = at, nil, 0
 		for i := range at.Extra {
 			if mqttIsLedgerSubject(at.Extra[i].subj) {
 				ledger = &at.Extra[i]
@@ -212,37 +221,42 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 		}
 		if ledger == nil {
 			t.Errorf("fixture: admission %q carries no ledger member", at.Attempt.Txn)
-			return
 		}
-		if ledger.expect == 0 {
-			return // the generation's first allocation creates its ledger
+		if ledger == nil || ledger.expect == 0 { // the generation's first allocation creates its ledger
+			armed = nil
 		}
-		prefetched := false
-		set := mqttBoundaryPrefetchSet(at.Attempt.ID, at.Extra)
-		for _, subj := range set {
-			prefetched = prefetched || subj == ledger.subj
+	}
+	move := func(_, subject string) error {
+		movedMu.Lock()
+		if armed == nil || subject != ledger.subj {
+			movedMu.Unlock()
+			return nil
 		}
-		if !prefetched || len(set) < 2 {
-			t.Errorf("fixture: the ledger is not among the prefetched reads %v", set)
-			return
+		if reads++; reads < 2 {
+			movedMu.Unlock()
+			return nil
 		}
-		// THE ORIGINAL STORE, not the attempt's prefetched view, so the census' one cached answer
-		// is left for the census.
+		at, ledger := armed, ledger
+		armed = nil
+		movedMu.Unlock()
 		smsg, err := jsa.loadLastMsgFor(mqttSessStreamName, ledger.subj)
 		if err != nil || smsg == nil || smsg.Sequence != ledger.expect {
 			t.Errorf("fixture: the ledger reads %v at the attempt's window (%v), want sequence %d", smsg, err, ledger.expect)
-			return
+			return nil
 		}
 		msg, hdr := mqttFrameBatchWrite(smsg.Sequence, smsg.Data, _EMPTY_, 0, false)
 		if _, err := jsa.storeMsg(ledger.subj, hdr, msg); err != nil {
 			t.Errorf("moving the ledger: %v", err)
-			return
+			return nil
 		}
 		movedMu.Lock()
 		movedAttempts[at] = true
 		movedMu.Unlock()
 		moved.Add(1)
+		return nil
 	}
+	mqttTestLoadLastMsgHookV.Store(&move)
+	t.Cleanup(func() { mqttTestLoadLastMsgHookV.Store(nil) })
 	jsa.testTransitionPrefetched.Store(&window)
 	t.Cleanup(func() { jsa.testTransitionPrefetched.Store(nil) })
 
@@ -251,6 +265,9 @@ func testMoveLedgerInsideTheBoundary(t *testing.T, sess *mqttSession, op string,
 	commit := func(at *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		seq, err := send()
 		movedMu.Lock()
+		if armed == at {
+			armed = nil // refused before its second read
+		}
 		wasMoved := movedAttempts[at]
 		delete(movedAttempts, at)
 		movedMu.Unlock()
@@ -297,7 +314,7 @@ func testRequireMovedLedgerRefusals(t *testing.T, outcomes *[]error, mu *sync.Mu
 }
 
 // TestAdmissionKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary: a single admission whose
-// generation ledger moves between the boundary's prefetch and the allocation's own read — more
+// generation ledger moves between the identifier census's read and the allocation's own read — more
 // times than its budget — is refused as a stale expectation each time and extended rather than
 // abandoned, so it is delivered before anything published after it.
 func TestAdmissionKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T) {
@@ -332,7 +349,7 @@ func TestAdmissionKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T)
 // is refused as a stale expectation each time, re-attempted with the same deliveries, and the
 // whole backlog arrives in publish order.
 func TestAdmissionBatchKeepsItsOrderWhenTheLedgerMovesInsideTheBoundary(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-ledger", 2, nil)
+	rig := newTestBatchRig(t, "ab-ledger", 1, nil)
 	sess := rig.sess()
 	testCountContentionWaits(t, sess)
 	var extended atomic.Int32

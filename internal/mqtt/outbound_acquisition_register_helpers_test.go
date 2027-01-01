@@ -11,13 +11,11 @@ import (
 // in the state the protocol steps a fixture skipped would have left it (issue #107 row 2: an acquisition
 // is the token AND the record, so a hand-built one needs the register too). It never writes through
 // the authority boundary: the fixture is standing in for the admission, the drain of an earlier
-// acquisition, or the PUBREC-and-rebind it did not run.
+// acquisition, or the PUBREC it did not run.
 //
 //   - no register at all (an exchange a fixture admitted without one): a PUBLISH register naming the
 //     exchange's lineage, as opAdmitPublish would have written beside it;
 //   - a live token (an earlier acquisition of this exchange): cleared, as that holder's drain would;
-//   - a PUBREL acquisition over a slot still at `publish`: moved to `pubrel_ready` with a canonical
-//     tuple, as the PUBREC advance and its rebind would;
 //   - a counter behind act.Acq-1 (a fixture numbering acquisitions freely): set to act.Acq-1.
 func testPrepareTokenBase(t *testing.T, e *testOutboundEnv, gen string, act *mqttOutboundAction) (*mqttInflightRecord, uint64) {
 	t.Helper()
@@ -32,21 +30,13 @@ func testPrepareTokenBase(t *testing.T, e *testOutboundEnv, gen string, act *mqt
 	}
 	if cur == nil {
 		cur = freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: act.PI, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+			State: mqttInflightPublish, PI: act.PI, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 			Nonce: mqttNewInflightNonce(),
 		})
 		cur.Lin = act.Nonce
 	}
 	next := *cur
 	next.ActionToken, next.ActionClaim, next.ActionClaimSeq = _EMPTY_, _EMPTY_, 0
-	// Only where the PUBREC stands recorded on the exchange: a fixture asking for a PUBREL any
-	// earlier is asking to be refused, and the register is left as it is for that refusal.
-	// A live PUBREC leaves the slot at pubrel_intended; an earlier fixture path left it at publish.
-	if act.Kind == mqttActionPubRel && (next.State == mqttInflightPublish || next.State == mqttInflightPubRelIntended) &&
-		testPubRecRecorded(e, gen, act.Nonce) {
-		next.State = mqttInflightPubRelReady
-		next.PubRelDurable, next.PubRelStreamSeq = "$MQTT_PUBREL_fixture", 1
-	}
 	if act.Acq > 0 && next.Acq != act.Acq-1 {
 		next.Acq = act.Acq - 1
 	}
@@ -81,22 +71,6 @@ func testWithRegister(t *testing.T, e *testOutboundEnv, pi uint16, r *mqttAcquir
 	cur, seq := testPrepareTokenBase(t, e, r.Gen, &mqttOutboundAction{Nonce: r.Nonce, Acq: r.Acq, Kind: r.Kind, PI: pi})
 	r.Register, r.RegisterSeq, r.Token = cur, seq, mqttNewInflightNonce()
 	return r
-}
-
-func testPubRecRecorded(e *testOutboundEnv, gen, nonce string) bool {
-	x, _, err := e.asm.jsa.loadOutboundExchange(e.id, e.epoch, gen, nonce)
-	return err == nil && x != nil && x.Phase == mqttExchangePubRecObserved
-}
-
-// testLinOf reads the lineage of the register a reference names.
-func testLinOf(sess *mqttSession, ref *mqttInflightSlotRef) string {
-	if sess.asm == nil || ref == nil {
-		return _EMPTY_
-	}
-	if cur, _, err := sess.asm.loadInflightRecord(ref.name.subject); err == nil && cur != nil {
-		return cur.Lin
-	}
-	return _EMPTY_
 }
 
 // mqttTestAdmitHolder is a holder that authorizes every execution, for tests of what the boundary

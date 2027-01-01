@@ -16,7 +16,9 @@
 package mqtt
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,18 +30,17 @@ import (
 
 // testDiscardFix is one torn-down session's retirement, observed from the durable records.
 type testDiscardFix struct {
-	s      *Server
-	asm    *mqttAccountSessionManager
-	id     string
-	gen    string
-	src    string // the source consumer's name
-	pubRel string // the PUBREL consumer's name (QoS 2 only)
-	nonce  string // the held obligation
+	s     *Server
+	asm   *mqttAccountSessionManager
+	id    string
+	gen   string
+	src   string // the source consumer's name
+	other string // the source consumer of the session's second subscription
 }
 
 // testDiscardTearDown connects a clean-session subscriber, delivers one message it does not finish
 // acknowledging, and disconnects it. pubrec answers a QoS 2 PUBLISH with PUBREC (and never
-// PUBCOMP), so the obligation stands past PUBREC holding both consumers.
+// PUBCOMP).
 func testDiscardTearDown(t *testing.T, id string, qos byte, pubrec bool) *testDiscardFix {
 	t.Helper()
 	return testDiscardTearDownAfter(t, id, qos, pubrec, nil)
@@ -64,7 +65,7 @@ func testDiscardTearDownOpts(t *testing.T, id string, qos byte, pubrec bool, bef
 
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "discard/topic", qos: qos}}, []byte{qos})
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "discard/topic", qos: qos}, {filter: "discard/other", qos: qos}}, []byte{qos, qos})
 	testMQTTFlush(t, c, nil, r)
 
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -87,10 +88,11 @@ func testDiscardTearDownOpts(t *testing.T, id string, qos byte, pubrec bool, bef
 	sess.asm.testHoldGenerationRetirement.Store(true)
 	sess.mu.Lock()
 	for _, cc := range sess.cons {
-		f.src = cc.Durable
-	}
-	if sess.pubRelConsumer != nil {
-		f.pubRel = sess.pubRelConsumer.Durable
+		if strings.HasSuffix(cc.FilterSubject, "other") {
+			f.other = cc.Durable
+		} else {
+			f.src = cc.Durable
+		}
 	}
 	f.gen = sess.gen
 	sess.mu.Unlock()
@@ -99,14 +101,6 @@ func testDiscardTearDownOpts(t *testing.T, id string, qos byte, pubrec bool, bef
 	if own == nil {
 		t.Fatalf("fixture: source consumer %q has no ownership record", f.src)
 	}
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		res := f.resource(t, own.OwnerInc)
-		if res == nil || len(res.Deps) == 0 {
-			return fmt.Errorf("the delivery has not been admitted against %q yet", f.src)
-		}
-		f.nonce = res.Deps[0].Nonce
-		return nil
-	})
 	if beforeClose != nil {
 		beforeClose(f)
 	}
@@ -182,15 +176,33 @@ func (f *testDiscardFix) retired(t *testing.T, stream mqttOwnedStream, js, name 
 	return nil
 }
 
+// obligationDiscarded reports nil once the delivery's obligation ended with its generation: an ordinary
+// delivery's is an entry of its generation's record, which no resume reads once the generation's closure
+// stands.
 func (f *testDiscardFix) obligationDiscarded(t *testing.T) error {
-	x, _, err := f.asm.jsa.loadOutboundExchange(f.id, f.epoch(), f.gen, f.nonce)
-	if err != nil || x == nil {
-		return fmt.Errorf("the obligation does not load: %v", err)
-	}
-	if x.Phase != mqttExchangeDiscarded {
-		return fmt.Errorf("the obligation stands at phase %d, want Discarded", x.Phase)
+	t.Helper()
+	if cl, _, st := f.asm.jsa.loadGenClosure(f.id, f.epoch(), f.gen); st != mqttOutboundValid || cl == nil {
+		return fmt.Errorf("generation %q is not closed with a discard: %+v (%v)", f.gen, cl, st)
 	}
 	return nil
+}
+
+// requireWindowRetired lets the held retirement of the discarded generation run and requires its QoS 2
+// window gone with it.
+func (f *testDiscardFix) requireWindowRetired(t *testing.T) {
+	t.Helper()
+	if rd, err := f.asm.jsa.loadQoS2Window(getHash(f.id), f.gen); err != nil || len(rd.Body.E) == 0 {
+		t.Fatalf("fixture: the discarded generation's window holds no exchange: %+v (%v)", rd, err)
+	}
+	f.asm.testHoldGenerationRetirement.Store(false)
+	checkFor(t, 30*time.Second, 50*time.Millisecond, func() error {
+		f.asm.sweepOutboundRecovery(f.s, nil)
+		f.asm.sweepLifecycles(f.s)
+		if rd, err := f.asm.jsa.loadQoS2Window(getHash(f.id), f.gen); !errors.Is(err, errMQTTQoS2WindowAbsent) {
+			return fmt.Errorf("the discarded generation's window remains: %+v (%v)", rd, err)
+		}
+		return nil
+	})
 }
 
 func (f *testDiscardFix) certified(t *testing.T) error {
@@ -238,7 +250,7 @@ func testDiscardObserveDeletes(t *testing.T, f **testDiscardFix) (deleted func()
 	restore := setMQTTTestRecoveryConsumerDeleteHook(func(stream, name string) error {
 		fx := *f
 		if fx != nil {
-			for _, os := range []mqttOwnedStream{mqttOwnedStreamMsgs, mqttOwnedStreamOut} {
+			for _, os := range []mqttOwnedStream{mqttOwnedStreamMsgs} {
 				own, _, _ := fx.asm.jsa.loadNameOwnershipPhysical(fx.epoch(), os, name)
 				if own == nil {
 					continue
@@ -297,117 +309,7 @@ func TestDiscardedGenerationRetiresItsSourceConsumer(t *testing.T) {
 	if got := deletes(); len(got) == 0 {
 		t.Fatal("the executor performed no observed delete")
 	}
-}
-
-// T2: a QoS 2 obligation past PUBREC holds the PUBREL consumer too; both are retired.
-//
-// The PUBREL consumer is not a bystander: it is the interest that retains the canonical PUBREL, the
-// obligation's completion evidence, and the obligation's edge on its resource is what makes it a
-// dependency. Both are asserted standing BEFORE the teardown and still standing AFTER it, with
-// every recovery caller parked, so the teardown is shown to TRANSFER the consumer with its evidence
-// rather than merely leave a consumer behind (W2 C2). In that same window the orphan PUBREL sweep,
-// at zero grace and run twice (it quarantines on one pass and acts on the next), must leave the
-// consumer and its stored PUBREL alone: the name is LIVE, so only the executor may retire it, and
-// it then does so with the consumer REMOVED (W2 M4(i)).
-func TestDiscardedGenerationRetiresItsPubRelConsumer(t *testing.T) {
-	var fx *testDiscardFix
-	testDiscardObserveDeletes(t, &fx)
-	release := testDiscardParkAll(t)
-
-	var pubRelSubject string
-	var canonSeq uint64
-	// pubRelEvidence returns the canonical PUBREL's stream sequence and the PUBREL resource's edges.
-	pubRelEvidence := func(t *testing.T, f *testDiscardFix) (uint64, []mqttResourceEdge) {
-		t.Helper()
-		smsg, err := f.asm.jsa.loadLastMsgFor(mqttOutStreamName, pubRelSubject)
-		if err != nil || smsg == nil {
-			t.Fatalf("no canonical PUBREL is stored on %q: %v", pubRelSubject, err)
-		}
-		own := f.ownership(t, mqttOwnedStreamOut, f.pubRel)
-		if own == nil {
-			t.Fatalf("the PUBREL consumer %q has no ownership record", f.pubRel)
-		}
-		r := f.resource(t, own.OwnerInc)
-		if r == nil {
-			t.Fatalf("the PUBREL consumer %q has no resource", f.pubRel)
-		}
-		return smsg.Sequence, r.Deps
-	}
-	fx = testDiscardTearDownAfter(t, "discard-rel", 2, true, func(f *testDiscardFix) {
-		if f.pubRel == _EMPTY_ {
-			t.Fatal("fixture: the QoS 2 session has no PUBREL consumer")
-		}
-		pubRelSubject, _, _ = mqttPubRelNames(getHash(f.id), f.gen)
-		var deps []mqttResourceEdge
-		canonSeq, deps = pubRelEvidence(t, f)
-		if len(deps) == 0 {
-			t.Fatal("before the teardown the PUBREL resource carries no edge: the obligation past " +
-				"PUBREC does not depend on it")
-		}
-	})
-	f := fx
-	if !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
-		t.Fatalf("the teardown deleted PUBREL consumer %q itself instead of transferring it", f.pubRel)
-	}
-	if seq, deps := pubRelEvidence(t, f); seq != canonSeq || len(deps) == 0 {
-		t.Fatalf("the teardown did not transfer the PUBREL consumer with its evidence: canonical PUBREL "+
-			"at %d (was %d), %d edge(s)", seq, canonSeq, len(deps))
-	}
-
-	// M4(i): the orphan PUBREL sweep in the discard window, at zero grace, twice.
-	zero := time.Duration(0)
-	f.asm.mu.Lock()
-	f.asm.testOrphanGrace = &zero
-	f.asm.mu.Unlock()
-	t.Cleanup(func() {
-		f.asm.mu.Lock()
-		f.asm.testOrphanGrace = nil
-		f.asm.mu.Unlock()
-	})
-	f.asm.sweepOrphanedQoS2State(f.s)
-	f.asm.sweepOrphanedQoS2State(f.s)
-	if !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
-		t.Fatalf("the orphan sweep deleted PUBREL consumer %q while its name stood LIVE under a "+
-			"transferred obligation: only the executor may retire it", f.pubRel)
-	}
-	if seq, _ := pubRelEvidence(t, f); seq != canonSeq {
-		t.Fatalf("the canonical PUBREL moved from %d to %d across the orphan sweep", canonSeq, seq)
-	}
-	// And what spared it is the name's ownership: the sweep discovers PUBREL candidates from RETIRED
-	// ownership records alone, so a name standing LIVE is never admitted, whatever references it.
-	pubRelOwn := f.ownership(t, mqttOwnedStreamOut, f.pubRel)
-	if pubRelOwn == nil || pubRelOwn.State != mqttNameOwnLive {
-		t.Fatalf("fixture: PUBREL name %q is not LIVE across the sweep (%+v), so its survival proves nothing", f.pubRel, pubRelOwn)
-	}
-	if _, _, cands, cerr := f.asm.collectInflightCandidates(f.s); cerr != nil {
-		t.Fatalf("collectInflightCandidates: %v", cerr)
-	} else {
-		for _, c := range cands {
-			if c.durable == f.pubRel {
-				t.Fatalf("the orphan sweep admitted PUBREL name %q while its ownership stands LIVE", f.pubRel)
-			}
-		}
-	}
-
-	release()
-	f.asm.kickRecoveryRoot(f.id, f.epoch(), f.gen)
-	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
-		if err := f.obligationDiscarded(t); err != nil {
-			return err
-		}
-		if err := f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, f.pubRel); err != nil {
-			return err
-		}
-		if err := f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, f.src); err != nil {
-			return err
-		}
-		return f.certified(t)
-	})
-	// THE EXECUTOR REMOVED IT: the consumer was still there for it to delete, so the sweep took
-	// nothing the retirement then merely found gone.
-	if r := f.resource(t, pubRelOwn.OwnerInc); r == nil || r.Outcome != mqttCleanupRemoved {
-		t.Fatalf("the PUBREL consumer's retirement did not remove it: %+v", r)
-	}
+	f.requireWindowRetired(t)
 }
 
 // T11: with the periodic pass an hour away and no test kick, the teardown's own kick retires the

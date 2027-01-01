@@ -31,9 +31,13 @@ import (
 // closes quitCh before the join, because a rig has no clients to drain first and some of its
 // tests close or reopen the gate themselves; the joins are bounded so a stuck worker reports
 // instead of hanging the binary.
-func testRigServer(t testing.TB, nc *nats.Conn, node string) *Server {
+func testRigServer(t testing.TB, nc *nats.Conn, node string, with ...func(*Options)) *Server {
 	t.Helper()
-	s := NewServer(nc, &Options{MQTT: MQTTOpts{StreamReplicas: 1}}, node)
+	o := &Options{MQTT: MQTTOpts{StreamReplicas: 1}}
+	for _, f := range with {
+		f(o)
+	}
+	s := NewServer(nc, o, node)
 	t.Cleanup(func() { testRigServerDown(t, s) })
 	return s
 }

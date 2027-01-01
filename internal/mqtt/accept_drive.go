@@ -155,7 +155,7 @@ func (sess *mqttSession) acceptOwnership(tok recordTx, cleanStart bool,
 			Nonce: mqttNewInflightNonce(), At: time.Now().UnixNano(), CleanStart: cleanStart,
 			PriorExpiry: sess.expiryInterval, PriorClean: sess.clean, RecordExists: sess.seq != 0,
 			DisplacedMarker: sess.displacedMarker, WillDelayCapable: willDelayCapable,
-			ForkCkPinned: sess.forkCkPinned, ForkCkSeq: sess.forkCkSeq,
+			ForkCkPinned: sess.forkCkPinned, ForkCkSeq: sess.forkCkSeq, ForkWinSeq: sess.forkWinSeq,
 		}
 		read := mqttSessSaveDetail{domainTk: sess.domainTk, cidHash: sess.idHash, baseSeq: sess.seq}
 		sess.mu.Unlock()
@@ -304,7 +304,8 @@ func (sess *mqttSession) resolveAcceptance(jsa *mqttJSA, detail mqttSessSaveDeta
 		// authority read above and this one. The authority is read again: its nonce is this
 		// attempt's, it landed and is adopted; otherwise the acceptance recomposes over a fresh read
 		// rather than taking the session record for moved (qos1_checkpoint.go).
-		if moved, cerr := jsa.acceptCheckpointMoved(t); cerr != nil {
+		// The QoS 2 window is the same kind of member, decided the same way.
+		if moved, cerr := jsa.acceptRecordsMoved(t); cerr != nil {
 			return false, mqttAcceptNoRetry, fmt.Errorf("the acceptance of %q is unresolved: %w", a.ID, cerr)
 		} else if moved {
 			al2 := jsa.loadOutboundAuthority(a.ID, a.Epoch)

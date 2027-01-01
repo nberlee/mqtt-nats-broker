@@ -67,7 +67,7 @@ func mqttCheckElectionSlot(t *mqttAuthorityTransition) error {
 		return fmt.Errorf("transition %q of kind %q carries an election, which only an admission or an "+
 			"acquisition under its authority writes", a.Txn, a.Kind)
 	}
-	if t.Registry != nil || t.Record != nil || t.Checkpoint != nil {
+	if t.Registry != nil || t.Record != nil || t.Checkpoint != nil || t.Window != nil {
 		return fmt.Errorf("transition %q carries an election beside an acceptance slot", a.Txn)
 	}
 	seen := make(map[string]struct{}, len(t.Elections))
@@ -97,7 +97,7 @@ func mqttFencedMembers(t *mqttAuthorityTransition) []mqttTransitionMember {
 	for _, m := range t.Elections {
 		add(m)
 	}
-	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint} {
+	for _, slot := range []*mqttTransitionMember{t.Registry, t.Record, t.Checkpoint, t.Window} {
 		if slot != nil {
 			add(*slot)
 		}

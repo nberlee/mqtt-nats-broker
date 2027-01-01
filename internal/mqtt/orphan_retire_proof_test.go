@@ -220,38 +220,6 @@ func TestOrphanSweepRetainsAnUnlicensedRegister(t *testing.T) {
 	}
 }
 
-// TestOrphanSweepRetainsAnUnlicensedPubRelConsumer and its control cover the third
-// gated arm — the one keyed differently from the other two, by the name's ownership record
-// rather than by refs.hasInbound. Deleting the consumer drops every interest-retained PUBREL
-// it holds.
-//
-// This arm's licence is not the generation's standing: since issue #107 7c-lc it is the name's
-// RETIRED ownership alone (Codex consult 14 finding 2), which opAuthorizeDeletion writes in the
-// batch that authorizes the resource's deletion. So the negative is a consumer whose name no
-// ownership record claims, and whose generation IS proven retired: that is what separates the
-// landed gate from re-licensing the delete by the standing (consult 14's rejected option C).
-// The control runs in the SAME passes, so a pass that retains everything fails it.
-func TestOrphanSweepRetainsAnUnlicensedPubRelConsumer(t *testing.T) {
-	e := testNewOrphanEnv(t, "f036-retain-pubrel")
-	e.setGraces(t, 0, 0)
-	unowned := e.unownedPubRelConsumer(t, "f036-pubrel-live-remote")
-	retired, _, _ := e.retiredPubRelConsumer(t, "f036-pubrel-retired")
-
-	e.sweepPubRelConsumers(t)
-	e.sweepPubRelConsumers(t)
-	e.sweepPubRelConsumers(t)
-
-	if !e.consumerExists(t, unowned) {
-		t.Fatal("a PUBREL consumer whose name no ownership record claims was deleted on its generation's " +
-			"watermark, dropping the PUBRELs it held: only a RETIRED name licenses the delete")
-	}
-	// The control: a RETIRED name is reclaimed by the same passes, so the gate is not simply
-	// switching this class off.
-	if e.consumerExists(t, retired) {
-		t.Fatal("a PUBREL consumer whose name is RETIRED was not reclaimed")
-	}
-}
-
 // TestOrphanSweepReapsATerminalTombstoneWithoutProof is the other half of the safe
 // tail, and it is the half whose ORDER matters.
 //

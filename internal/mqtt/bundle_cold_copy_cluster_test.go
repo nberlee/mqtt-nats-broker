@@ -70,13 +70,16 @@ func testBuildReplicatedBundleScenario(t *testing.T, c *testJetStreamCluster, b 
 	testMQTTPublishV5(t, cp, 2, 7, "cc/q2", []byte("q2-held"))
 	testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 7)
 	testMQTTPubV5Props(t, cp, rp, 1, true, 8, "cc/ret", []byte("ret"), nil)
+	ss := testMQTTResidentSession(t, b.s, "cc-s")
 	cs.Close()
 	ck.Close()
 	cp.Close()
 
 	// The preconditions both arms rest on, read before the capture: S's durables each
 	// hold exactly the one unacknowledged delivery, their ack floors are below the
-	// completed q2b and the acknowledged m2, and K keeps those sources stored.
+	// completed q2b and the acknowledged m2, and K keeps those sources stored. S's records
+	// say the same: the QoS 1 checkpoint, which is written some time after a PUBACK, names
+	// m1 alone, and the QoS 2 window has q2a unanswered and q2b over.
 	nc, err := nats.Connect(c.nodes[0].ns.ClientURL())
 	if err != nil {
 		t.Fatal(err)
@@ -110,6 +113,15 @@ func testBuildReplicatedBundleScenario(t *testing.T, c *testJetStreamCluster, b 
 		}
 		if !sQ2 || !sQ1 {
 			return fmt.Errorf("S's durables are not yet one pending below an acknowledged later delivery (q2 %v, q1 %v)", sQ2, sQ1)
+		}
+		ss.mu.Lock()
+		gen := ss.gen
+		ss.mu.Unlock()
+		if ck, err := ss.jsa.loadQoS1Checkpoint(ss.idHash, gen); err != nil || len(ck.Body.E) != 1 || ck.Body.E[0].P != sc.m1 {
+			return fmt.Errorf("S's checkpoint does not name m1 alone yet: %+v (%v)", ck, err)
+		}
+		if a, b := testStoredWindowState(t, ss, sc.q2a), testStoredWindowState(t, ss, sc.q2b); a != mqttQoS2WinPublish || b != mqttQoS2WinEnded {
+			return fmt.Errorf("S's window has q2a at %q and q2b at %q, want p and x", a, b)
 		}
 		return nil
 	})

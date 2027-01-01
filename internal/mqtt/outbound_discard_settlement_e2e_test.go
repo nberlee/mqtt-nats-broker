@@ -60,7 +60,7 @@ func TestDiscardAfterATakeoverLeavesTheSourceToTheSuccessor(t *testing.T) {
 	cA, rA := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: cid, cleanStart: false, props: small}, oA.MQTT.Host, oA.MQTT.Port)
 	t.Cleanup(func() { cA.Close() })
 	testMQTTReadConnAckV5(t, rA)
-	testMQTTSubV5(t, cA, rA, 1, []mqttV5SubFilter{{topic: "ds/t", opts: 2}})
+	testMQTTSubV5(t, cA, rA, 1, []mqttV5SubFilter{{topic: "$share/ds/ds/t", opts: 1}})
 
 	payload := bytes.Repeat([]byte("x"), 200)
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, oA.MQTT.Host, oA.MQTT.Port)

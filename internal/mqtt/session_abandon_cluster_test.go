@@ -214,9 +214,9 @@ func TestAnAbandonedObjectNAKsASourceOnce(t *testing.T) {
 	first := sa.recordWithheldAttemptLocked(dur, sseq, reply, origin)
 	second := sa.recordWithheldAttemptLocked(dur, sseq, reply, origin)
 	if sa.deferredFast == nil {
-		sa.deferredFast = make(map[mqttDeferredKey]struct{})
+		sa.deferredFast = make(map[mqttDeferredKey]bool)
 	}
-	sa.deferredFast[mqttDeferredKey{dur, sseq}] = struct{}{}
+	sa.deferredFast[mqttDeferredKey{dur, sseq}] = false
 	freed := sa.deferredNaksLocked()
 	fast := sa.takeFastWithheldLocked(dur)
 	_, standing := sa.deferred[mqttDeferredKey{dur, sseq}]

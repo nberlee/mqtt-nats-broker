@@ -105,8 +105,7 @@ func TestIdentifierWalkCacheHoldsIdentityOnly(t *testing.T) {
 	e, done := testNewEnv(t, "dutyid-state")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 	if got := testWalkHolders(t, e, 7); len(got) != 1 || got[0] != mqttExchangePublish {
 		t.Fatalf("the warming walk found %v, want one holder at Publish", got)
 	}

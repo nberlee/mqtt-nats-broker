@@ -111,7 +111,7 @@ func testDiscardSweepUntilCertified(t *testing.T, e *testOutboundEnv, gen string
 // T3a: in a discarded generation an abandoned delivery is owed its discard, not resolved as a duty
 // that "owes no further delivery" (M10).
 func TestDiscardedAbandonedDeliveryOwesItsDiscard(t *testing.T) {
-	f := testAbandonAdmitted(t, "f105-discard-t3a", 2)
+	f := testAbandonAdmitted(t, "f105-discard-t3a", 1)
 	f.deny()
 	f.requireAbandoned(t)
 	jsa, id, epoch := &f.e.asm.jsa, f.e.sess.id, f.e.asm.sessStreamEpoch
@@ -517,67 +517,6 @@ func TestDiscardRetiresADecidedConsumer(t *testing.T) {
 		}
 		return nil
 	})
-}
-
-// A discarded generation's PUBREL consumer is not disposed of while a resource record of the
-// generation cannot be read: that record may name it. Removing the record, the positive control,
-// lets the same passes retire the consumer.
-func TestDiscardKeepsThePubRelConsumerBesideAnUnreadableResource(t *testing.T) {
-	const planted = "CCCCCCCCCCCCCCCCCCCCCC"
-	for _, tc := range []struct {
-		name, id string
-		body     func(e *testOutboundEnv, gen, pubRelDur string) string
-	}{
-		{"a resource of the removed shared QoS 2 experiment", "discard-beside-retired", func(e *testOutboundEnv, gen, pubRelDur string) string {
-			return fmt.Sprintf(`{"id":%q,"epoch":%q,"gen":%q,"inc":%q,"kind":"affine","name":"$MQTT_Q2AFF_x",`+
-				`"state":1,"prov":1,"deps":[],"aff_gen":"BBBBBBBBBBBBBBBBBBBBBB","pubrel_dur":%q}`,
-				e.id, e.epoch, gen, planted, pubRelDur)
-		}},
-		{"a damaged record", "discard-beside-damaged", func(*testOutboundEnv, string, string) string {
-			return "{not a resource record"
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e, done := testNewEnv(t, tc.id)
-			defer done()
-			auth, _ := e.bootstrap(t, "txn-1")
-			_, _, dur := mqttPubRelNames(getHash(e.id), auth.Gen)
-			if _, err := e.asm.jsa.opProvisionResource(e.id, e.epoch, "txn-prov", "op-prov", auth.Gen,
-				auth.Tenure, "inc-rel", dur, mqttResourcePubRelConsumer); err != nil {
-				t.Fatalf("provisioning: %v", err)
-			}
-			gen := testDiscardClose(t, e)
-			seq, err := e.asm.jsa.storeMsg(mqttResourceSubject(getHash(e.id), gen, planted), 0, []byte(tc.body(e, gen, dur)))
-			if err != nil {
-				t.Fatalf("planting the unreadable resource: %v", err)
-			}
-			if _, unreadable, err := e.asm.enumerateGenerationResources(e.id, e.epoch, gen); err != nil || unreadable != 1 {
-				t.Fatalf("fixture: %d unreadable resource(s) (%v), want the planted one", unreadable, err)
-			}
-			resource := func() *mqttOutboundResource {
-				r, _, err := e.asm.jsa.loadOutboundResource(e.id, e.epoch, gen, "inc-rel")
-				if err != nil || r == nil {
-					t.Fatalf("the PUBREL consumer's resource: %+v (%v)", r, err)
-				}
-				return r
-			}
-			for range 2 * mqttDirShards {
-				e.asm.sweepOutboundRecovery(e.asm.server(), nil)
-			}
-			if r := resource(); r.State != mqttResourceLive || r.Disposal != nil {
-				t.Fatalf("the PUBREL consumer was disposed of beside a resource nothing can read: %+v", r)
-			}
-			if err := e.asm.jsa.deleteMsg(mqttSessStreamName, seq.Sequence, true); err != nil {
-				t.Fatalf("removing the planted resource: %v", err)
-			}
-			testDiscardSweepUntilCertified(t, e, gen, func() error {
-				if r := resource(); r.State != mqttResourceCleanupComplete {
-					return fmt.Errorf("the PUBREL consumer is not retired: %+v", r)
-				}
-				return nil
-			})
-		})
-	}
 }
 
 // T6: three drivers on one discarded root at once — passes and prompt visits interleaving on the

@@ -39,7 +39,7 @@ func testArmTransitionSeam(t *testing.T, jsa *mqttJSA,
 	t.Cleanup(func() { jsa.testTransitionCommit.Store(nil) })
 }
 
-// C1: THE REPORTED RACE, end to end. A client holds an admitted QoS 2 obligation and resumes; the
+// C1: THE REPORTED RACE, end to end. A client holds an admitted stored QoS 2 obligation and resumes; the
 // resuming CONNECT's prepare is composed, and before it commits the obligation's real
 // successful-PUBREC advance lands. The advance is authority-free (mqttAttemptAuthorityFree), so it
 // no longer moves the standing authority: the race is closed by construction, and the prepare
@@ -53,24 +53,8 @@ func TestResumeOwnershipSurvivesAPubRecAdvance(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const cid = "c1-resume-race"
-	sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
-	testMQTTFlush(t, sub, nil, subr)
-
-	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer pub.Close()
-	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
-	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
-
-	asm := testMQTTGetAccountSessionManager(t, s, cid)
-	asm.mu.RLock()
-	sess := asm.sessions[cid]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatal("no resident session for the subscriber")
-	}
+	_, _, sess, pi, _ := testQoS2Delivered(t, o, s, cid)
+	asm := sess.asm
 	sess.mu.Lock()
 	gen := sess.gen
 	sess.mu.Unlock()
@@ -122,7 +106,7 @@ func TestResumeOwnershipSurvivesAPubRecAdvance(t *testing.T) {
 		} else if _, aerr := asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 			ID: cid, Epoch: asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
 			Gen: gen, Nonce: reg.Lin, To: mqttExchangePubRecObserved, Acq: reg.Acq,
-			Register: reg, RegisterSeq: smsg.Sequence,
+			Register: reg, RegisterSeq: smsg.Sequence, RelID: mqttNewInflightNonce(),
 		}); aerr != nil {
 			t.Errorf("landing the PUBREC advance: %v", aerr)
 		} else if after := asm.jsa.loadOutboundAuthority(cid, asm.sessStreamEpoch); after.seq != before.seq {

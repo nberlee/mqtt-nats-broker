@@ -19,7 +19,7 @@ import (
 	"strings"
 )
 
-// Physical-name ownership for source/PUBREL consumers (issue #107 cutover, consult 4).
+// Physical-name ownership for source consumers (issue #107 cutover, consult 4).
 //
 // # Why a name-keyed record, when resources are keyed by incarnation
 //
@@ -44,8 +44,7 @@ import (
 //
 // LIVE(I1) -> LIVE(I2) and RETIRED -> LIVE are both refused. A replacement uses a FRESH
 // physical name, which the existing naming already guarantees: a source durable is
-// "<idHash>_<nuid>" (a fresh nuid per subscribe) and a PUBREL durable carries the session
-// generation (mqttPubRelNames), so a legitimate flow never asks to relive a retired name.
+// "<idHash>_<nuid>" (a fresh nuid per subscribe), so a legitimate flow never asks to relive a retired name.
 // This record makes that non-reuse DURABLE and ENFORCED against the pathological cases: a
 // delayed/queued CREATE resurrecting a retired name, and an orphan sweep deleting a name an
 // obligation still depends on.
@@ -78,22 +77,10 @@ type mqttOwnedStream string
 
 const (
 	mqttOwnedStreamMsgs mqttOwnedStream = "msgs" // $MQTT_msgs, the source consumers
-	mqttOwnedStreamOut  mqttOwnedStream = "out"  // $MQTT_out, the PUBREL consumers
 )
 
 func mqttValidOwnedStream(s mqttOwnedStream) bool {
-	return s == mqttOwnedStreamMsgs || s == mqttOwnedStreamOut
-}
-
-// mqttStreamForOwned maps the ownership record's stream token to the JetStream stream name.
-func mqttStreamForOwned(s mqttOwnedStream) (string, error) {
-	switch s {
-	case mqttOwnedStreamMsgs:
-		return mqttStreamName, nil
-	case mqttOwnedStreamOut:
-		return mqttOutStreamName, nil
-	}
-	return _EMPTY_, fmt.Errorf("unsupported owned-consumer stream %q", s)
+	return s == mqttOwnedStreamMsgs
 }
 
 // mqttNameOwnState is whether a physical name may still be used.
@@ -237,13 +224,11 @@ func mqttValidateNameOwnershipBody(o *mqttNameOwnership, wantEpoch string) error
 
 // mqttOwnedStreamForResourceKind maps a resource kind to the physical stream its consumer
 // name lives on, and reports whether this kind is one whose name the ownership record governs.
-// Only the source and PUBREL consumers are: the payload resource is not a consumer.
+// Only the source consumer is: the payload resource is not a consumer.
 func mqttOwnedStreamForResourceKind(kind mqttResourceKind) (mqttOwnedStream, bool) {
 	switch kind {
 	case mqttResourceSourceConsumer:
 		return mqttOwnedStreamMsgs, true
-	case mqttResourcePubRelConsumer:
-		return mqttOwnedStreamOut, true
 	}
 	return _EMPTY_, false
 }

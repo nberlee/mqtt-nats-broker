@@ -475,7 +475,7 @@ func TestResolutionRefusesAReceiptForAnotherMutation(t *testing.T) {
 	xchBody := func(nonce string) []byte {
 		b, merr := json.Marshal(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: nonce,
-			PI: 7, QoS: 2, Phase: mqttExchangePublish,
+			PI: 7, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: "txn-d", Tenure: auth.Tenure,
 		})
 		if merr != nil {
@@ -488,7 +488,7 @@ func TestResolutionRefusesAReceiptForAnotherMutation(t *testing.T) {
 	slots := func(nonce string) []mqttTransitionMember {
 		return testSlotMembersFor(t, &e.asm.jsa, auth, seq, &mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: nonce,
-			PI: 7, QoS: 2, Phase: mqttExchangePublish, AdmitTxn: "txn-d", Tenure: auth.Tenure,
+			PI: 7, QoS: 1, Phase: mqttExchangePublish, AdmitTxn: "txn-d", Tenure: auth.Tenure,
 		})
 	}
 	tr.Extra = append(testCoverExchanges(t, e, testGen, []mqttTransitionMember{{
@@ -709,7 +709,7 @@ func TestSweepSkipsArbitrationRecords(t *testing.T) {
 	log := &DummyLogger{}
 	e.asm.jsa.c.srv.SetLogger(log, false, false)
 
-	cands, markers, _, err := e.asm.collectInflightCandidates(e.asm.jsa.c.srv)
+	cands, markers, err := e.asm.collectInflightCandidates(e.asm.jsa.c.srv)
 	if err != nil {
 		t.Fatalf("the candidate collection failed: %v", err)
 	}
@@ -803,7 +803,7 @@ func TestSweepStaysBoundedOverArbitrationRecords(t *testing.T) {
 	e.asm.testQoS2SweepRecordLimit = &limit
 	e.asm.mu.Unlock()
 
-	cands, _, _, err := e.asm.collectInflightCandidates(e.asm.jsa.c.srv)
+	cands, _, err := e.asm.collectInflightCandidates(e.asm.jsa.c.srv)
 	if err != nil {
 		t.Fatalf("the candidate collection failed: %v", err)
 	}
@@ -959,7 +959,7 @@ func TestExchangeAdmissionIsAtomicWithItsAuthority(t *testing.T) {
 
 	xch := &mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: xchNonce,
-		PI: 7, QoS: 2, Phase: mqttExchangePublish,
+		PI: 7, QoS: 1, Phase: mqttExchangePublish,
 		AdmitTxn: "txn-x1", Tenure: auth.Tenure,
 	}
 	tr, err := testAdmitExchangeTr(t, e, auth, seq, "txn-x1", "op-x1", xch)

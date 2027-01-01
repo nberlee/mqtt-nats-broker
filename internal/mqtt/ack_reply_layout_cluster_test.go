@@ -354,6 +354,11 @@ func trackedSource(t *testing.T, sess *mqttSession, pi uint16) (durable string, 
 	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
+		if sess.win != nil && sess.win.t.byPI[pi] != nil {
+			e := sess.win.t.byPI[pi]
+			durable, sseq = e.rec.U, e.rec.Q
+			return nil
+		}
 		p := sess.pendingPublish[pi]
 		if p == nil || p.jsDur == _EMPTY_ || p.sseq == 0 {
 			return fmt.Errorf("identifier %d not tracked yet", pi)
@@ -438,25 +443,31 @@ func TestMQTTAckReplyLayoutV2Replicated(t *testing.T) {
 	js := ackLayoutJS(t, a.nc)
 	obs := newAckObserver(t, a.nc)
 
+	// The subjects B rebuilds from a window record, to acknowledge the source at the exchange's end.
+	rebuilt := map[string]bool{}
 	t.Run("QoS1", func(t *testing.T) { ackLayoutQoS1(t, a, js, obs) })
 	t.Run("RefusedPubRecTakeover", func(t *testing.T) {
-		ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2t", "t/q2t", mqttReasonUnspecifiedError)
+		rebuilt[ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2t", "t/q2t", mqttReasonUnspecifiedError)] = true
 	})
 	t.Run("PubRecTakeover", func(t *testing.T) {
-		ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2s", "t/q2s", mqttReasonSuccess)
+		rebuilt[ackLayoutPubRecTakeover(t, a, b, js, obs, "ack-q2s", "t/q2s", mqttReasonSuccess)] = true
 	})
-	t.Run("QoS2PubRel", func(t *testing.T) { ackLayoutQoS2PubRel(t, cb, db, js, obs) })
+	t.Run("QoS2PubRel", func(t *testing.T) { rebuilt[ackLayoutQoS2PubRel(t, a, b, js, obs)] = true })
 	t.Run("SharedHandBack", func(t *testing.T) { ackLayoutSharedHandBack(t, cb, db, js, obs) })
 
 	// The layout oracle: every acknowledgement observed is v2 with this domain and this
 	// account, none is v1 (without the flag every one has nine tokens), and each reads back
-	// through the broker's parsers as the source its own tokens name.
+	// through the broker's parsers as the source its own tokens name. The exceptions are the subjects
+	// that a takeover rebuilds, each for its one acknowledgement.
 	seen := obs.all()
 	if len(seen) == 0 {
 		t.Fatal("the observer saw no acknowledgement at all")
 	}
 	hash := getHash(ackLayoutAccount)
 	for _, ob := range seen {
+		if rebuilt[ob.subject] && ob.positive() {
+			continue
+		}
 		toks := strings.Split(ob.subject, ".")
 		if len(toks) != expectedNumReplyTokensV2 || toks[2] != ackLayoutDomain || toks[3] != hash {
 			t.Fatalf("acknowledgement %q is not the v2 layout for domain %q and account hash %q", ob.subject, ackLayoutDomain, hash)
@@ -490,29 +501,36 @@ func ackLayoutQoS1(t *testing.T, a *testClusterBroker, js jetstream.JetStream, o
 	awaitSettled(t, js, 10*time.Second, mqttStreamName, dur, sseq)
 }
 
-// ackLayoutPubRecTakeover: broker B acknowledges on the v2 reply broker A RECORDED, against a
-// consumer whose leader moved, with no redelivery in between. Only a register-backed delivery
-// records its reply: an ordinary QoS 1 one takes the fast path ("The QoS 1 fast path"), has no
-// register, and is redelivered after a takeover. So the exchange is QoS 2, answered on B by a
-// PUBREC. A refused one (MQTT 5.0, reason 0x80) ends it while its source is unacknowledged, and
-// its terminal completion settles the source from the register's recorded reply; a successful one
-// moves it to PUBREL and confirms the source there, on the same recorded reply, because the entry
-// B recovered carries no reply of its own.
+// ackLayoutAwaitRebuilt waits for the acknowledgement of a source on the subject rebuilt from its record. It is
+// of the v1 layout, which the observer does not file under its source.
+func ackLayoutAwaitRebuilt(t *testing.T, obs *ackObserver, recorded, dur string, sseq uint64) {
+	t.Helper()
+	checkFor(t, 15*time.Second, 20*time.Millisecond, func() error {
+		for _, ob := range obs.all() {
+			if ob.subject == recorded && ob.positive() {
+				assertParsersRead(t, ob, mqttStreamName, dur, sseq)
+				return nil
+			}
+		}
+		return fmt.Errorf("B did not acknowledge the source on the subject of its recorded delivery (%q)", recorded)
+	})
+}
+
+// ackLayoutPubRecTakeover: broker B takes over an unanswered QoS 2 delivery broker A RECORDED, against a
+// consumer whose leader moved. It sends the message from the stream under A's identifier, and at the end of
+// the exchange acknowledges the source on the subject it rebuilds from that record, with no redelivery in
+// between: after a refused PUBREC (MQTT 5.0, reason 0x80), or after the PUBCOMP of a successful one. It
+// returns the rebuilt subject.
 func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver,
-	id, topic string, reason byte) {
-	// The recorded reply settles the source only while B's entry has no reply of its own: its replay
-	// hint, which would bring a redelivery at once (replay_hint.go), is held, as a lost NAK leaves it.
-	testHoldRestoredHints(t)
+	id, topic string, reason byte) string {
 	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
 	c, r, _ := ackLayoutConnect(t, a, ci)
 	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
+	sess := ackLayoutSession(t, a, id)
+	ackLayoutFirstExchange(t, a, sess, c, r, topic)
 	ackLayoutPublish(t, a, 2, topic, id)
 	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
-	sess := ackLayoutSession(t, a, id)
 	dur, sseq := trackedSource(t, sess, pi)
-	sess.mu.Lock()
-	regSubject := sess.inflightSubjectLocked(pi)
-	sess.mu.Unlock()
 	testMQTTDisconnect(t, c, nil)
 
 	// The cut: A was never acknowledged for this delivery, so it has nothing to submit. Held over
@@ -529,8 +547,61 @@ func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream
 		}
 	}
 
-	// What A recorded is the server's v2 reply for this exact delivery.
-	var recorded string
+	recorded := ackLayoutRecorded(t, js, sess, mqttQoS2WinPublish, pi, dur, sseq)
+
+	stepDownConsumerLeader(t, a.nc, js, mqttStreamName, dur)
+
+	c2, r2, sp := ackLayoutConnect(t, b, ci)
+	if !sp {
+		t.Fatal("expected the session to be present on B")
+	}
+	if got := ackLayoutReadPublish(t, r2, 15*time.Second, topic); got != pi {
+		t.Fatalf("B redelivered under packet identifier %d, want A's %d", got, pi)
+	}
+	if _, err := testMQTTWrite(c2, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), reason}); err != nil {
+		t.Fatalf("writing the PUBREC (reason %#x): %v", reason, err)
+	}
+
+	if reason == mqttReasonSuccess {
+		// A successful PUBREC moves the exchange on: B owes the PUBREL, and its answer ends the exchange.
+		ackLayoutReadPubRel(t, r2, 10*time.Second, pi)
+		testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
+	}
+	ackLayoutAwaitRebuilt(t, obs, recorded, dur, sseq)
+	after := awaitSettled(t, js, 15*time.Second, mqttStreamName, dur, sseq)
+	if after.Delivered.Consumer != before.Delivered.Consumer || after.NumRedelivered != 0 {
+		t.Fatalf("the source was redelivered across the takeover (delivered %d -> %d, %d redelivered): "+
+			"the acknowledgement is not attributable to the recorded delivery",
+			before.Delivered.Consumer, after.Delivered.Consumer, after.NumRedelivered)
+	}
+	testMQTTDisconnect(t, c2, nil)
+	return recorded
+}
+
+// ackLayoutFirstExchange completes one QoS 2 delivery of topic. A connection's first offer of a consumer
+// waits for the verdict on that consumer and is asked for again; the next one is sent as first offered.
+func ackLayoutFirstExchange(t *testing.T, b *testClusterBroker, sess *mqttSession, c net.Conn, r *mqttReader, topic string) {
+	t.Helper()
+	ackLayoutPublish(t, b, 2, topic, "first")
+	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	ackLayoutReadPubRel(t, r, 10*time.Second, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		if n := testWindowEntries(sess); n != 0 {
+			return fmt.Errorf("the window still holds %d exchange(s) after the first PUBCOMP", n)
+		}
+		return nil
+	})
+}
+
+// ackLayoutRecorded waits until the window sess recorded names exactly the delivery of (dur, sseq) at pi,
+// in phase, and returns the acknowledgement subject a successor rebuilds from it.
+func ackLayoutRecorded(t *testing.T, js jetstream.JetStream, sess *mqttSession, phase string, pi uint16, dur string, sseq uint64) (recorded string) {
+	t.Helper()
+	sess.mu.Lock()
+	window := mqttQoS2WindowSubject(sess.idHash, sess.gen)
+	sess.mu.Unlock()
 	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -538,103 +609,70 @@ func ackLayoutPubRecTakeover(t *testing.T, a, b *testClusterBroker, js jetstream
 		if err != nil {
 			return err
 		}
-		m, err := st.GetLastMsgForSubject(ctx, regSubject)
+		m, err := st.GetLastMsgForSubject(ctx, window)
 		if err != nil {
 			return err
 		}
-		rec, err := mqttDecodeInflightRecord(m.Data)
+		rec, err := mqttDecodeQoS2Window(m.Data)
 		if err != nil {
 			return err
 		}
-		recorded = rec.SourceAckReply
+		if len(rec.E) != 1 || rec.E[0].S != phase || rec.E[0].P != pi || rec.E[0].U != dur || rec.E[0].Q != sseq {
+			return fmt.Errorf("the window records %+v, want the delivery of %s seq %d at %d in phase %q", rec.E, dur, sseq, pi, phase)
+		}
+		recorded = fmt.Sprintf("$JS.ACK.%s.%s.1.%d.%d.0.0", mqttStreamName, dur, sseq, rec.E[0].D)
 		return nil
 	})
-	if s, d, n, ok := (ackObservation{subject: recorded}).v2Tokens(); !ok || s != mqttStreamName || d != dur || n != sseq {
-		t.Fatalf("the register records %q, not the v2 reply of %s/%s seq %d", recorded, mqttStreamName, dur, sseq)
+	return recorded
+}
+
+// ackLayoutQoS2PubRel: a broker that took the session over sends the PUBREL its predecessor recorded, and
+// the PUBCOMP ends the exchange. Its source is acknowledged there and not at the PUBREC. AckWait is minutes
+// away, so no offer brought B a reply: it settles the source on the subject it rebuilds from the record, at
+// a consumer whose leader moved. It returns that subject.
+func ackLayoutQoS2PubRel(t *testing.T, a, b *testClusterBroker, js jetstream.JetStream, obs *ackObserver) string {
+	const id, topic = "ack-q2", "t/q2"
+	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
+	c, r, _ := ackLayoutConnect(t, a, ci)
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
+	sess := ackLayoutSession(t, a, id)
+	ackLayoutFirstExchange(t, a, sess, c, r, topic)
+	ackLayoutPublish(t, a, 2, topic, "q2")
+	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
+	dur, sseq := trackedSource(t, sess, pi)
+
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	ackLayoutReadPubRel(t, r, 10*time.Second, pi)
+	testMQTTDisconnect(t, c, nil)
+	recorded := ackLayoutRecorded(t, js, sess, mqttQoS2WinReleased, pi, dur, sseq)
+	time.Sleep(500 * time.Millisecond) // an acknowledgement A owed for its PUBREC lands in this
+	if info := ackLayoutConsumer(t, js, mqttStreamName, dur); info.NumAckPending != 1 || info.NumRedelivered != 0 || obs.positives(mqttStreamName, dur, sseq) != 0 {
+		t.Fatalf("before the takeover: %d pending, %d redelivered, %d positive acks; want 1, 0, 0",
+			info.NumAckPending, info.NumRedelivered, obs.positives(mqttStreamName, dur, sseq))
 	}
 
 	stepDownConsumerLeader(t, a.nc, js, mqttStreamName, dur)
 
-	// The client answers the delivery it already holds, on B, without waiting for anything.
 	c2, r2, sp := ackLayoutConnect(t, b, ci)
 	if !sp {
 		t.Fatal("expected the session to be present on B")
 	}
-	if _, err := testMQTTWrite(c2, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), reason}); err != nil {
-		t.Fatalf("writing the PUBREC (reason %#x): %v", reason, err)
-	}
-
-	ob := obs.awaitPositive(t, 15*time.Second, mqttStreamName, dur, sseq)
-	if ob.subject != recorded {
-		t.Fatalf("B acknowledged on %q, not on the reply A recorded (%q)", ob.subject, recorded)
-	}
-	assertParsersRead(t, ob, mqttStreamName, dur, sseq)
-	after := awaitSettled(t, js, 15*time.Second, mqttStreamName, dur, sseq)
-	if after.Delivered.Consumer != before.Delivered.Consumer || after.NumRedelivered != 0 {
-		t.Fatalf("the source was redelivered across the takeover (delivered %d -> %d, %d redelivered): "+
-			"the acknowledgement is not attributable to the recorded reply",
-			before.Delivered.Consumer, after.Delivered.Consumer, after.NumRedelivered)
-	}
-	if reason == mqttReasonSuccess {
-		// A successful PUBREC moves the exchange on: B owes the PUBREL.
-		ackLayoutReadPubRel(t, r2, 10*time.Second, pi)
-	}
-	testMQTTDisconnect(t, c2, nil)
-}
-
-// ackLayoutQoS2PubRel: the PUBREL consumer's v2 reply, delivered by a new leader to a broker
-// that took the session over, is acknowledged at PUBCOMP. (The source reply of a QoS 2 delivery
-// is confirmed at PUBREC, so this arm is about the PUBREL consumer only.)
-func ackLayoutQoS2PubRel(t *testing.T, cb, db *testClusterBroker, js jetstream.JetStream, obs *ackObserver) {
-	const id, topic = "ack-q2", "t/q2"
-	ci := &mqttV5ConnInfo{clientID: id, user: "alice", pass: "pw", props: mqttV5ConnPropsSessionExpiry(300)}
-	c, r, _ := ackLayoutConnect(t, cb, ci)
-	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
-	ackLayoutPublish(t, cb, 2, topic, "q2")
-	pi := ackLayoutReadPublish(t, r, 5*time.Second, topic)
-	sess := ackLayoutSession(t, cb, id)
-	dur, sseq := trackedSource(t, sess, pi)
-	sess.mu.Lock()
-	_, _, relDur := mqttPubRelNames(sess.idHash, sess.gen)
-	sess.mu.Unlock()
-
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	src := obs.awaitPositive(t, 10*time.Second, mqttStreamName, dur, sseq)
-	assertParsersRead(t, src, mqttStreamName, dur, sseq)
-	awaitSettled(t, js, 10*time.Second, mqttStreamName, dur, sseq)
-
-	ackLayoutReadPubRel(t, r, 10*time.Second, pi)
-	testMQTTDisconnect(t, c, nil)
-	var relSeq uint64
-	checkFor(t, 5*time.Second, 50*time.Millisecond, func() error {
-		rel, err := ackLayoutConsumerInfo(js, mqttOutStreamName, relDur)
-		if err != nil {
-			return err
-		}
-		if rel.NumAckPending != 1 {
-			return fmt.Errorf("PUBREL consumer %s has %d pending, want 1", relDur, rel.NumAckPending)
-		}
-		relSeq = rel.Delivered.Stream
-		return nil
-	})
-
-	stepDownConsumerLeader(t, cb.nc, js, mqttOutStreamName, relDur)
-
-	c2, r2, sp := ackLayoutConnect(t, db, ci)
-	if !sp {
-		t.Fatal("expected the session to be present on D")
-	}
-	// Redelivered by the new leader once the 2 s AckWait lapses.
 	ackLayoutReadPubRel(t, r2, 20*time.Second, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
-
-	ob := obs.awaitPositive(t, 15*time.Second, mqttOutStreamName, relDur, relSeq)
-	if _, _, dc, _, _ := ackReplyInfo(ob.subject); dc < 2 {
-		t.Fatalf("PUBREL acknowledged on %q, delivery count %d: not the redelivery to D", ob.subject, dc)
+	ackLayoutAwaitRebuilt(t, obs, recorded, dur, sseq)
+	awaitSettled(t, js, 15*time.Second, mqttStreamName, dur, sseq)
+	peer := ackLayoutSession(t, b, id)
+	checkFor(t, 15*time.Second, 50*time.Millisecond, func() error {
+		if n := testWindowEntries(peer); n != 0 {
+			return fmt.Errorf("B's window still holds %d exchange(s) after the PUBCOMP", n)
+		}
+		return nil
+	})
+	if w := testStoredWindow(t, peer); len(w.E) != 0 {
+		t.Fatalf("the stored window still names %+v after the PUBCOMP", w.E)
 	}
-	assertParsersRead(t, ob, mqttOutStreamName, relDur, relSeq)
-	awaitSettled(t, js, 15*time.Second, mqttOutStreamName, relDur, relSeq)
 	testMQTTDisconnect(t, c2, nil)
+	return recorded
 }
 
 // ackLayoutSharedHandBack: a shared group's source, admitted to bob and then denied to him on

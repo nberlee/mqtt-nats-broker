@@ -29,9 +29,7 @@ package mqtt
 //     classification and IN THE ORDER THE LADDER REQUIRES — suppression before abandonment,
 //     every cleanup at an exact observed
 //     sequence, and a fresh observation after any retry. They are not interchangeable
-//     "pre-steps": the mqttSlotDispAdoptRetirement arm installs the source suppression FIRST
-//     precisely so that a re-offer meets the suppression rather than allocating a second
-//     identifier, and an orchestrator that ran them in a different order would be a different
+//     "pre-steps": an orchestrator that ran them in a different order would be a different
 //     protocol.
 //   - it does not decide the marker. A replacement's MODE is mqttDecideMarker's answer, asked
 //     only once the disposition gate has passed, which is why the replace disposition below is
@@ -131,13 +129,6 @@ const (
 	// destroys the only durable evidence the exchange completed.
 	mqttSlotDispTerminalCleanupWithdraw
 
-	// mqttSlotDispAdoptRetirement: the occupant proves this identifier's exchange for this
-	// very source is past PUBREC — the client answered under this packet identifier.
-	// Replacing it would erase that proof; abandoning alone would let the next offer allocate
-	// a SECOND identifier. So install the source suppression FIRST, then abandon, then clean
-	// the matching marker under evidence. The order is the disposition.
-	mqttSlotDispAdoptRetirement
-
 	// mqttSlotDispReapCompleteThenRetry: an occupant naming ANOTHER delivery whose source is
 	// provably complete AND which can be proven never transmitted. A stale register left by a
 	// lost delete. Both proofs are required: completion alone does not authorize the reap.
@@ -224,7 +215,6 @@ func mqttClassifyInflightSlot(obs mqttSlotObservation, want mqttAllocationIntent
 	}
 
 	// A PURE cancellation tombstone, ABOVE the same-delivery arms, decided by its MARKER (issue #90).
-	// Retired is excluded by the precedence rule: a record carrying both was transmitted.
 	//   - marker STANDING for its allocation: a genuine never-transmitted cancellation; reaped
 	//     through the gated door, which withdraws its obligation on that same marker;
 	//   - marker AUTHORITATIVELY ABSENT: the cancellation is refuted — the occupant may be on the
@@ -240,7 +230,7 @@ func mqttClassifyInflightSlot(obs mqttSlotObservation, want mqttAllocationIntent
 	if mqttPendingFenceBodyOK(cur) {
 		return v(mqttSlotDispReapPendingFenceThenRetry, "a pending cancellation fence")
 	}
-	if cur.Cancelled && !cur.Retired {
+	if cur.Cancelled {
 		switch obs.cancelMarker {
 		case mqttSlotMarkerPresent:
 			return v(mqttSlotDispReapCancelledThenRetry, "a pure cancellation tombstone whose marker stands")
@@ -253,23 +243,13 @@ func mqttClassifyInflightSlot(obs mqttSlotObservation, want mqttAllocationIntent
 
 	sameDelivery := cur.Dur == want.dur && cur.Seq == want.sseq
 	if sameDelivery {
-		switch {
-		case cur.State == mqttInflightPublishTerminal:
-			// Above the retirement arms and tested INDEPENDENTLY of Retired: a terminal
-			// record is not a PUBLISH-side retirement to adopt, and not a live occupant to
-			// replace.
+		if cur.State == mqttInflightPublishTerminal {
+			// A terminal record is not a live occupant to replace.
 			return v(mqttSlotDispTerminalCleanupWithdraw, "a terminal publish for this source")
-		case cur.Retired && mqttInflightPastPubRec(cur.State):
-			// The slot is already the authoritative owner of a PUBREL exchange, so neither
-			// rewriting it nor installing a PUBLISH-side retirement is legal.
-			return v(mqttSlotDispRefuse, "a past-PUBREC slot carrying a retirement")
-		case cur.Retired:
-			return v(mqttSlotDispAdoptRetirement, "a retirement recorded for this source")
-		default:
-			// The replacement is opReplacePublish, which compares this connection's accepted
-			// entitlement: a displaced connection's replacement cannot land (issue #107 7b).
-			return v(mqttSlotDispReplace, "a same-delivery occupant this session may rewrite")
 		}
+		// The replacement is opReplacePublish, which compares this connection's accepted
+		// entitlement: a displaced connection's replacement cannot land (issue #107 7b).
+		return v(mqttSlotDispReplace, "a same-delivery occupant this session may rewrite")
 	}
 
 	// ANOTHER DELIVERY. Two proofs, and completion alone is not enough: the reap needs

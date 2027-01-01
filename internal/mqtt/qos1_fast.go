@@ -627,9 +627,37 @@ func (sess *mqttSession) confirmFastSettlementOffTheReadLoop(c *client, rec *mqt
 	srv.startGoRoutine(func() {
 		defer srv.grWG.Done()
 		defer w.release()
+		mqttGrowStackForConfirmation()
 		sess.confirmFastSettlement(rec)
 	})
 }
+
+// mqttConfirmationStackBytes is the frame mqttGrowStackForConfirmation asks for. What a confirmation's
+// calls need below its goroutine's entry was under it where it was measured (amd64, Go 1.27).
+const mqttConfirmationStackBytes = 2048
+
+// mqttGrowStackForConfirmation has the stack of a confirmation's new goroutine grown where it is called:
+// first, with no lock held. The Go runtime starts a goroutine on a small stack and copies it to a larger
+// one at the first call whose frame does not fit, wherever that call is. For a confirmation that call was
+// one under sess.mu at the end of the settlement (wakeRecoveryRepliesLocked), so every delivery and every
+// PUBACK of the session waited for the copy: 3.3% of the QoS 1 rate on one server (amd64, Go 1.27).
+//
+// What it gives is the runtime's own rule and no more: the stack that comes back holds this frame, so calls
+// that together need no more than mqttConfirmationStackBytes below the caller are not the ones that copy
+// it. A confirmation that comes to need more copies again, under whatever it holds then, and a runtime that
+// starts goroutines on a larger stack makes this a frame that is cleared and nothing else.
+// TestMQTTOutboundDeliveryThroughput (qos1_subs1_away20000, one server) is what shows the difference.
+//
+//go:noinline
+func mqttGrowStackForConfirmation() {
+	var frame [mqttConfirmationStackBytes]byte
+	mqttHoldFrame(&frame)
+}
+
+// mqttHoldFrame keeps the frame of its caller: a frame nothing reads would be compiled away.
+//
+//go:noinline
+func mqttHoldFrame(*[mqttConfirmationStackBytes]byte) {}
 
 // purgeFastEntryLocked is a consumer teardown's purge of one fast allocation: a delivery a surviving
 // teardown keeps stays as it is; otherwise a proven-unsent one is dropped, an open section is
@@ -654,9 +682,9 @@ func (sess *mqttSession) purgeFastEntryLocked(pi uint16, sseq uint64, ack *mqttP
 	}
 }
 
-// fastSourceHeldLocked reports whether anything of the fast path still needs durable's consumer:
-// a fast allocation of its source, a Fast Hold standing for one, or a settlement still owing its
-// confirmation. A source retirement withholds the delete while it does (outbound_source_retire.go).
+// fastSourceHeldLocked reports whether an ordinary delivery still needs durable's consumer: a fast
+// allocation of its source, a Fast Hold standing for one, a settlement still owing its confirmation, or an
+// entry of the QoS 2 window. A source retirement withholds the delete while it does (outbound_source_retire.go).
 // In memory only: a restart drops Fast Holds (their checkpoint entry names no source).
 //
 // Session lock held on entry.

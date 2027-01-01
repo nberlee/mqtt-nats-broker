@@ -215,7 +215,7 @@ func TestADrainAfterTheReservationOpenedLeavesNoVerdict(t *testing.T) {
 		}
 	}
 	f.e.asm.mu.Unlock()
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation was admitted")
 	}
 	if !staged.Load() {
@@ -258,7 +258,7 @@ func TestACancellationBeforeTheReservationOpensStagesNoVerdict(t *testing.T) {
 			if testEntryStands(f.e.sess, f.pi) {
 				t.Error("an entry with no store to wait for outlived its cancellation")
 			}
-			if f.admit() {
+			if f.admit(t) {
 				t.Fatal("a cancelled allocation was admitted")
 			}
 			if n := writes.Load(); n != 0 {
@@ -395,67 +395,5 @@ func TestOnlyARemovalWithEveryAttemptNeverLandedProvesNoRegister(t *testing.T) {
 				t.Errorf("removal %+v, want %+v", got, tc.want)
 			}
 		})
-	}
-}
-
-// TestARetiredSourceWhoseConsumerIsGoneEndsWithItsExchange: a source acknowledgement that was never
-// confirmed retires the source on the register, and then the source's consumer is deleted, so nothing
-// can ever confirm it. The retirement is not parked for good: the register keeps its identifier
-// through a cold resume, and the client's own PUBCOMP removes the register, the retirement and the
-// exclusion.
-//
-// Mutation M7: finalizeTerminalSlotObserved retains a Lost source -> the terminal register stays.
-func TestARetiredSourceWhoseConsumerIsGoneEndsWithItsExchange(t *testing.T) {
-	f := testOrdinaryOffered(t)
-	e := f.e
-	e.asm.mu.Lock()
-	e.asm.testInflightSourceAck = func(string) error { return errors.New("test: the confirmation was lost") }
-	e.asm.mu.Unlock()
-	if err := e.c.mqttProcessPubRec(f.pi, mqttReasonSuccess); err != nil {
-		t.Fatal(err)
-	}
-	testCustodyEventually(t, "the PUBREC to retire the source on a pubrel_ready register", func() bool {
-		r, _ := f.register(t)
-		return r != nil && r.State == mqttInflightPubRelReady && r.PubRelStreamSeq != 0 && r.Retired
-	})
-	r, _ := f.register(t)
-	if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, r.Dur, false, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete the source consumer: %v", err)
-	}
-	if st := e.asm.inflightSourceState(r); st != mqttInflightSourceLost {
-		t.Fatalf("fixture: a source whose consumer is gone reads %v, want Lost", st)
-	}
-
-	restored := testColdResume(t, e)
-	restored.mu.Lock()
-	restored.c, restored.pubRelSubscribed = e.c, true
-	restored.mu.Unlock()
-	e.c.mqtt.sess, e.sess = restored, restored
-	testAcceptRigConnection(t, e.asm, restored, e.c)
-	if cur, _ := f.register(t); cur == nil || !cur.Retired || cur.Nonce != f.nonce {
-		t.Fatalf("the cold resume did not leave the retired register standing: %+v", cur)
-	}
-	if testCustodyMints(restored, f.pi) == f.pi {
-		t.Fatal("an identifier the client may hold became allocatable")
-	}
-
-	testDeliverPubRelCorrelated(t, e, f.pi, testInflightAckSubject(r.PubRelDurable, r.PubRelStreamSeq, 1),
-		r.Nonce, r.Dur, r.Seq)
-	e.s.finishOwedActions()
-	testCustodyEventually(t, "the PUBREL action to drain", func() bool {
-		cur, _ := f.register(t)
-		return cur != nil && cur.ActionToken == _EMPTY_
-	})
-	e.c.mqttProcessPubComp(f.pi)
-	e.s.finishOwedTerminals()
-	testCustodyEventually(t, "PUBCOMP to remove the register, the retirement and the exclusion", func() bool {
-		cur, _ := f.register(t)
-		restored.mu.Lock()
-		retired := restored.srcAckOwed[mqttDeferredKey{jsDur: r.Dur, sseq: r.Seq}] != nil
-		restored.mu.Unlock()
-		return cur == nil && !retired && testCustodyMints(restored, f.pi) == f.pi
-	})
-	if testVoidVerdict(restored, f.nonce) {
-		t.Error("a transmitted exchange was called void")
 	}
 }

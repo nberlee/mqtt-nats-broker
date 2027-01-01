@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // THE PUBREC INTENT OUTCOME IS CLASSIFIED (issue #100, holistic review round 1, finding 4; C13
@@ -29,16 +27,17 @@ import (
 // pre-fix rollback gate read it as proof: a definitely-failed intent kept its empty
 // placeholder, rolled nothing back and enrolled nothing.
 
-// testIntentEnv drives a real QoS 2 delivery to the point where its PUBREC can arrive, and
+// testIntentEnv admits a self-contained QoS 2 exchange to the point where its PUBREC can arrive, and
 // wraps the intent's write and the slot's load so a test can shape the intent's outcome.
 //
-// The obligation is ADMITTED, as production admits it, so the intent is the ATOMIC
-// exchange-and-slot advance — which the register store seam never sees. The intent hook sits on
-// the advance's own seam (testAckAdvance), and fired proves each scenario reached it.
+// The intent is the ATOMIC exchange-and-slot advance, which also creates the canonical PUBREL — a
+// write the register store seam never sees. The intent hook sits on the advance's own seam
+// (testAckAdvance), and fired proves each scenario reached it.
 type testIntentEnv struct {
 	*testInflightEnv
 	pi        uint16
 	slotSubj  string
+	relSubj   string // the canonical PUBREL's subject
 	intentCAS func(write func() (uint64, error)) (uint64, error)
 	fired     atomic.Int64
 	failLoads atomic.Bool
@@ -48,10 +47,15 @@ type testIntentEnv struct {
 func testNewIntentEnv(t *testing.T, clientID string) *testIntentEnv {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
-	e.subscribePubRel(t) // $MQTT_out is interest-retained: a store with no consumer keeps nothing
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.trackAdmitted(t, dur, 31, 2)
-	ie := &testIntentEnv{testInflightEnv: e, pi: pi, slotSubj: mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)}
+	testReadyForRealPubRelDelivery(t, e)
+	e.c.mqtt.proto = mqttProtoLevel5
+	pi := e.trackStored(t, 2)
+	reg, _ := e.loadRegister(t, pi)
+	if reg == nil {
+		t.Fatal("fixture: the admitted exchange has no register")
+	}
+	ie := &testIntentEnv{testInflightEnv: e, pi: pi, slotSubj: mqttInflightSubject(e.sess.idHash, e.sess.gen, pi),
+		relSubj: mqttRetainedRelSubject(e.sess.idHash, e.sess.gen, reg.Lin)}
 	e.asm.mu.Lock()
 	e.asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		if req.To != mqttExchangePubRecObserved || req.Register == nil ||
@@ -78,9 +82,9 @@ func testNewIntentEnv(t *testing.T, clientID string) *testIntentEnv {
 		return e.asm.jsa.loadInflightRecord(subject)
 	}
 	e.asm.mu.Unlock()
-	e.c.mqtt = &mqtt{sess: e.sess, proto: mqttProtoLevel5}
+	// The connection's PUBREL queue is another goroutine's, so a PUBREL the handler licenses stays in it.
 	e.sess.mu.Lock()
-	e.sess.c = e.c
+	e.c.mqtt.order.relsOwned = true
 	e.sess.mu.Unlock()
 	t.Cleanup(func() {
 		e.sess.mu.Lock()
@@ -97,10 +101,25 @@ func (ie *testIntentEnv) maps() (pubrel *mqttPending, published bool) {
 	return ie.sess.pendingPubRel[ie.pi], published
 }
 
-func (ie *testIntentEnv) pubRelStored(t *testing.T) bool {
+// pubRel reports whether the exchange's canonical PUBREL is stored, and whether the PUBREC licensed its
+// sending.
+func (ie *testIntentEnv) pubRel(t *testing.T) (stored, licensed bool) {
 	t.Helper()
-	smsg, err := ie.asm.jsa.loadLastMsgFor(mqttOutStreamName, ie.sess.pubRelSubject)
-	return err == nil && smsg != nil
+	stored = testCanonicalStands(t, ie.testInflightEnv, ie.relSubj)
+	ie.sess.mu.Lock()
+	defer ie.sess.mu.Unlock()
+	for _, q := range ie.c.mqtt.order.rels {
+		licensed = licensed || q.pi == ie.pi
+	}
+	return stored, licensed
+}
+
+// requirePubRel requires the canonical PUBREL stored and its sending licensed.
+func (ie *testIntentEnv) requirePubRel(t *testing.T) {
+	t.Helper()
+	if stored, licensed := ie.pubRel(t); !stored || !licensed {
+		t.Fatalf("the PUBREL record must have been stored and its sending licensed: stored=%v licensed=%v", stored, licensed)
+	}
 }
 
 // (a) DEFINITELY NOT RECORDED: the intent write is refused without landing. Nothing may be
@@ -122,15 +141,15 @@ func TestMQTTPubRecDefinitelyUnrecordedIntentRollsBack(t *testing.T) {
 	if rel != nil || !published {
 		t.Fatalf("the PUBREC must roll back: placeholder=%+v publish-tracked=%v", rel, published)
 	}
-	if ie.pubRelStored(t) {
-		t.Fatal("a PUBREL was stored under a slot that still reads PUBLISH")
+	if stored, licensed := ie.pubRel(t); stored || licensed {
+		t.Fatalf("a PUBREL was stored (%v) or licensed (%v) under a slot that still reads PUBLISH", stored, licensed)
 	}
 	if cur, _, _ := ie.asm.jsa.loadInflightRecord(ie.slotSubj); cur == nil || cur.State != mqttInflightPublish {
 		t.Fatalf("the slot must still read PUBLISH: %+v", cur)
 	}
 }
 
-// (b) LANDED, RESPONSE LOST: the reread proves the intent durable, so the store proceeds and
+// (b) LANDED, RESPONSE LOST: the reread proves the intent durable, so the PUBREL is licensed and
 // nothing rolls back. Mutation M99: never return Confirmed from the resolution.
 func TestMQTTPubRecLandedIntentWithALostResponseProceeds(t *testing.T) {
 	t.Parallel()
@@ -153,15 +172,13 @@ func TestMQTTPubRecLandedIntentWithALostResponseProceeds(t *testing.T) {
 	if rel == nil || published {
 		t.Fatalf("the exchange must be past PUBREC: placeholder=%+v publish-tracked=%v", rel, published)
 	}
-	if !ie.pubRelStored(t) {
-		t.Fatal("the PUBREL record must have been stored")
-	}
+	ie.requirePubRel(t)
 }
 
 // (c) UNRESOLVED: the intent landed and the resolving read failed too. Neither continuation
-// is safe, so neither is taken — no store, no rollback, the placeholder kept — and the
-// resolver, once reads recover, proves the intent and L1 rebuilds the record. Mutation M100:
-// let an unresolved intent take the rollback.
+// is safe, so neither is taken — no PUBREL licensed, no rollback, the placeholder kept — and the
+// resolver, once reads recover, proves the intent and keeps the entry the PUBREC installed, whose
+// PUBREL goes out at the resume. Mutation M100: let an unresolved intent take the rollback.
 func TestMQTTPubRecUnresolvedIntentIsResolvedLater(t *testing.T) {
 	t.Parallel()
 	ie := testNewIntentEnv(t, "intent-unresolved")
@@ -182,38 +199,50 @@ func TestMQTTPubRecUnresolvedIntentIsResolvedLater(t *testing.T) {
 		t.Fatalf("an unresolved intent must KEEP the placeholder and not roll back: placeholder=%+v "+
 			"publish-tracked=%v", rel, published)
 	}
-	if ie.pubRelStored(t) {
-		t.Fatal("nothing may be stored while the intent is unresolved")
+	if _, licensed := ie.pubRel(t); licensed {
+		t.Fatal("no PUBREL may be licensed while the intent is unresolved")
+	}
+	owed := func() int {
+		ie.s.owedIntentsMu.Lock()
+		defer ie.s.owedIntentsMu.Unlock()
+		return len(ie.s.owedIntents)
+	}
+	if owed() == 0 {
+		t.Fatal("an unresolved intent must have an owner")
 	}
 
 	ie.failLoads.Store(false)
 	deadline := time.Now().Add(15 * time.Second)
-	for !ie.pubRelStored(t) {
+	for owed() != 0 {
 		if time.Now().After(deadline) {
-			t.Fatal("the resolver never proved the landed intent, so L1 never rebuilt the record")
+			t.Fatal("the resolver never proved the landed intent")
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if _, published := ie.maps(); published {
-		t.Fatal("a resolved-landed intent must never be rolled back to PUBLISH")
+	if rel, published := ie.maps(); rel == nil || published {
+		t.Fatalf("a resolved-landed intent must never be rolled back to PUBLISH: placeholder=%+v publish-tracked=%v",
+			rel, published)
+	}
+	if stored, _ := ie.pubRel(t); !stored {
+		t.Fatal("the landed intent must have stored its canonical PUBREL")
 	}
 }
 
-// (d) The resolver's rollback is guarded exactly as the live one: a placeholder a PUBREL
-// delivery FILLED in the meantime is never undone. The positive control proves the same
-// resolver does roll back an unfilled one, so "kept" below is not a resolver that never ran.
-// Mutation M101: drop the resolver's empty-placeholder guard.
-func TestMQTTPubRecIntentResolverNeverUndoesAFilledEntry(t *testing.T) {
+// (d) The resolver's rollback is bound to the placeholder of its own PUBREC: an entry installed in its
+// place in the meantime, as a resume does, is never undone. The positive control proves the same
+// resolver does roll back its own, so "kept" below is not a resolver that never ran.
+// Mutation M101: drop the resolver's placeholder guard.
+func TestMQTTPubRecIntentResolverNeverUndoesAReplacedEntry(t *testing.T) {
 	t.Parallel()
-	for _, filled := range []bool{false, true} {
-		filled := filled
-		name := "an unfilled placeholder rolls back"
-		if filled {
-			name = "a filled entry is preserved"
+	for _, replaced := range []bool{false, true} {
+		replaced := replaced
+		name := "its own placeholder rolls back"
+		if replaced {
+			name = "a replaced entry is preserved"
 		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			ie := testNewIntentEnv(t, "intent-filled")
+			ie := testNewIntentEnv(t, "intent-replaced")
 			ie.intentCAS = func(func() (uint64, error)) (uint64, error) {
 				// NOT landed, and the reread is unavailable: unresolved, and when reads
 				// recover the resolver finds the slot still in PUBLISH.
@@ -226,9 +255,12 @@ func TestMQTTPubRecIntentResolverNeverUndoesAFilledEntry(t *testing.T) {
 			if ie.fired.Load() == 0 {
 				t.Fatal("the fixture never reached the intent's write, so nothing was injected")
 			}
-			if filled {
+			var successor *mqttPending
+			if replaced {
 				ie.sess.mu.Lock()
-				ie.sess.pendingPubRel[ie.pi].jsAckSubject = "$JS.ACK.filled.by.a.delivery"
+				entry := *ie.sess.pendingPubRel[ie.pi]
+				successor = &entry
+				ie.sess.pendingPubRel[ie.pi] = successor
 				ie.sess.mu.Unlock()
 			}
 			before := ie.loadsOK.Load()
@@ -243,9 +275,9 @@ func TestMQTTPubRecIntentResolverNeverUndoesAFilledEntry(t *testing.T) {
 			deadline = time.Now().Add(5 * time.Second)
 			for {
 				rel, published := ie.maps()
-				if filled {
-					if rel == nil || rel.jsAckSubject == _EMPTY_ || published {
-						t.Fatalf("the resolver undid a filled PUBREL entry: placeholder=%+v publish-tracked=%v",
+				if replaced {
+					if rel != successor || published {
+						t.Fatalf("the resolver undid an entry that is not its placeholder: entry=%+v publish-tracked=%v",
 							rel, published)
 					}
 					if time.Now().After(deadline) {
@@ -254,7 +286,7 @@ func TestMQTTPubRecIntentResolverNeverUndoesAFilledEntry(t *testing.T) {
 				} else if rel == nil && published {
 					return // rolled back: the resolver ran and chose the rollback
 				} else if time.Now().After(deadline) {
-					t.Fatalf("the resolver never rolled back an unfilled placeholder: placeholder=%+v "+
+					t.Fatalf("the resolver never rolled back its placeholder: placeholder=%+v "+
 						"publish-tracked=%v", rel, published)
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -264,8 +296,8 @@ func TestMQTTPubRecIntentResolverNeverUndoesAFilledEntry(t *testing.T) {
 }
 
 // (e) AN ACKNOWLEDGED ADVANCE IS THE PROOF. The batch lands and its success is returned, and only
-// then do slot reads fail: the PUBREC completes — the PUBREL is stored, nothing rolls back —
-// because no read stands between an acknowledged intent and the store. Requiring a readback here
+// then do slot reads fail: the PUBREC completes — the PUBREL is licensed, nothing rolls back —
+// because no read stands between an acknowledged intent and the PUBREL. Requiring a readback here
 // would turn a durable intent into a closed connection. Mutation M6: return the resolving
 // re-read's outcome instead of Confirmed after an acknowledged batch.
 func TestMQTTPubRecAcknowledgedAdvanceProceedsDespiteAFailedReadback(t *testing.T) {
@@ -290,9 +322,7 @@ func TestMQTTPubRecAcknowledgedAdvanceProceedsDespiteAFailedReadback(t *testing.
 	if rel == nil || published {
 		t.Fatalf("the exchange must be past PUBREC: placeholder=%+v publish-tracked=%v", rel, published)
 	}
-	if !ie.pubRelStored(t) {
-		t.Fatal("the PUBREL record must have been stored")
-	}
+	ie.requirePubRel(t)
 }
 
 // testPubRecWaits arms the backoff seam: every wait the advance would sleep is recorded instead,
@@ -357,9 +387,7 @@ func TestMQTTPubRecAdvanceReattemptsAfterRefusals(t *testing.T) {
 			if rel, published := ie.maps(); rel == nil || published {
 				t.Fatalf("the exchange must be past PUBREC: placeholder=%+v publish-tracked=%v", rel, published)
 			}
-			if !ie.pubRelStored(t) {
-				t.Fatal("the PUBREL record must have been stored")
-			}
+			ie.requirePubRel(t)
 			if cur, _, _ := ie.asm.jsa.loadInflightRecord(ie.slotSubj); cur == nil || !mqttInflightPastPubRec(cur.State) {
 				t.Fatalf("the slot must be past PUBREC: %+v", cur)
 			}
@@ -391,7 +419,7 @@ func TestMQTTPubRecAdvanceExhaustsAfterEightAttempts(t *testing.T) {
 
 // EXHAUSTION CONCLUDES NOTHING BY ITSELF. The LAST attempt commits and its response is lost: the
 // resolving re-read finds the intent durable and the PUBREC completes. With the re-read also
-// unavailable the outcome is Unresolved — nothing stored, nothing rolled back.
+// unavailable the outcome is Unresolved — no PUBREL licensed, nothing rolled back.
 func TestMQTTPubRecAdvanceLastAttemptIsResolvedNotAssumed(t *testing.T) {
 	t.Parallel()
 	for _, readable := range []bool{true, false} {
@@ -423,9 +451,10 @@ func TestMQTTPubRecAdvanceLastAttemptIsResolvedNotAssumed(t *testing.T) {
 				if err != nil {
 					t.Fatalf("a landed last attempt must let the PUBREC complete, got %v", err)
 				}
-				if rel == nil || published || !ie.pubRelStored(t) {
+				if rel == nil || published {
 					t.Fatalf("the PUBREC must complete: placeholder=%+v publish-tracked=%v", rel, published)
 				}
+				ie.requirePubRel(t)
 				return
 			}
 			if !errors.Is(err, errMQTTPubRelIntentNotRecorded) {
@@ -434,6 +463,9 @@ func TestMQTTPubRecAdvanceLastAttemptIsResolvedNotAssumed(t *testing.T) {
 			if rel == nil || published {
 				t.Fatalf("an unresolved intent must KEEP the placeholder and not roll back: placeholder=%+v "+
 					"publish-tracked=%v", rel, published)
+			}
+			if _, licensed := ie.pubRel(t); licensed {
+				t.Fatal("no PUBREL may be licensed while the intent is unresolved")
 			}
 		})
 	}
@@ -458,8 +490,7 @@ func TestMQTTPubRecAdvanceReadsFreshAfterEachWait(t *testing.T) {
 			var other *mqttInflightRecord
 			if what == "authority" {
 				// A second obligation whose own acknowledgement moves the authority.
-				dur := ie.sess.idHash + "_" + nuid.Next()
-				opi := ie.trackAdmitted(t, dur, 32, 2)
+				opi := ie.trackStored(t, 2)
 				otherSubj = mqttInflightSubject(ie.sess.idHash, ie.sess.gen, opi)
 				cur, smsg, err := ie.asm.jsa.loadInflightRecord(otherSubj)
 				if err != nil || cur == nil || smsg == nil {
@@ -492,7 +523,7 @@ func TestMQTTPubRecAdvanceReadsFreshAfterEachWait(t *testing.T) {
 								return send()
 							}
 							moving.Store(true)
-							// The second obligation is ordinary, so QoS 2: its own ending
+							// The second obligation is QoS 2 too: its own ending
 							// acknowledgement at the PUBLISH is a refused PUBREC (Rejected).
 							_, aerr := ie.sess.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 								ID: ie.sess.id, Epoch: ie.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(),
@@ -533,9 +564,7 @@ func TestMQTTPubRecAdvanceReadsFreshAfterEachWait(t *testing.T) {
 				t.Fatalf("the advance was attempted %d times, want %d", got, want)
 			}
 			testCheckPubRecWaits(t, *waits, want-1)
-			if !ie.pubRelStored(t) {
-				t.Fatal("the PUBREL record must have been stored")
-			}
+			ie.requirePubRel(t)
 		})
 	}
 }

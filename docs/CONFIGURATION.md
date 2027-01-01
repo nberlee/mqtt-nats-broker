@@ -15,7 +15,7 @@ equivalent. Installation and the NATS prerequisites are in
 | `-nats-pass` | `MQTTNB_NATS_PASS` | | NATS password (service conn) |
 | `-nats-name` | `MQTTNB_NATS_NAME` | `mqtt-nats-broker` | Connection name |
 | `-js-domain` | `MQTTNB_JS_DOMAIN` | | JetStream domain; a single subject token. Baked into session subjects, so changing it later orphans existing sessions ([details](ARCHITECTURE.md#jetstream-domain)) |
-| `-stream-replicas` | `MQTTNB_STREAM_REPLICAS` | none, required | JetStream replicas of the six broker-owned streams: the JetStream cluster size (normally 3 for HA), `1` for a single server. Every existing broker-owned stream must have exactly this count ([details](#stream-replicas)) |
+| `-stream-replicas` | `MQTTNB_STREAM_REPLICAS` | none, required | JetStream replicas of the five broker-owned streams: the JetStream cluster size (normally 3 for HA), `1` for a single server. Every existing broker-owned stream must have exactly this count ([details](#stream-replicas)) |
 | `-host` | `MQTTNB_HOST` | `0.0.0.0` | MQTT listen host |
 | `-port` | `MQTTNB_PORT` | `1883` | MQTT listen port |
 | `-max-conns` | `MQTTNB_MAX_CONNS` | `0` (∞) | Max concurrent clients |
@@ -89,7 +89,7 @@ less outstanding data.
 
 `-max-ack-pending` supplies the push window for newly created QoS 1/2 consumers. A new
 non-shared subscription consumer's window is reduced further by the client's Receive
-Maximum when that is lower. Existing non-shared subscription and PUBREL consumers retain
+Maximum when that is lower. Existing non-shared subscription consumers retain
 their configured windows across reconnects, takeovers and restarts; recreating a missing
 consumer uses the running broker's setting.
 
@@ -105,7 +105,7 @@ the client's Receive Maximum. Lowering that cap does not necessarily lower an ex
 durable's JetStream push window.
 
 The 65535 cumulative check is an admission check against charges recorded by the current
-in-memory session object, including charges for PUBREL consumer creation and shared-group
+in-memory session object, including charges for shared-group
 joins. Recorded charges are refunded when released. Restoring an existing consumer does
 not add its window to this accounting, and subsequent changes to a shared durable's window
 do not recompute earlier members' charges. Consequently, this check does not cap the sum
@@ -123,7 +123,7 @@ service connection instead, and gives up per-client NATS authorization
 
 ## Stream replicas
 
-`-stream-replicas` is the JetStream replica count of the six streams the broker creates
+`-stream-replicas` is the JetStream replica count of the five streams the broker creates
 in its account, and every durable consumer inherits it. It is the setting that makes
 broker state survive the loss of a NATS server, so an HA deployment sets it explicitly:
 normally `3` on a three-server JetStream cluster.
@@ -138,8 +138,8 @@ The count is also checked: at startup every existing broker-owned stream must ha
 exactly that many replicas, or the broker refuses to start. Changing the setting
 therefore does not change existing streams. The supported way to move to another count
 is the one for any nonconforming stream bundle: stop every broker for the account,
-delete all six streams, and restart with the new value. That discards every session,
-retained message and in-flight QoS state ([Operations](OPERATIONS.md#the-six-streams)).
+delete all five streams, and restart with the new value. That discards every session,
+retained message and in-flight QoS state ([Operations](OPERATIONS.md#the-five-streams)).
 
 In the Helm chart the embedded topology sets the count itself, `1` for one server and
 the peer count for a cluster; the external topology requires `broker.streamReplicas`

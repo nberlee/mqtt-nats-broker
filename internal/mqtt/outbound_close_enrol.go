@@ -30,7 +30,7 @@ import (
 //
 // # No durable is enrolled by a closure
 //
-// A source or PUBREL consumer was provisioned as a resource of its generation, with its cleanup
+// A source consumer was provisioned as a resource of its generation, with its cleanup
 // duty, before its CREATE, and the recovery executor retires it from that record. A shared group
 // consumer is held by several generations at once: a generation's ACQUISITIONS of it are released
 // by the closing from the generation's own acquisition ledger in the $MQTT.shared. space

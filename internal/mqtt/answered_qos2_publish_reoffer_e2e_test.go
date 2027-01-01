@@ -4,6 +4,7 @@ package mqtt
 
 import (
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -12,10 +13,10 @@ import (
 // issue #117: a QoS 2 PUBLISH was re-sent after the client's PUBREC, in two shapes with one root,
 // a source re-offer racing the acknowledgement of its exchange.
 //
-//   - Shape A: the re-offer opened a send section on the SAME identifier before the PUBREC was
-//     processed, and the section's write executed after it: PUBREC, PUBLISH DUP, PUBREL.
-//   - Shape B: the re-offer arrived after the PUBREC handoff removed the source's link, and was
-//     admitted under a FRESH identifier: the payload delivered twice, after its PUBREL.
+//   - Shape A: the re-offer had the PUBLISH sent again under the SAME identifier before the PUBREC was
+//     processed, and the write executed after it: PUBREC, PUBLISH DUP, PUBREL.
+//   - Shape B: the re-offer arrived once the PUBREC had been processed, and was admitted under a FRESH
+//     identifier: the payload delivered twice, after its PUBREL.
 //
 // Every test here forces its re-offer with a NAK on the source's own reply and holds the window
 // open with a seam, so none of them races AckWait (which is set far beyond the test). Each
@@ -117,9 +118,10 @@ func (rig *reofferRig) waitFor(what string, cond func(sess *mqttSession) bool) {
 	rig.t.Fatalf("fixture: %s never happened", what)
 }
 
-func reofferHandoff(pi uint16) func(sess *mqttSession) bool {
+// reofferAt is the exchange at pi standing at phase s in the session's window.
+func reofferAt(pi uint16, s string) func(sess *mqttSession) bool {
 	return func(sess *mqttSession) bool {
-		return sess.pendingPublish[pi] == nil && sess.pendingPubRel[pi] != nil
+		return sess.win != nil && sess.win.t.byPI[pi] != nil && sess.win.t.byPI[pi].rec.S == s
 	}
 }
 
@@ -183,22 +185,26 @@ func reofferAwait(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-// holdHandoff holds the next successful PUBREC of this session just after its handoff unlock.
-func (rig *reofferRig) holdHandoff(pi uint16) (reached, release chan struct{}) {
+// holdRelease holds the window write that records the PUBREC of pi: the PUBREC is taken, and its PUBREL
+// and its source's acknowledgement are still to come.
+func (rig *reofferRig) holdRelease(pi uint16) (reached, release chan struct{}) {
 	reached, release = make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	h := func(hpi uint16) {
-		if hpi != pi {
-			return
+	mqttTestQoS2WindowStoreHook.Set(func(_ string, body []byte) error {
+		rec, err := mqttDecodeQoS2Window(body)
+		if err != nil || !slices.ContainsFunc(rec.E, func(e mqttQoS2WindowEntry) bool {
+			return e.P == pi && e.S == mqttQoS2WinReleased
+		}) {
+			return nil
 		}
 		once.Do(func() {
 			close(reached)
 			<-release
 		})
-	}
-	mqttTestPubRecHandoffV.Store(&h)
+		return nil
+	})
 	rig.t.Cleanup(func() {
-		mqttTestPubRecHandoffV.Store(nil)
+		mqttTestQoS2WindowStoreHook.Set(nil)
 		select {
 		case <-release:
 		default:
@@ -208,20 +214,20 @@ func (rig *reofferRig) holdHandoff(pi uint16) (reached, release chan struct{}) {
 	return reached, release
 }
 
-// holdNextSection parks the next send section of this session for pi at the intent window, the
-// last point before its write.
+// holdNextSection parks the next PUBLISH the session's window is about to write for pi, at the last
+// point before its write.
 func (rig *reofferRig) holdNextSection(pi uint16) (parked, release chan struct{}) {
 	parked, release = make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	restore := setMQTTTestMarkerSendWindowHook(func(sess *mqttSession, hpi uint16, window string) bool {
-		if sess.id != rig.clientID || hpi != pi || window != mqttMarkerSendIntent {
-			return true
+	prev := mqttTestWindowFrameHook.Get()
+	mqttTestWindowFrameHook.Set(func(sess *mqttSession, packet byte, hpi uint16) {
+		if sess.id != rig.clientID || hpi != pi || packet != mqttPacketPub {
+			return
 		}
 		once.Do(func() {
 			close(parked)
 			<-release
 		})
-		return true
 	})
 	rig.t.Cleanup(func() {
 		select {
@@ -229,7 +235,7 @@ func (rig *reofferRig) holdNextSection(pi uint16) (parked, release chan struct{}
 		default:
 			close(release)
 		}
-		restore()
+		mqttTestWindowFrameHook.Set(prev)
 	})
 	return parked, release
 }
@@ -258,7 +264,7 @@ func (rig *reofferRig) readQoS2V5() uint16 {
 }
 
 // resumeHoldingSection reconnects the MQTT 5.0 subscriber with its session and returns once the
-// resumed send section for pi is held at its last point before the write. That section is the
+// resumed retransmission of pi is held at its last point before the write. That one is the
 // only one that can be open under an identifier a 5.0 client already received: a connection that
 // holds the PUBLISH is never resent it ([MQTT-4.4.0-1]).
 func (rig *reofferRig) resumeHoldingSection(o *Options, pi uint16) (release chan struct{}) {
@@ -272,21 +278,19 @@ func (rig *reofferRig) resumeHoldingSection(o *Options, pi uint16) (release chan
 		rig.t.Fatalf("fixture: the reconnect must resume the session: reason %x present %v", rc, present)
 	}
 	rig.c, rig.r = c, r
-	reofferAwait(rig.t, parked, "the resumed section reaching its write")
+	reofferAwait(rig.t, parked, "the resumed retransmission reaching its write")
 	return release
 }
 
-// refusePubRec answers pi with a refused PUBREC (reason 0x80) and returns once the refusal has
-// parked its identifier-freeing settlement on the open section.
+// refusePubRec answers pi with a refused PUBREC (reason 0x80) and returns once the refusal has ended the
+// exchange in the window. rig.sess is the resumed session from then on.
 func (rig *reofferRig) refusePubRec(pi uint16) {
 	rig.t.Helper()
+	rig.sess = testMQTTResidentSession(rig.t, rig.s, rig.clientID)
 	if _, err := testMQTTWrite(rig.c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
 		rig.t.Fatalf("writing the refused PUBREC: %v", err)
 	}
-	rig.waitFor("the refused PUBREC parking its settlement", func(sess *mqttSession) bool {
-		ack := sess.pendingPublish[pi]
-		return ack != nil && ack.sendSettle.kind == mqttSendSettlePubRecFailed
-	})
+	rig.waitFor("the refused PUBREC ending the exchange", reofferAt(pi, mqttQoS2WinEnded))
 }
 
 func subscriber311(t *testing.T, clientID string, qos byte) func(o *Options) (net.Conn, *mqttReader) {
@@ -299,9 +303,9 @@ func subscriber311(t *testing.T, clientID string, qos byte) func(o *Options) (ne
 	}
 }
 
-// T1, shape B inside the handler: the re-offer is released while the PUBREC handler is held
-// after its handoff, before its durable intent and long before the source acknowledgement.
-func TestReofferInsideThePubRecHandlerIsNotAdmittedAgain(t *testing.T) {
+// Shape B before the PUBREC is recorded: the re-offer is released while the window's write of the PUBREC
+// is held, so before the PUBREL and long before the source's acknowledgement.
+func TestReofferBeforeThePubRecIsRecordedIsNotAdmittedAgain(t *testing.T) {
 	const id = "f115-t1"
 	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
 	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQoS2, []byte("payload"))
@@ -310,22 +314,22 @@ func TestReofferInsideThePubRecHandlerIsNotAdmittedAgain(t *testing.T) {
 	rig.nakSource()
 	reofferAwait(t, park.parked, "the forced re-offer reaching the delivery callback")
 
-	reached, releaseHandler := rig.holdHandoff(pi)
+	reached, releaseWrite := rig.holdRelease(pi)
 	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
-	reofferAwait(t, reached, "the PUBREC handler reaching its handoff")
-	rig.waitFor("the PUBREC handoff", reofferHandoff(pi))
+	reofferAwait(t, reached, "the window's write of the PUBREC")
 
 	close(park.release)
 	reofferAwait(t, park.done, "the re-offer callback returning")
-	close(releaseHandler)
+	testMQTTExpectNothing(t, rig.r)
+	close(releaseWrite)
 
 	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, pi)
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// T2, shape B after the handler: the re-offer was dispatched before the source acknowledgement
-// and reaches the callback only after the handler confirmed it and the PUBREL went out.
+// Shape B after the PUBREL: the re-offer was dispatched before the PUBREC and reaches the callback only
+// after the PUBREL went out.
 func TestStaleReofferAfterTheSourceAckIsNotAdmittedAgain(t *testing.T) {
 	const id = "f115-t2"
 	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
@@ -337,8 +341,6 @@ func TestStaleReofferAfterTheSourceAckIsNotAdmittedAgain(t *testing.T) {
 
 	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
-	// The read loop handles packets in order, so a PINGRESP proves the PUBREC handler, and with
-	// it the confirmed source acknowledgement, has returned.
 	testMQTTFlush(t, rig.c, nil, rig.r)
 
 	close(park.release)
@@ -348,8 +350,8 @@ func TestStaleReofferAfterTheSourceAckIsNotAdmittedAgain(t *testing.T) {
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// T3, shape A: a retransmission section opened before the PUBREC and held at its last point
-// before the write does not write once the PUBREC has been processed.
+// Shape A: a retransmission the window decided before the PUBREC, held at its last point before the write,
+// is not written once the PUBREC has been processed.
 func TestSectionOpenAtPubRecDoesNotWrite(t *testing.T) {
 	const id = "f115-t3"
 	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
@@ -357,10 +359,10 @@ func TestSectionOpenAtPubRecDoesNotWrite(t *testing.T) {
 
 	parked, release := rig.holdNextSection(pi)
 	rig.nakSource()
-	reofferAwait(t, parked, "the retransmission section reaching its write")
+	reofferAwait(t, parked, "the retransmission reaching its write")
 
 	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
-	rig.waitFor("the PUBREC handoff", reofferHandoff(pi))
+	rig.waitFor("the PUBREC being taken", reofferAt(pi, mqttQoS2WinReleased))
 	close(release)
 
 	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
@@ -368,42 +370,13 @@ func TestSectionOpenAtPubRecDoesNotWrite(t *testing.T) {
 	testMQTTExpectNothing(t, rig.r)
 }
 
-// T3b, the answer's TIMING: the open section is released and runs to its end while the PUBREC
-// handler is still held right after its handoff, so the answer must already be on the section's
-// output in the handoff's own critical section.
-func TestSectionIsAnsweredInTheHandoffsCriticalSection(t *testing.T) {
-	const id = "f115-t3b"
-	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQoS2, []byte("payload"))
-
-	parked, release := rig.holdNextSection(pi)
-	rig.nakSource()
-	reofferAwait(t, parked, "the retransmission section reaching its write")
-
-	reached, releaseHandler := rig.holdHandoff(pi)
-	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
-	reofferAwait(t, reached, "the PUBREC handler reaching its handoff")
-
-	close(release)
-	rig.waitFor("the retransmission section ending", func(sess *mqttSession) bool {
-		h := sess.sendsInFlight[pi]
-		return h == nil || h.pubIdent == _EMPTY_
-	})
-	close(releaseHandler)
-
-	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, pi)
-	testMQTTExpectNothing(t, rig.r)
-}
-
-// T4b, shape A on a REFUSED PUBREC (MQTT 5, reason 0x80): the exchange ends without a PUBREL,
-// and the open section must not write the refused PUBLISH either.
+// Shape A on a REFUSED PUBREC (MQTT 5, reason 0x80): the exchange ends without a PUBREL, and the held
+// retransmission must not write the refused PUBLISH either.
 //
-// The section is the RESUME's: an MQTT 5.0 connection that already holds the PUBLISH is never
-// resent it ([MQTT-4.4.0-1]), so on 5.0 the only section that can be open under a received
-// identifier is one on a reconnected session. The client received the PUBLISH on its first
-// connection, reconnects with its session, and refuses the exchange from its own state while
-// the resumed section is still before its write.
+// The retransmission is the RESUME's: an MQTT 5.0 connection that already holds the PUBLISH is never
+// resent it ([MQTT-4.4.0-1]). The client received the PUBLISH on its first connection, reconnects with
+// its session, and refuses the exchange from its own state while the retransmission is still before its
+// write.
 func TestSectionOpenAtFailedPubRecDoesNotWrite(t *testing.T) {
 	const id = "f115-t4b"
 	rig, o := reofferStart(t, id, 2, subscriber5(t, id))
@@ -412,7 +385,7 @@ func TestSectionOpenAtFailedPubRecDoesNotWrite(t *testing.T) {
 	release := rig.resumeHoldingSection(o, pi)
 	rig.refusePubRec(pi)
 	close(release)
-	rig.waitFor("the section ending", func(sess *mqttSession) bool { return sess.pendingPublish[pi] == nil })
+	rig.waitFor("the exchange leaving the window", func(sess *mqttSession) bool { return sess.win.t.byPI[pi] == nil })
 
 	testMQTTExpectNothing(t, rig.r)
 }

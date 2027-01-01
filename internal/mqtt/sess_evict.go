@@ -295,7 +295,7 @@ func (as *mqttAccountSessionManager) evictDecideOnce(cIDHash string, st *session
 		// Disassociate the client from the session so that on client close,
 		// nothing will be done with regards to cleaning up the session, such as
 		// deleting stream, etc..
-		sess.c = nil
+		sess.dropConnLocked()
 	}
 	// The parked deferred action travels in the capsule so the tail can discharge the Will
 	// this route used to drop on the floor. The expiry does NOT travel with it: it is

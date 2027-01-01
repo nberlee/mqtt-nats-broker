@@ -16,17 +16,16 @@
 // this wrong is already on the record:
 //
 //  1. THE MANIFEST IS KEYED BY TYPE, NOT BY PATH. ConsumerConfig is 35 fields, and
-//     mqttPersistedSession reaches it at THREE sites (Cons, PubRel, Drains.Cons)
-//     with mqttPersistedDrain reaching it at a fifth. Path-keying would therefore carry
-//     140 ConsumerConfig rows inside that one record where type-keying carries 35 — 105
-//     of them duplicates, and five chances for the copies to disagree. A named type is
+//     mqttPersistedSession reaches it at TWO sites (Cons, Drains.Cons)
+//     with mqttPersistedDrain reaching it again. Path-keying would therefore carry
+//     duplicate ConsumerConfig rows inside that one record, which could disagree. A named type is
 //     dispositioned ONCE and every embedding site inherits it; the site is itself a row
 //     asserting which type it embeds.
 //
 //  2. A `json:` TAG IS NOT THE TEST OF PERSISTENCE. mqttRetainedMsg carries NO json tags
 //     at all: since issue #60 removed the legacy reader it is persisted as headers, its
 //     `expires` field is persisted and UNEXPORTED, and two of its exported fields are not
-//     persisted at all. A tag-driven walk sees one of the six streams as having no fields
+//     persisted at all. A tag-driven walk sees one of the five streams as having no fields
 //     whatsoever. So the walk covers unexported fields and records each field's ENCODING.
 //
 //  3. A CONTAINER MAY NOT BE A LEAF. Go reflection does not recurse into identities
@@ -298,7 +297,6 @@ func censusManifest() map[string]map[string]censusDisposition {
 		},
 		"Claim":     {kind: identityComposite, compos: "arbitration relation", encoding: encJSON, reason: "see the composite oracle: paired with ClaimSeq"},
 		"ClaimSeq":  {kind: identityComposite, compos: "arbitration relation", encoding: encJSON, reason: "see the composite oracle: paired with Claim"},
-		"Retired":   {kind: notAnIdentity, encoding: encJSON, reason: "a fact about this exchange's source having been retired; names nothing"},
 		"Cancelled": {kind: notAnIdentity, encoding: encJSON, reason: "a fact about this allocation never having been transmitted; names nothing"},
 		"CancelOrigin": {kind: notAnIdentity, encoding: encJSON,
 			reason: "the written provenance of a cancellation (pending-create or occupant), from a closed set, present " +
@@ -330,13 +328,6 @@ func censusManifest() map[string]map[string]censusDisposition {
 				"acceptance can be made to work. Current ownership is proved at admission by Claim " +
 				"equality against the constructor-minted regClaim; recovery installs that claim only " +
 				"after the session acceptance/ordering decision succeeds"},
-		"PubRelDurable": {kind: identityCrossStream, issuer: mqttOutStreamName, encoding: encJSON,
-			reason: "the PUBREL consumer durable that delivers the canonical record, on $MQTT_out. " +
-				"Dispositioned as a cross-stream reference rather than half a composite, following " +
-				"issue #70's row, which carries the pairing: each " +
-				"field is independently a reference into another stream's naming space. It is also " +
-				"what makes a record from a retired generation recognisable as belonging to an " +
-				"exchange that is gone, since the next incarnation uses a different PUBREL subject"},
 		// THE RETAINED ARM (issue #107 7c): exclusive with Dur/Seq, so a register names a copy or a
 		// source delivery, never both.
 		"Payload": {kind: identityLocal, encoding: encJSON,
@@ -359,13 +350,30 @@ func censusManifest() map[string]map[string]censusDisposition {
 			reason: "the canonical PUBREL's identity, minted once per PUBREC decision and compared for EQUALITY " +
 				"with the rel record's own before a replay emits from it or a disposal removes it: the name " +
 				"alone could address a record a later attempt wrote"},
-		"PubRelStreamSeq": {kind: identityCrossStream, issuer: mqttOutStreamName, encoding: encJSON,
-			reason: "an absolute $MQTT_out sequence naming the CANONICAL PUBREL record, so recreating " +
-				"that stream strands it — the hazard class of issue #38's V1 defect. It is " +
-				"taken from the stored message or an exact readback and NEVER from Nats-Msg-Id, a drain " +
-				"attempt counter or the source sequence. Under issue #38 it may not by itself select or " +
-				"authorize a destructive operation: the slot subject and the exchange nonce do that, and " +
-				"this pair identifies WHICH record the exchange is about"},
+	}
+
+	m["mqttQoS2Window"] = map[string]censusDisposition{
+		"V": {kind: notAnIdentity, encoding: encJSON, reason: "the record's own schema version; the decode refuses any other"},
+		"T": {kind: identityLocal, encoding: encJSON,
+			reason: "the tenure whose writer owns the record, minted by an acceptance of this SAME stream's authority and compared for equality only"},
+		"C": {kind: notAnIdentity, encoding: encJSON, reason: "the generation's retirement closed the record; names nothing"},
+		"L": {kind: notAnIdentity, encoding: encJSON, reason: "the last packet identifier allocated, from which a resume picks where to allocate next; no exchange is looked up by it"},
+		"E": {kind: container, elems: "mqttQoS2WindowEntry", encoding: encJSON,
+			reason: "the session's exchanges in flight, each dispositioned under its own type"},
+	}
+	m["mqttQoS2WindowEntry"] = map[string]censusDisposition{
+		"S": {kind: notAnIdentity, encoding: encJSON, reason: "the exchange's phase"},
+		"P": {kind: identityLocal, encoding: encJSON, reason: "the packet identifier, unique within this record, which the decode requires"},
+		"N": {kind: identityLocal, encoding: encJSON, reason: "the exchange's nonce, minted at its admission; it names no other record"},
+		"U": {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON,
+			reason: "WHICH consumer of $MQTT_msgs offered the message, half of the source's key with Q: recreating " +
+				"that stream strands it, and the settlement then finds the consumer absent"},
+		"Q": {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON,
+			reason: "the source's stream sequence, the other half of the key with U"},
+		"D": {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON,
+			reason: "the consumer delivery sequence of the offer the exchange was admitted under, from which a resume " +
+				"rebuilds the source's acknowledgement subject. It selects no record"},
+		"O": {kind: notAnIdentity, encoding: encJSON, reason: "the order of the PUBRELs ([MQTT-4.6.0-4]); names nothing"},
 	}
 
 	m["mqttInflightMarker"] = map[string]censusDisposition{
@@ -559,7 +567,6 @@ func censusManifest() map[string]map[string]censusDisposition {
 		"AcqReleases": {kind: container, elems: "mqttSharedAcqRef", encoding: encJSON,
 			reason: "the RELEASE VERDICTS this session has committed and not yet confirmed released, the VoidedRegs precedent for the shared acquisition ledger. Written by the record transaction that removes a membership or cancels an uncommitted join, executed against the shared ledger by any reader, cleared when the ledger no longer lists the acquisition. The ELEMENTS are references to the shared ledger, on the same stream since the 2026-11-09 merge, dispositioned under mqttSharedAcqRef"},
 		"Cons":   {kind: container, keys: "subscription filters (sids)", elems: "ConsumerConfig", encoding: encJSON, reason: "keys are filters; the values are consumer configurations dispositioned once under their own type"},
-		"PubRel": {kind: embeddedType, embeds: "ConsumerConfig", encoding: encJSON, reason: "this session's PUBREL delivery consumer"},
 		"Gen":    {kind: identityLocal, encoding: encJSON, reason: "the incarnation generation. Issued WITH this record, so it is local to $MQTT_sess; every other stream that carries it holds a cross-stream reference"},
 		"WID":    {kind: identityLocal, encoding: encJSON, reason: "this write's own identity, used by the fork classifier"},
 		"PWID":   {kind: identityLocal, encoding: encJSON, reason: "the parent write's identity; DETECTION only since the write-lineage audit deleted the create side"},
@@ -996,6 +1003,7 @@ func censusRoots() map[string]any {
 	return map[string]any{
 		"mqttInflightRecord":        mqttInflightRecord{},
 		"mqttInflightMarker":        mqttInflightMarker{},
+		"mqttQoS2Window":            mqttQoS2Window{},
 		"mqttPersistedDrainSeq":     mqttPersistedDrainSeq{},
 		"mqttPersistedDrainRelease": mqttPersistedDrainRelease{},
 		"mqttPersistedDrain":        mqttPersistedDrain{},
@@ -1318,16 +1326,7 @@ var censusSample = []censusOracleRow{
 		satisfiedBy: []string{"mqttWillOutbox.OriginSessionSeq", "mqttWillOutbox.OriginSessEpoch"},
 	},
 	{
-		holder: mqttSessStreamName, what: "body PubRelDurable + PubRelStreamSeq", issuer: mqttOutStreamName,
-		satisfiedBy: []string{"mqttInflightRecord.PubRelDurable", "mqttInflightRecord.PubRelStreamSeq"},
-	},
-	{
-		holder: mqttOutStreamName, what: "stored PUBREL: headers Nmqtt-Q2SrcDur/Nmqtt-Q2SrcSeq; Nats-Msg-Id", issuer: mqttStreamName,
-		family: "message headers",
-		reason: "pubrel_correlation.go stores the correlation as headers, deliberately, and the attempt counter in the Nats-Msg-Id exists because a dedup entry outlives its message — so the whole row is the header family",
-	},
-	{
-		holder: mqttSessStreamName, what: "body Dur, Seq", issuer: mqttStreamName + " / " + mqttOutStreamName,
+		holder: mqttSessStreamName, what: "body Dur, Seq", issuer: mqttStreamName,
 		satisfiedBy: []string{"mqttInflightRecord.Dur", "mqttInflightRecord.Seq"},
 	},
 	{
@@ -1336,13 +1335,18 @@ var censusSample = []censusOracleRow{
 		reason:      "issue #70's table recorded this when the register had a stream of its own ($MQTT_inflight); since the 2026-11-09 merge holder and issuer are one stream, and the row stays as the table's record",
 	},
 	{
-		holder: mqttSessStreamName, what: "body PubRel.Durable, Cons[].Durable", issuer: mqttOutStreamName + " / " + mqttStreamName,
+		holder: mqttSessStreamName, what: "body Cons[].Durable", issuer: mqttStreamName,
 		satisfiedBy: []string{"ConsumerConfig.Durable"},
-		reason:      "both sites embed ConsumerConfig, dispositioned once under that type — which is exactly why the manifest is type-keyed",
+		reason:      "Cons and Drains embed ConsumerConfig, dispositioned once under that type — which is exactly why the manifest is type-keyed",
 	},
 	{
 		holder: mqttSessStreamName, what: "body drain durable, Started[].Seq", issuer: mqttStreamName,
 		satisfiedBy: []string{"ConsumerConfig.Durable", "mqttPersistedDrainSeq.Seq"},
+	},
+	{
+		holder: mqttSessStreamName, what: "QoS 2 window body E[].U, E[].Q", issuer: mqttStreamName,
+		satisfiedBy: []string{"mqttQoS2WindowEntry.U", "mqttQoS2WindowEntry.Q"},
+		reason:      "not a row of the issue's table: the window that records ordinary QoS 2 deliveries couples to $MQTT_msgs as the register's Dur and Seq do",
 	},
 	// The sample's "body drain Started[].RegSeq" row has no carrier: issue #71 deleted the
 	// field, because nothing read it and its absolute sequence stranded on recreation.
@@ -1363,25 +1367,13 @@ func TestPersistedIdentityCensusRediscoversSample(t *testing.T) {
 	t.Parallel()
 	manifest := censusManifest()
 
-	// TWELVE. The sample's drain Started[].RegSeq row went with its field (issue #71); the Will
-	// outbox's ScanFrom + ScanEpoch row with its fields (issue #133: a delayed Will is decided
-	// from its anchor, so no scan floor is persisted); and the $MQTT_teardown watermark row with
-	// its stream (issue #133: the authority's lifecycle replaced it), by the rule stated below: a
-	// row asserting a coupling no record carries is a claim about nothing.
-	//
-	// The last row added is the one this file predicted. The durable QoS 2 owner
-	// slot couples the in-flight body PubRelDurable/PubRelStreamSeq to `$MQTT_out`, and
-	// it is a genuinely NEW coupling: the pre-existing Dur/Seq row couples this record to a
-	// SOURCE DELIVERY, where this names one specific PUBREL RECORD's sequence in a specific
-	// consumer's space, and recreating $MQTT_out resets that space.
-	//
-	// The two fields were deleted once, when nothing produced them, and the row went with
-	// them because a row asserting a coupling no record carries is a claim about nothing.
-	// They are back, with the admission half that writes them, so the row is back too.
-	// ActionClaim/ActionClaimSeq still have no row of their own: they are members of the
-	// arbitration relation the ClaimSeq row carries, not a second coupling to $MQTT_sess.
-	if len(censusSample) != 8 {
-		t.Fatalf("the oracle carries %d rows; issue #70's sample, less its deleted carriers, has 8. A row was dropped or added "+
+	// SEVEN: the sample's rows, less those whose carrier is gone, and the QoS 2 window's. The drain
+	// Started[].RegSeq row went with its field (issue #71); the Will outbox's ScanFrom + ScanEpoch and
+	// the $MQTT_teardown watermark with theirs (issue #133); the stored PUBREL's headers and the
+	// register's reference to it with $MQTT_out (issue #332): a row asserting a coupling no record
+	// carries is a claim about nothing.
+	if len(censusSample) != 7 {
+		t.Fatalf("the oracle carries %d rows; issue #70's sample, less its deleted carriers and with the QoS 2 window's, has 7. A row was dropped or added "+
 			"without re-reading the dossier", len(censusSample))
 	}
 

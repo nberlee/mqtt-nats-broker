@@ -206,19 +206,17 @@ func TestSettlementReasonsAtTheBoundary(t *testing.T) {
 			t.Fatalf("a superseded decision by the provisioning tenure must be refused, got %v", err)
 		}
 	})
-	t.Run("a PUBREL consumer is never decided by a settlement reason", func(t *testing.T) {
+	t.Run("a retained payload is never decided by a settlement reason", func(t *testing.T) {
 		t.Parallel()
-		e := testNewInflightEnv(t, "settle-t2b-pubrel")
-		e.subscribePubRel(t)
+		e := testNewInflightEnv(t, "settle-t2b-payload")
+		e.installServingAuthority(t)
 		ent := testServingEntitlement(t, e.sess)
-		_, _, dur := mqttPubRelNames(e.sess.idHash, e.sess.gen)
-		own, _, _ := e.asm.jsa.loadNameOwnershipPhysical(e.asm.sessStreamEpoch, mqttOwnedStreamOut, dur)
-		if own == nil {
-			t.Fatal("fixture: the PUBREL name must be claimed")
-		}
-		err := testSettleDisposeBatch(t, e, own.OwnerGen, own.OwnerInc, mqttDisposalRepairReplaced, ent.Tenure)
+		inc := mqttNewInflightNonce()
+		testRetainedMaterialize(t, &testOutboundEnv{asm: e.asm, id: e.sess.id, epoch: e.asm.sessStreamEpoch},
+			&mqttOutboundAuthority{Gen: ent.Gen, Tenure: ent.Tenure}, mqttNewInflightNonce(), inc, []byte("stored"), 1)
+		err := testSettleDisposeBatch(t, e, ent.Gen, inc, mqttDisposalRepairReplaced, ent.Tenure)
 		if err == nil || !strings.Contains(err.Error(), "subscription's source consumer") {
-			t.Fatalf("a repair decision about the PUBREL consumer must be refused, got %v", err)
+			t.Fatalf("a repair decision about a retained payload must be refused, got %v", err)
 		}
 	})
 	t.Run("a displaced tenure's claim is superseded by the serving one", func(t *testing.T) {
@@ -466,25 +464,6 @@ func TestSettledHeldConsumerWaitsOnItsHolds(t *testing.T) {
 	}
 }
 
-// T15 (M5): the settlement never touches the generation's PUBREL consumer.
-func TestSettlementSkipsThePubRelConsumer(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "settle-t15")
-	e.subscribePubRel(t)
-	_, _, dur := mqttPubRelNames(e.sess.idHash, e.sess.gen)
-	ent := testResumeUnderNewTenure(t, e)
-	if c := testSettleClasses(t, e, ent)[dur]; c != mqttSettleKindSkipped {
-		t.Fatalf("the PUBREL consumer must classify kind-skipped, got %q", c)
-	}
-	own, _, _ := e.asm.jsa.loadNameOwnershipPhysical(e.asm.sessStreamEpoch, mqttOwnedStreamOut, dur)
-	if own == nil || own.State != mqttNameOwnLive {
-		t.Fatalf("the PUBREL name must stay LIVE: %+v", own)
-	}
-	if r := testLoadResource(t, e, own.OwnerGen, own.OwnerInc); r.Disposal != nil {
-		t.Fatalf("the PUBREL consumer was decided: %+v", r.Disposal)
-	}
-}
-
 // T17 (M14): a SUBSCRIBE's claim is made under its connection's entitlement, so a connection a
 // takeover displaced claims nothing under its successor's tenure.
 func TestDisplacedSubscribeClaimsNothing(t *testing.T) {
@@ -592,151 +571,4 @@ func TestSettlementRunsOnTheNextBroker(t *testing.T) {
 		t.Fatalf("got %q", c)
 	}
 	testAwaitRetired(t, e2, cl.gen, cl.inc, cl.name, mqttDisposalTenureSuperseded, ent.Tenure)
-}
-
-// testPubRelDurable is the rig's generation-scoped PUBREL consumer name.
-func testPubRelDurable(e *testInflightEnv) string {
-	_, _, dur := mqttPubRelNames(e.sess.idHash, e.sess.gen)
-	return dur
-}
-
-func testPubRelPresent(t *testing.T, e *testInflightEnv) bool {
-	t.Helper()
-	ci, err := e.asm.jsa.lookupConsumer(mqttOutStreamName, testPubRelDurable(e))
-	if err != nil && isErrorOtherThan(err, JSConsumerNotFoundErr) {
-		t.Fatalf("looking up the PUBREL consumer: %v", err)
-	}
-	return ci != nil
-}
-
-// testPubRelRepairReasons records every repair decision while the test runs. Not parallel: the
-// seam is package-global.
-func testPubRelRepairReasons(t *testing.T) func() []string {
-	t.Helper()
-	var mu sync.Mutex
-	var got []string
-	h := func(reason string) {
-		mu.Lock()
-		got = append(got, reason)
-		mu.Unlock()
-	}
-	mqttTestPubRelRepairV.Store(&h)
-	t.Cleanup(func() { mqttTestPubRelRepairV.Store(nil) })
-	return func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), got...)
-	}
-}
-
-// T12 (M8): an enrolled re-materialisation continuation whose PUBREL consumer is deleted before
-// its first attempt recreates the consumer and rebinds, without another CONNECT.
-func TestRematerializationRecreatesAnAbsentPubRelConsumer(t *testing.T) {
-	reasons := testPubRelRepairReasons(t)
-	e, _, subject, _, canon := testPubRelReadyWorld(t, "settle-t12")
-	if err := e.asm.jsa.deleteMsg(mqttOutStreamName, canon, true); err != nil {
-		t.Fatalf("delete the canonical PUBREL: %v", err)
-	}
-	testRestart(e)
-	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
-		t.Fatalf("recoverInflightRegisters: %v", err)
-	}
-	// The continuation's first attempt is scheduled; the consumer goes before it runs.
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, testPubRelDurable(e), false, mqttDeleteForeground); err != nil {
-		t.Fatalf("deleting the PUBREL consumer: %v", err)
-	}
-	testAwaitRebind(t, e, subject, canon)
-	repaired := false
-	for _, r := range reasons() {
-		if r == mqttPubRelRepaired {
-			repaired = true
-		}
-	}
-	if !repaired {
-		t.Fatalf("the rebind must have been reached through the repair arm, got %v", reasons())
-	}
-	if !testPubRelPresent(t, e) {
-		t.Fatal("the PUBREL consumer must exist again")
-	}
-}
-
-// T13 and T14 (M10): the repair arm and the ensure refuse every not-repairable cause, each
-// reporting why, and repair the one repairable one.
-func TestPubRelRepairRefusesWhatItMayNotRepair(t *testing.T) {
-	reasons := testPubRelRepairReasons(t)
-	e := testNewInflightEnv(t, "settle-t13")
-	e.subscribePubRel(t)
-	epoch, gen, dur := e.asm.sessStreamEpoch, e.sess.gen, testPubRelDurable(e)
-
-	// Present: nothing to repair, nothing created.
-	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
-	if got := reasons(); len(got) != 1 || got[0] != mqttPubRelRepairPresent {
-		t.Fatalf("a present consumer must be declined as present, got %v", got)
-	}
-
-	// Absent under a LIVE, undecided resource: repaired (the positive control for both).
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
-	if got := reasons(); got[len(got)-1] != mqttPubRelRepaired || !testPubRelPresent(t, e) {
-		t.Fatalf("an absent consumer under a serving resource must be recreated, got %v", got)
-	}
-
-	// Absent under a LIVE, undecided resource, on a stream that imposes a consumer inactivity
-	// limit: declined on the STREAM, and nothing created. The server substitutes the stream's limit
-	// for a consumer requesting none, so a recreated consumer would be reapable under the very
-	// obligation it is repaired for; the consumer's absence says nothing about the stream's
-	// suitability. Lifting the limit makes the same absence repairable again, so the limit is the
-	// only cause of the refusal.
-	si, serr := e.asm.jsa.lookupStream(mqttOutStreamName)
-	if serr != nil || si == nil {
-		t.Fatalf("lookupStream(%q): %v", mqttOutStreamName, serr)
-	}
-	limited := si.Config
-	limited.ConsumerLimits.InactiveThreshold = 300 * time.Millisecond
-	if _, err := e.asm.jsa.updateStream(&limited); err != nil {
-		t.Fatalf("could not impose a consumer inactivity limit on %q: %v", mqttOutStreamName, err)
-	}
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
-	if got := reasons(); got[len(got)-1] != mqttPubRelRepairStreamLimit || testPubRelPresent(t, e) {
-		t.Fatalf("an absent consumer on a stream imposing an inactivity limit must be declined as %q "+
-			"and nothing created, got %v (present=%v)", mqttPubRelRepairStreamLimit, got, testPubRelPresent(t, e))
-	}
-	unlimited := si.Config
-	unlimited.ConsumerLimits.InactiveThreshold = 0
-	if _, err := e.asm.jsa.updateStream(&unlimited); err != nil {
-		t.Fatalf("could not lift the consumer inactivity limit on %q: %v", mqttOutStreamName, err)
-	}
-	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
-	if got := reasons(); got[len(got)-1] != mqttPubRelRepaired || !testPubRelPresent(t, e) {
-		t.Fatalf("with the stream limit lifted the same absence must be repaired, got %v", got)
-	}
-
-	// Decided: the repair declines on the resource, and the ensure itself refuses to recreate.
-	own, _, _ := e.asm.jsa.loadNameOwnershipPhysical(epoch, mqttOwnedStreamOut, dur)
-	if _, err := e.asm.jsa.opRequestDisposal(&mqttRequestDisposalRequest{ID: e.sess.id, Epoch: epoch,
-		Txn: mqttNewInflightNonce(), Gen: own.OwnerGen, Inc: own.OwnerInc, Reason: mqttDisposalUnsubscribed,
-		Entitlement: testServingEntitlement(t, e.sess)}); err != nil {
-		t.Fatalf("deciding the PUBREL resource: %v", err)
-	}
-	if _, err := e.asm.jsa.deleteConsumer(mqttOutStreamName, dur, false, mqttDeleteForeground); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	e.sess.repairAbsentPubRelConsumer(e.c, epoch, gen, dur)
-	if got := reasons(); got[len(got)-1] != mqttPubRelRepairResource || testPubRelPresent(t, e) {
-		t.Fatalf("a decided resource must be declined and nothing created, got %v", got)
-	}
-	e.sess.mu.Lock()
-	e.sess.pubRelVerified = false
-	e.sess.mu.Unlock()
-	if err := e.sess.ensurePubRelConsumerSubscription(e.c); err == nil {
-		t.Fatal("the ensure must refuse to rematerialize a decided PUBREL resource")
-	}
-	if testPubRelPresent(t, e) {
-		t.Fatal("the ensure recreated a decided consumer")
-	}
 }

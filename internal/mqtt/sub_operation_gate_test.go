@@ -138,7 +138,7 @@ func TestAwaitTransmissionGatesRequiresBoth(t *testing.T) {
 		sess.armRestoreGate()
 		sess.openRestoreGate()
 		sess.armSubGate(c).resolve(mqttSubGateOpen)
-		if got := sess.awaitTransmissionGates(c); got != mqttTransmissionOpen {
+		if got := sess.awaitTransmissionGates(c, nil); got != mqttTransmissionOpen {
 			t.Fatalf("got %v, want open", got)
 		}
 	})
@@ -152,7 +152,7 @@ func TestAwaitTransmissionGatesRequiresBoth(t *testing.T) {
 		// This is the whole point of issue #80: on a LIVE connection the restore gate is
 		// already open, so a delivery that consulted only it would transmit under
 		// interest whose ownership was never proved.
-		if got := sess.awaitTransmissionGates(c); got != mqttTransmissionWithheld {
+		if got := sess.awaitTransmissionGates(c, nil); got != mqttTransmissionWithheld {
 			t.Fatalf("got %v, want withheld", got)
 		}
 	})
@@ -162,14 +162,14 @@ func TestAwaitTransmissionGatesRequiresBoth(t *testing.T) {
 		c := &client{}
 		sess.armRestoreGate()
 		sess.abandonRestoreGate()
-		if got := sess.awaitTransmissionGates(c); got != mqttTransmissionWithheld {
+		if got := sess.awaitTransmissionGates(c, nil); got != mqttTransmissionWithheld {
 			t.Fatalf("got %v, want withheld", got)
 		}
 	})
 
 	t.Run("no gate at all is open", func(t *testing.T) {
 		sess := &mqttSession{}
-		if got := sess.awaitTransmissionGates(&client{}); got != mqttTransmissionOpen {
+		if got := sess.awaitTransmissionGates(&client{}, nil); got != mqttTransmissionOpen {
 			t.Fatalf("got %v, want open", got)
 		}
 	})
@@ -218,7 +218,7 @@ func TestAwaitTransmissionGatesMeetsALaterGeneration(t *testing.T) {
 	})()
 
 	got := make(chan mqttTransmissionVerdict, 1)
-	go func() { got <- sess.awaitTransmissionGates(c) }()
+	go func() { got <- sess.awaitTransmissionGates(c, nil) }()
 
 	// Wait until the waiter is held, so everything below happens while it cannot observe
 	// anything. It has already captured N at this point, which is what makes the reload the

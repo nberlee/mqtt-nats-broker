@@ -22,15 +22,6 @@ import (
 
 // The acceptance fixture every build of the tests can use (issue #133).
 
-// testAcceptAndBind commits one acceptance of whatever shape the standing authority calls for,
-// with a session record derived from the standing one (or a minimal one over none), and binds
-// it. gen, when set, is the generation the fixture expects the lifecycle to allocate.
-func testAcceptAndBind(t *testing.T, jsa *mqttJSA, domainTk, id, epoch, txn, gen, tenure string, clean bool) (*mqttAuthorityTransition, uint64) {
-	t.Helper()
-	bt, bseq, _ := testAcceptAndBindAs(t, jsa, domainTk, id, epoch, txn, gen, tenure, clean, false)
-	return bt, bseq
-}
-
 // testAcceptWithWillAnchor commits and binds a delay-capable acceptance of clientID, and returns
 // the Will anchor it allocated: what a real CONNECT with a delayed Will leaves on its connection.
 func testAcceptWithWillAnchor(t testing.TB, asm *mqttAccountSessionManager, clientID string) *mqttWillAnchorRef {

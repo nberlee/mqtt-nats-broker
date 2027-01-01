@@ -367,12 +367,13 @@ func TestADecidedAttemptOnAnIdleSessionSettlesByAProgressWrite(t *testing.T) {
 }
 
 // A spent receipt budget refuses a new delivery's admission before anything is sent and puts the
-// generation under pressure: no fresh delivery is allocated, and the refused identifier is freed.
+// generation under pressure: no fresh delivery is allocated, and the refused identifier is freed. A
+// shared group's deliveries: each writes receipt batches, which an ordinary delivery never does.
 func TestASpentReceiptBudgetPutsTheGenerationUnderPressure(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub := testSubscribe(t, s, o, "receipts-budget", "receipts/budget", false, 2)
+	sub := testSubscribe(t, s, o, "receipts-budget", "$share/g/receipts/budget", false, 1)
 	defer sub.c.Close()
 	asm := testMQTTGetAccountSessionManager(t, s, "receipts-budget")
 	jsa := &asm.jsa
@@ -394,7 +395,7 @@ func TestASpentReceiptBudgetPutsTheGenerationUnderPressure(t *testing.T) {
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "receipts-budget-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pc.Close()
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pc, pr, 2, false, false, "receipts/budget", 1, []byte("y"))
+	testMQTTPublish(t, pc, pr, 1, false, false, "receipts/budget", 1, []byte("y"))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		sub.sess.mu.Lock()

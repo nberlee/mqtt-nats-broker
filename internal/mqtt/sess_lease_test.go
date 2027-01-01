@@ -348,13 +348,11 @@ func TestMQTTLeaseBoundariesAreStructural(t *testing.T) {
 		t.Errorf("retireIncarnationLocked must be called at exactly 3 sites (clear(), "+
 			"the bound retirement, the pending-discard finisher); found %d", got)
 	}
-	// The delivery boundary: sess.processSub's wrapper plus the one PUBREL registration
-	// made outside it. A third would be a session delivery callback registered without
-	// completion ownership.
-	if got := counts["leasedHandler"]; got != 2 {
-		t.Errorf("leasedHandler must wrap at exactly 2 sites (sess.processSub, and the "+
-			"PUBREL delivery registered outside it); found %d. A session delivery "+
-			"callback registered without it escapes the boundary entirely", got)
+	// The delivery boundary: sess.processSub's wrapper, through which every session delivery
+	// callback is registered. A second would be a registration made outside processSub.
+	if got := counts["leasedHandler"]; got != 1 {
+		t.Errorf("leasedHandler must wrap at exactly 1 site (sess.processSub); found %d. A "+
+			"session delivery callback registered without it escapes the boundary entirely", got)
 	}
 	// One packet-dispatch acquisition, at the single pre-dispatch point.
 	if got := counts["acquirePacketLease"]; got != 1 {
@@ -796,7 +794,7 @@ func TestMQTTClosingCancelsTheTransmissionWait(t *testing.T) {
 	e.sess.restoreGate.Store(rg)
 
 	done := make(chan mqttTransmissionVerdict, 1)
-	go func() { done <- e.sess.awaitTransmissionGates(e.c) }()
+	go func() { done <- e.sess.awaitTransmissionGates(e.c, nil) }()
 
 	select {
 	case v := <-done:

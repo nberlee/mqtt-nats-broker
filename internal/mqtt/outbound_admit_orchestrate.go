@@ -15,55 +15,34 @@ package mqtt
 
 import (
 	"errors"
-	"fmt"
 )
 
-// errMQTTReplacementDepsNotReady refuses a pair replacement whose fresh obligation's dependencies
-// cannot be shown ready for use. It is a non-nil write outcome, so the shared ladder re-classifies
-// the occupied slot and, after the bounded retries, abandons and AckWait re-offers — never a
-// fallback.
-var errMQTTReplacementDepsNotReady = errors.New("the pair replacement's dependencies are not ready for use")
+// errMQTTReplacementNotShared refuses a pair replacement whose occupant is not a shared QoS 1
+// delivery. It is a non-nil write outcome, so the shared ladder re-classifies the occupied slot and,
+// after the bounded retries, abandons and AckWait re-offers — never a fallback.
+var errMQTTReplacementNotShared = errors.New("the occupant of a pair replacement is not a shared QoS 1 delivery")
 
-// The ordinary QoS 1/2 admission orchestrator (issue #107 cutover, step 5).
+// The shared-group QoS 1 admission orchestrator (issue #107 cutover, step 5).
 //
-// admitInflightPublish makes a freshly allocated identifier durable through the outbound
-// obligation AUTHORITY — the register and its unsent marker, the client-facing exchange, an edge
-// on every backing resource the obligation will need, and the authority's own revision, in ONE
-// atomic batch (opAdmitPublish). It replaces the standalone register-and-marker write, whose
-// failure issue #107 exists to close: today the register can land on its own, so a source or PUBREL
-// consumer can be deleted by a teardown that never knew an obligation depended on it, and the
-// register survives to prove nothing.
+// It makes a freshly allocated identifier durable through the outbound obligation AUTHORITY — the
+// register and its unsent marker, the client-facing exchange and the authority's own revision, in
+// ONE atomic batch (opAdmitPublish) — so no teardown can remove what the delivery needs without
+// knowing that an obligation depends on it.
 //
 // It runs the slot ladder (runInflightAdmission) with the authority-carrying write: opAdmitPublish
-// for a create, and the replacement composer.
-//
-// Both writes are wired: the create (opAdmitPublish) and the same-delivery replacement
-// (opReplacePublish, register-only or pair). Ordinary QoS 2 is admitted here, shared-group QoS 1 by
-// admitSharedInflightPublish, retained QoS 1/2 by admitRetainedCopyOnce and ordinary QoS 1 by the fast
-// path (qos1_fast.go).
+// for a create, and opReplacePublish for a same-delivery replacement (register-only or pair).
+// Retained QoS 1/2 is admitted by admitRetainedCopyOnce, shared QoS 2 by admitBodies, ordinary QoS 1
+// by the fast path (qos1_fast.go) and ordinary QoS 2 by the session's window (qos2_window.go): an
+// ordinary delivery takes no register.
 //
 // life is the delivery callback's lifecycle (mqttDeliveryLifecycle): the ladder stops at the head
 // of any attempt after the first once it has ended. Nil outside a delivery callback.
-//
-// An ordinary admission is QoS 2: an ordinary QoS 1 delivery is the QoS 1 fast path's and takes no
-// register (qos1_fast.go), so anything else is refused here, before a single write.
-func (sess *mqttSession) admitInflightPublish(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce string,
-	life *mqttDeliveryLifecycle) bool {
-	if qos != 2 {
-		c.Warnf("MQTT: refusing to admit delivery %s/%d at QoS %d for client %q: an ordinary "+
-			"register-backed delivery is QoS 2", jsDur, sseq, qos, sess.id)
-		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
-		return false
-	}
-	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, nil, life)
-}
 
-// admitSharedInflightPublish is the SHARED-GROUP QoS 1 admission (issue #107 cutover, unit 7a): the same
-// ladder and the same authority-carrying write as an ordinary delivery, except that the obligation
-// takes no RESOURCE edge — a group consumer is not a resource any generation owns — and depends on
-// the exact acquisition the delivery callback selected (sharedAcqForDeliveryLocked), whose
-// readiness opAdmitPublish checks after its authority read. Supported shared delivery is QoS 1;
-// anything else is refused here, before a single write.
+// admitSharedInflightPublish is the SHARED-GROUP QoS 1 admission (issue #107 cutover, unit 7a). The
+// obligation takes no RESOURCE edge — a group consumer is not a resource any generation owns — and
+// depends on the exact acquisition the delivery callback selected (sharedAcqForDeliveryLocked), whose
+// readiness opAdmitPublish checks after its authority read. Supported shared delivery is QoS 1 here;
+// anything else is refused, before a single write.
 func (sess *mqttSession) admitSharedInflightPublish(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce string,
 	shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
 
@@ -73,23 +52,6 @@ func (sess *mqttSession) admitSharedInflightPublish(c *client, pi uint16, qos by
 		sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
 		return false
 	}
-	return sess.admitThroughAuthority(c, pi, qos, jsDur, sseq, nonce, shared, life)
-}
-
-// admitThroughAuthority is the one admission body both entrances share. shared is nil for an
-// ordinary delivery.
-func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, jsDur string, sseq uint64, nonce string,
-	shared *mqttAdmitShared, life *mqttDeliveryLifecycle) bool {
-	// THE CONNECTION'S OWN ENTITLEMENT AND THE §5.1 DEPENDENCIES, assembled ONCE before the
-	// ladder: they do not change across its retry attempts. The entitlement is the one this
-	// connection was ACCEPTED under (recorded by the CONNECT accept loop), never a read of whatever
-	// authority serves now — a displaced connection whose delivery callback enters here after a
-	// takeover would otherwise capture the SUCCESSOR's tenure and admit under it, and the
-	// commit-time comparison with the standing authority would pass because it compares against
-	// the value this site just read. Captured here and closed over by every attempt, so a retry
-	// cannot recapture either. A delivery with no entitlement, or a dependency that cannot be
-	// proven ready for use, is REFUSED here — never a fallback — and the ladder is not entered;
-	// AckWait re-offers.
 	// THE CUSTODY RESERVATION, for the whole ladder (issue #107 row 5). In one critical section the
 	// tracked allocation moves from the scheduling projection to an admission reservation in
 	// the custody ledger, so the slot is never uncounted; and it stays reserved until this
@@ -108,7 +70,7 @@ func (sess *mqttSession) admitThroughAuthority(c *client, pi uint16, qos byte, j
 	return sess.admitUnderReservation(c, gen, pi, qos, jsDur, sseq, nonce, shared, life)
 }
 
-// admitUnderReservation is admitThroughAuthority's ladder, run under the custody reservation its
+// admitUnderReservation is admitSharedInflightPublish's ladder, run under the custody reservation its
 // caller opened for (gen, nonce) and will finish: a delivery a batched admission hands back to the
 // single ladder keeps the reservation the batch opened, so its charge never drops in between.
 //
@@ -129,6 +91,13 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 		}
 	}
 
+	// THE CONNECTION'S OWN ENTITLEMENT, taken ONCE before the ladder: it does not change across its
+	// retry attempts. It is the one this connection was ACCEPTED under (recorded by the CONNECT accept
+	// loop), never a read of whatever authority serves now — a displaced connection whose delivery
+	// callback enters here after a takeover would otherwise capture the SUCCESSOR's tenure and admit
+	// under it, and the commit-time comparison with the standing authority would pass because it
+	// compares against the value this site just read. A delivery with no entitlement is REFUSED here —
+	// never a fallback — and the ladder is not entered; AckWait re-offers.
 	auth, eok := c.outboundEntitlement()
 	if !eok {
 		c.Warnf("MQTT: refusing to admit delivery %s/%d for client %q: the connection carries no accepted "+
@@ -140,18 +109,6 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 	if sess.asm != nil {
 		epoch = sess.asm.sessStreamEpoch
 	}
-	// A shared obligation takes no resource edge; its dependency is the acquisition, checked by the
-	// op inside each attempt.
-	var deps []mqttAdmitDependency
-	if shared == nil {
-		var dok bool
-		deps, dok = sess.assembleAdmitDeps(c, jsDur, epoch, auth.Gen)
-		if !dok {
-			sess.abandonInflightRegister(mqttLicenceOf(c), pi, jsDur, sseq, nonce)
-			return false
-		}
-	}
-
 	// THE FOREGROUND BUDGET, as for the send-section acquisition: announced for the whole ladder,
 	// it loses at most one attempt to each admitted background writer, and one more than that can
 	// land. Each attempt reports contended exactly when its operation reached commitOp (a frozen
@@ -165,7 +122,7 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 		func(regExpect, markerExpect uint64, registerOnly bool, cur, rec *mqttInflightRecord, subject string) (uint64, bool, error) {
 			// A REFUSED ATTEMPT MAY HAVE LOST TO ANOTHER MEMBER, so an elected delivery reads its
 			// message's ownership again before it is composed again.
-			if attempted && !registerOnly && shared != nil && shared.Election != nil {
+			if attempted && !registerOnly && shared.Election != nil {
 				if v := sess.redecide([]*mqttAdmitShared{shared})[0]; v != mqttElectionOpen {
 					shared.Election.undecided = v == mqttElectionUndecided
 					return 0, false, errMQTTElectionEnded
@@ -180,7 +137,7 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 				out, err := sess.admitWrite(false, func() (mqttOpOutcome, error) {
 					return sess.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 						ID: sess.id, Epoch: epoch, Txn: mqttNewInflightNonce(), Op: "op-admit-publish",
-						Gen: auth.Gen, Tenure: auth.Tenure, Register: rec, Deps: deps, Shared: shared,
+						Gen: auth.Gen, Tenure: auth.Tenure, Register: rec, Shared: shared,
 					})
 				})
 				// Recorded and settled BEFORE the ladder sees the outcome: a landed attempt's
@@ -200,31 +157,15 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 			// already decided the mode (registerOnly) from the occupant's marker via
 			// mqttDecideMarker and set the register's lineage to match; opReplacePublish composes
 			// and commits it. Register-only CONTINUES a possibly-attempted occupant's obligation
-			// (no fresh dependencies). A pair replacement admits a FRESH obligation over a
-			// proven-unsent occupant, with the dependencies of the occupant's preserved QoS, which
-			// for an ordinary occupant is 2: an ordinary QoS 1 delivery takes no register, so an
-			// ordinary occupant of another QoS is a record this format does not define and is
-			// refused rather than replaced.
-			var repDeps []mqttAdmitDependency
+			// (no fresh dependency). A pair replacement admits a FRESH QoS 1 obligation over a
+			// proven-unsent shared occupant: the same dependency a create states, re-validated by
+			// the op.
 			var repShared *mqttAdmitShared
-			if !registerOnly && shared != nil {
-				// A shared pair replacement admits a fresh QoS 1 obligation over a proven-unsent shared
-				// occupant: the same dependency a create states, re-validated by the op.
+			if !registerOnly {
 				if cur.QoS != 1 {
-					return 0, false, errMQTTReplacementDepsNotReady
+					return 0, false, errMQTTReplacementNotShared
 				}
 				repShared = shared
-			} else if !registerOnly {
-				if cur.QoS != 2 {
-					return 0, false, errMQTTReplacementDepsNotReady
-				}
-				var dok bool
-				repDeps, dok = sess.assembleAdmitDeps(c, jsDur, epoch, auth.Gen)
-				if !dok {
-					// A dependency that cannot be shown ready refuses the replacement; the ladder
-					// re-classifies and, after the bounded retries, AckWait re-offers.
-					return 0, false, errMQTTReplacementDepsNotReady
-				}
 			}
 			// The lineage THIS attempt writes: the occupant's for a register-only replacement
 			// (it continues that exchange), a fresh one for a pair replacement, as the ladder
@@ -236,7 +177,7 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 				return sess.jsa.opReplacePublish(&mqttReplacePublishRequest{
 					ID: sess.id, Epoch: epoch, Txn: mqttNewInflightNonce(), Op: "op-replace-publish",
 					Gen: auth.Gen, Tenure: auth.Tenure, RegisterOnly: registerOnly,
-					Occupant: cur, OccupantSeq: regExpect, MarkerSeq: markerExpect, Register: rec, Deps: repDeps,
+					Occupant: cur, OccupantSeq: regExpect, MarkerSeq: markerExpect, Register: rec,
 					Shared: repShared,
 				})
 			})
@@ -288,111 +229,6 @@ func (sess *mqttSession) landedRegisterSeq(subject, nonce string) (uint64, error
 		return 0, errMQTTAdmittedRegisterUnread
 	}
 	return smsg.Sequence, nil
-}
-
-// assembleAdmitDeps resolves and READINESS-gates the resource dependencies an ordinary PUBLISH
-// admission takes, which is QoS 2: the source consumer in the source-replay role and the canonical
-// PUBREL consumer in the canonical-pubrel role, both admitted in the same admission. These two,
-// with retained-material for a retained payload, are the only roles an edge carries; no later act
-// adds a role to this obligation.
-func (sess *mqttSession) assembleAdmitDeps(c *client, jsDur string, epoch, gen string) ([]mqttAdmitDependency, bool) {
-	srcInc, ok := sess.readyDependencyInc(c, mqttOwnedStreamMsgs, mqttStreamName, jsDur, epoch, gen)
-	if !ok {
-		return nil, false
-	}
-	_, _, pubRelDur := mqttPubRelNames(sess.idHash, gen)
-	relInc, rok := sess.readyDependencyInc(c, mqttOwnedStreamOut, mqttOutStreamName, pubRelDur, epoch, gen)
-	if !rok {
-		return nil, false
-	}
-	return []mqttAdmitDependency{{Inc: srcInc, Role: mqttRoleSourceReplay}, {Inc: relInc, Role: mqttRoleCanonicalPubRel}}, true
-}
-
-// readyDependencyInc resolves a consumer name's owning resource incarnation from its
-// name-ownership record — the delivery callback holds the durable NAME, not the incarnation — and
-// proves the resource READY for use before it is admitted as a dependency. Readiness is the
-// durable half (the resource stands LIVE for a logical-use kind, its name-ownership stands LIVE
-// and names this exact incarnation, and the stream carries no inactivity timer that could reap a
-// depended-on consumer) PLUS a live check that the physical consumer actually exists. Any gap
-// REFUSES the admission — never a fallback (Codex consult 11); AckWait re-offers, and once the
-// consumer becomes usable the admission lands.
-//
-// THE OWNERSHIP IS READ ONCE. The record that resolved the incarnation is the one judged, with
-// the equalities a second, client-checked read of the resource's own name used to supply checked
-// explicitly: the resource is a consumer of THIS name on THIS stream, and the record is this
-// client's. A LIVE name's owner cannot change (mqttNameOwnershipTransitionLegal), so a later read
-// could only newly see it RETIRED, which the write boundary refuses (ownedLive). The reads are
-// serial and stop at the first refusal, so no refusal reads more than the admitting path does.
-func (sess *mqttSession) readyDependencyInc(c *client, owned mqttOwnedStream, streamName, durName, epoch, gen string) (string, bool) {
-	own, _, oerr := sess.jsa.loadNameOwnershipPhysical(epoch, owned, durName)
-	if oerr != nil {
-		c.Warnf("MQTT: refusing to admit against %q on %q for client %q: its name ownership could not be read: %v",
-			durName, streamName, sess.id, oerr)
-		return _EMPTY_, false
-	}
-	if own == nil {
-		c.Warnf("MQTT: refusing to admit against %q on %q for client %q: no name-ownership record stands",
-			durName, streamName, sess.id)
-		return _EMPTY_, false
-	}
-	inc := own.OwnerInc
-	if rerr := sess.readyForUse(owned, streamName, durName, epoch, gen, own); rerr != nil {
-		c.Warnf("MQTT: refusing to admit against %q/%q on %q for client %q: %v", gen, inc, streamName, sess.id, rerr)
-		return _EMPTY_, false
-	}
-	ci, lerr := sess.jsa.lookupConsumer(streamName, durName)
-	if lerr != nil || ci == nil || ci.Config == nil {
-		c.Warnf("MQTT: refusing to admit against %q on %q for client %q: its physical consumer is not usable: %v",
-			durName, streamName, sess.id, lerr)
-		return _EMPTY_, false
-	}
-	// THE EFFECTIVE CONFIGURATION, as the server reports it (issue #107 7c-lc). The broker creates these
-	// consumers with no inactivity threshold, but what it requested is not what stands: an
-	// administrator's update, or a stream default substituted for zero, arms a timer that would
-	// reap a consumer an admitted obligation depends on. The stream half is checked above; this is
-	// the consumer's own. A snapshot, not a fence — the supported-configuration boundary in
-	// docs/CONFORMANCE.md states what it cannot cover.
-	if ci.Config.InactiveThreshold != 0 {
-		c.Warnf("MQTT: refusing to admit against %q on %q for client %q: the consumer carries an effective "+
-			"inactivity threshold of %v, which would reap it under an obligation that depends on it",
-			durName, streamName, sess.id, ci.Config.InactiveThreshold)
-		return _EMPTY_, false
-	}
-	return inc, true
-}
-
-// readyForUse is the durable and configuration half of readiness for use, judged against the
-// ownership record readyDependencyInc already read: the resource it names, that record's own
-// state and owner, and the owned stream's inactivity limit, read fresh because a limit the server
-// substitutes at a consumer's re-add shows only on the stream (docs/ARCHITECTURE.md, "JetStream
-// behaviors this design depends on").
-func (sess *mqttSession) readyForUse(owned mqttOwnedStream, streamName, durName, epoch, gen string, own *mqttNameOwnership) error {
-	inc := own.OwnerInc
-	r, _, rerr := sess.jsa.loadOutboundResource(sess.id, epoch, gen, inc)
-	stream, err := mqttJudgeReadyResource(gen, inc, r, rerr)
-	if err != nil {
-		return err
-	}
-	if stream != owned || r.Name != durName {
-		return fmt.Errorf("readiness for use of %q/%q: the resource names consumer %q on %q, not %q on %q",
-			gen, inc, r.Name, stream, durName, owned)
-	}
-	var oerr error
-	if own.ID != sess.id {
-		oerr = fmt.Errorf("the ownership of consumer name %q on %q names client %q, not %q",
-			durName, owned, own.ID, sess.id)
-	}
-	if err := mqttJudgeReadyOwnership(gen, inc, durName, own, oerr); err != nil {
-		return err
-	}
-	// The stream whose limit is read is the owned stream's: a caller naming another would have
-	// the limit of the wrong stream judged.
-	if name, serr := mqttStreamForOwned(owned); serr != nil || name != streamName {
-		return fmt.Errorf("readiness for use of %q/%q: the owned stream %q is not %q (%v)",
-			gen, inc, owned, streamName, serr)
-	}
-	si, lerr := sess.jsa.lookupStream(streamName)
-	return mqttJudgeReadyStream(gen, inc, streamName, si, lerr)
 }
 
 // admitWrite runs one admission attempt's authority write, honoring an instance-scoped test

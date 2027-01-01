@@ -207,7 +207,6 @@ func (e *mqttGrantEntry) sidState(sid string) mqttSidState {
 type mqttGrantSnap struct {
 	filters   map[string]mqttGrantEntry
 	regNonces map[string]struct{}
-	pubRel    *ConsumerConfig
 }
 
 // mqttFilterForSid maps a persisted sid back to the membership key it belongs to.
@@ -241,7 +240,7 @@ func mqttGrantFromRecord(ps *mqttPersistedSession) *mqttGrantSnap {
 	if ps == nil {
 		return nil
 	}
-	snap := &mqttGrantSnap{pubRel: mqttCloneConsumerConfig(ps.PubRel)}
+	snap := &mqttGrantSnap{}
 	// update reads a filter's entry, hands it to fn, and writes it back. mqttGrantEntry is
 	// a VALUE in the map, so every mutation goes through here — a caller holding a copy and
 	// forgetting to store it would silently drop half a grant.
@@ -490,23 +489,14 @@ type mqttForkedGrant struct {
 	// does not. Merged by UNION, because the set is a monotonically accumulating record
 	// of fact rather than a linear state.
 	regNonces []string
-	// pubRel is the PUBREL consumer. A QoS 2 SUBSCRIBE creates it, so a repaired QoS 2
-	// addition without it would produce a record carrying QoS 2 membership and no PUBREL
-	// infrastructure. Installed only where the survivor has NONE, and never compared:
-	// the durable name is deterministic per generation but the config around it is not —
-	// AckWait, MaxAckPending, storage and inactivity come independently from server
-	// options — so two branches of one generation can hold different configs for one
-	// durable. Survivor-wins-if-present is a rule about presence only.
-	pubRel   *ConsumerConfig
-	mintedAt time.Time
+	mintedAt  time.Time
 }
 
-// isEmpty reports a delta that repairs nothing. All THREE members are tested: they are
+// isEmpty reports a delta that repairs nothing. Both members are tested: they are
 // independent persisted fields, so testing `changes` alone would throw away a
-// session-scoped-only delta — a lost void-register verdict, or a lost PUBREL consumer
-// with no subscription change beside it.
+// session-scoped-only delta, a lost void-register verdict.
 func (g *mqttForkedGrant) isEmpty() bool {
-	return len(g.changes) == 0 && len(g.regNonces) == 0 && g.pubRel == nil
+	return len(g.changes) == 0 && len(g.regNonces) == 0
 }
 
 // buildForkedGrantLocked computes the delta between the record this broker was acknowledged
@@ -560,9 +550,6 @@ func (sess *mqttSession) buildForkedGrantLocked(ackWID, ackPWID string) *mqttFor
 		if _, had := base.regNonces[n]; !had {
 			g.regNonces = append(g.regNonces, n)
 		}
-	}
-	if ours.pubRel != nil && base.pubRel == nil {
-		g.pubRel = mqttCloneConsumerConfig(ours.pubRel)
 	}
 	if g.isEmpty() {
 		return nil
@@ -789,6 +776,7 @@ func (as *mqttAccountSessionManager) reassertForkedGrantInto(sess *mqttSession, 
 	sess.mu.Lock()
 	sess.forkFence, sess.forkNotServing = 0, nil
 	sess.forkCk, sess.forkCkPinned, sess.forkCkSeq = nil, false, 0
+	sess.forkWin, sess.forkWinSeq = nil, 0
 	sess.mu.Unlock()
 
 	// Look up WITHOUT removing: the T2 re-drive, a failed CONNECT's retry and the keep arm
@@ -830,8 +818,18 @@ func (as *mqttAccountSessionManager) reassertForkedGrantInto(sess *mqttSession, 
 	default:
 		return fmt.Errorf("repairing the forked record of %q: its QoS 1 checkpoint cannot be read: %w", sess.id, err)
 	}
+	var forkWin *mqttQoS2Window
+	var forkWinSeq uint64
+	switch w, err := sess.jsa.loadQoS2Window(sess.idHash, ckGen); {
+	case err == nil:
+		forkWin, forkWinSeq = w.Body, w.Seq
+	case errors.Is(err, errMQTTQoS2WindowAbsent):
+	default:
+		return fmt.Errorf("repairing the forked record of %q: its QoS 2 window cannot be read: %w", sess.id, err)
+	}
 	sess.mu.Lock()
 	sess.forkCk, sess.forkCkPinned, sess.forkCkSeq = forkCk, true, forkCkSeq
+	sess.forkWin, sess.forkWinSeq = forkWin, forkWinSeq
 	sess.mu.Unlock()
 
 	sess.mu.Lock()
@@ -894,8 +892,8 @@ func (as *mqttAccountSessionManager) reassertForkedGrantInto(sess *mqttSession, 
 			"deferring to the authoritative restore", sess.id)
 	case mqttForkAnchorMerge:
 		sess.jsa.c.Warnf("MQTT: repaired the forked session record of %q: re-asserted %v, "+
-			"left to the surviving record %v, %d register verdicts, pubrel-consumer=%v",
-			sess.id, tally.applied, tally.conflicts, tally.nonces, tally.pubRel)
+			"left to the surviving record %v, %d register verdicts",
+			sess.id, tally.applied, tally.conflicts, tally.nonces)
 	}
 	return nil
 }
@@ -1029,7 +1027,6 @@ type mqttForkRepairTally struct {
 	applied   []string
 	conflicts []string
 	nonces    int
-	pubRel    bool
 }
 
 // mergeForkedGrantLocked applies the capsule's delta against the survivor's grant.
@@ -1088,10 +1085,6 @@ func (sess *mqttSession) mergeForkedGrantLocked(g *mqttForkedGrant, survivor *mq
 		}
 		sess.voidRegNonceLocked(n)
 		tally.nonces++
-	}
-	if g.pubRel != nil && sess.pubRelConsumer == nil {
-		sess.pubRelConsumer = mqttCloneConsumerConfig(g.pubRel)
-		tally.pubRel = true
 	}
 	return tally
 }
@@ -1337,17 +1330,27 @@ func (sess *mqttSession) setFilterFlagLocked(set *map[string]struct{}, filter st
 	(*set)[filter] = struct{}{}
 }
 
-// forkCkNamesDurableLocked reports whether the checkpoint fork repair pinned has an open entry for
-// durable.
+// forkCkNamesDurableLocked reports whether the records fork repair pinned owe the client a PUBLISH
+// whose payload only durable can offer: an open entry of the QoS 1 checkpoint, or a "p" of the QoS 2
+// window.
 //
 // Session lock held on entry.
 func (sess *mqttSession) forkCkNamesDurableLocked(durable string) bool {
-	if sess.forkCk == nil || durable == _EMPTY_ {
+	if durable == _EMPTY_ {
 		return false
 	}
-	for _, e := range sess.forkCk.E {
-		if e.D == mqttQoS1CkOpen && e.U == durable {
-			return true
+	if sess.forkCk != nil {
+		for _, e := range sess.forkCk.E {
+			if e.D == mqttQoS1CkOpen && e.U == durable {
+				return true
+			}
+		}
+	}
+	if sess.forkWin != nil {
+		for _, e := range sess.forkWin.E {
+			if e.S == mqttQoS2WinPublish && e.U == durable {
+				return true
+			}
 		}
 	}
 	return false
@@ -1373,7 +1376,7 @@ type mqttForkRouteSnapshot struct {
 //
 // Session lock held on entry.
 func (sess *mqttSession) forkRouteSnapshotLocked() *mqttForkRouteSnapshot {
-	if sess.forkCk == nil || len(sess.forkCk.E) == 0 {
+	if (sess.forkCk == nil || len(sess.forkCk.E) == 0) && (sess.forkWin == nil || len(sess.forkWin.E) == 0) {
 		return &mqttForkRouteSnapshot{} // nothing to route: never restored
 	}
 	snap := &mqttForkRouteSnapshot{

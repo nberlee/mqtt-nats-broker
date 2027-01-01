@@ -67,7 +67,7 @@ func mqttNewSessGen() string { return nuid.Next() }
 // assigned it, so every durable record that carries one carries the epoch beside it.
 // Resetting the bundle mints a new epoch, which is exactly how records naming
 // sequences of the old store are recognised as uncomparable rather than misread. Every
-// broker-owned stream carries it, not just $MQTT_sess: the six are one recreation
+// broker-owned stream carries it, not just $MQTT_sess: the five are one recreation
 // unit (issue #70), and recreating any one of them alone is refused at startup.
 //
 // It is an identity token: equality means "same incarnation, sequences comparable",
@@ -133,47 +133,6 @@ func mqttValidSessGen(s string) bool {
 // (`…HASH..1`) or, worse, a filter that widens across incarnations.
 func mqttSessGenTk(gen, sep string) string {
 	return sep + gen
-}
-
-// mqttPubRelNames returns the three names of a session incarnation's PUBREL path:
-// the $MQTT_out subject its PUBRELs are stored on, the NATS subject they are
-// delivered on, and the durable that delivers them.
-//
-// The subject is generation-scoped along with the durable, and must be: $MQTT_out
-// is interest-retained, so if two incarnations shared a subject while owning
-// distinct durables, an undelivered PUBREL from the retired one would be retained
-// by the fresh one's interest and delivered to it — resurrecting a completed
-// client's exchange under a packet identifier the new session never issued.
-func mqttPubRelNames(idHash, gen string) (subject, deliverSubject, durable string) {
-	subject = mqttPubRelSubjectPrefix + idHash + mqttSessGenTk(gen, ".")
-	deliverSubject = mqttPubRelDeliverySubjectPrefix + idHash + mqttSessGenTk(gen, ".")
-	durable = mqttPubRelConsumerDurablePrefix + idHash + mqttSessGenTk(gen, "_")
-	return subject, deliverSubject, durable
-}
-
-// mqttValidatePubRelNames checks a PUBREL consumer's config against the three names
-// the given session generation must own: the durable NAME is what attributes a consumer to a session, so
-// a config that disagrees with its own name cannot be attributed at all and must not
-// be acted on. The orphan sweep applies it at discovery and again immediately before
-// the delete.
-func mqttValidatePubRelNames(cc *ConsumerConfig, idHash, gen string) error {
-	if cc == nil {
-		return fmt.Errorf("no consumer config")
-	}
-	if !mqttValidSessGen(gen) {
-		return fmt.Errorf("session generation %q is not a valid identity", gen)
-	}
-	subject, deliver, durable := mqttPubRelNames(idHash, gen)
-	if cc.Durable != durable {
-		return fmt.Errorf("durable is %q (want %q)", cc.Durable, durable)
-	}
-	if cc.FilterSubject != subject {
-		return fmt.Errorf("filter subject is %q (want %q)", cc.FilterSubject, subject)
-	}
-	if cc.DeliverSubject != deliver {
-		return fmt.Errorf("deliver subject is %q (want %q)", cc.DeliverSubject, deliver)
-	}
-	return nil
 }
 
 // mqttQoS2HoldSubject returns the $MQTT_qos2in subject holding an inbound QoS 2
@@ -262,8 +221,7 @@ func mqttInflightWalkFilter(idHash, gen string) string {
 // mqttSessGenFromRecord validates a generation read from a persisted session
 // record before anything derives a NAME from it.
 //
-// Everything downstream — the PUBREL durable, subject and delivery subject, the
-// inbound QoS 2 hold subjects and their release claims, and the discard's
+// Everything downstream — the inbound QoS 2 hold subjects and their release claims, and the discard's
 // enumeration FILTER — is built by concatenation. A stored value carrying "." or a
 // wildcard would either produce an unusable name or widen that filter across other
 // incarnations, reaching records this session has no claim on. The record is not a

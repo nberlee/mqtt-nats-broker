@@ -95,6 +95,14 @@ func (e *testRemintEnv) resume() {
 	}
 }
 
+// allocateFromTheStart puts the allocator before the identifiers the backlog holds, where it arrives by
+// itself once it has gone round: the next delivery then gets the first of them that is freed.
+func (e *testRemintEnv) allocateFromTheStart() {
+	e.sess.mu.Lock()
+	defer e.sess.mu.Unlock()
+	e.sess.last_pi = 0
+}
+
 func (e *testRemintEnv) subject(pi uint16) string {
 	e.sess.mu.Lock()
 	defer e.sess.mu.Unlock()
@@ -197,12 +205,17 @@ func (e *testRemintEnv) observedOn(pi uint16, nonce string) bool {
 }
 
 func (e *testRemintEnv) publish(payload string, qos byte) {
+	e.t.Helper()
+	e.publishTo("foo", payload, qos)
+}
+
+func (e *testRemintEnv) publishTo(topic, payload string, qos byte) {
 	t := e.t
 	t.Helper()
 	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: e.clientID + "-pub2-" + payload, cleanStart: true}, e.o.MQTT.Host, e.o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, qos, false, 1, "foo", []byte(payload), nil)
+	testMQTTPubV5Props(t, pub, pubr, qos, false, 1, topic, []byte(payload), nil)
 }
 
 // readPayload reads PUBLISHes until payload arrives, within four AckWait intervals, and returns its
@@ -250,6 +263,7 @@ func testRemintPauseAdmitted(t *testing.T) (armed *atomic.Bool, held chan uint16
 // successor after its admission, and the successor is still sent on the reused identifier.
 func TestReMintedIdentifierOutlivesItsPredecessorsSourceRetry(t *testing.T) {
 	e := testRemintRestored(t, "remint-shared", "$share/g/foo", 1)
+	e.allocateFromTheStart()
 	acked := e.pis["one"]
 	gated, releaseWorker, returned := e.gateSourceWorker(e.nonceOf(acked))
 	testMQTTSendPIPacket(mqttPacketPubAck, t, e.a.c, acked)
@@ -296,69 +310,44 @@ func TestReMintedIdentifierOutlivesItsPredecessorsSourceRetry(t *testing.T) {
 	}
 }
 
-// testRemintFailedPubRec answers pi's QoS 2 PUBLISH with a refused PUBREC, which ends the exchange
-// at its PUBLISH (Rejected) and arms its source continuation exactly as a QoS 1 PUBACK does.
-func testRemintFailedPubRec(t *testing.T, c net.Conn, pi uint16) {
-	t.Helper()
-	if _, err := c.Write([]byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), 0x80}); err != nil {
-		t.Fatalf("refused PUBREC: %v", err)
-	}
-}
-
-// The same ordering on an ordinary QoS 2 subscription: the predecessor ends with a refused PUBREC,
-// and the successor completes its whole handshake on the reused identifier.
+// The same ordering with an ordinary QoS 2 successor, which has no register: the predecessor's worker
+// finds nothing at the reused identifier, and must leave it to the session's window, where the
+// successor completes its whole handshake.
 func TestReMintedQoS2IdentifierOutlivesItsPredecessorsSourceRetry(t *testing.T) {
-	e := testRemintRestored(t, "remint-qos2", "foo", 2)
-	ended := e.pis["one"]
-	gated, releaseWorker, returned := e.gateSourceWorker(e.nonceOf(ended))
-	testRemintFailedPubRec(t, e.a.c, ended)
+	e := testRemintRestored(t, "remint-qos2", "$share/g/foo", 1)
+	e.allocateFromTheStart()
+	testMQTTSubV5(t, e.a.c, e.a.r, 2, []mqttV5SubFilter{{topic: "bar", opts: 2}})
+	acked := e.pis["one"]
+	gated, releaseWorker, returned := e.gateSourceWorker(e.nonceOf(acked))
+	testMQTTSendPIPacket(mqttPacketPubAck, t, e.a.c, acked)
 	testRemintWait(t, gated, "the predecessor's source worker reaching its attempt")
-	e.waitFree(ended)
+	e.waitFree(acked)
 
-	armed, held, releaseDelivery := testRemintPauseAdmitted(t)
-	armed.Store(true)
-	e.publish("three", 2)
-	var pi uint16
-	select {
-	case pi = <-held:
-	case <-time.After(5 * time.Second):
-		t.Fatal("fixture: the fresh delivery was never admitted")
+	e.publishTo("bar", "three", 2)
+	if got := e.readPayload("three"); got != acked {
+		t.Fatalf("fixture: the fresh delivery took identifier %d, not the freed %d", got, acked)
 	}
-	if pi != ended {
-		t.Fatalf("fixture: the fresh delivery took identifier %d, not the freed %d", pi, ended)
-	}
-	succ := e.nonceOf(pi)
+	testAwaitWindowState(t, e.sess, acked, mqttQoS2WinPublish)
 	close(releaseWorker)
 	testRemintWait(t, returned, "the predecessor's source worker returning")
-	recorded := e.observedOn(pi, succ)
-	close(releaseDelivery)
-
-	if got := e.readPayload("three"); got != ended {
-		t.Fatalf("the successor was sent under identifier %d, want the reused %d", got, ended)
+	if got := testWindowState(e.sess, acked); got != mqttQoS2WinPublish {
+		t.Fatalf("the predecessor's worker left the successor's exchange at %q, want %q", got, mqttQoS2WinPublish)
 	}
-	if !recorded {
-		t.Fatal("fixture: the predecessor's worker did not record the successor it read")
-	}
-	testMQTTSendPIPacket(mqttPacketPubRec, t, e.a.c, ended)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, e.a.r, ended)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, e.a.c, ended)
-	deadline := time.Now().Add(5 * time.Second)
-	for !e.slotAbsent(e.subject(ended)) {
-		if time.Now().After(deadline) {
-			t.Fatal("the successor's PUBCOMP never freed its slot")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, e.a.c, acked)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, e.a.r, acked)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, e.a.c, acked)
+	testAwaitWindowState(t, e.sess, acked, _EMPTY_)
 }
 
 // The successor's register can land, and be read by the predecessor's worker, while the successor is
 // still an admission in flight (a Hold). The observation is recorded then, and the promoted successor
 // is sent through it.
 func TestReMintedIdentifierObservedBeforePromotionIsStillSent(t *testing.T) {
-	e := testRemintRestored(t, "remint-prepromotion", "foo", 2)
+	e := testRemintRestored(t, "remint-prepromotion", "$share/g/foo", 1)
+	e.allocateFromTheStart()
 	ended := e.pis["one"]
 	gated, releaseWorker, returned := e.gateSourceWorker(e.nonceOf(ended))
-	testRemintFailedPubRec(t, e.a.c, ended)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, e.a.c, ended)
 	testRemintWait(t, gated, "the predecessor's source worker reaching its attempt")
 	e.waitFree(ended)
 
@@ -390,7 +379,7 @@ func TestReMintedIdentifierObservedBeforePromotionIsStillSent(t *testing.T) {
 			close(promote)
 		}
 	})
-	e.publish("three", 2)
+	e.publish("three", 1)
 	testRemintWait(t, landed, "the successor's admission write")
 	e.sess.mu.Lock()
 	b := e.sess.pendingPublish[ended]
@@ -421,12 +410,14 @@ func TestReMintedIdentifierObservedBeforePromotionIsStillSent(t *testing.T) {
 
 // The answer to "would they have been redelivered": a delivery stranded behind a strict exclusion
 // is refused for as long as this session object lives, and a restart on the same store delivers the
-// same exchange (its register's nonce unchanged) to the resumed session.
+// same message of the same source, under the same identifier, to the resumed session. Its register still
+// had its unsent marker, so the resume's admission replaces it by one of its own (another nonce) rather
+// than leaving two for one message.
 func TestStrandedDeliveryIsSentAfterARestart(t *testing.T) {
-	e := testRemintRestored(t, "remint-restart", "foo", 2)
+	e := testRemintRestored(t, "remint-restart", "$share/g/foo", 1)
 	armed, held, releaseDelivery := testRemintPauseAdmitted(t)
 	armed.Store(true)
-	e.publish("three", 2)
+	e.publish("three", 1)
 	var pi uint16
 	select {
 	case pi = <-held:
@@ -487,20 +478,18 @@ func TestStrandedDeliveryIsSentAfterARestart(t *testing.T) {
 		t.Fatal("the session resumed after the restart must be resident")
 	}
 	after, _, _ := resumed.jsa.loadInflightRecord(subject)
-	if after == nil || after.Nonce != before.Nonce {
-		t.Fatalf("the delivery sent after the restart is not the stranded exchange: before %+v after %+v", before, after)
+	if after == nil || after.Dur != before.Dur || after.Seq != before.Seq || after.Nonce == before.Nonce {
+		t.Fatalf("the delivery sent after the restart does not replace the stranded one: before %+v after %+v", before, after)
 	}
 	// And it completes.
-	testMQTTSendPIPacket(mqttPacketPubRec, t, a, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, ar, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, a, pi)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, a, pi)
 	deadline = time.Now().Add(5 * time.Second)
 	for {
 		if _, smsg, err := resumed.jsa.loadInflightRecord(subject); err == nil && smsg == nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the restored exchange's PUBCOMP never freed its slot")
+			t.Fatal("the resent delivery's PUBACK never freed its slot")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

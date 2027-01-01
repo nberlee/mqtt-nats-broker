@@ -35,14 +35,12 @@ import "fmt"
 // PI, the exchange, QoS, phase and transmission identity stay mandatory for BOTH arms. What
 // varies is only where the material comes from.
 //
-// # And the canonical reference is a union too, for the same reason
+// # The canonical reference names its record directly
 //
-// An ordinary QoS 2 exchange stores its canonical PUBREL as a consumer and a sequence on
-// `$MQTT_out`. A retained one has no such consumer, so its canonical record lives at a unique
-// exchange-specific subject in the `$MQTT.inflight.` space — a different KIND of reference, not a different
-// value of the same kind. Recovery reads the exchange's canonical reference DIRECTLY; it never
-// creates an exchange from an ownerless PUBREL and never consults the current retained slot,
-// because the slot may long since have been rewritten.
+// A self-contained QoS 2 exchange's canonical PUBREL lives at a unique exchange-specific subject in
+// the `$MQTT.inflight.` space. Recovery reads it DIRECTLY; it never creates an exchange from an
+// ownerless PUBREL and never consults the current retained slot, because the slot may long since have
+// been rewritten.
 
 // mqttSourceKind is the closed set of places an obligation's material comes from.
 type mqttSourceKind string
@@ -145,10 +143,8 @@ func mqttValidateObligationSource(s *mqttObligationSource) error {
 type mqttCanonicalKind string
 
 const (
-	// mqttCanonicalConsumer: an ordinary exchange's release, on $MQTT_out at a sequence.
-	mqttCanonicalConsumer mqttCanonicalKind = "consumer"
 	// mqttCanonicalInflight: a self-contained exchange's release, at a unique exchange-specific
-	// subject in the $MQTT.inflight. space. A DIFFERENT KIND of reference, not a different value.
+	// subject in the $MQTT.inflight. space.
 	mqttCanonicalInflight mqttCanonicalKind = "inflight"
 )
 
@@ -156,11 +152,7 @@ const (
 type mqttCanonicalRef struct {
 	Kind mqttCanonicalKind `json:"kind"`
 
-	// Consumer and Seq belong to the consumer arm.
-	Consumer string `json:"consumer,omitempty"`
-	Seq      uint64 `json:"seq,omitempty"`
-
-	// Subject and Identity belong to the in-flight arm. Identity is carried BESIDE the subject
+	// Identity is carried BESIDE the subject
 	// because a subject can be rewritten: reading the record back and finding a different
 	// identity is what distinguishes "my record" from "a record at the address mine used to
 	// have".
@@ -174,18 +166,6 @@ func mqttValidateCanonicalRef(r *mqttCanonicalRef) error {
 		return fmt.Errorf("canonical reference is absent")
 	}
 	switch r.Kind {
-	case mqttCanonicalConsumer:
-		if r.Consumer == _EMPTY_ {
-			return fmt.Errorf("a consumer canonical reference names no consumer")
-		}
-		if r.Seq == 0 {
-			return fmt.Errorf("a consumer canonical reference carries sequence 0, which is the " +
-				"unset value and not a record")
-		}
-		if r.Subject != _EMPTY_ || r.Identity != _EMPTY_ {
-			return fmt.Errorf("a consumer canonical reference carries an in-flight subject %q: "+
-				"a record lives in one place", r.Subject)
-		}
 	case mqttCanonicalInflight:
 		if r.Subject == _EMPTY_ {
 			return fmt.Errorf("an in-flight canonical reference names no subject")
@@ -197,11 +177,6 @@ func mqttValidateCanonicalRef(r *mqttCanonicalRef) error {
 			return fmt.Errorf("an in-flight canonical reference carries identity %q: a subject "+
 				"locates an address and only the identity says the record there is the one "+
 				"this exchange means", r.Identity)
-		}
-		if r.Consumer != _EMPTY_ || r.Seq != 0 {
-			return fmt.Errorf("an in-flight canonical reference carries consumer coordinates "+
-				"%q/%d: a retained exchange has no consumer its release was delivered from",
-				r.Consumer, r.Seq)
 		}
 	default:
 		return fmt.Errorf("canonical reference carries an unsupported kind %q", r.Kind)

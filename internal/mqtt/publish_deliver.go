@@ -249,8 +249,12 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		(*h)(sub, reply)
 	}
 
-	// The connection's own verdict comes FIRST, before any lock and before
-	// sub.mqtt is touched: a resuming CONNECT installs live delivery interest
+	if h != nil {
+		sess.awaitWindowPublishes(cc, sub, h.qos, reply, col.life)
+	}
+
+	// The connection's own verdict comes FIRST, before anything is decided from
+	// sub.mqtt: a resuming CONNECT installs live delivery interest
 	// before its CONNACK, and [MQTT-3.2.0-1] makes the CONNACK the first packet
 	// the client may see. This attempt is withheld and not transmitted, so it is
 	// recorded the way an in-flight-cap withholding is, which lets a freed slot NAK
@@ -262,7 +266,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	//
 	// The collector is flushed before this offer waits on a gate and before it records a
 	// withholding: deliveries collected ahead of it are not held behind its wait.
-	if sess.awaitTransmissionGatesThen(cc, col.flushLasts) != mqttTransmissionOpen {
+	if sess.awaitTransmissionGates(cc, col.flushLasts) != mqttTransmissionOpen {
 		col.flushLasts()
 		mqttTestRestoreGateBlockedHook("qos12")
 		sess.recordWithheldDelivery(cc, sub, reply, expires)
@@ -351,6 +355,18 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		}
 		for _, ref := range wake {
 			sess.scheduleTerminalRegisterRelease(cc, ref.name.pi, ref, false)
+		}
+		return
+	}
+
+	// AN EXCHANGE OF THE QOS 2 WINDOW decides every offer of its source, on whatever route it arrives: no
+	// drain, filter or grant ends a delivery that was started, and none of them starts one twice.
+	if handled, ack := sess.offerToWindowLocked(sub.mqtt.jsDur, offeredSeq, reply, func() *mqttQoS2WinFrame {
+		return mqttOfferedWindowFrame(sub, h, subject[len(mqttStreamSubjectPrefix):], reply, msg)
+	}); handled {
+		col.unlockAndFlush(sess)
+		if ack {
+			_, _ = sess.submitSourceAck(reply, false, nil)
 		}
 		return
 	}
@@ -624,13 +640,13 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// proves authenticity and that THIS filter was excluded; a mismatch, a foreign tag or an
 	// absent stamp delivers. See nolocal_stamp.go.
 	//
-	// NOT for a CLAIMED drained sequence, and the asymmetry is deliberate. No Local decides
-	// whether a message is forwarded at all; for a claimed sequence that decision was taken,
-	// and acted on, when the delivery was first put on the wire. Applying it again would not
-	// withhold a retransmission — this arm ACKS the source and returns, so it would destroy
-	// the message while leaving the drain's claim standing, which is loss plus a stuck claim
-	// rather than a header defect. A FRESH sequence on a drained durable never reaches this
-	// point — the drain block acks it away. Spec5 [3.8.3.1].
+	// NOT for a delivery that has STARTED (a standing QoS 1 one, a drain's claim; the QoS 2 window
+	// decides the offers of its own before this point), and the asymmetry is deliberate. No Local
+	// decides whether a message is forwarded at all; for a started delivery that decision was
+	// taken, and acted on, when it was first put on the wire. Applying it again would not withhold
+	// a retransmission: this arm ACKS the source and returns, so it would destroy the message under
+	// an exchange the client still completes. A FRESH sequence on a drained durable never reaches
+	// this point: the drain block acks it away. Spec5 [3.8.3.1].
 	if !drainClaimed && !standingFast {
 		var stamp []byte
 		if h != nil {
@@ -818,12 +834,29 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	// A SHARED QoS 2 DELIVERY IS STORED WITH ITS MESSAGE (outbound_body_delivery.go), and needs the
 	// acquisition it is elected under before anything is allocated. A drain's claim is never stored.
 	stored := sub.mqtt.shared && qos == 2 && !drainClaimed
+	// An exchange keeps the route and the QoS it began with, whatever the subscription is granted now: an
+	// offer of a source that an exchange outside the window owns is that exchange's.
+	owner, _ := sess.cpending.lookup(sub.mqtt.jsDur, sseq)
 	if stored {
 		if _, ok := sess.sharedAcqForDeliveryLocked(sub.mqtt.jsDur); !ok || election == nil {
 			col.unlockAndFlush(sess)
 			return // unacknowledged: the group re-offers it
 		}
 		pi, isNew = sess.trackBodyPublish(cc, sub.mqtt.jsDur, reply, origin)
+	} else if qos == 2 && !drainClaimed && owner == 0 {
+		f := mqttOfferedWindowFrame(sub, h, strippedSubj, reply, msg)
+		if len(f.props) > 0 {
+			if _, expired := mqttForwardExpiry(f.props, f.stored); expired {
+				col.unlockAndFlush(sess)
+				_, _ = sess.submitSourceAck(reply, false, nil)
+				return
+			}
+		}
+		if pi, isNew = sess.trackPublishAs(sub.mqtt.jsDur, reply, origin, mqttRouteWindow); isNew {
+			sess.admitToWindowLocked(sess.win, pi, sub.mqtt.jsDur, reply, f)
+		}
+		col.unlockAndFlush(sess)
+		return
 	} else if mqttFastRouteEligible(qos, sub.mqtt.shared, drainClaimed, sub.mqtt.jsDur) {
 		pi, isNew = sess.trackFastPublish(sub.mqtt.jsDur, reply, origin)
 	} else {
@@ -836,7 +869,7 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 		// had. Withheld: the finalizer acknowledges the source once the claim's removal lands, so
 		// the latest reply goes on the claim for it.
 		if drainClaimed {
-			if mpi, _ := sess.cpending.lookup(sub.mqtt.jsDur, sseq); mpi == 0 {
+			if owner == 0 {
 				if d := sess.drainByDur[sub.mqtt.jsDur]; d != nil {
 					if st := d.seqs[sseq]; st != nil {
 						st.ack = reply
@@ -987,9 +1020,9 @@ func mqttDeliverQoS12Offer(sub *subscription, pc *client, subject, reply string,
 	}
 	if isNew {
 		// EVERY SUPPORTED DELIVERY IS ADMITTED THROUGH THE OUTBOUND OBLIGATION AUTHORITY (issue #107).
-		// A fresh allocation reaches here only from a shared group: an ordinary QoS 2 one was
-		// collected for its batch above, an ordinary QoS 1 one is a fast entry, and a claimed
-		// re-offer is never allocated. A shared-group delivery — QoS 1 only — carries the exact
+		// A fresh allocation reaches here only from a shared group: an ordinary QoS 1 one is a fast
+		// entry, an ordinary QoS 2 one is the session window's, and a claimed re-offer is never
+		// allocated. A shared-group delivery — QoS 1 only — carries the exact
 		// acquisition its source depends on (admitSharedInflightPublish, 7a); one with no held
 		// acquisition is refused there, never admitted without one.
 		if !sess.admitSharedInflightPublish(cc, pi, qos, sub.mqtt.jsDur, sseq, regNonce, sharedDep, col.life) {
@@ -1212,407 +1245,6 @@ func (sess *mqttSession) transmitAcquired(sec *mqttPublishSection) {
 	// one that no longer fits — is a possibly-attempted exchange: nothing is disposed.
 }
 
-func mqttDeliverPubRelCb(sub *subscription, pc *client, _ *Account, subject, reply string, rmsg []byte) {
-	if sub.client.mqtt == nil || sub.client.mqtt.sess == nil || reply == _EMPTY_ {
-		return
-	}
-	if dh := mqttTestPubRelDeliveryDoneHookV.Load(); dh != nil {
-		defer (*dh)(sub, reply)
-	}
-	if h := mqttTestPubRelDeliveryDelayV.Load(); h != nil {
-		(*h)()
-	}
-
-	hdr, _ := pc.msgParts(rmsg)
-	// ONE decode, before anything is derived from any single header. See
-	// mqttDecodeStoredPubRel: the identifier, the exchange owner
-	// and the source correlation are one shape, and a record only some of whose headers
-	// are legal is evidence of nothing.
-	shape, derr := mqttDecodeStoredPubRel(hdr)
-	if derr != nil {
-		// WITHHELD: return without acking, exactly as the transmission gate does, and
-		// JetStream re-offers it.
-		//
-		// It may not be transmitted — the client would receive a PUBREL for an exchange
-		// nothing can attribute — and it may not be acknowledged away either, because
-		// acknowledging destroys the only copy of whatever it was. PUBREL carries no DUP
-		// ([MQTT-3.6.1-1] fixed-header flags are 0010), so nothing further is owed. An
-		// operator or generation cleanup removes it; the cost is stream space rather than
-		// an identifier, because the record reserves nothing.
-		//
-		// This is the structural refusal. Admission against the owner slot follows only for
-		// a record whose complete shape decoded successfully.
-		pc.Warnf("MQTT: withholding a stored PUBREL: %v", derr)
-		return
-	}
-	pi := shape.pi
-	corr := mqttPubRelCorrelation{SrcDur: shape.srcDur, SrcSeq: shape.srcSeq, Ok: shape.srcDur != _EMPTY_}
-
-	// The owner identity is REQUIRED and was decided by the decode above — before the
-	// drain interaction, before either pending map is touched, before any
-	// acknowledgement and before the send section opens. A stored PUBREL is EVIDENCE
-	// about one exchange, not a claim on a packet identifier.
-	owner := shape.owner
-
-	// This is the client associated with the subscription.
-	cc := sub.client
-
-	// This is immutable
-	sess := cc.mqtt.sess
-
-	// Before anything, and before sub.mqtt is touched: ensurePubRelConsumerSubscription
-	// installs this subscription with a bare c.processSub, whose NATS handler goes
-	// live BEFORE processSub returns, so a stored PUBREL can arrive here with no
-	// per-subscription metadata attached at all. The connection-scoped verdict is
-	// armed before any subscribe, which is what makes it readable here. WITHOUT
-	// ACKNOWLEDGING on a withheld verdict, so JetStream redelivers; PUBREL carries
-	// no DUP ([MQTT-3.6.1-1] fixed-header flags are 0010), so nothing is owed
-	// beyond that. See sess_restore_gate.go.
-	switch gv := sess.awaitTransmissionGates(cc); gv {
-	case mqttTransmissionWithheld:
-		mqttTestRestoreGateBlockedHook("pubrel")
-		return
-	case mqttTransmissionTimedOut:
-		// NAK rather than simply returning: a PUBREL carries no withheld marker, so
-		// nothing else would re-drive it, and the wait's bound can be well short of
-		// AckWait. See mqttTransmissionTimedOut.
-		mqttTestRestoreGateBlockedHook("pubrel")
-		sess.jsa.sendMsg(reply, AckNak)
-		return
-	}
-
-	sess.mu.Lock()
-	held := sess.recoveryPIHeldLocked(pi)
-	// AN EXCHANGE THIS BROKER HAS DECIDED COMPLETE IS NOT ADMITTED AGAIN. Its terminal
-	// reservation stands from the decision (the client's PUBCOMP, or recovery's proof of it)
-	// until its terminal cleanup; until the durable advance lands the slot still reads
-	// pubrel_ready, so admission alone would acquire a fresh action and the bind would write a
-	// PUBREL the client has already answered [MQTT-4.3.3]. WITHHELD, never acknowledged: the
-	// record's acknowledgement belongs to the PUBCOMP path, which sends it once the completion is
-	// recorded or carries it in the completion worker. AckWait re-offers it until then, and once
-	// the slot is pubrel_terminal admission refuses it on its own.
-	answered := sess.pendingPubRel[pi].answeredByPubComp(owner.Nonce)
-	sess.mu.Unlock()
-	if held || answered {
-		// Recovery alone may classify a held reservation; an answered one is the PUBCOMP path's.
-		// Either way AckWait re-offers.
-		return
-	}
-	mqttRunTestSeam(&mqttTestPubRelBeforeAdmissionV)
-
-	// A PUBREL that completes a DRAINED source is owned end to end here, with ONE
-	// ordering on every path — first delivery and replay alike: confirm the phase
-	// (the delivery itself is proof the record exists), remove and persist the
-	// source claim, ack the source, and only THEN forward.
-	//
-	// There is deliberately no fast path that forwards first. With one, the client
-	// could PUBCOMP, the PUBREL record could be acked away, and a crash before the
-	// readLoop's finalize would leave a claimed source sequence whose exchange is
-	// already complete — so the next redelivery would send the payload a second
-	// time. The cost is one session-record save before a drained PUBREL reaches the
-	// client (I10). See unsub_drain.go.
-	if corr.Ok {
-		// THE DRAIN'S OWN IDENTITY IS PROVEN BEFORE ANYTHING IS FINALIZED, and syntactic
-		// validity above is not that proof.
-		//
-		// The correlation names a SOURCE, and a source can legitimately have more than one
-		// stored PUBREL — a superseded broker's late store is a supported shape. Confirming
-		// the drain on the correlation alone therefore lets a record belonging to a
-		// DIFFERENT exchange remove the claim, acknowledge the source and forward its
-		// PUBREL: the client completes an exchange it never started, and the real one's
-		// evidence is gone. The resume barrier already refuses that by exact owner match,
-		// but PUBREL delivery is asynchronous, so this path can race ahead of the barrier
-		// and reach the same state the barrier exists to prevent.
-		//
-		// A mismatch is WITHHELD rather than acknowledged: the record may be the only copy
-		// of whatever it does prove, and AckWait re-offers it. PUBREL carries no DUP
-		// ([MQTT-3.6.1-1]), so nothing further is owed.
-		if !sess.drainIntentOwnedBy(corr.SrcDur, corr.SrcSeq, owner.Nonce, pi) {
-			sess.mu.Lock()
-			id := sess.id
-			sess.mu.Unlock()
-			cc.Warnf("MQTT: withholding a stored PUBREL for packet identifier %d of client %q: it "+
-				"names drained source %s/%d but not the exchange and identifier that source's "+
-				"intent owns", pi, id, corr.SrcDur, corr.SrcSeq)
-			return
-		}
-		if d, claimed := sess.confirmDrainPubRel(corr.SrcDur, corr.SrcSeq); d != nil && claimed {
-			sess.finalizeDrainDelivery(cc, corr.SrcDur, corr.SrcSeq, _EMPTY_)
-			sess.mu.Lock()
-			unproven := false
-			if st := d.seqs[corr.SrcSeq]; st != nil {
-				// Still claimed, or claimed-but-unconfirmed: in neither case is the
-				// removal known to be in the record, and only a known-durable removal
-				// may be followed by forwarding (I10).
-				unproven = st.claimed || st.unclaimUnconfirmed
-			}
-			sess.mu.Unlock()
-			if unproven {
-				// The claim removal was not persisted (refused fence, failed save), or
-				// its outcome is unknown. Forward nothing and ack nothing; AckWait
-				// retries the whole step, and a readback resolves the unknown case.
-				return
-			}
-			if h := mqttTestPubRelPreForwardHookV.Load(); h != nil {
-				(*h)()
-			}
-			// The drain path has now settled the SOURCE. It grants no transmission
-			// authority: the surviving owner slot and its action CAS still govern PUBREL.
-		}
-	}
-
-	// THE DURABLE ADMISSION, and this is issue #94's actual fix.
-	//
-	// Nothing below may run — not the opener, not a map mutation, not a duplicate
-	// acknowledgement, and above all not the transmission — until this broker holds a
-	// non-revocable action on the slot that owns this identifier. There is no exception:
-	// admitStoredPubRel admits only with an action, and a retained exchange's PUBREL is never
-	// stored on $MQTT_out — it is emitted from its own register (emitRetainedPubRel, issue
-	// #107 7c) — so the act == nil branches below are defensive.
-	//
-	// The discriminator is NOT an inference from the record's fields against the entry
-	// that happens to hold the identifier. Five plan revisions tried that and every one
-	// was refuted: several unrelated states deliberately carry an empty correlation, an
-	// eligibility question exists beside the correlation question, and entries change
-	// class IN PLACE after installation so the classification is never closed. There is
-	// exactly ONE authoritative claimant of an identifier and it is the durable slot.
-	//
-	// A refusal returns WITHOUT acknowledging, so AckWait re-offers the record. That is
-	// the whole cost of being wrong here, and it is why the refusal is safe to make.
-	act, admitted := sess.admitStoredPubRel(cc, pi, owner, reply, corr)
-	if !admitted {
-		return
-	}
-	// THE DRAIN IS ARMED THE INSTANT AN ACTION EXISTS, before any path below can return.
-	//
-	// Between here and the write there are several ordinary exits — the connection
-	// changed, the PUBREL consumer disappeared, duplicate handling declined, the opener
-	// refused — and every one of them leaves a DURABLE action live. Arming the drain only
-	// at the write meant a routine rebind or an opener refusal permanently reserved the
-	// identifier with no storage failure and no crash involved, which is the plan's
-	// "every no-write exit drains" contract broken on the most ordinary paths.
-	//
-	// Registered here, before any later exit. The send token's defer is registered later,
-	// so it runs first; this one then drains the durable action exactly once.
-	if act != nil {
-		defer sess.startActionDrain(cc, act)
-	}
-
-	// THE ACCEPTED-INCARNATION FENCE, and its position in the sequence is the property:
-	//
-	//	action CAS -> acceptance proof -> send bookkeeping -> socket write
-	//
-	// The action CAS above establishes that no other holder may act on this exchange. It
-	// does NOT establish that this broker is still the session's current accepted
-	// incarnation: a successor can commit its acceptance while this broker is between
-	// acquiring and writing, and the slot arbitrates the action rather than the
-	// proposition that its holder is still current. So the proof runs HERE, after the
-	// acquisition and before anything is mutated or sent.
-	//
-	// Placed before the send section deliberately. Run after it — as an earlier revision
-	// had it — a refusal would already have opened a send token, filled the entry's
-	// acknowledgement subject and performed issue #95's handoff, leaving an entry that claims
-	// a delivery this broker never transmitted. Here none of that has happened: the drain
-	// armed just above returns the action to `pubrel_ready`, no send token exists so no
-	// endSend is owed, and AckWait re-offers the record to whoever is current.
-	//
-	// It NARROWS the acquisition-to-write window; it does not close it, and the
-	// documentation says so. A successor accepting between this proof and the socket write
-	// still transmits this exchange's own PUBREL under its own identifier, which is a
-	// retransmission the client resolves with PUBCOMP — not issue #94's hazard of a PUBREL
-	// under an identifier a DIFFERENT exchange owns.
-	//
-	// An admitted record always carries an action (see THE DURABLE ADMISSION above), so the
-	// act != nil guard is defensive: a nil action is refused before the write further down.
-	if act != nil {
-		if _, out := sess.proveAcceptedIncarnation(cc); out != mqttAcceptanceCurrent {
-			return
-		}
-	}
-	mqttRunTestSeam(&mqttTestBeforePubRelPromotionV)
-
-	sess.mu.Lock()
-	if sess.c != cc || sess.pubRelConsumer == nil {
-		sess.mu.Unlock()
-		return
-	}
-	// A DUPLICATE RECORD for the same identifier — the "a superseded broker stored
-	// after a peer recreated the exchange" race, if it outlives deduplication —
-	// must be acked and dropped, not forwarded. The client needs exactly one
-	// PUBREL, and a duplicate merely left unacked would redeliver forever.
-	//
-	// The test is on the STREAM SEQUENCE, which identifies the record. It must not
-	// be on the ack subject: every AckWait redelivery of the SAME record arrives on
-	// a new ack subject, so comparing those would classify ordinary redelivery as
-	// duplication and silently ack away a PUBREL the client is still waiting for.
-	//
-	// Note also that this is a positive test on TRACKED state, not "no pending
-	// entry": after a restart there are no pending entries at all, and a genuine
-	// pending PUBREL must still be forwarded.
-	// Slot-backed exchanges already made the canonical/duplicate decision against durable
-	// state in admitStoredPubRel. Reapplying the older in-memory rule after acquiring an
-	// action can contradict the slot: it could acknowledge the canonical record merely
-	// because a stale entry remembers another sequence, leaving the slot naming a deleted
-	// canonical forever. The in-memory rule is reached only by an admission without an
-	// action, which admitStoredPubRel never returns; it stays as a defensive branch.
-	if existing, ok := sess.pendingPubRel[pi]; act == nil && ok && existing != nil && existing.jsAckSubject != _EMPTY_ {
-		if sseq, _, _, _, _ := ackReplyInfo(reply); sseq != 0 && existing.sseq != 0 && sseq != existing.sseq {
-			sess.mu.Unlock()
-			// Several PUBREL records under one identifier is a supported stale-broker
-			// shape, and a duplicate is acknowledged rather than transmitted.
-			_, _ = sess.submitSourceAck(reply, false, nil)
-			return
-		}
-	}
-	// THE SEND SECTION. The PUBREL emission is a synchronous socket write: its write
-	// deadline bounds how long it can block, not whether anything happens meanwhile, so
-	// between here and its return a PUBCOMP for an EARLIER copy of this
-	// same PUBREL can free the identifier and bumpPI can re-mint it — a new PUBLISH
-	// queued under an identifier whose PUBREL bytes are still going out. Opened in the
-	// SAME critical section as the tracking below, so nothing can free the identifier
-	// between deciding to transmit and reserving it (issue #91).
-	// A PUBREL THIS CONNECTION MAY ALREADY HOLD IS NOT WRITTEN TO IT AGAIN ([MQTT-4.4.0-1]): this
-	// offer is the record's AckWait re-offer, and a PUBREL is resent only on a reconnect with a
-	// session — a new connection, whose debt is not this one's. The one exception is the client's
-	// own duplicate PUBREC, answered by one PUBREL ([MQTT-4.3.3]); that answer is bound to the
-	// token opened below. Decided before the opener, whose own unit would make every debt look
-	// standing; returning here leaves the record unacknowledged and the acquired action to the
-	// deferred drain, exactly as the opener's refusal does. Only this timer-driven path judges it:
-	// a retained exchange's PUBREL is never stored on $MQTT_out and so never re-offered.
-	resend, answer := sess.pubRelResendLocked(cc, pi)
-	if resend {
-		sess.mu.Unlock()
-		if h := mqttTestSameConnectionResendRefusedHook.Get(); h != nil {
-			h(mqttPacketPubRel, pi)
-		}
-		return
-	}
-	sendTok, sendOK := sess.beginPubRelSendLocked(cc, pi)
-	if sendOK && answer {
-		sess.bindPubRelAnswerLocked(cc, pi)
-	}
-	if !sendOK {
-		// The opener refused. Return WITHOUT acknowledging: the record stays pending and
-		// AckWait re-offers it, the same cost trackPublish's regPending decline accepts.
-		//
-		// DEFENSIVE for an overlapping transmission: admission already excludes every one
-		// it can meet. A live PUBLISH section is refused upstream, on the durable action
-		// token or on the hold's pubIdent, with a redrive waiter the section's end wakes
-		// (issue #100); an earlier PUBREL keeps its action until after its own token ends,
-		// because its drain is deferred before its endPubRelSend; and the allocator never
-		// re-mints an identifier a token or a pending entry still holds. A retained
-		// exchange's PUBREL never reaches this callback (issue #107 7c). The opener's own
-		// connection and recovery guards can still refuse here.
-		sess.mu.Unlock()
-		return
-	}
-	// Armed immediately after the opener, before any bookkeeping below can panic or
-	// return. It was registered after the admission-time action drain, so LIFO execution
-	// clears the socket token first and then drains the durable action.
-	//
-	// THE ATTEMPT'S PUBCOMP UNIT IS GIVEN BACK UNLESS ITS FRAME MAY HAVE LEFT (issue #118), stated
-	// as a property rather than at each return: possiblyEmitted turns true on the line before
-	// a writer is called and back to false only on the writer's own proof that nothing was
-	// emitted. Every return before a writer — this function's refusals and any added later —
-	// gives the unit back; a panic or a torn write after the flip keeps it. Read through the
-	// closure, because a deferred call's arguments are fixed when it is armed.
-	possiblyEmitted := false
-	defer func() { sess.endPubRelSend(cc, pi, sendTok, possiblyEmitted) }()
-	if act != nil {
-		// THE ACQUIRED ACTION BECOMES THE ENTRY, in one validated step (pending-entry
-		// closure). Not trackAsPubRel-then-attach: that published a replacement and a mapping
-		// before anything knew the resident was this exchange's, and built the delivered entry
-		// from the resident's (possibly lineage-less) evidence rather than the action's. The
-		// acquired slot and the issue #95 handoff go on with it. A refusal changes nothing; the
-		// defers above end the send token and drain the action, and AckWait re-offers.
-		if !sess.bindActionToPubRelLocked(pi, act, reply) {
-			sess.mu.Unlock()
-			return
-		}
-	} else {
-		// No acquired action: nothing may be written. Unreachable while admitStoredPubRel admits
-		// only with an action; kept so a nil action can never reach the writer.
-		sess.mu.Unlock()
-		return
-	}
-	trace := cc.trace
-	sess.mu.Unlock()
-
-	// THE ACTION'S DRAIN was armed at admission, for the same reason. The durable claim spans
-	// the socket write below, so it must be drained however this returns —
-	// normally, early, or through a recovered panic. A drain that depended on reaching the
-	// end of the function would leave an abandoned action on any of those paths, which is
-	// the residual this mechanism exists to bound rather than manufacture.
-	//
-	// It runs AFTER endSend by defer ordering: the local send token is what the identifier's in-memory
-	// reservation keys on, and the durable action must outlive it rather than the reverse.
-	//
-	// WRITE ENTRY IS CONDITIONAL (issue #107 row 2, consult 28), for both classes: the holder must still
-	// be the live, un-released, un-drained holder of its token, and an ordinary one must hold the
-	// exact acquisition it landed through the authority. Entry is the atomicity against the drain,
-	// taken under the session lock BEFORE the writer's own lock; the writer then checks only the
-	// ticket entry returned.
-	mqttRunTestSeam(&mqttTestAfterPubRelCommitV)
-	var ticket *mqttWriteEntry
-	if act != nil {
-		sess.mu.Lock()
-		// The entry the write goes out through must still be one that ACTS for this exchange
-		// (an acting entry of the action's nonce), checked in the same section
-		// that enters the write.
-		if !sess.pubRelWriteKindLocked(pi, act) {
-			sess.mu.Unlock()
-			return // nothing written; the deferred drain gives the acquisition up
-		}
-		t, entered := sess.enterPubRelWriteLocked(act, cc)
-		if entered {
-			sess.markPubRelEnteredLocked(pi, sendTok)
-		}
-		sess.mu.Unlock()
-		if !entered {
-			return // nothing written; the deferred drain gives the acquisition up
-		}
-		ticket = t
-		// ARMED IMMEDIATELY, before anything else can run: every exit from here that did not
-		// consume the acquisition — a refusal, a sealed gate, a panic, Goexit — records it
-		// abandoned. By LIFO it runs before the drain armed above.
-		defer ticket.relinquish()
-	}
-	if h := mqttTestPubRelWriteBlockV.Load(); h != nil {
-		(*h)()
-	}
-	switch {
-	case ticket != nil && ticket.action != nil:
-		// AN ORDINARY PUBREL executes its acquisition through the authorized boundary.
-		possiblyEmitted = true
-		if cc.mqttWriteAuthorizedPubRel(pi, ticket, trace) == mqttOutputPrevented {
-			possiblyEmitted = false
-		}
-	case act != nil:
-		// An ordinary holder with no acquisition to consume writes nothing, whatever let it
-		// this far: its bytes are exactly the output the authority never authorized.
-		return
-	}
-}
-
-// mqttWriteAuthorizedPubRel writes one ordinary PUBREL as the execution of its acquisition, and
-// reports the writer's three-way result. A frame the client's Maximum Packet Size refuses is
-// never handed to the writer, so it is PREVENTED like any other frame no byte of which left —
-// which is what lets its caller give back the attempt's PUBCOMP unit (issue #118).
-func (c *client) mqttWriteAuthorizedPubRel(pi uint16, ticket *mqttWriteEntry, trace bool) mqttOutputResult {
-	buf := c.mqttPubResponseFrame(mqttPacketPubRel, pi, mqttReasonSuccess, _EMPTY_)
-	if !c.mqttFitsClientMax(len(buf)) {
-		c.Debugf("Suppressing MQTT packet of %d bytes exceeding client Maximum Packet Size %d", len(buf), c.mqtt.maxPacketSize)
-		return mqttOutputPrevented
-	}
-	res, _ := c.writeAuthorizedFrame(mqttFrameRequest{
-		Action: ticket.action, Binding: c.outBind, Holder: ticket, Parts: [][]byte{buf},
-	})
-	if res != mqttOutputPrevented {
-		c.mqttTracePubResponse(mqttPacketPubRel, pi, mqttReasonSuccess, trace)
-	}
-	return res
-}
-
 // The MQTT Server MUST NOT match Topic Filters starting with a wildcard
 // character (# or +) with Topic Names beginning with a $ character, Spec
 // [MQTT-4.7.2-1]. We will return true if there is a violation.
@@ -1720,6 +1352,8 @@ type mqttPreparedPublish struct {
 	// boundary and only for out's clean acquisition. Unset for QoS 0.
 	out           *mqttPublishOutput
 	requireAction bool
+	// win licenses the frame in out's place: a delivery of the QoS 2 window.
+	win *mqttWindowLicence
 }
 
 // bindSection binds a prepared frame to the section that will transmit it. EVERY QoS 1/2 frame
@@ -1807,7 +1441,7 @@ func (c *client) mqttPreparePublishMsgTo(cc *client, pi uint16, qos byte, dup, r
 func (c *client) mqttEnqueuePreparedPublishMsgTo(cc *client, sub *subscription, p mqttPreparedPublish) bool {
 	// AN ORDINARY QoS 1/2 FRAME WITHOUT ITS ACQUISITION IS NOT WRITTEN AT ALL — not raw and not
 	// partially. Refused first, so nothing of this call reaches the transport.
-	if p.requireAction && (p.out == nil || (p.out.action == nil && p.out.fast == nil)) {
+	if p.requireAction && p.win == nil && (p.out == nil || (p.out.action == nil && p.out.fast == nil)) {
 		return false
 	}
 	flags, headerBytes := p.flags, p.header
@@ -1840,10 +1474,11 @@ func (c *client) mqttEnqueuePreparedPublishMsgTo(cc *client, sub *subscription, 
 		// THE AUTHORIZED BOUNDARY: header and payload are ONE execution of the section's clean
 		// acquisition, on the connection it was acquired on, consumed once, and only while the
 		// section still holds it (outbound_frame_write.go). PREVENTED emitted nothing.
-		res, _ := cc.writeAuthorizedFrame(mqttFrameRequest{
-			Action: p.out.action, Fast: p.out.fast, Binding: cc.outBind, Holder: p.out,
-			Parts: [][]byte{headerBytes, p.msg},
-		})
+		req := mqttFrameRequest{Binding: cc.outBind, Window: p.win, Parts: [][]byte{headerBytes, p.msg}}
+		if p.win == nil {
+			req.Action, req.Fast, req.Holder = p.out.action, p.out.fast, p.out
+		}
+		res, _ := cc.writeAuthorizedFrame(req)
 		if res == mqttOutputPrevented {
 			prevented = true
 		} else {

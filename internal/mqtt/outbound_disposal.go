@@ -234,7 +234,7 @@ func (sess *mqttSession) recoverExchangeRouteLocked(c *client, subject string, s
 			return sess.settleAbandonedDeliveryLocked(w.evidence, r)
 		}
 		sess.retireSourceLocked(r.Dur, r.Seq,
-			&mqttRetiredSource{pi: r.PI, nonce: r.Nonce, durable: true})
+			&mqttRetiredSource{pi: r.PI, nonce: r.Nonce})
 	}
 	// Successful PUBREC and terminal successors must not retain a stale PUBLISH.
 	// The source owner above exists before either scheduling link disappears.
@@ -639,7 +639,7 @@ func (w *mqttDisposal) pairMatches(r *mqttInflightRecord, x *mqttOutboundExchang
 	case mqttInflightPublishTerminal:
 		return (r.QoS == 1 && x.Phase == mqttExchangeTerminal) ||
 			(r.QoS == 2 && x.Phase == mqttExchangeRejected)
-	case mqttInflightPubRelIntended, mqttInflightPubRelReady:
+	case mqttInflightPubRelReady:
 		return r.QoS == 2 && x.Phase == mqttExchangePubRecObserved
 	case mqttInflightPubRelTerminal:
 		return r.QoS == 2 && (x.Phase == mqttExchangeTerminalPendingDrain || x.Phase == mqttExchangeTerminal)
@@ -688,9 +688,6 @@ func (w *mqttDisposal) settleSource(r *mqttInflightRecord, seq uint64, x *mqttOu
 	if !sess.disposalCurrentLocked(w) || !proof.permits(w.key.subject, seq, r) {
 		return
 	}
-	// The allocation's retained terminal slot, if any, was waiting on exactly this
-	// settlement: hand it on BEFORE this owner leaves (retained_terminal_cleanup.go).
-	sess.wakeRetainedTerminalCleanupLocked(w.key.nonce, w.key.dur, w.key.seq)
 	key := mqttDeferredKey{w.key.dur, w.key.seq}
 	if retired != nil && retired.nonce == w.key.nonce && retired.pi == w.key.pi &&
 		sess.srcAckOwed[key] == retired {

@@ -98,10 +98,10 @@ func testReadPastRetransmissions(t testing.TB, r *mqttReader, x *testRetransmitt
 // testPubRelRepeats bounds the PUBREL repeats of a QoS 2 exchange that may still arrive after
 // its PUBCOMP. The PUBREL is retransmitted on the AckWait cadence from its first transmission,
 // which follows the PUBREC (pubRecAt), until the exchange has ENDED (endedAt): the session holds no
-// PUBREL entry for pi and no live action under it. A PUBCOMP does not revoke a PUBREL write
-// already acquired: that holder writes once and drains (mqttTerminalizeOnPubComp), so the end
-// is observed only after its write returned, and no PUBREL can be written for the exchange after
-// it. One more than the AckWait count is allowed for that holder's write. seen counts repeats the
+// PUBREL entry for pi, no live action under it, and no exchange of its window at pi. A PUBCOMP does not
+// revoke a PUBREL write already under way: that holder writes once (mqttTerminalizeOnPubComp;
+// sendWindowPubRel), so the end is observed only after its write returned, and no PUBREL can be written
+// for the exchange after it. One more than the AckWait count is allowed for that holder's write. seen counts repeats the
 // test has already read as required PUBRELs.
 type testPubRelRepeats struct {
 	pi       uint16
@@ -115,8 +115,9 @@ func (p testPubRelRepeats) allowance() int {
 	return int(p.endedAt.Sub(p.pubRecAt)/p.ackWait) + 1 - p.seen
 }
 
-// testAwaitPubRelEnded waits until sess holds no PUBREL entry for pi and no live action under it,
-// which is the broker having processed the PUBCOMP and every PUBREL write admitted before it
+// testAwaitPubRelEnded waits until sess holds no PUBREL entry for pi and no live action under it, and its
+// window neither an exchange at pi (an identifier that only waits for the PUBCOMP of another copy is
+// none) nor a writer at work, which is the broker having processed the PUBCOMP and every PUBREL write admitted before it
 // having returned, and reports when it saw that. An exchange that never ends (an ignored PUBCOMP)
 // fails here.
 func testAwaitPubRelEnded(t testing.TB, sess *mqttSession, pi uint16) time.Time {
@@ -126,6 +127,10 @@ func testAwaitPubRelEnded(t testing.TB, sess *mqttSession, pi uint16) time.Time 
 		sess.mu.Lock()
 		rel, h := sess.pendingPubRel[pi], sess.sendsInFlight[pi]
 		ended := rel == nil && !actionHeldLocked(h)
+		if w := sess.win; w != nil {
+			e := w.t.byPI[pi]
+			ended = ended && !w.writing && (e == nil || e.lingering)
+		}
 		sess.mu.Unlock()
 		if ended {
 			return time.Now()

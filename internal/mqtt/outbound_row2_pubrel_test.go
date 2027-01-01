@@ -24,7 +24,7 @@ import (
 	"testing"
 )
 
-// The PUBREL side of issue #107 row 2, on the real store: an ordinary PUBREL is acquired ONLY as one
+// The PUBREL side of issue #107 row 2, on the real store: a PUBREL is acquired ONLY as one
 // authority batch of its token and its action record, under the connection's own accepted
 // entitlement, and its frame is written through the authorized boundary, consumed once and only
 // for its live holder. Every test asserts it reached the route it names, so a mutation that stops
@@ -79,7 +79,7 @@ func TestRow2PubRelAcquisitionIsOneAuthorityBatch(t *testing.T) {
 	testObserveAcquisitions(t, e, func(tr *mqttAuthorityTransition) { landed = append(landed, tr) })
 
 	ref, cur, seq := testRow2Ref(t, e, seed.subject)
-	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if act == nil || ended {
 		t.Fatalf("the ordinary ready-slot acquisition failed (ended=%v)", ended)
 	}
@@ -110,9 +110,9 @@ func TestRow2PubRelAcquisitionIsOneAuthorityBatch(t *testing.T) {
 	e.sess.startActionDrain(e.c, act)
 }
 
-// T1 (delivery). A delivered ordinary PUBREL transmits its frame through the authorized
-// boundary, which consumes that acquisition exactly once. Kills M1, M3a, M8's PUBREL half.
-func TestRow2DeliveredPubRelIsTheExecutionOfItsAcquisition(t *testing.T) {
+// T1 (emission). An emitted PUBREL transmits its frame through the authorized boundary, which
+// consumes that acquisition exactly once. Kills M1, M3a, M8's PUBREL half.
+func TestRow2AnEmittedPubRelIsTheExecutionOfItsAcquisition(t *testing.T) {
 	e := testNewInflightEnv(t, "row2-t1-delivery")
 	testReadyForRealPubRelDelivery(t, e)
 	seed := testSeedRealPubRelReady(t, e)
@@ -122,14 +122,14 @@ func TestRow2DeliveredPubRelIsTheExecutionOfItsAcquisition(t *testing.T) {
 	testObserveAcquisitions(t, e, func(tr *mqttAuthorityTransition) { landed = append(landed, tr) })
 
 	// The holder is captured at its write, while it is still the identifier's registered one: after
-	// the callback's drain the session no longer reaches it.
+	// the emission's drain the session no longer reaches it.
 	var held *mqttSendAction
 	writes := 0
-	restore := setMQTTTestPubRelWriteBlock(func() { writes++; held = testRow2Holder(e, seed.pi) })
-	testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
+	restore := testHookPubRelWrite(func(*mqttSendAction) { writes++; held = testRow2Holder(e, seed.pi) })
+	testEmitPubRel(e, seed)
 	restore()
 	if writes != 1 || len(landed) != 1 || held == nil {
-		t.Fatalf("the delivery did not acquire through the authority and enter its write "+
+		t.Fatalf("the emission did not acquire through the authority and enter its write "+
 			"(entered %d, acquisitions landed %d)", writes, len(landed))
 	}
 	if !bytes.Equal(wire.written, testRow2PubRelFrame(seed.pi)) {
@@ -146,65 +146,6 @@ func TestRow2DeliveredPubRelIsTheExecutionOfItsAcquisition(t *testing.T) {
 	})
 }
 
-// testRow2IntendedSlot admits an ordinary QoS 2 delivery, stores its canonical PUBREL, and
-// records the PUBREC the stored record proves, leaving the slot at pubrel_intended with no tuple:
-// the shape the PUBREL direct arrow binds.
-func testRow2IntendedSlot(t *testing.T, e *testInflightEnv) (pi uint16, subject, pubRelDur string, canon uint64) {
-	t.Helper()
-	pi = e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
-	e.sess.mu.Lock()
-	idHash, gen := e.sess.idHash, e.sess.gen
-	e.sess.mu.Unlock()
-	subject = mqttInflightSubject(idHash, gen, pi)
-	_, _, pubRelDur = mqttPubRelNames(idHash, gen)
-	nonce := e.nonceOf(pi)
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, testRealPubRelSrcDur, testRealPubRelSrcSeq, _EMPTY_)
-	stored, serr := e.asm.jsa.storeMsg(e.sess.pubRelSubject, hdrLen, msg)
-	if serr != nil || stored == nil || stored.Sequence == 0 {
-		t.Fatalf("storing the canonical PUBREL: %+v (%v)", stored, serr)
-	}
-	ref, _, _ := testRow2Ref(t, e, subject)
-	if got := e.sess.recordRecoveredPubRec(ref); got != mqttRecoveredPubRecRecorded {
-		t.Fatalf("recording the PUBREC the stored record proves: %v", got)
-	}
-	cur, _, _ := e.asm.loadInflightRecord(subject)
-	if cur == nil || cur.State != mqttInflightPubRelIntended || cur.PubRelStreamSeq != 0 || cur.ActionToken != _EMPTY_ {
-		t.Fatalf("the fixture must start from an owed pubrel_intended slot with no tuple: %+v", cur)
-	}
-	return pi, subject, pubRelDur, stored.Sequence
-}
-
-// T2. The direct arrow on an ordinary slot: the canonical tuple, intended -> ready, the token and
-// the action record in ONE authority batch, and the PUBREL transmits. Kills M2.
-func TestRow2DirectArrowRebindsInsideTheAcquisitionBatch(t *testing.T) {
-	e := testNewInflightEnv(t, "row2-t2")
-	testReadyForRealPubRelDelivery(t, e)
-	pi, subject, pubRelDur, canon := testRow2IntendedSlot(t, e)
-	_, before, beforeSeq := testRow2Ref(t, e, subject)
-	wire := testRow2Wire(e)
-	var landed []*mqttAuthorityTransition
-	testObserveAcquisitions(t, e, func(tr *mqttAuthorityTransition) { landed = append(landed, tr) })
-
-	writes := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelAs(t, e, pi, testInflightAckSubject(pubRelDur, canon, 1), before.Nonce)
-	})
-	if len(landed) != 1 {
-		t.Fatalf("%d acquire-action batches landed, want the direct arrow's one", len(landed))
-	}
-	b := testRow2Split(t, e, landed[0])
-	if b.expect != beforeSeq || b.reg.State != mqttInflightPubRelReady || b.reg.PubRelDurable != pubRelDur ||
-		b.reg.PubRelStreamSeq != canon || b.reg.ActionToken == _EMPTY_ || b.reg.Acq != before.Acq+1 {
-		t.Fatalf("the batch did not rebind the canonical tuple and install the token over the intended "+
-			"occupant at %d: %+v at %d", beforeSeq, b.reg, b.expect)
-	}
-	if b.action.Kind != mqttActionPubRel || b.action.Nonce != before.Lin || b.action.Acq != before.Acq+1 {
-		t.Fatalf("the batch's action member is not this PUBREL acquisition: %+v", b.action)
-	}
-	if writes != 1 || !bytes.Equal(wire.written, testRow2PubRelFrame(pi)) {
-		t.Fatalf("the rebound PUBREL did not transmit once (entered %d, wire %x)", writes, wire.written)
-	}
-}
-
 // T3, the ready-slot site, the immediate adoption. The acquisition lands and its response is
 // lost: the helper reports NOT acquired, the reread adopts the token for its drain only, nothing
 // is written, and the acquisition is ABANDONED on the connection it was acquired for, at the
@@ -218,7 +159,7 @@ func TestRow2LostPubRelAcquisitionIsAdoptedNeverEmitted(t *testing.T) {
 	lost := testLoseNextAcquisitionResponse(t, e)
 
 	ref, cur, _ := testRow2Ref(t, e, seed.subject)
-	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if !lost.Load() {
 		t.Fatal("the acquisition batch never landed-and-lost, so nothing here is tested")
 	}
@@ -268,7 +209,7 @@ func TestRow2LostPubRelAcquisitionIsAbandonedWhenReconcileProvesIt(t *testing.T)
 	})
 
 	ref, cur, _ := testRow2Ref(t, e, seed.subject)
-	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if !lost.Load() {
 		t.Fatal("the acquisition batch never landed-and-lost, so nothing here is tested")
 	}
@@ -291,37 +232,6 @@ func TestRow2LostPubRelAcquisitionIsAbandonedWhenReconcileProvesIt(t *testing.T)
 	if len(wire.written) != 0 {
 		t.Fatalf("an unresolved acquisition put %x on the wire", wire.written)
 	}
-}
-
-// T3, the direct-arrow site: the rebinding acquisition lands and its response is lost. Kills M10.
-func TestRow2LostDirectArrowAcquisitionIsAdoptedNeverEmitted(t *testing.T) {
-	e := testNewInflightEnv(t, "row2-t3-direct")
-	testReadyForRealPubRelDelivery(t, e)
-	pi, subject, pubRelDur, canon := testRow2IntendedSlot(t, e)
-	gen := testRow2Gen(e)
-	wire := testRow2Wire(e)
-	lost := testLoseNextAcquisitionResponse(t, e)
-
-	ref, cur, _ := testRow2Ref(t, e, subject)
-	act, ended := e.sess.acquireActionFromIntent(e.c, ref, cur.Lin, pubRelDur, canon)
-	if !lost.Load() {
-		t.Fatal("the direct arrow's batch never landed-and-lost, so nothing here is tested")
-	}
-	if act != nil || ended {
-		t.Fatalf("a direct-arrow acquisition whose response was lost reported acquired=%v ended=%v", act != nil, ended)
-	}
-	testRow2Eventually(t, testRow2Timeout, "the adopted token to drain", func() bool {
-		c, _, _ := e.asm.loadInflightRecord(subject)
-		return c != nil && c.ActionToken == _EMPTY_
-	})
-	// The adopted direct-arrow holder is never returned: read by connection (unreachable by design).
-	if st, ok := testRow2GuardState(e.c, gen, cur.Lin, cur.Acq+1); !ok || st != mqttFrameAbandoned {
-		t.Fatalf("the adopted direct-arrow acquisition is %v (present=%v), want ABANDONED", st, ok)
-	}
-	if len(wire.written) != 0 {
-		t.Fatalf("an adopted acquisition put %x on the wire", wire.written)
-	}
-	_ = pi
 }
 
 // T3b. A failed candidate abandons nothing: a peer acquires counter n between our batch's
@@ -359,7 +269,7 @@ func TestRow2AFailedCandidateAbandonsNothing(t *testing.T) {
 		return seq, err
 	})
 
-	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, _ := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if !peerLanded.Load() || !oursRefused.Load() {
 		t.Fatalf("the race never happened (peer landed=%v, ours refused=%v), so nothing here is tested",
 			peerLanded.Load(), oursRefused.Load())
@@ -402,9 +312,9 @@ func testRow2SuccessorTenure(t *testing.T, e *testInflightEnv) {
 }
 
 // T4. After a takeover, this connection's acquisitions are refused as an ENDED entitlement —
-// terminal for the delivery, which does not redispatch — and nothing is acquired or written.
-// Kills M9.
-func TestRow2AnEndedEntitlementAcquiresNothingAndEndsTheDelivery(t *testing.T) {
+// terminal for the emission, which this connection owes no longer — and nothing is acquired or
+// written. Kills M9.
+func TestRow2AnEndedEntitlementAcquiresNothingAndEndsTheEmission(t *testing.T) {
 	e := testNewInflightEnv(t, "row2-t4")
 	testReadyForRealPubRelDelivery(t, e)
 	seed := testSeedRealPubRelReady(t, e)
@@ -414,13 +324,13 @@ func TestRow2AnEndedEntitlementAcquiresNothingAndEndsTheDelivery(t *testing.T) {
 	testRow2SuccessorTenure(t, e)
 
 	// The reason, from the helper itself.
-	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if act != nil || !ended {
 		t.Fatalf("an acquisition under a displaced tenure reported acquired=%v ended=%v, want ended", act != nil, ended)
 	}
 
-	// And through the delivery callback: one dispatch, no redispatch. Every dispatch of
-	// admitStoredPubRel reads the slot at its top; a redispatch would read it again.
+	// And through the emission: one attempt, and it is settled for this connection, so its callers do
+	// not make another. Every attempt reads the slot at its top; a second one would read it again.
 	testInstallPassThroughSeams(e)
 	var reads atomic.Int64
 	e.asm.mu.Lock()
@@ -432,16 +342,17 @@ func TestRow2AnEndedEntitlementAcquiresNothingAndEndsTheDelivery(t *testing.T) {
 		return load(subject)
 	}
 	e.asm.mu.Unlock()
-	writes := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
-	})
+	settled := false
+	writes := testCountPubRelWrites(t, e, func() { settled = testEmitPubRel(e, seed) })
 	if reads.Load() == 0 {
-		t.Fatal("the delivery never read the slot, so it never reached admission")
+		t.Fatal("the emission never read the slot, so it never reached its acquisition")
 	}
-	t.Logf("one dispatch read the slot %d time(s)", reads.Load())
-	if n := reads.Load(); n > testRow2OneDispatchReads {
-		t.Fatalf("the delivery read the slot %d times, more than one dispatch's %d: an ended entitlement "+
-			"was redispatched", n, testRow2OneDispatchReads)
+	if !settled {
+		t.Fatal("an ended entitlement left the PUBREL owed on this connection, which would send it again")
+	}
+	if n := reads.Load(); n > testRow2OneEmissionReads {
+		t.Fatalf("the emission read the slot %d times, more than one attempt's %d: an ended entitlement "+
+			"was attempted again", n, testRow2OneEmissionReads)
 	}
 	if writes != 0 || len(wire.written) != 0 {
 		t.Fatalf("a displaced connection wrote (entered %d, wire %x)", writes, wire.written)
@@ -454,18 +365,18 @@ func TestRow2AnEndedEntitlementAcquiresNothingAndEndsTheDelivery(t *testing.T) {
 	}
 }
 
-// testRow2OneDispatchReads is the slot reads one admitStoredPubRel dispatch of a ready slot makes
-// when its acquisition ends on the entitlement: admission's own read, the acquisition's premise
-// read, and the resolving read of the unacquired holder.
-const testRow2OneDispatchReads = 3
+// testRow2OneEmissionReads is the slot reads one emission from a ready slot makes when its acquisition
+// ends on the entitlement: the emission's own read, the acquisition's premise read, and the resolving
+// read of the unacquired holder.
+const testRow2OneEmissionReads = 3
 
 // testRow2AcquiredPubRel acquires the seeded ready slot's PUBREL through the production helper.
 func testRow2AcquiredPubRel(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed) (*mqttSendAction, *mqttInflightRecord) {
 	t.Helper()
 	ref, cur, _ := testRow2Ref(t, e, seed.subject)
-	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin, 0)
+	act, ended := e.sess.mqttAcquirePubRelAction(e.c, ref, cur.Lin)
 	if act == nil || ended || act.outAction == nil {
-		t.Fatalf("acquiring the fixture's ordinary PUBREL failed (ended=%v)", ended)
+		t.Fatalf("acquiring the fixture's PUBREL failed (ended=%v)", ended)
 	}
 	return act, cur
 }
@@ -483,15 +394,10 @@ func TestRow2EntryRefusesAHolderThatIsNoLongerLive(t *testing.T) {
 	e := testNewInflightEnv(t, "row2-t7")
 	testReadyForRealPubRelDelivery(t, e)
 	gen := testRow2Gen(e)
-	// Each variant seeds its OWN source delivery. The variants share one session and leave
-	// their exchanges past PUBREC, and one source delivery has at most one un-ended exchange:
-	// re-seeding the same source would ask the broker to admit a second exchange for a source
-	// it is still holding at PUBREL, which it refuses (issue #117).
-	nextSeq := testRealPubRelSrcSeq
+	// Each variant seeds its OWN exchange: the variants share one session and leave theirs past PUBREC.
 	seedFresh := func() testRealPubRelSeed {
 		t.Helper()
-		nextSeq++
-		return testSeedRealPubRelReadyAt(t, e, nextSeq)
+		return testSeedRealPubRelReady(t, e)
 	}
 
 	t.Run("released before the write", func(t *testing.T) {
@@ -725,7 +631,7 @@ func TestRow2APubRelGivenUpBeforeItsWriteIsFinishedHere(t *testing.T) {
 		t.Fatalf("a PUBREL given up before its write reads %v (present=%v), want ABANDONED", st, ok)
 	}
 
-	seedB := testSeedRealPubRelReadyAt(t, e, testRealPubRelSrcSeq+1)
+	seedB := testSeedRealPubRelReady(t, e)
 	actB, curB := testRow2AcquiredPubRel(t, e, seedB)
 	if st, ok := state(actB, curB.Lin, curB.Acq+1); ok {
 		t.Fatalf("an acquired, unwritten PUBREL reads %v", st)
@@ -801,15 +707,15 @@ func TestRow2ASealAfterEntryAbandonsWithoutWriting(t *testing.T) {
 	wire := testRow2Wire(e)
 	var held *mqttSendAction
 	reached := 0
-	restore := setMQTTTestPubRelWriteBlock(func() {
+	restore := testHookPubRelWrite(func(*mqttSendAction) {
 		reached++
 		held = testRow2Holder(e, seed.pi)
 		sealOutput(e.c.outBind)
 	})
-	testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
+	testEmitPubRel(e, seed)
 	restore()
 	if reached != 1 || held == nil {
-		t.Fatalf("the delivery never entered its write (reached %d), so nothing here is tested", reached)
+		t.Fatalf("the emission never entered its write (reached %d), so nothing here is tested", reached)
 	}
 	if len(wire.written) != 0 {
 		t.Fatalf("a write past a sealed gate reached the wire: %x", wire.written)
@@ -839,17 +745,17 @@ func TestRow2AnUnwindAfterEntryStillAbandons(t *testing.T) {
 	gen := testRow2Gen(e)
 	wire := testRow2Wire(e)
 	var held *mqttSendAction
-	restore := setMQTTTestPubRelWriteBlock(func() {
+	restore := testHookPubRelWrite(func(*mqttSendAction) {
 		held = testRow2Holder(e, seed.pi)
 		panic("test: an abnormal unwind after write entry")
 	})
 	func() {
 		defer func() { _ = recover() }()
-		testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
+		testEmitPubRel(e, seed)
 	}()
 	restore()
 	if held == nil {
-		t.Fatal("the delivery never entered its write, so nothing here is tested")
+		t.Fatal("the emission never entered its write, so nothing here is tested")
 	}
 	if len(wire.written) != 0 {
 		t.Fatalf("an unwound write reached the wire: %x", wire.written)
@@ -878,7 +784,7 @@ func testRow2PeerRefused(t *testing.T, e *testInflightEnv, seed testRealPubRelSe
 		t.Fatalf("A's lease is not on the register while its frame is in flight: %+v", cur)
 	}
 	ref := mqttSlotRefFromRecord(seed.subject, smsg.Sequence, cur)
-	if actB, ended := sessB.mqttAcquirePubRelAction(cB, *ref, cur.Lin, 0); actB != nil || ended {
+	if actB, ended := sessB.mqttAcquirePubRelAction(cB, *ref, cur.Lin); actB != nil || ended {
 		t.Fatalf("B, entitled, acquired=%v ended=%v while A's lease stood", actB != nil, ended)
 	}
 	ent, _ := cB.outboundEntitlement()
@@ -892,9 +798,9 @@ func testRow2PeerRefused(t *testing.T, e *testInflightEnv, seed testRealPubRelSe
 	}
 }
 
-// T12. The durable token outlives the write: while A's ordinary PUBREL frame is in flight — held
-// after entry, and again with half the frame on the socket — the token stands and an entitled
-// peer cannot acquire; once the write returns, the callback's deferred drain clears it. Kills
+// T12. The durable token outlives the write: while A's PUBREL frame is in flight — held after
+// entry, and again with half the frame on the socket — the token stands and an entitled peer
+// cannot acquire; once the write returns, the emission's deferred drain clears it. Kills
 // M14, M14c.
 func TestRow2TheLeaseOutlivesTheWrite(t *testing.T) {
 	t.Run("held after entry", func(t *testing.T) {
@@ -903,7 +809,7 @@ func TestRow2TheLeaseOutlivesTheWrite(t *testing.T) {
 		seed := testSeedRealPubRelReady(t, e)
 		wire := testRow2Wire(e)
 		reached, release, done := make(chan string, 1), make(chan struct{}), make(chan struct{})
-		restore := setMQTTTestPubRelWriteBlock(func() {
+		restore := testHookPubRelWrite(func(*mqttSendAction) {
 			h := testRow2Holder(e, seed.pi)
 			tok := _EMPTY_
 			if h != nil {
@@ -915,13 +821,13 @@ func TestRow2TheLeaseOutlivesTheWrite(t *testing.T) {
 		defer restore()
 		go func() {
 			defer close(done)
-			testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
+			testEmitPubRel(e, seed)
 		}()
 		var tokenA string
 		select {
 		case tokenA = <-reached:
 		case <-done:
-			t.Fatal("A's delivery returned without reaching its write, so nothing here is tested")
+			t.Fatal("A's emission returned without reaching its write, so nothing here is tested")
 		}
 		testRow2PeerRefused(t, e, seed, tokenA)
 		close(release)
@@ -945,12 +851,12 @@ func TestRow2TheLeaseOutlivesTheWrite(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
+			testEmitPubRel(e, seed)
 		}()
 		select {
 		case <-conn.firstDone:
 		case <-done:
-			t.Fatal("A's delivery returned without starting its frame, so nothing here is tested")
+			t.Fatal("A's emission returned without starting its frame, so nothing here is tested")
 		}
 		if got := conn.bytes(); len(got) != 2 {
 			t.Fatalf("the fixture must hold A mid-frame, with 2 bytes out: %x", got)
@@ -970,4 +876,19 @@ func TestRow2TheLeaseOutlivesTheWrite(t *testing.T) {
 			return c != nil && c.ActionToken == _EMPTY_
 		})
 	})
+}
+
+// testObserveAcquisitions calls landed after every acquire-action batch that the store accepted.
+// It is the authority-route counterpart of a register-store hook watching a token being installed.
+func testObserveAcquisitions(t *testing.T, e *testInflightEnv, landed func(*mqttAuthorityTransition)) {
+	t.Helper()
+	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		seq, err := send()
+		if err == nil && tr.Attempt != nil && tr.Attempt.Kind == mqttTransitionAcquireAction {
+			landed(tr)
+		}
+		return seq, err
+	}
+	e.asm.jsa.testTransitionCommit.Store(&hook)
+	t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
 }

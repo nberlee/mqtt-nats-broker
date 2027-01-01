@@ -220,28 +220,77 @@ func TestDrainWaitsForAStartedPubComp(t *testing.T) {
 }
 
 // A PUBCOMP never waits for a PUBREL write that has not returned: it may be blocked on the client that
-// sent this PUBCOMP.
+// sent this PUBCOMP. The PUBREL of a stored delivery that the continuation worker owes, and every PUBREL
+// of the session's window, are written off the read loop, so the PUBCOMP reaches its handler with the
+// write still held.
 func TestPubCompDoesNotWaitForABlockedPubRelWrite(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-	sub, subr, sess, pi, nonce := testQoS2Delivered(t, o, s, "turn-blocked-write")
-	entered, release := make(chan struct{}), make(chan struct{})
-	free := sync.OnceFunc(func() { close(release) })
-	defer free()
-	defer setMQTTTestPubRelWriteBlock(sync.OnceFunc(func() { close(entered); <-release }))()
+	t.Run("stored delivery", func(t *testing.T) {
+		o := testMQTTDefaultOptions()
+		s := testMQTTRunServer(t, o)
+		defer testMQTTShutdownServer(s)
+		sub, subr, sess, pi, nonce := testQoS2Delivered(t, o, s, "turn-blocked-write")
+		entered, release := make(chan struct{}), make(chan struct{})
+		free := sync.OnceFunc(func() { close(release) })
+		defer free()
+		hold := sync.OnceFunc(func() { close(entered); <-release })
+		defer testHookPubRelWrite(func(*mqttSendAction) { hold() })()
+		// The read loop's own emission fails, so the worker makes the one that is held.
+		var refused atomic.Bool
+		mqttTestRetainedPubRelRefusedHook.Set(func(got *mqttSession, _ uint16) bool {
+			return got == sess && refused.CompareAndSwap(false, true)
+		})
+		defer mqttTestRetainedPubRelRefusedHook.Set(nil)
 
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testAwait(t, entered, "the PUBREL's write entry")
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-	testExchangePhaseIs(t, sess, nonce, mqttExchangeTerminalPendingDrain)
-	free()
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	testExchangePhaseIs(t, sess, nonce, mqttExchangeTerminal)
-	testSlotGone(t, sess, pi, 5*time.Second)
+		testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
+		testAwait(t, entered, "the PUBREL's write entry")
+		testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
+		testExchangePhaseIs(t, sess, nonce, mqttExchangeTerminalPendingDrain)
+		free()
+		testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
+		testExchangePhaseIs(t, sess, nonce, mqttExchangeTerminal)
+		testSlotGone(t, sess, pi, 5*time.Second)
+	})
+	t.Run("window", func(t *testing.T) {
+		o := testMQTTDefaultOptions()
+		s := testMQTTRunServer(t, o)
+		defer testMQTTShutdownServer(s)
+		sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: "turn-blocked-window"}, o.MQTT.Host, o.MQTT.Port)
+		defer sub.Close()
+		testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+		testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
+		pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "turn-blocked-window-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+		defer pub.Close()
+		testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
+		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+		sess := testMQTTResidentSession(t, s, "turn-blocked-window")
+		held, release := testHoldWindowFrames(t, mqttPacketPubRel, func(got *mqttSession) bool { return got == sess })
+		defer release()
+
+		testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
+		checkFor(t, 5*time.Second, 5*time.Millisecond, func() error {
+			if held.Load() == 0 {
+				return errors.New("the PUBREL is not at its write")
+			}
+			return nil
+		})
+		testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
+		checkFor(t, 5*time.Second, 5*time.Millisecond, func() error {
+			sess.mu.Lock()
+			defer sess.mu.Unlock()
+			if e := sess.win.t.byPI[pi]; e != nil && !e.completed {
+				return fmt.Errorf("the exchange still awaits its PUBCOMP at %q", e.rec.S)
+			}
+			return nil
+		})
+		release()
+		testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
+		testAwaitWindowState(t, sess, pi, _EMPTY_)
+	})
 }
 
-// The drain's turn does not extend over the terminal cleanup, whose record scan has no bound.
+// The drain's turn does not extend over the terminal cleanup, whose deletes are round trips a PUBCOMP on
+// the read loop must not wait out.
 func TestDrainEndsItsTurnBeforeTheTerminalCleanup(t *testing.T) {
 	for _, lost := range []bool{false, true} {
 		t.Run(fmt.Sprintf("response lost=%v", lost), func(t *testing.T) {
@@ -250,7 +299,7 @@ func TestDrainEndsItsTurnBeforeTheTerminalCleanup(t *testing.T) {
 			if res := w.sess.mqttTerminalizeOnPubComp(w.live); !res.recorded || res.outcome != mqttTerminalHeldByAction {
 				t.Fatalf("the PUBCOMP over a live action concluded %+v", res)
 			}
-			var scans, held atomic.Int32
+			var deletes, held atomic.Int32
 			asm := w.sess.asm
 			asm.mu.Lock()
 			asm.testDrainComplete = func(_ *mqttCompleteExchangeDrainRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -260,25 +309,25 @@ func TestDrainEndsItsTurnBeforeTheTerminalCleanup(t *testing.T) {
 				}
 				return out, err
 			}
-			asm.testInflightPubRelScan = func(string) ([]mqttStoredPubRel, int, bool) {
-				scans.Add(1)
+			asm.testInflightDelete = func(seq uint64) error {
+				deletes.Add(1)
 				w.sess.mu.Lock()
 				if w.act.turn != nil {
 					held.Add(1)
 				}
 				w.sess.mu.Unlock()
-				return nil, 0, true
+				return asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
 			}
 			asm.mu.Unlock()
 			t.Cleanup(func() {
 				asm.mu.Lock()
-				asm.testDrainComplete, asm.testInflightPubRelScan = nil, nil
+				asm.testDrainComplete, asm.testInflightDelete = nil, nil
 				asm.mu.Unlock()
 			})
 			w.sess.startActionDrain(w.c, w.act)
-			if scans.Load() == 0 || held.Load() != 0 {
-				t.Fatalf("the cleanup scanned %d times, %d of them inside the drain's turn; want at least one, none inside",
-					scans.Load(), held.Load())
+			if deletes.Load() == 0 || held.Load() != 0 {
+				t.Fatalf("the cleanup deleted the slot %d times, %d of them inside the drain's turn; want at least one, none inside",
+					deletes.Load(), held.Load())
 			}
 			testExchangePhaseIs(t, w.sess, w.nonce, mqttExchangeTerminal)
 		})

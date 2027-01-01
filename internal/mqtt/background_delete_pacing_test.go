@@ -160,14 +160,14 @@ func TestAPacedDeleteWaitsForTheServersSlotAndItsReturn(t *testing.T) {
 	}
 }
 
-// testPacedDiscard tears down a QoS 2 session past PUBREC, so its discarded generation owes two
-// paced consumer deletes (the source and the PUBREL consumer), with every recovery caller parked.
+// testPacedDiscard tears down a session with two subscriptions, so its discarded generation owes two
+// paced consumer deletes, with every recovery caller parked.
 func testPacedDiscard(t *testing.T, id string) (*testDiscardFix, func()) {
 	t.Helper()
 	release := testDiscardParkAll(t)
 	f := testDiscardTearDown(t, id, 2, true)
-	if f.pubRel == _EMPTY_ || !f.consumerExists(t, mqttStreamName, f.src) ||
-		!f.consumerExists(t, mqttOutStreamName, f.pubRel) {
+	if f.other == _EMPTY_ || !f.consumerExists(t, mqttStreamName, f.src) ||
+		!f.consumerExists(t, mqttStreamName, f.other) {
 		t.Fatal("fixture: the discarded generation does not hold both consumers")
 	}
 	return f, release
@@ -177,7 +177,7 @@ func (f *testDiscardFix) bothRetired(t *testing.T) error {
 	if err := f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, f.src); err != nil {
 		return err
 	}
-	return f.retired(t, mqttOwnedStreamOut, mqttOutStreamName, f.pubRel)
+	return f.retired(t, mqttOwnedStreamMsgs, mqttStreamName, f.other)
 }
 
 // testAwaitKickWaiting returns once a visit of the kick of gen waits for a slot, and then completes
@@ -282,7 +282,7 @@ func TestAKickedCleanupReAdmitsItsCompletionAfterWaitingForItsSlot(t *testing.T)
 	// The first delete is issued after the wait; its completion must not be written while the
 	// client is announced.
 	src := f.ownership(t, mqttOwnedStreamMsgs, f.src)
-	pub := f.ownership(t, mqttOwnedStreamOut, f.pubRel)
+	pub := f.ownership(t, mqttOwnedStreamMsgs, f.other)
 	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
 		if _, refused, _ := outcomes.get(f.gen); refused == 0 {
 			return errors.New("no visit was refused yet")
@@ -337,11 +337,11 @@ func TestAKickRereadsTheAuthorityAfterWaitingForItsSlot(t *testing.T) {
 	testAwaitKickWoke(t, gone)
 	time.Sleep(time.Second)
 	for _, n := range requests() {
-		if n == f.src || n == f.pubRel {
+		if n == f.src || n == f.other {
 			t.Fatalf("consumer %q was deleted after its authority could no longer be read", n)
 		}
 	}
-	if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
+	if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttStreamName, f.other) {
 		t.Fatal("both consumers are gone")
 	}
 }
@@ -491,7 +491,7 @@ func TestThePeriodicPassHandsAPacedRootToThePromptDrive(t *testing.T) {
 		stream mqttOwnedStream
 		js     string
 		name   string
-	}{{mqttOwnedStreamMsgs, mqttStreamName, f.src}, {mqttOwnedStreamOut, mqttOutStreamName, f.pubRel}} {
+	}{{mqttOwnedStreamMsgs, mqttStreamName, f.src}, {mqttOwnedStreamMsgs, mqttStreamName, f.other}} {
 		own := f.ownership(t, c.stream, c.name)
 		if own == nil {
 			continue
@@ -511,7 +511,7 @@ func TestThePeriodicPassHandsAPacedRootToThePromptDrive(t *testing.T) {
 	if d := log.debugs(paced, fmt.Sprintf("client %q", other)); len(d) != 0 {
 		t.Fatalf("a root that owed no delete was reported paced (a stale flag): %q", d)
 	}
-	if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
+	if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttStreamName, f.other) {
 		t.Fatal("both consumers were deleted with no slot")
 	}
 	unhold()
@@ -565,41 +565,6 @@ func TestAnOrphanSweepSkipsWhatItHasNoSlotForAndALaterSweepDeletesIt(t *testing.
 	}
 }
 
-// The orphaned QoS 2 sweep skips a resurrected PUBREL consumer it has no slot for, and a later pass
-// with one deletes it.
-func TestTheOrphanPubRelSweepSkipsWhatItHasNoSlotFor(t *testing.T) {
-	f, unpark := testPacedDiscard(t, "pace-pubrel")
-	ci, err := f.asm.jsa.lookupConsumer(mqttOutStreamName, f.pubRel)
-	if err != nil || ci == nil || ci.Config == nil {
-		t.Fatalf("fixture: the PUBREL consumer's config: %v", err)
-	}
-	cfg := *ci.Config
-	unpark()
-	f.asm.kickRecoveryRoot(f.id, f.epoch(), f.gen)
-	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error { return f.bothRetired(t) })
-	// A delayed CREATE resurrects the RETIRED PUBREL name.
-	if _, err := f.asm.jsa.createDurableConsumer(&CreateConsumerRequest{Stream: mqttOutStreamName,
-		Config: cfg}); err != nil {
-		t.Fatalf("the resurrection: %v", err)
-	}
-	t.Cleanup(setMQTTBackgroundDeleteSpacing(200 * time.Millisecond))
-	unhold := holdDeleteSlot(f.s)
-	for range 3 {
-		f.asm.sweepOrphanedQoS2State(f.s)
-	}
-	if !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
-		t.Fatal("the sweep deleted an orphaned PUBREL consumer with no slot")
-	}
-	unhold()
-	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
-		f.asm.sweepOrphanedQoS2State(f.s)
-		if f.consumerExists(t, mqttOutStreamName, f.pubRel) {
-			return errors.New("the resurrected PUBREL consumer still stands")
-		}
-		return nil
-	})
-}
-
 // Mixed sources on one broker: the orphaned-consumer sweep and the orphaned QoS 2 sweep, run at
 // once and repeatedly, issue their paced deletes one at a time and the spacing apart, and each
 // orphan is eventually deleted.
@@ -609,7 +574,7 @@ func TestMixedPacedSourcesIssueOneAtATimeTheSpacingApart(t *testing.T) {
 	if err != nil || src == nil || src.Config == nil {
 		t.Fatalf("fixture: the source consumer's config: %v", err)
 	}
-	pub, err := f.asm.jsa.lookupConsumer(mqttOutStreamName, f.pubRel)
+	pub, err := f.asm.jsa.lookupConsumer(mqttStreamName, f.other)
 	if err != nil || pub == nil || pub.Config == nil {
 		t.Fatalf("fixture: the PUBREL consumer's config: %v", err)
 	}
@@ -621,7 +586,7 @@ func TestMixedPacedSourcesIssueOneAtATimeTheSpacingApart(t *testing.T) {
 	for _, c := range []struct {
 		stream string
 		cfg    ConsumerConfig
-	}{{mqttStreamName, *src.Config}, {mqttOutStreamName, *pub.Config}} {
+	}{{mqttStreamName, *src.Config}, {mqttStreamName, *pub.Config}} {
 		if _, err := f.asm.jsa.createDurableConsumer(&CreateConsumerRequest{Stream: c.stream, Config: c.cfg}); err != nil {
 			t.Fatalf("the resurrection: %v", err)
 		}
@@ -631,7 +596,7 @@ func TestMixedPacedSourcesIssueOneAtATimeTheSpacingApart(t *testing.T) {
 	var mu sync.Mutex
 	var issued []time.Time
 	h := func(_, name string) {
-		if name == f.src || name == f.pubRel {
+		if name == f.src || name == f.other {
 			mu.Lock()
 			issued = append(issued, time.Now())
 			mu.Unlock()
@@ -651,7 +616,7 @@ func TestMixedPacedSourcesIssueOneAtATimeTheSpacingApart(t *testing.T) {
 			deadline := time.Now().Add(20 * time.Second)
 			for time.Now().Before(deadline) {
 				sweep()
-				if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttOutStreamName, f.pubRel) {
+				if !f.consumerExists(t, mqttStreamName, f.src) && !f.consumerExists(t, mqttStreamName, f.other) {
 					return
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -659,7 +624,7 @@ func TestMixedPacedSourcesIssueOneAtATimeTheSpacingApart(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if f.consumerExists(t, mqttStreamName, f.src) || f.consumerExists(t, mqttOutStreamName, f.pubRel) {
+	if f.consumerExists(t, mqttStreamName, f.src) || f.consumerExists(t, mqttStreamName, f.other) {
 		t.Fatal("the sweeps did not delete both orphans")
 	}
 	mu.Lock()

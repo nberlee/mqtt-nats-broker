@@ -273,7 +273,7 @@ func TestMQTTInflightBatchIsAtomic(t *testing.T) {
 		}},
 		{"a stale register expectation", func(t *testing.T, e *testInflightEnv, pi uint16, dur string, sseq uint64) (string, []byte) {
 			body, err := json.Marshal(freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: dur,
-				Seq: sseq + 1, QoS: 2, Nonce: mqttNewInflightNonce()}))
+				Seq: sseq + 1, QoS: 1, Nonce: mqttNewInflightNonce()}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -283,9 +283,9 @@ func TestMQTTInflightBatchIsAtomic(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "client-pair-atomic-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			const sseq = uint64(100)
-			e.admissionPrerequisites(t, dur, 2)
+			e.admissionPrerequisites(t, dur, 1)
 			e.sess.mu.Lock()
 			pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
 			e.sess.mu.Unlock()
@@ -322,7 +322,7 @@ func TestMQTTInflightBatchIsAtomic(t *testing.T) {
 				return out, err
 			}
 			e.asm.mu.Unlock()
-			e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil)
+			e.admitTracked(t, pi, dur, sseq, nonce, nil)
 			if attempts == 0 {
 				t.Fatal("fixture: the admission never wrote")
 			}
@@ -339,11 +339,11 @@ func TestMQTTInflightBatchIsAtomic(t *testing.T) {
 func TestMQTTInflightMarkerSequenceIsLoadedNotDerived(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-marker-loaded")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// The ordinary store: the pair is adjacent, and the entry carries the marker's real
 	// sequence with transmitted=false (row 1).
-	pi := e.track(t, dur, 300, 2)
+	pi := e.track(t, dur, 300, 1)
 	_, msmsg := e.loadMarker(t, pi)
 	present, transmitted, opaque, markerSeq := e.entryState(pi)
 	if !present || transmitted || opaque || msmsg == nil || markerSeq != msmsg.Sequence {
@@ -374,7 +374,7 @@ func TestMQTTInflightMarkerSequenceIsLoadedNotDerived(t *testing.T) {
 		t.Fatalf("trackPublish: pi=%d isNew=%v", pi2, isNew)
 	}
 	testOpenStoreCustody(t, e.sess, pi2)
-	if !e.sess.testStoreRegisterWith(e.c, pi2, 2, dur, 301, e.nonceOf(pi2), nonAdjacent) {
+	if !e.sess.testStoreRegisterWith(e.c, pi2, 1, dur, 301, e.nonceOf(pi2), nonAdjacent) {
 		t.Fatal("the non-adjacent store refused")
 	}
 
@@ -403,11 +403,11 @@ func TestMQTTInflightIntentConsumesTheMarkerBeforeTheWrite(t *testing.T) {
 	// NOT parallel: installs the process-global marker hooks.
 	e := testNewInflightEnv(t, "client-intent")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// A section that ABORTS BEFORE INTENT (a size refusal, a staged crash): nothing is
 	// recorded anywhere, the pair stands, the next section still carries DUP=0.
-	pi := e.track(t, dur, 400, 2)
+	pi := e.track(t, dur, 400, 1)
 	_, before := e.loadMarker(t, pi)
 	tok := e.openSection(t, pi, dur, 400)
 	if tok.dup || tok.markerSeq != before.Sequence {
@@ -488,12 +488,12 @@ func TestMQTTInflightIntentConsumesTheMarkerBeforeTheWrite(t *testing.T) {
 func TestMQTTInflightRecoveryDerivesSendStateFromTheMarker(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-recover-marker")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseqA, sseqB := e.publishSource(t, dur), e.publishSource(t, dur)
 
 	// A: registered and never sent — the pair is intact. B: transmitted — the marker gone.
-	piA := e.track(t, dur, sseqA, 2)
-	piB := e.track(t, dur, sseqB, 2)
+	piA := e.track(t, dur, sseqA, 1)
+	piB := e.track(t, dur, sseqB, 1)
 	e.transmit(t, piB, dur, sseqB, true)
 	e.waitMarkerAbsent(t, piB)
 	_, markerA := e.loadMarker(t, piA)
@@ -533,9 +533,9 @@ func TestMQTTInflightRecoveryDerivesSendStateFromTheMarker(t *testing.T) {
 func TestMQTTInflightMarkerAbsenceIsNotInterpretedAgainstAStaleSnapshot(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-stale-snapshot")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 	walkRec, walkMsg := e.loadRegister(t, pi)
@@ -661,9 +661,9 @@ func TestMQTTInflightMarkerAbsenceIsNotInterpretedAgainstAStaleSnapshot(t *testi
 func TestMQTTInflightRecoveryWalkRaceFailsClosed(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-two-walks")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	_, markerMsg := e.loadMarker(t, pi)
 
 	// The register enumeration misses the pair (committed after it), the marker
@@ -733,9 +733,9 @@ func TestMQTTInflightRecoveryWalkRaceFailsClosed(t *testing.T) {
 func TestMQTTInflightMarkerBatchReadFailureReservesTheIdentifierSpace(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-marker-batch-fail")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.forgetInMemory()
 
 	e.asm.mu.Lock()
@@ -804,10 +804,10 @@ func TestMQTTInflightTerminalCleanupRemovesRegisterThenMarker(t *testing.T) {
 	// NOT parallel: installs process-global hooks.
 	e := testNewInflightEnv(t, "client-cleanup-order")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	t.Run("register then marker", func(t *testing.T) {
-		pi := e.track(t, dur, 500, 2)
+		pi := e.track(t, dur, 500, 1)
 		_, mmsg := e.loadMarker(t, pi)
 		regSubject := e.regSubject(pi)
 		var mu sync.Mutex
@@ -858,7 +858,7 @@ func TestMQTTInflightTerminalCleanupRemovesRegisterThenMarker(t *testing.T) {
 
 	t.Run("a refused register half issues no marker delete", func(t *testing.T) {
 		log.reset()
-		pi := e.track(t, dur, 501, 2)
+		pi := e.track(t, dur, 501, 1)
 		e.asm.mu.Lock()
 		e.asm.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
 			return nil, nil, errors.New("test: the register cannot be read")
@@ -885,7 +885,7 @@ func TestMQTTInflightTerminalCleanupRemovesRegisterThenMarker(t *testing.T) {
 
 	t.Run("a moved register is preserved and so is its marker", func(t *testing.T) {
 		log.reset()
-		pi := e.track(t, dur, 502, 2)
+		pi := e.track(t, dur, 502, 1)
 		rec, rmsg := e.loadRegister(t, pi)
 		// A same-identity rewrite moves the exchange to a new sequence; the entry still
 		// names the old one.
@@ -923,7 +923,7 @@ func TestMQTTInflightTerminalCleanupRemovesRegisterThenMarker(t *testing.T) {
 func (e *testInflightEnv) noneHeldEntry(t *testing.T, dur string) uint16 {
 	t.Helper()
 	sseq := e.publishSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 	e.forgetInMemory()
@@ -944,7 +944,7 @@ func (e *testInflightEnv) noneHeldEntry(t *testing.T, dur string) uint16 {
 // — is exactly the second opinion C-IV removes, and the repair is emphatically NOT to hand
 // the fixture a void verdict: asserting a transmitted exchange was never transmitted
 // fabricates the proof rather than supplying it. So the rows are reached the way production
-// reaches them for an answered ordinary (QoS 2) PUBLISH: the genuine refused-PUBREC advance to
+// reaches them for an answered shared QoS 1 PUBLISH: the genuine PUBACK advance to
 // `publish_terminal`, whose durable phase is positive authority in its own right (arm 3),
 // released under `mqttSlotDeletePublishTerminal`.
 //
@@ -965,9 +965,9 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 
 	// terminalRelease is the production route for an ANSWERED PUBLISH: untrack the entry,
 	// advance its slot to `publish_terminal`, and release it under that phase's own
-	// disposition. The entry is an ordinary QoS 2 delivery, whose only ending at its PUBLISH
-	// phase is a refused PUBREC (Rejected), as ackAdvancePublishSlot advances it. Returning the
-	// advance separately keeps a failed advance from being reported as a refused release.
+	// disposition. The entry is a shared QoS 1 delivery, which its PUBACK ends (Terminal), as
+	// ackAdvancePublishSlot advances it. Returning the advance separately keeps a failed advance
+	// from being reported as a refused release.
 	terminalRelease := func(t *testing.T, pi uint16) bool {
 		t.Helper()
 		e.sess.mu.Lock()
@@ -980,10 +980,10 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 		if _, err := e.sess.advanceExchangeAck(e.sess.jsa, &mqttAdvanceExchangeAckRequest{
 			ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Gen: e.sess.gen,
 			Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
-			Nonce: cur.Lin, To: mqttExchangeRejected, Acq: cur.Acq,
+			Nonce: cur.Lin, To: mqttExchangeTerminal, Acq: cur.Acq,
 			Register: cur, RegisterSeq: smsg.Sequence,
 		}); err != nil {
-			t.Fatalf("the answered pair must reach Rejected: %v", err)
+			t.Fatalf("the answered pair must reach Terminal: %v", err)
 		}
 		cur, smsg = e.loadRegister(t, pi)
 		removed.slot = *mqttSlotRefFromRecord(e.regSubject(pi), smsg.Sequence, cur)
@@ -1002,7 +1002,7 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 
 	t.Run("authoritatively absent completes the cleanup (row 24a)", func(t *testing.T) {
 		log.reset()
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		pi := e.noneHeldEntry(t, dur)
 		if !terminalRelease(t, pi) {
 			t.Fatalf("the register half must be proven")
@@ -1025,7 +1025,7 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 	// release decided on one would be a release decided on a read that failed.
 	t.Run("a marker unreadable from the outset BLOCKS the release", func(t *testing.T) {
 		log.reset()
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		pi := e.noneHeldEntry(t, dur)
 		e.asm.mu.Lock()
 		e.asm.testInflightMarkerLoad = func(string) (*StoredMsg, error) { return nil, errors.New("test: unreadable") }
@@ -1074,7 +1074,7 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 	// current number of probes and break the moment one is added.
 	t.Run("a failure at the cleanup reload does not undo an established disposition (row 29)", func(t *testing.T) {
 		log.reset()
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		pi := e.noneHeldEntry(t, dur)
 		e.asm.mu.Lock()
 		e.asm.testInflightMarkerLoad = func(string) (*StoredMsg, error) {
@@ -1110,7 +1110,7 @@ func TestMQTTInflightCleanupOfNoneHeldEntryReloadsAndOwesNoDelete(t *testing.T) 
 	// the release first. Both facts are asserted, in that order.
 	t.Run("a present reload refuses and the marker survives (row 29)", func(t *testing.T) {
 		log.reset()
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		pi := e.noneHeldEntry(t, dur)
 		// Whoever's it is, a sequence acquired after the register was removed is not one
 		// this cleanup may delete at.
@@ -1149,7 +1149,7 @@ func TestMQTTInflightRecoveredEntryOversizeRefusalRetainsTheIdentifier(t *testin
 	// NOT parallel: installs process-global hooks.
 	e := testNewInflightEnv(t, "client-oversize-none-held")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	t.Run("possibly-attempted is retained", func(t *testing.T) {
 		pi := e.noneHeldEntry(t, dur)
@@ -1181,14 +1181,14 @@ func TestMQTTInflightRecoveredEntryOversizeRefusalRetainsTheIdentifier(t *testin
 		}
 		// Retention is asserted by an allocation that would EXPOSE reuse, not by presence
 		// alone: a new delivery must not be minted under this identifier.
-		other := e.track(t, dur, sseq+1000, 2)
+		other := e.track(t, dur, sseq+1000, 1)
 		if other == pi {
 			t.Fatalf("the retained identifier %d was re-minted for a new delivery", pi)
 		}
 	})
 
 	t.Run("unresolved intent is retained", func(t *testing.T) {
-		pi := e.track(t, dur, 701, 2)
+		pi := e.track(t, dur, 701, 1)
 		e.sess.mu.Lock()
 		e.sess.pendingPublish[pi].intentUnresolved = true
 		e.sess.mu.Unlock()
@@ -1203,7 +1203,7 @@ func TestMQTTInflightRecoveredEntryOversizeRefusalRetainsTheIdentifier(t *testin
 	})
 
 	t.Run("proven-unsent may be disposed of", func(t *testing.T) {
-		pi := e.track(t, dur, 702, 2)
+		pi := e.track(t, dur, 702, 1)
 		tok := e.openSection(t, pi, dur, 702)
 		if tok.dup || tok.markerSeq == 0 {
 			t.Fatalf("a fresh pair is proven-unsent, got %+v", tok)
@@ -1224,13 +1224,13 @@ func TestMQTTInflightRecoveredEntryOversizeRefusalRetainsTheIdentifier(t *testin
 func TestMQTTInflightDrainWithdrawsConfirmedUnsentEntry(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-drain-withdraw")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sid = "foo"
 	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
-	sent := e.track(t, dur, 600, 2)
+	sent := e.track(t, dur, 600, 1)
 	e.transmit(t, sent, dur, 600, true)
 	e.waitMarkerAbsent(t, sent)
-	unsent := e.track(t, dur, 601, 2)
+	unsent := e.track(t, dur, 601, 1)
 
 	e.sess.mu.Lock()
 	e.sess.cons = map[string]*ConsumerConfig{sid: cc}
@@ -1273,8 +1273,8 @@ func TestMQTTInflightDrainWithdrawsConfirmedUnsentEntry(t *testing.T) {
 func TestMQTTInflightClearReapRemovesBothClasses(t *testing.T) {
 	// NOT parallel: installs a process-global hook.
 	e := testNewInflightEnv(t, "client-clear-reap")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi1, pi2 := e.track(t, dur, 700, 2), e.track(t, dur, 701, 2)
+	dur := e.sharedDur(t)
+	pi1, pi2 := e.track(t, dur, 700, 1), e.track(t, dur, 701, 1)
 	_, r1 := e.loadRegister(t, pi1)
 	_, r2 := e.loadRegister(t, pi2)
 	_, m1 := e.loadMarker(t, pi1)
@@ -1327,7 +1327,7 @@ func TestMQTTInflightClearReapRemovesBothClasses(t *testing.T) {
 func TestMQTTInflightMarkerSweepReapsAnOrphan(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-marker-sweep")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	markerSubj := func(pi uint16) string { return e.regSubject(pi) + "." + mqttInflightMarkerSuffix }
 
 	// (a) an orphan marker: no register at all
@@ -1337,21 +1337,21 @@ func TestMQTTInflightMarkerSweepReapsAnOrphan(t *testing.T) {
 		t.Fatal(err)
 	}
 	// (b) a live pair
-	live := e.track(t, dur, 800, 2)
+	live := e.track(t, dur, 800, 1)
 	// (c) a marker whose sibling was rewritten by another exchange
-	rivalled := e.track(t, dur, 801, 2)
+	rivalled := e.track(t, dur, 801, 1)
 	rrec, rmsg := e.loadRegister(t, rivalled)
 	rrec.Nonce = mqttNewInflightNonce()
 	if _, err := e.asm.jsa.storeInflightCAS(e.regSubject(rivalled), rmsg.Sequence, rrec); err != nil {
 		t.Fatal(err)
 	}
 	// (d) an unreadable sibling
-	unreadable := e.track(t, dur, 802, 2)
+	unreadable := e.track(t, dur, 802, 1)
 	if _, err := e.asm.jsa.storeMsg(e.regSubject(unreadable), -1, []byte("not a register")); err != nil {
 		t.Fatal(err)
 	}
 	// (e) a sibling that decodes but names the WRONG identifier
-	wrongPI := e.track(t, dur, 803, 2)
+	wrongPI := e.track(t, dur, 803, 1)
 	wrec, _ := e.loadRegister(t, wrongPI)
 	wrec.PI = wrongPI + 1
 	wbody, _ := json.Marshal(wrec)
@@ -1377,7 +1377,7 @@ func TestMQTTInflightMarkerSweepReapsAnOrphan(t *testing.T) {
 	all := []uint16{orphan, live, rivalled, unreadable, wrongPI, garbage}
 	pass := func() {
 		t.Helper()
-		_, markers, _, err := e.asm.collectInflightCandidates(e.s)
+		_, markers, err := e.asm.collectInflightCandidates(e.s)
 		if err != nil {
 			t.Fatalf("collectInflightCandidates: %v", err)
 		}
@@ -1432,13 +1432,13 @@ func TestMQTTInflightMarkerSweepReapsAnOrphan(t *testing.T) {
 func TestMQTTInflightMarkerOpaqueReservation(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-marker-opaque")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
 
 	e.bind()
 	// Admitted as production admits it (issue #107 7b): the pair lands beside its exchange and duty
 	// entry, and the admission's settlement is the step that reads the marker.
-	e.admissionPrerequisites(t, dur, 2)
+	e.admissionPrerequisites(t, dur, 1)
 	e.acceptUnderServingAuthority(t)
 	// Step 3 cannot read the marker: the settlement fails closed into the reservation.
 	e.asm.mu.Lock()
@@ -1451,7 +1451,7 @@ func TestMQTTInflightMarkerOpaqueReservation(t *testing.T) {
 	if pi == 0 || !isNew {
 		t.Fatalf("allocate: pi=%d isNew=%v", pi, isNew)
 	}
-	if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil) {
+	if e.admitTracked(t, pi, dur, sseq, nonce, nil) {
 		t.Fatalf("row 3: an unreadable marker must not release the identifier for sending")
 	}
 	e.asm.mu.Lock()
@@ -1614,9 +1614,9 @@ func TestMQTTInflightSameDeliveryOccupantIsReplacedAsAPair(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			log.reset()
 			e := testNewInflightEnv(t, "client-replace-pair")
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			const sseq = uint64(4300)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			tc.prepare(t, e, pi)
 			if err := testSessSave(t, e.sess); err != nil {
 				t.Fatalf("persist A's session: %v", err)
@@ -1640,7 +1640,7 @@ func TestMQTTInflightSameDeliveryOccupantIsReplacedAsAPair(t *testing.T) {
 				t.Fatalf("B must allocate freshly to reach the replacement arm")
 			}
 			testOpenStoreCustody(t, sessB, piB)
-			stored := sessB.testStoreRegister(cB, piB, 2, dur, sseq, nonceB)
+			stored := sessB.testStoreRegister(cB, piB, 1, dur, sseq, nonceB)
 			tc.check(t, e, cB, sessB, pi, nonceB, stored)
 		})
 	}
@@ -1653,8 +1653,8 @@ func TestMQTTInflightSameDeliveryOccupantIsReplacedAsAPair(t *testing.T) {
 // acknowledgement the client sends for an identifier whose PUBLISH this broker never wrote — a
 // client anomaly the broker still completes rather than leaving a pair behind. (The former
 // fixture, "the sender's post-write delete was lost", stages a state the protocol now forbids.)
-// An ordinary delivery is QoS 2, so the acknowledgement that ENDS it at its PUBLISH, as a PUBACK
-// ended the QoS 1 one, is a refused PUBREC; both take the one shared handler.
+// The acknowledgement that ENDS a stored QoS 2 delivery at its PUBLISH, as a PUBACK ends a QoS 1
+// one, is a refused PUBREC; both take the one shared handler.
 // Mutation M53-adjacent: attribute the delete to the sender, or delete none.
 // ---------------------------------------------------------------------------
 
@@ -1662,39 +1662,14 @@ func TestMQTTInflightRefusedPubRecCleansTheCapturedMarker(t *testing.T) {
 	// NOT parallel: installs process-global hooks.
 	e := testNewInflightEnv(t, "client-puback-marker")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
-	sseq := e.publishSource(t, dur)
-	// A double ACK needs an actual JetStream offer. Merely fabricating an
-	// ACK subject for an undelivered source is not settlement evidence.
-	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, dur)
-	if err != nil || ci == nil {
-		t.Fatalf("source consumer: %v", err)
-	}
-	sub, err := e.s.nrc.SubscribeSync(ci.Config.DeliverSubject)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-	if err := e.s.nrc.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	offer, err := sub.NextMsg(5 * time.Second)
-	if err != nil || offer == nil {
-		t.Fatalf("source offer: %v", err)
-	}
-	if !mqttSourceAckReplyBinds(offer.Reply, mqttStreamName, dur, sseq) {
-		t.Fatal("the offer must name this source")
-	}
-	pi := e.trackAdmitted(t, dur, sseq, 2, offer.Reply)
+	testReadyForRealPubRelDelivery(t, e)
+	pi := e.trackStored(t, 2)
 	_, mmsg := e.loadMarker(t, pi)
 	if _, transmitted, _, mseq := e.entryState(pi); transmitted || mseq != mmsg.Sequence {
 		t.Fatalf("precondition: a fresh pair is proven-unsent and holds its marker, got %v %d", transmitted, mseq)
 	}
 
-	e.c.mqtt = &mqtt{sess: e.sess, proto: mqttProtoLevel5}
-	e.sess.mu.Lock()
-	e.sess.c = e.c
-	e.sess.mu.Unlock()
+	e.c.mqtt.proto = mqttProtoLevel5
 	if err := e.c.mqttProcessPublishReceived(pi, true, mqttReasonUnspecifiedError); err != nil {
 		t.Fatalf("refused PUBREC: %v", err)
 	}
@@ -1733,24 +1708,22 @@ func TestMQTTMarkerDecisionsGoThroughOneBoundary(t *testing.T) {
 	// to it: the boundary must reach the same verdict as the composer, and it reaches it by
 	// asking the same table rather than by restating it.
 	consumers := map[string]bool{
-		"mqttJSA.checkRegisterReplacements":                          true,
-		"mqttSession.settleLandedRegister":                           true,
-		"mqttSession.runInflightAdmission":                           true,
-		"mqttSession.recordSendIntent":                               true,
-		"mqttSession.recoverInflightRegistersOnce":                   true,
-		"mqttSession.clearMarkerProvenActionToken":                   true,
-		"mqttAccountSessionManager.executeReap":                      true,
-		"mqttAccountSessionManager.cleanMarkerAfterEvidence":         true,
-		"mqttAccountSessionManager.cleanMarkerAfterEvidenceReloaded": true,
+		"mqttJSA.checkRegisterReplacements":                  true,
+		"mqttSession.settleLandedRegister":                   true,
+		"mqttSession.runInflightAdmission":                   true,
+		"mqttSession.recordSendIntent":                       true,
+		"mqttSession.recoverInflightRegistersOnce":           true,
+		"mqttSession.clearMarkerProvenActionToken":           true,
+		"mqttAccountSessionManager.executeReap":              true,
+		"mqttAccountSessionManager.cleanMarkerAfterEvidence": true,
 	}
 	// The functions that may issue a marker delete: each consults the boundary in the
 	// same body, so no delete is decided anywhere else.
 	deleters := map[string]bool{
-		"mqttSession.recordSendIntent":                               true,
-		"mqttSession.clearMarkerProvenActionToken":                   true,
-		"mqttAccountSessionManager.executeReap":                      true,
-		"mqttAccountSessionManager.cleanMarkerAfterEvidence":         true,
-		"mqttAccountSessionManager.cleanMarkerAfterEvidenceReloaded": true,
+		"mqttSession.recordSendIntent":                       true,
+		"mqttSession.clearMarkerProvenActionToken":           true,
+		"mqttAccountSessionManager.executeReap":              true,
+		"mqttAccountSessionManager.cleanMarkerAfterEvidence": true,
 	}
 	consulted := map[string]int{}
 	deleted := map[string]int{}
@@ -1817,8 +1790,8 @@ func TestMQTTMarkerDecisionsGoThroughOneBoundary(t *testing.T) {
 func TestMQTTInflightMarkerOpaqueEntryIsDeclinedEverywhere(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-opaque-declines")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 900, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 900, 1)
 	e.bind()
 	e.sess.mu.Lock()
 	ack := e.sess.pendingPublish[pi]
@@ -1838,16 +1811,25 @@ func TestMQTTInflightMarkerOpaqueEntryIsDeclinedEverywhere(t *testing.T) {
 	if cur, _ := e.loadRegister(t, pi); cur == nil {
 		t.Fatalf("nothing may be destroyed under a marker-opaque reservation")
 	}
+	// Both acknowledgements: the PUBACK of a source-named delivery, and the PUBREC of a stored one.
+	stored := e.trackStored(t, 2)
 	e.c.mqtt = &mqtt{sess: e.sess, proto: mqttProtoLevel5}
 	e.sess.mu.Lock()
 	e.sess.c = e.c
+	ack = e.sess.pendingPublish[stored]
+	*ack = *mqttNewMarkerOpaque(ack, ack.ev, ack.regSeq, ack.qos, ack.slot, true)
 	e.sess.mu.Unlock()
-	if err := e.c.mqttProcessPublishReceived(pi, true, 0); err != nil {
+	if err := e.c.mqttProcessPublishReceived(pi, false, 0); err != nil {
+		t.Fatalf("the PUBACK decline must be silent, got %v", err)
+	}
+	if err := e.c.mqttProcessPublishReceived(stored, true, 0); err != nil {
 		t.Fatalf("the PUBREC decline must be silent, got %v", err)
 	}
-	present, _, opaque, _ := e.entryState(pi)
-	if !present || !opaque {
-		t.Fatalf("the reservation must stand after a declined acknowledgement, got present=%v opaque=%v", present, opaque)
+	for _, pi := range []uint16{pi, stored} {
+		present, _, opaque, _ := e.entryState(pi)
+		if !present || !opaque {
+			t.Fatalf("the reservation of %d must stand after a declined acknowledgement, got present=%v opaque=%v", pi, present, opaque)
+		}
 	}
 	_ = fmt.Sprintf
 	_ = strings.Contains
@@ -1932,8 +1914,8 @@ func TestMQTTInflightTerminalCleanupConfirmsTheRegisterBeforeReapingTheMarker(t 
 	// NOT parallel: installs process-global hooks.
 	e := testNewInflightEnv(t, "client-cleanup-confirm")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 700, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 700, 1)
 	_, mmsg := e.loadMarker(t, pi)
 
 	// The first delete attempt is rejected; the retry is allowed through.
@@ -1965,8 +1947,8 @@ func TestMQTTInflightTerminalCleanupWithUnprovableRegisterDeleteReapsNoMarker(t 
 	// NOT parallel: installs process-global hooks.
 	e := testNewInflightEnv(t, "client-cleanup-exhausted")
 	log := installMarkerLog(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 701, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 701, 1)
 
 	// EVERY attempt is rejected: the delete is never proven, so nothing downstream may act
 	// on an absence that was never established.
@@ -2001,20 +1983,20 @@ func TestMQTTInflightTerminalCleanupWithUnprovableRegisterDeleteReapsNoMarker(t 
 func TestMQTTInflightPossiblyAttemptedEntryIsNeitherExpirableNorWithdrawn(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-release-gate")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sid = "foo"
 	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
 
 	// Three shapes: proven-unsent, possibly-attempted (intent confirmed, nothing written),
 	// unresolved intent.
-	unsent := e.track(t, dur, 800, 2)
-	attempted := e.track(t, dur, 801, 2)
+	unsent := e.track(t, dur, 800, 1)
+	attempted := e.track(t, dur, 801, 1)
 	tok := e.openSection(t, attempted, dur, 801)
 	if got := e.sess.recordSendIntent(e.c, attempted, tok); got != mqttIntentConfirmed {
 		t.Fatalf("recordSendIntent: %d", got)
 	}
 	e.sess.endPublishSend(e.c, attempted, tok, mqttIntentConfirmed, false) // aborted before the write
-	unresolved := e.track(t, dur, 802, 2)
+	unresolved := e.track(t, dur, 802, 1)
 	e.sess.mu.Lock()
 	e.sess.pendingPublish[unresolved].intentUnresolved = true
 	e.sess.mu.Unlock()
@@ -2073,19 +2055,19 @@ func TestMQTTInflightPossiblyAttemptedEntryIsNeitherExpirableNorWithdrawn(t *tes
 func TestMQTTInflightResumeReapReservesAPossiblyAttemptedEntry(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-resume-reap")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// Three shapes over sequences never published to $MQTT_msgs, so every one is a
 	// CONFIRMED absence and every one is a reap candidate.
 	const unsentSeq, attemptedSeq, unresolvedSeq = 900, 901, 902
-	unsent := e.track(t, dur, unsentSeq, 2)
-	attempted := e.track(t, dur, attemptedSeq, 2)
+	unsent := e.track(t, dur, unsentSeq, 1)
+	attempted := e.track(t, dur, attemptedSeq, 1)
 	tok := e.openSection(t, attempted, dur, attemptedSeq)
 	if got := e.sess.recordSendIntent(e.c, attempted, tok); got != mqttIntentConfirmed {
 		t.Fatalf("recordSendIntent: %d", got)
 	}
 	e.sess.endPublishSend(e.c, attempted, tok, mqttIntentConfirmed, false) // aborted before the write
-	unresolved := e.track(t, dur, unresolvedSeq, 2)
+	unresolved := e.track(t, dur, unresolvedSeq, 1)
 	e.sess.mu.Lock()
 	e.sess.pendingPublish[unresolved].intentUnresolved = true
 	rel := map[string]bool{
@@ -2101,7 +2083,7 @@ func TestMQTTInflightResumeReapReservesAPossiblyAttemptedEntry(t *testing.T) {
 		t.Fatalf("fixture: want only proven-unsent releasable, got %v", rel)
 	}
 
-	e.sess.resendPendingRedelivery(e.c, snapshot, nil)
+	e.sess.resendPendingRedelivery(e.c, snapshot)
 
 	e.sess.mu.Lock()
 	defer e.sess.mu.Unlock()
@@ -2141,10 +2123,10 @@ func TestMQTTInflightResumeReapReservesAPossiblyAttemptedEntry(t *testing.T) {
 func TestMQTTInflightResumeReapRefusesAReplacedEntry(t *testing.T) {
 	// NOT parallel: installs a process-global restore hook.
 	e := testNewInflightEnv(t, "client-reap-replaced")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const candidateSeq, replacementSeq = 910, 911
 
-	pi := e.track(t, dur, candidateSeq, 2)
+	pi := e.track(t, dur, candidateSeq, 1)
 	e.sess.mu.Lock()
 	snapshot := mqttPendingRefs(e.sess.pendingPublish)
 	e.sess.mu.Unlock()
@@ -2178,7 +2160,7 @@ func TestMQTTInflightResumeReapRefusesAReplacedEntry(t *testing.T) {
 	})
 	defer restore()
 
-	e.sess.resendPendingRedelivery(e.c, snapshot, nil)
+	e.sess.resendPendingRedelivery(e.c, snapshot)
 
 	e.sess.mu.Lock()
 	defer e.sess.mu.Unlock()
@@ -2212,8 +2194,8 @@ func TestMQTTInflightResumeReapRefusesAReplacedEntry(t *testing.T) {
 func TestMQTTInflightAmbiguityDominatesLaterRefusalsWithinOneIntent(t *testing.T) {
 	// NOT parallel: installs a process-global hook.
 	e := testNewInflightEnv(t, "client-intent-mixed")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 900, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 900, 1)
 	_, before := e.loadMarker(t, pi)
 
 	var attempts int32
@@ -2265,8 +2247,8 @@ func TestMQTTInflightAmbiguityDominatesLaterRefusalsWithinOneIntent(t *testing.T
 func TestMQTTInflightStorageDeleteFailureIsAmbiguous(t *testing.T) {
 	// NOT parallel: installs a process-global hook.
 	e := testNewInflightEnv(t, "client-intent-storefail")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 910, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 910, 1)
 	_, before := e.loadMarker(t, pi)
 	restore := setMQTTTestMarkerDeleteHook(func(caller, subject string, seq uint64) error {
 		if caller != mqttMarkerCallerSender {
@@ -2301,16 +2283,16 @@ func TestMQTTInflightStorageDeleteFailureIsAmbiguous(t *testing.T) {
 func TestMQTTInflightRecoveryReservesPossiblyAttemptedRegisterWhoseSourceIsGone(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-source-gone")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// Possibly-attempted: intent recorded (marker gone), then the source disappears.
 	sseqA := e.publishSource(t, dur)
-	attempted := e.track(t, dur, sseqA, 2)
+	attempted := e.track(t, dur, sseqA, 1)
 	e.transmit(t, attempted, dur, sseqA, true)
 	e.waitMarkerAbsent(t, attempted)
 	// Proven-unsent: the pair is intact, then the source disappears.
 	sseqU := e.publishSource(t, dur)
-	unsent := e.track(t, dur, sseqU, 2)
+	unsent := e.track(t, dur, sseqU, 1)
 	for _, sseq := range []uint64{sseqA, sseqU} {
 		if err := e.asm.jsa.deleteMsg(mqttStreamName, sseq, true); err != nil {
 			t.Fatalf("remove the source %d: %v", sseq, err)
@@ -2344,7 +2326,7 @@ func TestMQTTInflightRecoveryReservesPossiblyAttemptedRegisterWhoseSourceIsGone(
 		return smsg == nil
 	})
 	// Retention is asserted by an allocation that would EXPOSE reuse.
-	other := e.track(t, dur, sseqU+1000, 2)
+	other := e.track(t, dur, sseqU+1000, 1)
 	if other == attempted {
 		t.Fatalf("the reserved identifier %d was re-minted for a new delivery", attempted)
 	}

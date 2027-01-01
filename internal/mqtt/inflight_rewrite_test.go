@@ -44,144 +44,12 @@ func testRegisterAt(t *testing.T, e *testInflightEnv, pi uint16) (*mqttInflightR
 	return rec, smsg
 }
 
-// testMarkRegister rewrites the register on pi with mutate applied, at its exact
-// sequence — a concurrent writer, from outside the operation under test.
-func testMarkRegister(t *testing.T, e *testInflightEnv, pi uint16, mutate func(*mqttInflightRecord)) uint64 {
-	t.Helper()
-	rec, smsg := testRegisterAt(t, e, pi)
-	next := *rec
-	mutate(&next)
-	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-	seq, err := e.asm.jsa.storeInflightCAS(subject, smsg.Sequence, &next)
-	if err != nil {
-		t.Fatalf("concurrent rewrite of the register on %d: %v", pi, err)
-	}
-	return seq
-}
-
-func TestMQTTInflightRetireRetargetPreservesConcurrentCancellation(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-retire-rebuild")
-	dur := e.sess.idHash + "_plain"
-	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
-	rec, smsg := testRegisterAt(t, e, pi)
-
-	// A foreign claim value, planted so a refresh of the arbitration fields is visible.
-	foreignClaim := mqttNewInflightNonce()
-	testMarkRegister(t, e, pi, func(r *mqttInflightRecord) { r.Claim = foreignClaim })
-
-	// The first retirement CAS is aimed at the stale sequence, so it rejects; the
-	// re-read then finds a record carrying BOTH the foreign claim and a cancellation.
-	testMarkRegister(t, e, pi, func(r *mqttInflightRecord) {
-		r.Cancelled, r.CancelOrigin = true, mqttCancelOriginOccupant // issue #90: provenance is written
-	})
-
-	if _, ok := e.sess.markInflightRegisterRetired(e.c, pi, dur, sseq, smsg.Sequence,
-		rec.Nonce); !ok {
-		t.Fatal("the retirement must resolve through its re-target")
-	}
-	got, _ := testRegisterAt(t, e, pi)
-	if !got.Retired {
-		t.Fatal("the retirement did not land")
-	}
-	if !got.Cancelled {
-		t.Fatal("the re-targeted retirement ERASED a concurrent cancellation")
-	}
-	if got.Claim != foreignClaim {
-		t.Fatalf("the retirement refreshed the claim fields, which name the writer that admitted the exchange: claim=%q want %q",
-			got.Claim, foreignClaim)
-	}
-}
-
-// Both cancellation writers own Cancelled and nothing else. A re-target that
-// re-proposed the sparse first-CAS body would erase a Retired — the catastrophic
-// direction, because recovery then treats a completed exchange as deliverable.
-func TestMQTTInflightCancelRetargetPreservesConcurrentRetirement(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		mark func(e *testInflightEnv, pi uint16, dur string, sseq, regSeq uint64, nonce string) error
-	}{
-		{"markInflightRegisterCancelled", func(e *testInflightEnv, pi uint16, dur string, sseq, regSeq uint64, nonce string) error {
-			_, merr := e.sess.markInflightRegisterCancelled(e.c, pi, dur, sseq, regSeq, nonce, mqttTestLicence(e.sess, nil))
-			return merr
-		}},
-		{"markInflightRegisterCancelledPending", func(e *testInflightEnv, pi uint16, dur string, sseq, regSeq uint64, nonce string) error {
-			return e.sess.markInflightRegisterCancelledPending(e.c, mqttRegCancellation{
-				pi: pi, nonce: nonce, durable: dur, sseq: sseq, reply: testInflightAckSubject(dur, sseq, 1),
-			}, mqttTestLicence(e.sess, nil))
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			e := testNewInflightEnv(t, "client-cancel-rebuild-"+tc.name)
-			dur := e.sess.idHash + "_plain"
-			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
-			rec, smsg := testRegisterAt(t, e, pi)
-
-			// The retirement lands between the caller's build and its re-target: the
-			// first CAS (create-only, or at the stale sequence) rejects, and the re-read
-			// finds a Retired record.
-			testMarkRegister(t, e, pi, func(r *mqttInflightRecord) { r.Retired = true })
-
-			if err := tc.mark(e, pi, dur, sseq, smsg.Sequence, rec.Nonce); err != nil {
-				t.Fatalf("the cancellation must resolve through its re-target: %v", err)
-			}
-			got, _ := testRegisterAt(t, e, pi)
-			if !got.Cancelled {
-				t.Fatal("the cancellation did not land")
-			}
-			if !got.Retired {
-				t.Fatal("the re-targeted cancellation ERASED a concurrent retirement: a completed exchange would be re-sent")
-			}
-		})
-	}
-}
-
-// Retired dominates Cancelled at every reader. Recovery is the one that decides whether
-// an identifier is freed, so it is the one worth stating twice: a record carrying both
-// routes to the suppression, and its identifier is NOT handed to another message.
-func TestMQTTInflightRetiredDominatesCancelledAtRecovery(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-precedence")
-	dur := e.sess.idHash + "_plain"
-	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
-	testMarkRegister(t, e, pi, func(r *mqttInflightRecord) {
-		r.Retired, r.Cancelled, r.CancelOrigin = true, true, mqttCancelOriginOccupant // issue #90: provenance
-	})
-	if err := testSessSave(t, e.sess); err != nil {
-		t.Fatalf("persist session: %v", err)
-	}
-
-	_, sessB, cB := e.peer(t, "node2", "client-precedence")
-	if _, err := sessB.recoverInflightRegisters(cB); err != nil {
-		t.Fatalf("recovery: %v", err)
-	}
-	sessB.mu.Lock()
-	entry := sessB.pendingPublish[pi]
-	rel := sessB.pendingPubRel[pi]
-	rs := sessB.srcAckOwed[mqttDeferredKey{dur, sseq}]
-	sessB.mu.Unlock()
-	if entry != nil {
-		t.Fatalf("a Retired-and-Cancelled register must not be installed as deliverable: %+v", entry)
-	}
-	if rs == nil {
-		t.Fatal("a Retired-and-Cancelled register must reinstate its suppression rather than free the identifier")
-	}
-	if rel == nil || rel.jsAckSubject != _EMPTY_ {
-		t.Fatalf("a Retired-and-Cancelled register must keep a non-actionable identifier reservation: %+v", rel)
-	}
-}
-
 func TestMQTTInflightVerdictReapForgetsOnlyOnProof(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-verdict-property")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	vrec, smsg := testRegisterAt(t, e, pi)
 	nonce := e.nonceOf(pi)
 
@@ -226,9 +94,9 @@ func TestMQTTInflightVerdictReapForgetsOnlyOnProof(t *testing.T) {
 func TestMQTTInflightSendSectionHoldsTheIdentifier(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-send-section")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -296,9 +164,9 @@ func TestMQTTInflightSendSectionHoldsTheIdentifier(t *testing.T) {
 func TestMQTTInflightTerminalAckParksWhileASendIsInFlight(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-send-park")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+	pi := e.track(t, dur, sseq, 1, reply)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -359,9 +227,9 @@ func TestMQTTInflightRefusedPubRecParksThroughTheAckPath(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-puback-park")
 	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+	pi := e.track(t, dur, sseq, 1, reply)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -465,6 +333,10 @@ func TestMQTTInflightSharedPubAckParksThroughTheAckPath(t *testing.T) {
 // a function boundary; testFramingCloseSet covers hand-built frames, the retained
 // snapshot's included.
 //
+// The QoS 2 window's writer opens no section: the identifier is its entry's, which stays in the
+// session's table from before the write until a record without it has landed, whatever is answered
+// meanwhile. Its two senders are held to that ownership instead (windowSenders).
+//
 // The QoS 0 enqueues (a literal 0 identifier) allocate nothing and are excluded. The skip is
 // COUNTED and asserted nonzero: a selector that quietly matched nothing would otherwise
 // look exactly like a clean pass.
@@ -488,13 +360,18 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 		{"a QoS 1/2 PUBLISH", "mqttPreparePublishMsgTo", 1, "beginSendLocked", true, false},
 		// mqttPrepareReplay frames the PUBLISH of a self-contained exchange, for its caller to write.
 		{"a self-contained PUBLISH", "mqttPrepareReplay", 0, "beginSendLocked", false, true},
-		// Every PUBREL is written by the one authorized writer. The other acknowledgements
+		// Every PUBREL of a register-backed exchange is written by the one authorized writer. The other
+		// acknowledgements
 		// (PUBACK, PUBREC, PUBCOMP) answer an identifier the CLIENT owns and reserve nothing.
 		{"a PUBREL", "mqttWriteAuthorizedPubRel", 0, "beginPubRelSendLocked", false, false},
 	}
 	found := map[string]int{}
 	skipped := 0
 	bound := testSectionBoundTransmitters(t)
+	// The window's senders, each with the call that writes.
+	windowSenders := map[string]string{
+		"sendWindowPublish": "mqttEnqueuePreparedPublishMsgTo", "sendWindowPubRel": "writeAuthorizedFrame",
+	}
 
 	for _, file := range testMQTTProductionFiles(t) {
 		fset := token.NewFileSet()
@@ -532,6 +409,13 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 				}
 				return true
 			})
+			if write, ok := windowSenders[fn.Name.Name]; ok {
+				if owns, sends := beginPos["owns"], beginPos[write]; owns == token.NoPos || sends == token.NoPos || owns > sends {
+					t.Errorf("%s: %s must read that the window still owns the entry before it writes", fset.Position(fn.Pos()), fn.Name.Name)
+				}
+				delete(windowSenders, fn.Name.Name)
+				continue
+			}
 
 			// Sites are collected ACROSS every class before any pairing decision. Per
 			// class is not enough: one PUBLISH and one PUBREL in a single function
@@ -627,6 +511,9 @@ func TestMQTTInflightEveryQoS12SendIsReserved(t *testing.T) {
 		if found[what] == 0 {
 			t.Errorf("no identifier-bearing %s enqueue was found, so this guard checks nothing for that class", what)
 		}
+	}
+	for name := range windowSenders {
+		t.Errorf("the window's sender %s was not found", name)
 	}
 	if skipped == 0 {
 		t.Error("no QoS 0 enqueue was skipped, so the literal-zero exclusion matched nothing and " +
@@ -841,15 +728,6 @@ func TestMQTTInflightSendHoldsAreReadThroughOneAPI(t *testing.T) {
 		// they actually do rather than after what a plan said they would:
 		"mqttSession.installTentativeActionLocked": {},
 		"mqttSession.retireActionLocked_":          {},
-		// The EXACT live PUBLISH send token — the interlock that stops an action being
-		// acquired over a PUBLISH still on the wire. It reads the hold's own pubIdent
-		// rather than asking whether the identifier is reserved, which is a different
-		// question and is sendReservedLocked's.
-		//
-		// ONE reader, not two: admission's refusal and the PUBREL redrive waiter's reread
-		// both ask this predicate, so pubRelAdmissionContext is deliberately no longer on
-		// this list. Two readers of the same fact is how they drift.
-		"mqttSession.publishSectionLiveLocked": {},
 		// The open PUBLISH section's OUTPUT, which only the hold names (pubOut beside pubIdent):
 		// the client's acknowledgement marks it answered so the section does not then write
 		// (issue #117). It asks no reservation question; it addresses one transmission's output.
@@ -871,10 +749,6 @@ func TestMQTTInflightSendHoldsAreReadThroughOneAPI(t *testing.T) {
 		"mqttSession.pubCompEmittableOwnerLocked": {},
 		// The open PUBREL attempt's write-entry fact, set behind the exact token (issue #118).
 		"mqttSession.markPubRelEnteredLocked": {},
-		// The PUBREL a connection may already hold: a PUBCOMP debt that connection owns
-		// ([MQTT-4.4.0-1]; a re-offer to it is a resend). It addresses one transmission's debt and
-		// its owed answer to a duplicate PUBREC, never whether the identifier is reserved.
-		"mqttSession.pubRelHeldOnLocked": {},
 		// The acknowledged exchange's IDENTIFIER hold (issue #100, holistic review round 1, finding
 		// 5): one opener, installed in the untrack's own critical section, and one nonce-guarded
 		// release, called when the terminal cleanup is confirmed. Both MUTATE a hold; neither
@@ -1234,106 +1108,6 @@ func TestMQTTInflightDenialLeavesAQuarantineAlone(t *testing.T) {
 	}
 }
 
-// A same-delivery occupant that is RETIRED is adopted, never replaced: it proves this
-// identifier's exchange for this very source is past PUBREC, so replacing it would erase
-// the client's own PUBREC and re-send a completed payload — while abandoning the
-// allocation would let the source's next offer take a second identifier.
-func TestMQTTInflightTakeoverAdoptsARetiredOccupant(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-takeover-adopt")
-	dur := e.sess.idHash + "_plain"
-	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
-	// The occupant: same source, ANOTHER writer's nonce, and retired.
-	occupantNonce := mqttNewInflightNonce()
-	testMarkRegister(t, e, pi, func(r *mqttInflightRecord) {
-		r.Retired, r.Nonce = true, occupantNonce
-	})
-	_, occupantMsg := testRegisterAt(t, e, pi)
-
-	// Our own fresh allocation for the same source and identifier.
-	n2 := mqttNewInflightNonce()
-	e.sess.mu.Lock()
-	e.sess.pendingPublish[pi] = &mqttPending{jsDur: dur, sseq: sseq, jsAckSubject: reply, regPending: true, regNonce: n2}
-	e.sess.mu.Unlock()
-	if e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, n2) {
-		t.Fatal("an allocation meeting a retired occupant must not be cleared to send")
-	}
-
-	got, gotMsg := testRegisterAt(t, e, pi)
-	if gotMsg.Sequence != occupantMsg.Sequence || got.Nonce != occupantNonce || !got.Retired {
-		t.Fatalf("the retired occupant must be adopted, not rewritten: seq=%d nonce=%q retired=%v",
-			gotMsg.Sequence, got.Nonce, got.Retired)
-	}
-	e.sess.mu.Lock()
-	rs := e.sess.srcAckOwed[mqttDeferredKey{dur, sseq}]
-	e.sess.mu.Unlock()
-	if rs == nil || rs.nonce != occupantNonce || !rs.durable {
-		t.Fatalf("the adoption must reinstate the OCCUPANT's suppression: %+v", rs)
-	}
-
-	// The point of installing the suppression rather than abandoning: the source's next
-	// offer meets sourceRetiredLocked — which the delivery callback consults BEFORE
-	// trackPublish — so it is acknowledged and discarded instead of allocating a second
-	// identifier for a message the client has already completed.
-	e.sess.mu.Lock()
-	suppressed := e.sess.sourceRetiredLocked(dur, sseq)
-	e.sess.mu.Unlock()
-	if !suppressed {
-		t.Fatal("the adopted retirement must answer the source's next offer, or it allocates a second identifier")
-	}
-}
-
-// The adoption is GENERATION-FENCED: a discard that ran while the reconcile was outside
-// the lock has minted a new incarnation, and a late install would write the retiring
-// generation's suppression into the reused object.
-func TestMQTTInflightTakeoverAdoptionIsGenerationFenced(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-takeover-fence")
-	dur := e.sess.idHash + "_plain"
-	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
-	occupantNonce := mqttNewInflightNonce()
-	testMarkRegister(t, e, pi, func(r *mqttInflightRecord) {
-		r.Retired, r.Nonce = true, occupantNonce
-	})
-
-	n2 := mqttNewInflightNonce()
-	e.sess.mu.Lock()
-	e.sess.pendingPublish[pi] = &mqttPending{jsDur: dur, sseq: sseq, jsAckSubject: reply, regPending: true, regNonce: n2}
-	e.sess.mu.Unlock()
-
-	// The generation is re-minted while the store's CAS is in flight, which is exactly
-	// the window a discard occupies.
-	bumped := 0
-	e.asm.mu.Lock()
-	e.asm.testInflightStore = func(subject string, expectSeq uint64, r *mqttInflightRecord) (uint64, error) {
-		if bumped == 0 && r.Nonce == n2 {
-			bumped++
-			e.sess.mu.Lock()
-			e.sess.gen = mqttNewInflightNonce()
-			e.sess.mu.Unlock()
-			return 0, fmt.Errorf("test: the store did not land")
-		}
-		return e.asm.jsa.storeInflightCAS(subject, expectSeq, r)
-	}
-	e.asm.mu.Unlock()
-	e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, n2)
-	e.asm.mu.Lock()
-	e.asm.testInflightStore = nil
-	e.asm.mu.Unlock()
-	if bumped != 1 {
-		t.Fatalf("the re-mint window was never entered, bumped=%d", bumped)
-	}
-
-	e.sess.mu.Lock()
-	rs := e.sess.srcAckOwed[mqttDeferredKey{dur, sseq}]
-	e.sess.mu.Unlock()
-	if rs != nil {
-		t.Fatalf("the retiring generation's suppression was installed into the new incarnation: %+v", rs)
-	}
-}
-
 // A session discard does not release an identifier whose write is still blocked. clear()
 // nils every tracking map AND resets the counter to zero, so a reused session object
 // would otherwise mint the same identifier for a new incarnation while the displaced
@@ -1341,9 +1115,9 @@ func TestMQTTInflightTakeoverAdoptionIsGenerationFenced(t *testing.T) {
 func TestMQTTInflightSendSectionSurvivesTheDiscard(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-send-discard")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.sess.mu.Lock()
 	e.sess.c = e.c
 	token, ok := e.sess.beginSendLocked(e.c, pi, dur, sseq)
@@ -1829,9 +1603,9 @@ func TestMQTTInflightAForeignPubCompConsumesNoDebt(t *testing.T) {
 func TestMQTTInflightPubRelSectionRefusesUnderALivePublishWrite(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-pubrel-vs-publish")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 
 	testConnIdentity(t, e, e.c)
 	e.sess.mu.Lock()
@@ -1970,9 +1744,9 @@ func TestMQTTInflightRebindNotClearIsWhatRetiresAPubCompDebt(t *testing.T) {
 func TestMQTTInflightAnInertHoldIsTakenOverNotRefused(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-inert-takeover")
-	dur := e.sess.idHash + "_plain"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 
 	// A debt from a connection that is gone: present in the registry, reserving nothing.
 	e.sess.mu.Lock()
@@ -2051,184 +1825,16 @@ func testPersistAcceptedRecord(t *testing.T, e *testInflightEnv) {
 	if err := e.sess.endRecordTx(tok); err != nil {
 		t.Fatalf("endRecordTx: %v", err)
 	}
-	// Proving it here rather than trusting the save keeps a later change to the record
-	// shape from silently turning every PUBREL fixture into a refusal test.
-	if _, out := e.sess.proveAcceptedIncarnation(e.c); out != mqttAcceptanceCurrent {
-		t.Fatalf("the fixture's session record is not provably current (%v); every slot-backed "+
-			"PUBREL transmission would be fenced off and the tests would pass for the wrong reason", out)
-	}
 }
 
-// testReadyForPubRelDelivery wires the session so the delivery callback and the PUBCOMP
-// handler both run: a bound connection, a PUBREL consumer, and no gate withholding.
-func testReadyForPubRelDelivery(t *testing.T, e *testInflightEnv) {
-	t.Helper()
-	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
-	testConnIdentity(t, e, e.c)
-	e.sess.mu.Lock()
-	e.sess.c = e.c
-	e.sess.pubRelConsumer = &ConsumerConfig{Durable: "PUBREL_F089"}
-	e.sess.mu.Unlock()
-	testPersistAcceptedRecord(t, e)
-
-	// Terminal cleanup now requires the source side to be provably complete for every
-	// past-PUBREC slot, not only for records whose Retired bit happened to land before a
-	// crash. Give the ordinary callback fixtures that proof: SRC exists, but the seeded
-	// source sequence does not. A test that needs an unfinished source stores one matching
-	// message and rewrites its slot to the returned sequence.
-	if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{
-		Stream: mqttStreamName,
-		Config: ConsumerConfig{
-			DeliverSubject: "f092.source.delivery",
-			Durable:        "SRC",
-			AckPolicy:      AckExplicit,
-			DeliverPolicy:  DeliverNew,
-			FilterSubject:  mqttStreamSubjectPrefix + "f092.source",
-		},
-	}); err != nil {
-		t.Fatalf("creating the source consumer: %v", err)
-	}
-
-	// AND THE DURABLE PRECONDITION ADMISSION NOW REQUIRES. A stored slot-backed PUBREL is
-	// admitted because the slot that owns its identifier hands out a non-revocable action —
-	// whether the slot is already past PUBREC (`pubrel_ready`) or still in `publish` (the
-	// direct `publish -> pubrel_sending` arrow from a proven record) — not because the
-	// callback was reached. So a fixture that drives the callback for a slot-backed
-	// exchange must establish that slot, or it exercises the refusal path and nothing else
-	// (feedback_fixture_must_reach_its_route).
-	//
-	// One `pubrel_ready` slot per identifier, keyed by subject, carrying the exchange nonce
-	// testSeedPubRelReadySlot writes, which a delivered PUBREL names in its owner header to
-	// reach it. The store is a map so the action CAS can actually land: an immutable stub
-	// would make every acquisition fail and the fixture would pass for the wrong reason.
-	// The store assigns MONOTONIC sequences and the delete addresses BY SEQUENCE, exactly
-	// as JetStream does. A fixture that returned a constant sequence and swallowed deletes
-	// would make every freshness fence trivially satisfied and every terminal deletion a
-	// silent no-op — so the slot would appear to leak and the test would blame the broker.
-	e.asm.mu.Lock()
-	slots := map[string]*mqttInflightRecord{}
-	bySeq := map[uint64]string{}
-	seqOf := map[string]uint64{}
-	var next uint64
-	e.asm.testInflightLoad = func(subject string) (*mqttInflightRecord, *StoredMsg, error) {
-		e.asm.mu.RLock()
-		defer e.asm.mu.RUnlock()
-		rec := slots[subject]
-		if rec == nil {
-			return nil, nil, nil
-		}
-		cp := *rec
-		return &cp, &StoredMsg{Subject: subject, Sequence: seqOf[subject]}, nil
-	}
-	e.asm.testInflightStore = func(subject string, expect uint64, r *mqttInflightRecord) (uint64, error) {
-		e.asm.mu.Lock()
-		defer e.asm.mu.Unlock()
-		// A per-subject CAS, so a stale base loses rather than overwriting — which is what
-		// makes the arm-before-CAS and redispatch paths testable at all.
-		if cur, ok := seqOf[subject]; ok && expect != 0 && expect != cur {
-			return 0, fmt.Errorf("test: in-flight CAS rejected for %q", subject)
-		}
-		next++
-		cp := *r
-		slots[subject] = &cp
-		delete(bySeq, seqOf[subject])
-		seqOf[subject] = next
-		bySeq[next] = subject
-		return next, nil
-	}
-	e.asm.testInflightDelete = func(seq uint64) error {
-		e.asm.mu.Lock()
-		defer e.asm.mu.Unlock()
-		if subject, ok := bySeq[seq]; ok {
-			delete(slots, subject)
-			delete(seqOf, subject)
-			delete(bySeq, seq)
-		}
-		return nil
-	}
-	e.asm.mu.Unlock()
-	e.pubRelSlots = slots
-}
-
-// testDeliverPubRelAs delivers a stored PUBREL naming an EXPLICIT exchange nonce, which is
-// what lets a test distinguish "this record belongs to the identifier's exchange" from
-// "this record is stale" — the whole discriminator issue #94 rests on.
-func testDeliverPubRelAs(t *testing.T, e *testInflightEnv, pi uint16, reply, nonce string) {
-	t.Helper()
-	testDeliverPubRelCorrelated(t, e, pi, reply, nonce, "SRC", 41)
-}
-
-// testDeliverPubRelCorrelated delivers a stored PUBREL with an EXPLICIT source correlation.
-//
-// The correlation matters more than it looks: a record with an empty one takes a different
-// route through admission, and issue #94's holistic review round 1 found that every acceptance
-// fixture used the empty form — so none of them ever reached the ORDINARY correlated path,
-// which was at that moment bypassing the slot entirely. A fixture that never reaches the
-// route it names proves nothing about it (feedback_fixture_must_reach_its_route).
-func testDeliverPubRelCorrelated(t *testing.T, e *testInflightEnv, pi uint16, reply, nonce,
-	srcDur string, srcSeq uint64) {
-	t.Helper()
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, nonce, srcDur, srcSeq, _EMPTY_)
-	e.c.pa.hdr = hdrLen
-	defer func() { e.c.pa.hdr = 0 }()
-	mqttDeliverPubRelCb(&subscription{client: e.c}, e.c, nil, e.sess.pubRelSubject, reply, msg)
-}
-
-// testCountPubRelWrites counts the PUBREL transmissions fn causes.
-//
-// Counted at the write block hook, which sits INSIDE the send section, so it observes an
-// actual transmission rather than a decision to transmit. That distinction is what makes
-// the issue #94 assertions meaningful: a refusal must produce no bytes, and "no bytes" is only
-// observable here.
+// testCountPubRelWrites counts the PUBREL transmissions fn causes, inside the send section: it
+// observes a write that was entered rather than a decision to write.
 func testCountPubRelWrites(t *testing.T, e *testInflightEnv, fn func()) int {
 	t.Helper()
 	n := 0
-	restore := setMQTTTestPubRelWriteBlock(func() { n++ })
-	defer restore()
+	defer testHookPubRelWrite(func(*mqttSendAction) { n++ })()
 	fn()
 	return n
-}
-
-// testCanonicalPubRelSeq is the $MQTT_out sequence the seeded slot names as CANONICAL.
-//
-// Fixtures must deliver at this sequence, because admission treats a valid same-nonce
-// record at any OTHER sequence as a duplicate — correctly: the slot names exactly one
-// canonical record, and a duplicate is discharged and acknowledged rather than transmitted.
-// A fixture that delivered at an arbitrary sequence therefore exercised duplicate disposal
-// while claiming to test transmission.
-const testCanonicalPubRelSeq = uint64(7)
-
-// testSeedPubRelReadySlot installs the `pubrel_ready` slot for one identifier, so the
-// delivery callback's admission can acquire an action on it.
-func testSeedPubRelReadySlot(t *testing.T, e *testInflightEnv, pi uint16) {
-	t.Helper()
-	e.sess.mu.Lock()
-	idHash, gen := e.sess.idHash, e.sess.gen
-	// The session's OWN claim, not a literal: admission proves custody by comparing the
-	// slot's Claim against this object's stable regClaim, so a fixture seeding anything
-	// else exercises the refusal path and nothing else.
-	claim := e.sess.regClaim
-	e.sess.mu.Unlock()
-	// NO asm.mu here: the store hook takes it itself, and holding it across the call
-	// deadlocks the fixture.
-	if e.pubRelSlots == nil {
-		t.Fatal("testReadyForPubRelDelivery must run first: there is no slot store to seed")
-	}
-	subject := mqttInflightSubject(idHash, gen, pi)
-	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: "SRC", Seq: 41, QoS: 2,
-		Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
-		State: mqttInflightPubRelReady,
-		// Custody is mandatory past PUBREC, and the canonical record identity with it.
-		Claim: claim, ClaimSeq: 1,
-		PubRelDurable: "PUBREL_F089", PubRelStreamSeq: testCanonicalPubRelSeq,
-	})
-	// Seeded THROUGH the store hook, so the slot gets a real sequence in the same space
-	// deletes address. Writing straight into the map would leave it unaddressable and the
-	// terminal deletion would silently no-op.
-	if _, err := e.asm.testInflightStore(subject, 0, rec); err != nil {
-		t.Fatalf("seeding the slot for packet identifier %d: %v", pi, err)
-	}
 }
 
 // EXECUTION 1, through the production route, with the duplicate's write GENUINELY
@@ -2237,30 +1843,29 @@ func testSeedPubRelReadySlot(t *testing.T, e *testInflightEnv, pi uint16) {
 // the whole finding is a PUBCOMP arriving on the read loop while a duplicate PUBREL is
 // mid-transmission on the JetStream dispatcher.
 func TestMQTTInflightPubCompDuringABlockedPubRelWrite(t *testing.T) {
-	// Deliberately NOT t.Parallel(): setMQTTTestPubRelWriteBlock assigns a
+	// Deliberately NOT t.Parallel(): testHookPubRelWrite assigns a
 	// process-global atomic, so a parallel sibling driving any PUBREL delivery would
 	// block in this test's hook. TestParallelTestsTouchNoProcessGlobalState enforces
 	// exactly that, and it is the reason this seam costs a serial test rather than
 	// silently corrupting whatever runs beside it.
 	e := testNewInflightEnv(t, "client-pubcomp-blocked")
-	// ON THE REAL STORE (consult 26): an ordinary exchange's PUBCOMP is one authority batch.
 	testReadyForRealPubRelDelivery(t, e)
 	testWireInflightEnv(t, e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
 	seed := testSeedRealPubRelReady(t, e)
 	pi := seed.pi
 
 	// Copy 1 goes out and its write returns; the client has not answered it yet.
-	testDeliverPubRelAs(t, e, pi, seed.reply(1), seed.nonce)
+	testEmitPubRel(e, seed)
 	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 1 {
-		t.Fatalf("the delivery callback must reserve the identifier: owed=%d", owed)
+		t.Fatalf("the emission must reserve the identifier: owed=%d", owed)
 	}
 
-	// Copy 2 — the AckWait redelivery — goes through the SAME callback on another
-	// goroutine and blocks inside its send section, exactly where the socket write is.
+	// Copy 2 goes through the SAME emission on another goroutine and blocks inside its send
+	// section, exactly where the socket write is.
 	blocked, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	restore := setMQTTTestPubRelWriteBlock(func() {
+	restore := testHookPubRelWrite(func(*mqttSendAction) {
 		close(blocked)
 		<-release
 	})
@@ -2272,7 +1877,7 @@ func TestMQTTInflightPubCompDuringABlockedPubRelWrite(t *testing.T) {
 	defer func() { unblock(); <-done }()
 	go func() {
 		defer close(done)
-		testDeliverPubRelAs(t, e, pi, seed.reply(2), seed.nonce)
+		testEmitPubRel(e, seed)
 	}()
 	select {
 	case <-blocked:
@@ -2405,7 +2010,6 @@ func TestMQTTInflightStrayPubCompCannotTakeAReMintedIdentifier(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			// ON THE REAL STORE (consult 26): an ordinary exchange's PUBCOMP is one authority batch.
 			e := testNewInflightEnv(t, "client-stray-pubcomp")
 			testReadyForRealPubRelDelivery(t, e)
 			testWireInflightEnv(t, e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
@@ -2422,8 +2026,8 @@ func TestMQTTInflightStrayPubCompCannotTakeAReMintedIdentifier(t *testing.T) {
 				releaseCustody = testHoldCustodyDispatcher(t, e.sess)
 			}
 
-			testDeliverPubRelAs(t, e, pi, seed.reply(1), seed.nonce)
-			testDeliverPubRelAs(t, e, pi, seed.reply(2), seed.nonce)
+			testEmitPubRel(e, seed)
+			testEmitPubRel(e, seed)
 			if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 2 {
 				t.Fatalf("two transmitted copies owe two PUBCOMPs, got %d", owed)
 			}
@@ -2460,58 +2064,31 @@ func TestMQTTInflightStrayPubCompCannotTakeAReMintedIdentifier(t *testing.T) {
 	}
 }
 
-// A PUBCOMP whose RECORD may not be acknowledged still consumes the acknowledgement
-// debt: the client answered, which is the event [MQTT-2.3.1-4] names, and whether the
-// record may go is a different question. Deferring the consume below the withhold gates
-// makes a withheld exchange double-count across its own redelivery and never release
-// its identifier.
-func TestMQTTInflightWithheldPubCompStillConsumesItsDebt(t *testing.T) {
+// A PUBCOMP whose completion cannot be recorded still consumes the debt it answers. The wire debt and
+// the durable completion are different questions: the client answered the PUBREL, and only the record
+// of it is owed, by the completion worker. The exchange stays unfinished and its identifier excluded.
+func TestMQTTInflightUnrecordedPubCompStillConsumesItsDebt(t *testing.T) {
 	t.Parallel()
-	// ON THE REAL STORE (issue #107 row 2, consult 29): an ORDINARY exchange admitted through the
-	// authority and answered by the real PUBREC handler, so the PUBREL delivery acquires its
-	// action through the authority as production does.
 	e := testNewInflightEnv(t, "client-withheld-pubcomp")
 	testReadyForRealPubRelDelivery(t, e)
 	testWireInflightEnv(t, e) // its PUBRELs are transmitted, so their PUBCOMPs are owed (issue #118)
 	seed := testSeedRealPubRelReady(t, e)
 	pi := seed.pi
-	dur := seed.pubRel
-	deliver := func(n int) {
-		t.Helper()
-		msg, hdrLen := mqttNewCorrelatedPubRel(pi, seed.nonce, testRealPubRelSrcDur, seed.sseq, _EMPTY_)
-		e.c.pa.hdr = hdrLen
-		defer func() { e.c.pa.hdr = 0 }()
-		mqttDeliverPubRelCb(&subscription{client: e.c}, e.c, nil, e.sess.pubRelSubject, testInflightAckSubject(dur, seed.canon, n), msg)
-	}
 
-	// THE WITHHOLDING CAUSE: this exchange's record is the only durable evidence of a source whose
-	// retirement is not recorded yet, and recording it fails, so the PUBCOMP path may not
-	// acknowledge the record.
-	e.sess.mu.Lock()
-	if e.sess.srcAckOwed == nil {
-		e.sess.srcAckOwed = make(map[mqttDeferredKey]*mqttRetiredSource)
-	}
-	_, smsg, lerr := e.asm.jsa.loadInflightRecord(seed.subject)
-	if lerr != nil || smsg == nil {
-		e.sess.mu.Unlock()
-		t.Fatalf("loading the seeded slot: %v", lerr)
-	}
-	e.sess.srcAckOwed[mqttDeferredKey{testRealPubRelSrcDur, seed.sseq}] = &mqttRetiredSource{
-		pi: pi, regSeq: smsg.Sequence, nonce: seed.nonce}
-	e.sess.mu.Unlock()
+	// THE WITHHOLDING CAUSE: the exchange's completion is refused.
 	var withheld atomic.Int32
 	e.asm.mu.Lock()
-	e.asm.testInflightStore = func(s string, expect uint64, r *mqttInflightRecord) (uint64, error) {
-		if s == seed.subject && r.Retired {
+	e.asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
+		if req.Nonce == seed.lin && (req.To == mqttExchangeTerminal || req.To == mqttExchangeTerminalPendingDrain) {
 			withheld.Add(1)
-			return 0, errors.New("test: the retirement is not recorded")
+			return mqttOpOutcome{}, errors.New("test: the completion is not recorded")
 		}
-		return e.asm.jsa.storeInflightCAS(s, expect, r)
+		return write()
 	}
 	e.asm.mu.Unlock()
-	deliver(1)
+	testEmitPubRel(e, seed)
 	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 1 {
-		t.Fatalf("the delivery must reserve the identifier: owed=%d", owed)
+		t.Fatalf("the emission must reserve the identifier: owed=%d", owed)
 	}
 
 	e.c.mqttProcessPubComp(pi)
@@ -2519,34 +2096,24 @@ func TestMQTTInflightWithheldPubCompStillConsumesItsDebt(t *testing.T) {
 	_, stillTracked := e.sess.pendingPubRel[pi]
 	e.sess.mu.Unlock()
 	if !stillTracked || withheld.Load() == 0 {
-		t.Fatal("this fixture must reach the withhold: an acknowledged record proves nothing about it")
+		t.Fatal("this fixture must reach the withhold: a recorded completion proves nothing about it")
 	}
 	if _, owed, _, present := testPubRelHold(t, e.sess, pi); present && owed != 0 {
-		t.Fatalf("a withheld PUBCOMP must still consume its debt, or the redelivery double-counts: owed=%d", owed)
+		t.Fatalf("an unrecorded PUBCOMP must still consume its debt: owed=%d", owed)
 	}
 
-	// AckWait re-offers the record; the redelivery re-incurs exactly one debt.
-	deliver(2)
-	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 1 {
-		t.Fatalf("the redelivery must leave exactly one PUBCOMP owed, got %d", owed)
+	// The client answered this PUBREL, so another emission sends nothing and incurs no debt.
+	testEmitPubRel(e, seed)
+	if _, owed, _, _ := testPubRelHold(t, e.sess, pi); owed != 0 {
+		t.Fatalf("an answered exchange's PUBREL was sent again: %d PUBCOMP(s) owed", owed)
 	}
 	e.c.mqttProcessPubComp(pi)
-	// THE ACCOUNTING MUST STAY EXACT, and the identifier must stay EXCLUDED. This check
-	// used to require the registry hold to disappear entirely; it is corrected rather than
-	// loosened (issue #100, consult D-4), and the debt half it also proved is kept verbatim.
-	//
-	// What is WITHDRAWN is precise: the registry hold's DISAPPEARANCE after debt
-	// consumption. It was never an end-to-end reclamation guarantee — pendingPubRel[pi]
-	// survives this withheld path at HEAD too and blocks allocation by itself — so nothing
-	// this fixture ever demonstrated about reuse is given up.
-	//
-	// What is ADDED is the property the old shape could not express: the drain retired from
-	// `pubrel_ready` without completing the exchange, so the slot is still this exchange's
-	// with no action token and a peer may acquire it and transmit a PUBREL under this
+	// THE ACCOUNTING MUST STAY EXACT, and the identifier must stay EXCLUDED: the slot is still this
+	// exchange's with no action token, so a peer may acquire it and transmit a PUBREL under this
 	// identifier. The exclusion is what refuses that, and it charges no capacity.
 	tok, owed, _, present := testPubRelHold(t, e.sess, pi)
 	if !present || tok != _EMPTY_ || owed != 0 {
-		t.Fatalf("the second withheld PUBCOMP must consume all debt while preserving slot exclusion: token=%q owed=%d present=%v",
+		t.Fatalf("the unrecorded PUBCOMP must consume all debt while preserving slot exclusion: token=%q owed=%d present=%v",
 			tok, owed, present)
 	}
 	e.sess.mu.Lock()
@@ -2566,7 +2133,7 @@ func TestMQTTInflightWithheldPubCompStillConsumesItsDebt(t *testing.T) {
 	wantSubject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	e.sess.mu.Unlock()
 	if relStill == nil {
-		t.Fatal("the withheld record must still be pending: the exclusion is about its unfinished exchange")
+		t.Fatal("the unrecorded completion must still be pending: the exclusion is about its unfinished exchange")
 	}
 	if binds == 0 || boundSubject != wantSubject {
 		t.Fatalf("the hold must carry a slot exclusion for %q, got %d binds naming %q",
@@ -2597,11 +2164,11 @@ func TestMQTTInflightWithheldPubCompStillConsumesItsDebt(t *testing.T) {
 	e.sess.pendingPubRel = make(map[uint16]*mqttPending)
 	e.sess.cpending = make(map[string]map[uint64]uint16)
 	e.sess.last_pi = pi - 1
-	// The EXCHANGE is unfinished (its PUBREL is still owed), so it keeps its Receive Maximum
-	// charge (Spec5 [4.9]) — held since issue #107 row 5 by the custody ledger, not by the maps
-	// emptied above. What this fixture measures is the EXCLUSION's charge: everything the
-	// ledger does not account for, which with the maps emptied is whatever the exclusion
-	// adds. The ledger's own charge is asserted separately, as exactly this one exchange.
+	// The EXCHANGE is unfinished (its completion is still owed), so it keeps its Receive Maximum
+	// charge (Spec5 [4.9]), held by the custody ledger, not by the maps emptied above. What this
+	// fixture measures is the EXCLUSION's charge: everything the ledger does not account for, which
+	// with the maps emptied is whatever the exclusion adds. The ledger's own charge is asserted
+	// separately, as exactly this one exchange.
 	ledgerCharges := e.sess.custody.charges()
 	charged := e.sess.receiveMaxOccupancyLocked() - ledgerCharges
 	got := e.sess.bumpPI()
@@ -2615,284 +2182,5 @@ func TestMQTTInflightWithheldPubCompStillConsumesItsDebt(t *testing.T) {
 	}
 	if ledgerCharges != 1 {
 		t.Fatalf("the unfinished exchange must hold exactly its own custody charge, got %d", ledgerCharges)
-	}
-}
-
-// TestPubRelDeliveryWithholdsAForeignIdentifierForADrainedSource is round 14's finding, and
-// it is the SECOND reader of the same question rather than a second bug.
-//
-// Recovery compares the record's packet identifier against the drain intent's, so a record
-// naming the right source and the right exchange under a foreign identifier is refused
-// there. But PUBREL delivery is asynchronous: the restore gate opens before the PUBREL
-// consumer is installed and before recoverDrainPubRels runs, so the same record can arrive
-// at the callback FIRST. With the identifier left out of the delivery-side gate, it
-// confirmed the drain, persisted the removal of its source claim, acknowledged that source
-// and forwarded a PUBREL under the wrong identifier — after which the client's original
-// exchange had neither its PUBREL nor the evidence to rebuild one.
-//
-// Withheld rather than refused-and-acked, because the record may be the only copy of
-// whatever it does prove and AckWait re-offers it.
-func TestPubRelDeliveryWithholdsAForeignIdentifierForADrainedSource(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-pubrel-foreign-pi")
-	testReadyForPubRelDelivery(t, e)
-	const (
-		dur        = "dur-foreign"
-		sseq       = uint64(19)
-		intentPI   = uint16(6)
-		foreignPI  = uint16(9)
-		ownerNonce = "xxxxxxxxxxxxxxxxxxxxxx"
-	)
-
-	// A drained source past PUBREC, with its intent naming the identifier the client is
-	// waiting on and the exchange that owns it.
-	d := &mqttDrain{
-		cc:   &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + dur, AckPolicy: AckExplicit},
-		qos:  2,
-		seqs: map[uint64]*drainSeq{sseq: {claimed: true, intent: true, pi: intentPI, ownerNonce: ownerNonce}},
-	}
-	e.sess.mu.Lock()
-	e.sess.drains = map[string]*mqttDrain{"sid": d}
-	e.sess.drainByDur = map[string]*mqttDrain{dur: d}
-	e.sess.mu.Unlock()
-
-	// The premise, asserted against the gate itself: this exchange's OWN identifier is
-	// accepted. Without it the refusal below could be any unrelated rejection.
-	if !e.sess.drainIntentOwnedBy(dur, sseq, ownerNonce, intentPI) {
-		t.Fatal("the intent's own identifier and exchange must be accepted, or the refusal proves nothing")
-	}
-	// t.Error rather than t.Fatal: if the gate accepts a foreign identifier, the callback
-	// assertions below are exactly what must be seen to fail, and stopping here would hide
-	// the consequence the finding is about.
-	if e.sess.drainIntentOwnedBy(dur, sseq, ownerNonce, foreignPI) {
-		t.Error("a foreign identifier for a drained source past PUBREC must be refused")
-	}
-
-	// Now through the callback, which is the path that races recovery.
-	//
-	// The record's own JetStream reply subject is OBSERVED, because "withheld" is a claim
-	// about the acknowledgement and nothing else here can see it: a mismatch branch that
-	// acked and then returned would leave the drain untouched and reserve nothing, passing
-	// every other assertion below while irreversibly deleting the record — and that record
-	// may be the only evidence for whichever exchange it really does
-	// belong to.
-	reply := testInflightAckSubject(dur, sseq, 1)
-	ackObs, serr := e.s.nrc.SubscribeSync(reply)
-	if serr != nil {
-		t.Fatalf("subscribe to the record's reply subject: %v", serr)
-	}
-	defer func() { _ = ackObs.Unsubscribe() }()
-	if err := e.s.nrc.Flush(); err != nil {
-		t.Fatalf("flush the observer subscription: %v", err)
-	}
-
-	msg, hdrLen := mqttNewCorrelatedPubRel(foreignPI, ownerNonce, dur, sseq, _EMPTY_)
-	if msg == nil {
-		t.Fatal("the builder refused a record this test needs")
-	}
-	e.c.pa.hdr = hdrLen
-	mqttDeliverPubRelCb(&subscription{client: e.c}, e.c, nil, e.sess.pubRelSubject, reply, msg)
-	e.c.pa.hdr = 0
-
-	if err := e.s.nrc.Flush(); err != nil {
-		t.Fatalf("flush after the delivery: %v", err)
-	}
-	if am, aerr := ackObs.NextMsg(250 * time.Millisecond); aerr == nil {
-		t.Errorf("the record was ACKNOWLEDGED (%q on %q): a withheld record must be left for "+
-			"redelivery, because acknowledging destroys the only copy of whatever it does prove",
-			am.Data, am.Subject)
-	}
-
-	e.sess.mu.Lock()
-	st := d.seqs[sseq]
-	claimed, intent, gotPI := st.claimed, st.intent, st.pi
-	phase := st.phase
-	_, reserved := e.sess.pendingPubRel[foreignPI]
-	e.sess.mu.Unlock()
-
-	if !claimed {
-		t.Error("the source claim must SURVIVE: acknowledging it on another exchange's evidence " +
-			"loses the message the client is still waiting for")
-	}
-	if !intent || gotPI != intentPI {
-		t.Errorf("the intent must stand under its ORIGINAL identifier, got intent=%v pi=%d", intent, gotPI)
-	}
-	if phase == drainPubRelConfirmed {
-		t.Error("a record for a foreign identifier must not confirm the drain")
-	}
-	if reserved {
-		t.Errorf("the withheld record must reserve nothing: identifier %d is not this session's to hold",
-			foreignPI)
-	}
-}
-
-// TestPubRelWithholdsAgainstAClaimedDrainWithNoIntent is round 18's first HIGH finding, and
-// the fail-open shape is worth stating precisely because the two cases look identical from
-// inside the gate.
-//
-// drainIntentOwnedBy returned true for BOTH "this source is not drained at all" and "this
-// drain claims the sequence but records no PUBREL intent". The second is not an absence of
-// evidence, it is a CONTRADICTION: the drain says the exchange is still in its PUBLISH
-// phase and a stored PUBREL says the client answered PUBREC, and both cannot be true of one
-// exchange. Returning true let the callback confirm the drain immediately — removing the
-// persisted claim, acknowledging the source and forwarding the PUBREL — with neither the
-// owner nonce nor the identifier compared, because there was no intent to compare them
-// against.
-//
-// A session-record fork produces exactly this pair: the surviving record keeps the
-// pre-PUBREC drain state while a superseded writer's correlated PUBREL survives on
-// $MQTT_out.
-func TestPubRelWithholdsAgainstAClaimedDrainWithNoIntent(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-drain-no-intent")
-	testReadyForPubRelDelivery(t, e)
-	const (
-		dur   = "dur-no-intent"
-		sseq  = uint64(23)
-		pi    = uint16(4)
-		owner = "xxxxxxxxxxxxxxxxxxxxxx"
-	)
-
-	// A CLAIMED drained sequence with NO intent: still in its PUBLISH phase as far as the
-	// record is concerned.
-	d := &mqttDrain{
-		cc:   &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + dur, AckPolicy: AckExplicit},
-		qos:  2,
-		seqs: map[uint64]*drainSeq{sseq: {claimed: true}},
-	}
-	e.sess.mu.Lock()
-	e.sess.drains = map[string]*mqttDrain{"sid": d}
-	e.sess.drainByDur = map[string]*mqttDrain{dur: d}
-	e.sess.mu.Unlock()
-
-	// The premise, both ways, against the gate itself.
-	if e.sess.drainIntentOwnedBy(dur, sseq, owner, pi) {
-		t.Error("a CLAIMED drain with no PUBREL intent contradicts the record and must be refused")
-	}
-	if !e.sess.drainIntentOwnedBy(dur, sseq+1, owner, pi) {
-		t.Error("a sequence this drain does not claim is not its business and must be permitted, " +
-			"or the refusal above is indiscriminate rather than a decision")
-	}
-
-	// The record's own reply subject is observed: withheld means NOT acknowledged.
-	reply := testInflightAckSubject(dur, sseq, 1)
-	ackObs, serr := e.s.nrc.SubscribeSync(reply)
-	if serr != nil {
-		t.Fatalf("subscribe to the reply subject: %v", serr)
-	}
-	defer func() { _ = ackObs.Unsubscribe() }()
-	if err := e.s.nrc.Flush(); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-
-	msg, hdrLen := mqttNewCorrelatedPubRel(pi, owner, dur, sseq, _EMPTY_)
-	if msg == nil {
-		t.Fatal("the builder refused a record this test needs")
-	}
-	e.c.pa.hdr = hdrLen
-	mqttDeliverPubRelCb(&subscription{client: e.c}, e.c, nil, e.sess.pubRelSubject, reply, msg)
-	e.c.pa.hdr = 0
-	if err := e.s.nrc.Flush(); err != nil {
-		t.Fatalf("flush after delivery: %v", err)
-	}
-
-	if am, aerr := ackObs.NextMsg(250 * time.Millisecond); aerr == nil {
-		t.Errorf("the source was ACKNOWLEDGED (%q): a record contradicting the drain may not "+
-			"consume it", am.Data)
-	}
-	e.sess.mu.Lock()
-	st := d.seqs[sseq]
-	claimed, phase := st.claimed, st.phase
-	_, reserved := e.sess.pendingPubRel[pi]
-	e.sess.mu.Unlock()
-	if !claimed {
-		t.Error("the source claim must SURVIVE: it is the only thing keeping the payload")
-	}
-	if phase == drainPubRelConfirmed {
-		t.Error("a record contradicting the drain must not confirm it")
-	}
-	if reserved {
-		t.Errorf("the withheld record must reserve nothing, yet identifier %d is held", pi)
-	}
-}
-
-// A RETIRED shared QoS 2 register is a shape this broker no longer writes (7a: a supported shared
-// delivery is QoS 1 beside its exchange, and is never retired by a PUBREC). It replaced, BY NAME, the
-// two contest tests that pinned how the shared claim contest (deleted in issue #107 7b) re-targeted over a
-// concurrent retirement and refused to close a retired tombstone: that population cannot arise, so
-// recovery refuses it outright — the register untouched, no custody write, its identifier reserved
-// with nothing deliverable, and no source retirement (the suppression that acknowledges re-offers
-// away) installed from it.
-//
-// Mutation M26 (sharedRecordUnsupported reports every record supported) NO LONGER FAILS this test,
-// measured 2026-10-11: the fixture's register names an obligation this generation's inventory does
-// not reach, so the 7b inventory gate refuses the same record and every assertion still holds.
-func TestMQTTInflightUnsupportedSharedShapeIsRefusedBeforeTheContest(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name   string
-		mutate func(*mqttInflightRecord)
-	}{
-		{"retired", func(r *mqttInflightRecord) { r.Retired = true }},
-		{"retired and cancelled", func(r *mqttInflightRecord) {
-			r.Retired, r.Cancelled, r.CancelOrigin = true, true, mqttCancelOriginOccupant // issue #90: provenance
-		}},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			id := "client-unsupported-shared-" + map[bool]string{true: "a", false: "b"}[tc.name == "retired"]
-			e := testNewInflightEnv(t, id)
-			_, _, dur := mqttSharedNames("g", "unsupported.shape", 1)
-			sseq := e.publishSourceGroup(t, dur, "g", "unsupported.shape", "unsupported.shape")
-			pi := e.trackUnsupportedSharedShape(t, dur, sseq, 2)
-			testMarkRegister(t, e, pi, tc.mutate)
-			if err := testSessSave(t, e.sess); err != nil {
-				t.Fatalf("persist session: %v", err)
-			}
-			asmB, sessB, cB := e.peer(t, "node2", id)
-			if err := testSessSave(t, sessB); err != nil {
-				t.Fatalf("persist takeover: %v", err)
-			}
-			subject := mqttInflightSubject(sessB.idHash, sessB.gen, pi)
-			before, bmsg, err := asmB.jsa.loadInflightRecord(subject)
-			if err != nil || before == nil || bmsg == nil {
-				t.Fatalf("fixture: the unsupported register must stand: %+v %v", before, err)
-			}
-			var writes int
-			asmB.mu.Lock()
-			asmB.testInflightStore = func(subj string, expectSeq uint64, r *mqttInflightRecord) (uint64, error) {
-				if subj == subject {
-					writes++
-				}
-				return asmB.jsa.storeInflightCAS(subj, expectSeq, r)
-			}
-			asmB.mu.Unlock()
-			if _, err := sessB.recoverInflightRegisters(cB); err != nil {
-				t.Fatalf("takeover recovery: %v", err)
-			}
-			asmB.mu.Lock()
-			asmB.testInflightStore = nil
-			asmB.mu.Unlock()
-			if writes != 0 {
-				t.Fatalf("recovery issued %d custody write(s) over an unsupported shared shape", writes)
-			}
-			after, amsg, err := asmB.jsa.loadInflightRecord(subject)
-			if err != nil || after == nil || amsg == nil || amsg.Sequence != bmsg.Sequence || after.Claim != before.Claim {
-				t.Fatalf("the unsupported register was touched: before seq=%d claim=%q, after %+v seq=%v",
-					bmsg.Sequence, before.Claim, after, amsg)
-			}
-			sessB.mu.Lock()
-			ent := sessB.pendingPublish[pi]
-			_, retired := sessB.srcAckOwed[mqttDeferredKey{dur, sseq}]
-			_, mapped := sessB.cpending[dur][sseq]
-			sessB.mu.Unlock()
-			if ent == nil || !(ent.regForeign || ent.markerOpaque) {
-				t.Fatalf("the unsupported record's identifier is not held as a non-deliverable reservation: %+v", ent)
-			}
-			if retired || mapped {
-				t.Fatalf("an unsupported record installed source authority: retired=%v mapped=%v", retired, mapped)
-			}
-		})
 	}
 }

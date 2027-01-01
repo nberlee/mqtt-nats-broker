@@ -31,13 +31,13 @@ type testSub struct {
 	qos  byte
 }
 
-// testSubscribe connects a persistent subscriber at qos and returns it with its resident session.
-func testSubscribe(t *testing.T, s *Server, o *Options, cid, topic string, resume bool, qos byte) *testSub {
+// testSubscribe connects a persistent subscriber of filter at qos and returns it with its resident session.
+func testSubscribe(t *testing.T, s *Server, o *Options, cid, filter string, resume bool, qos byte) *testSub {
 	t.Helper()
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectFor(t, filter, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, resume)
 	if !resume {
-		testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: qos}}, []byte{qos})
+		testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: qos}}, []byte{qos})
 	}
 	testMQTTFlush(t, c, nil, r)
 	asm := testMQTTGetAccountSessionManager(t, s, cid)
@@ -89,8 +89,9 @@ func TestAHealthySessionAdvancesItsFloorWithoutAReconnect(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	// QoS 2: the floor retires the durable path's inventory, which a QoS 1 delivery never enters.
-	sub := testSubscribe(t, s, o, "f112-t15", "f112/t15", false, 2)
+	// A shared group's deliveries: each is an exchange of the inventory the floor retires, which an
+	// ordinary delivery never enters.
+	sub := testSubscribe(t, s, o, "f112-t15", "$share/f112/f112/t15", false, 1)
 	defer sub.c.Close()
 
 	testFloorDeliver(t, o, sub, "f112/t15", n)

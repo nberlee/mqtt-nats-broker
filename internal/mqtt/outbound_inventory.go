@@ -24,7 +24,7 @@ import (
 //
 // # Why a walk filter is not a discovery mechanism
 //
-// Recovery enumerates REGISTERS today and then scans PUBREL records. Three things that cannot do:
+// Recovery enumerates REGISTERS. Three things that cannot do:
 //
 //  1. It finds RECORDS, not DUTIES. A provisioning operation or a cleanup duty has no record of
 //     its own until it materializes, and a duty that becomes discoverable only once it has done

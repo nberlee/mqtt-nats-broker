@@ -349,9 +349,9 @@ var mqttTestFastRestoreReadHook = new(mqttKnob[func(sess *mqttSession) error])
 // untransmitted until its re-offer's frame is consumed, and AckWait stays the fallback (a lost NAK, a
 // server that stops honouring the v1 layout).
 
-// mqttRestoredSourceNakSubject is the v1 JetStream acknowledgement subject of delivery dseq of source
+// mqttRestoredSourceReply is the v1 JetStream acknowledgement subject of delivery dseq of source
 // (dur, sseq), or empty when one of them is unknown.
-func mqttRestoredSourceNakSubject(dur string, sseq, dseq uint64) string {
+func mqttRestoredSourceReply(dur string, sseq, dseq uint64) string {
 	if dur == _EMPTY_ || sseq == 0 || dseq == 0 {
 		return _EMPTY_
 	}
@@ -379,7 +379,7 @@ func mqttRestoredHintSubject(ack *mqttPending) string {
 	if ack.fast.hintReply != _EMPTY_ {
 		return ack.fast.hintReply
 	}
-	return mqttRestoredSourceNakSubject(ack.jsDur, ack.sseq, ack.fast.checkpointDseq())
+	return mqttRestoredSourceReply(ack.jsDur, ack.sseq, ack.fast.checkpointDseq())
 }
 
 // armRestoredHintLocked arms ack's hint and indexes it for the selector.
@@ -473,8 +473,17 @@ func (sess *mqttSession) restoredHintsOpenLocked() bool {
 // (replay_hint.go), in source order, claimed, within the replay allowance of exactly the
 // selected set. The caller NAKs the returned subjects after releasing the session lock.
 //
+// While the window has resends of its own, the walk over both decides instead (resend_order.go), and this pass
+// is the window's too.
+//
 // Session lock held on entry.
 func (sess *mqttSession) takeRestoredHintsLocked() []string {
+	if sess.resendsTogetherLocked() {
+		sess.kickWindowLocked(sess.win) // it judges first whether any is left
+		if sess.restoredHintsReady && sess.resendsTogetherLocked() {
+			return sess.askForResendsLocked()
+		}
+	}
 	if !sess.restoredHintsReady || (len(sess.fastHintPIs) == 0 && len(sess.replayHintPIs) == 0) {
 		return nil
 	}
@@ -548,7 +557,14 @@ func (sess *mqttSession) rearmRefusedRestoredHintLocked(cc *client, pi uint16, a
 	if mqttSourceDeliverySeq(ack.jsAckSubject, ack.jsDur, ack.sseq) == 0 {
 		return
 	}
-	ack.fast.hintReply = ack.jsAckSubject
+	sess.armOfferedHintLocked(pi, ack, ack.jsAckSubject)
+}
+
+// armOfferedHintLocked arms ack's hint with reply, that of an offer of it that was not sent.
+//
+// Session lock held on entry.
+func (sess *mqttSession) armOfferedHintLocked(pi uint16, ack *mqttPending, reply string) {
+	ack.fast.hintReply = reply
 	sess.armRestoredHintLocked(pi, ack)
 }
 

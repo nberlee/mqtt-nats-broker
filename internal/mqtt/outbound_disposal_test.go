@@ -5,7 +5,7 @@ package mqtt
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -78,6 +78,14 @@ func testUnitCDisposalOwned(t *testing.T, w *mqttDisposal) {
 
 func testUnitCFailedRecovery(t *testing.T, f *testAbandonFix, why string) {
 	t.Helper()
+	testUnitCFailedInventory(t, f, why, false)
+}
+
+// testUnitCFailedInventory runs a recovery whose register enumeration fails. refused: a stored exchange
+// stands, which no consumer would offer again, so the resume is refused where a session of
+// source-backed deliveries alone is resumed with its identifiers withheld.
+func testUnitCFailedInventory(t *testing.T, f *testAbandonFix, why string, refused bool) {
+	t.Helper()
 	sess := f.e.sess
 	sess.mu.Lock()
 	incomplete, completed := sess.piSpaceIncomplete, sess.inflightApplyCompletedWalk
@@ -93,7 +101,10 @@ func testUnitCFailedRecovery(t *testing.T, f *testAbandonFix, why string) {
 	}
 	f.e.asm.mu.Unlock()
 	staged, err := sess.recoverInflightRegisters(f.e.c)
-	if err != nil || staged != nil || enumerated.Load() == 0 {
+	if refused && (err == nil || !strings.Contains(err.Error(), "while a retained exchange may be outstanding")) {
+		t.Fatalf("a failed enumeration beside a stored exchange was answered %v, want the resume refused", err)
+	}
+	if !refused && err != nil || staged != nil || enumerated.Load() == 0 {
 		t.Fatalf("failed enumeration route: calls=%d staged=%v err=%v", enumerated.Load(), staged, err)
 	}
 	sess.mu.Lock()
@@ -111,7 +122,7 @@ func TestUnitCDisposalLifecycle(t *testing.T) {
 	for _, exit := range []string{"empty handles", "entry removal", "disconnect", "failed recovery",
 		"failed final", "settled final", "stale instance", "source successor", "discard"} {
 		t.Run(exit, func(t *testing.T) {
-			f := testAbandonAdmitted(t, "c3-life", 2)
+			f := testAbandonAdmitted(t, "c3-life", 1)
 			w := testUnitCInstallDisposal(t, f)
 			sess := f.e.sess
 			testUnitCDisposalOwned(t, w)
@@ -200,7 +211,7 @@ func TestUnitCDisposalLifecycle(t *testing.T) {
 // Complete provenance and a normal resident entry leave only the target disposal
 // predicates to decide. Removal of the scheduling entry must not remove D.
 func TestUnitCDisposalRestrictions(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-restrictions", 2)
+	f := testAbandonAdmitted(t, "c3-restrictions", 1)
 	w := testUnitCInstallDisposal(t, f)
 	sess := f.e.sess
 	sess.mu.Lock()
@@ -234,7 +245,7 @@ func TestUnitCDisposalRestrictions(t *testing.T) {
 }
 
 func TestUnitCDisposalHandlesPrecedeSubmission(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-handles", 2)
+	f := testAbandonAdmitted(t, "c3-handles", 1)
 	w := testUnitCInstallDisposal(t, f)
 	var submissions atomic.Int32
 	var unresolved atomic.Bool
@@ -289,7 +300,7 @@ func TestUnitCDisposalHandlesPrecedeSubmission(t *testing.T) {
 }
 
 func TestUnitCDisposalSingleFlight(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-single", 2)
+	f := testAbandonAdmitted(t, "c3-single", 1)
 	w := testUnitCInstallDisposal(t, f)
 	if !w.claimStep() {
 		t.Fatal("initial single-flight acquisition refused")
@@ -302,7 +313,7 @@ func TestUnitCDisposalSingleFlight(t *testing.T) {
 // A failed global walk with unchanged authority does not park authorized local
 // work. No redelivery, ACK, resume or explicit owner wake follows fault removal.
 func TestUnitCDisposalRetryWithoutTraffic(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-idle", 2)
+	f := testAbandonAdmitted(t, "c3-idle", 1)
 	var failed atomic.Bool
 	var attempts atomic.Int32
 	failed.Store(true)
@@ -359,9 +370,9 @@ func testUnitCOfferedDisposal(t *testing.T, qos byte) (*testAbandonFix, *mqttDis
 	e := testNewInflightEnv(t, "c3-offered")
 	testReadyForRealPubRelDelivery(t, e)
 	e.c.mqtt.proto = mqttProtoLevel5
-	dur := e.sess.idHash + "_c3"
+	dur := e.sharedDur(t)
 	seq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, seq, qos, reply)
+	pi := e.track(t, dur, seq, qos, reply)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	r, _, err := e.asm.loadInflightRecord(subject)
 	if err != nil || r == nil {
@@ -402,7 +413,7 @@ func testUnitCNoSourceAck(t *testing.T, f *testAbandonFix, action func()) {
 func TestUnitCDisposalCallback(t *testing.T) {
 	for _, contract := range []string{"entrance", "source"} {
 		t.Run(contract, func(t *testing.T) {
-			f, w := testUnitCOfferedDisposal(t, 2)
+			f, w := testUnitCOfferedDisposal(t, 1)
 			sess := f.e.sess
 			notified, dispatched := 0, 0
 			sess.mu.Lock()
@@ -440,103 +451,111 @@ func TestUnitCDisposalCallback(t *testing.T) {
 // M-C22: a pending disposal with a real offered source. The ACK may record its
 // protocol ending, but neither its handler nor C4 can settle this source yet.
 func TestUnitCDisposalPendingAckSource(t *testing.T) {
-	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-	for _, qos := range []byte{2} {
-		t.Run(fmt.Sprint(qos), func(t *testing.T) {
-			f, w := testUnitCOfferedDisposal(t, qos)
-			var unresolved atomic.Bool
-			unresolved.Store(true)
-			hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
-				if tr.Attempt.Kind == mqttTransitionAbandonDelivery {
-					return 0, errors.New("paused disposal outcome")
-				}
-				return send()
-			}
-			f.e.asm.jsa.testTransitionCommit.Store(&hook)
-			t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
-			f.e.asm.mu.Lock()
-			f.e.asm.testCustodyResolve = func(*mqttTransitionHandle, string) (mqttTransitionVerdict, bool) {
-				if unresolved.Load() {
-					return mqttTransitionUnresolved, true
-				}
-				return mqttTransitionNeverLanded, true
-			}
-			f.e.asm.mu.Unlock()
-			w.step()
-			if len(w.handles) == 0 {
-				t.Fatal("the pending disposal route has no retained attempt")
-			}
-			reason := byte(0)
-			if qos == 2 {
-				reason = 0x80
-			}
-			testUnitCNoSourceAck(t, f, func() {
-				if err := f.e.c.mqttProcessPublishReceived(f.pi, qos == 2, reason); err != nil {
-					t.Fatal(err)
-				}
-			})
-			r, seq := f.register(t)
-			x := f.exchange(t)
-			if r == nil || r.State != mqttInflightPublishTerminal || x.Abandoned != nil ||
-				x.Phase != mqttExchangeRejected ||
-				f.e.asm.inflightSourceState(r) != mqttInflightSourceLive {
-				t.Fatal("ACK-first did not retain the no-fact terminal source carrier")
-			}
-			if f.e.sess.settleTerminalSource(f.subject, seq, r) {
-				t.Fatal("C4 settled through a pending disposal")
-			}
-			testUnitCDisposalOwned(t, w)
-			handed := false
-			f.e.sess.mu.Lock()
-			h := f.e.sess.sendsInFlight[f.pi]
-			if h == nil || h.token != _EMPTY_ || h.terminalOwed != w.key.nonce {
-				f.e.sess.mu.Unlock()
-				t.Fatal("ACK-first fixture lacks the terminal-only identifier hold")
-			}
-			f.e.sess.testDisposalHandoff = func(old *mqttDisposal, next *mqttTerminalSource) {
-				handed = true
-				if old != w || !f.e.sess.disposalCurrentLocked(w) ||
-					f.e.sess.terminalSources[mqttTerminalSourceKeyOf(next.ref)] != next ||
-					f.e.sess.sendsInFlight[f.pi] != h || h.terminalOwed != w.key.nonce {
-					t.Error("source handoff has an ownership gap")
-				}
-			}
-			f.e.sess.mu.Unlock()
-			unresolved.Store(false)
-			// A co-resident open send still postpones the handoff. Ending that
-			// send leaves C4's identifier reservation intact.
-			f.e.sess.mu.Lock()
-			h.token = mqttNewInflightNonce()
-			f.e.sess.mu.Unlock()
-			f.e.s.finishOwedDisposals()
-			testUnitCDisposalOwned(t, w)
-			if handed {
-				t.Fatal("terminal handoff crossed an open send")
-			}
-			f.e.sess.mu.Lock()
-			h.token = _EMPTY_
-			f.e.sess.mu.Unlock()
-			f.e.s.finishOwedDisposals()
-			if !handed {
-				t.Fatal("ACK-first cleanup was not handed to C4")
-			}
-			f.e.sess.mu.Lock()
-			retained := f.e.sess.disposalCurrentLocked(w)
-			f.e.sess.mu.Unlock()
-			if retained {
-				t.Fatal("C4 handoff retained the disposal restriction")
-			}
-			f.e.s.finishOwedTerminals()
-			testCustodyEventually(t, "terminal source cleanup finishes", func() bool {
-				cur, _, err := f.e.asm.loadInflightRecord(f.subject)
-				return err == nil && cur == nil
-			})
-		})
+	f, w := testUnitCOfferedDisposal(t, 1)
+	var unresolved atomic.Bool
+	unresolved.Store(true)
+	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if tr.Attempt.Kind == mqttTransitionAbandonDelivery {
+			return 0, errors.New("paused disposal outcome")
+		}
+		return send()
+	}
+	f.e.asm.jsa.testTransitionCommit.Store(&hook)
+	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
+	f.e.asm.mu.Lock()
+	f.e.asm.testCustodyResolve = func(*mqttTransitionHandle, string) (mqttTransitionVerdict, bool) {
+		if unresolved.Load() {
+			return mqttTransitionUnresolved, true
+		}
+		return mqttTransitionNeverLanded, true
+	}
+	f.e.asm.mu.Unlock()
+	w.step()
+	if len(w.handles) == 0 {
+		t.Fatal("the pending disposal route has no retained attempt")
+	}
+	testUnitCNoSourceAck(t, f, func() {
+		if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
+			t.Fatal(err)
+		}
+	})
+	r, seq := f.register(t)
+	x := f.exchange(t)
+	if r == nil || r.State != mqttInflightPublishTerminal || x.Abandoned != nil ||
+		x.Phase != mqttExchangeTerminal ||
+		f.e.asm.inflightSourceState(r) != mqttInflightSourceLive {
+		t.Fatal("ACK-first did not retain the no-fact terminal source carrier")
+	}
+	if f.e.sess.settleTerminalSource(f.subject, seq, r) {
+		t.Fatal("C4 settled through a pending disposal")
+	}
+	testUnitCDisposalOwned(t, w)
+	handed := false
+	f.e.sess.mu.Lock()
+	h := f.e.sess.sendsInFlight[f.pi]
+	if h == nil || h.token != _EMPTY_ || h.terminalOwed != w.key.nonce {
+		f.e.sess.mu.Unlock()
+		t.Fatal("ACK-first fixture lacks the terminal-only identifier hold")
+	}
+	f.e.sess.testDisposalHandoff = func(old *mqttDisposal, next *mqttTerminalSource) {
+		handed = true
+		if old != w || !f.e.sess.disposalCurrentLocked(w) ||
+			f.e.sess.terminalSources[mqttTerminalSourceKeyOf(next.ref)] != next ||
+			f.e.sess.sendsInFlight[f.pi] != h || h.terminalOwed != w.key.nonce {
+			t.Error("source handoff has an ownership gap")
+		}
+	}
+	f.e.sess.mu.Unlock()
+	unresolved.Store(false)
+	// A co-resident open send still postpones the handoff. Ending that
+	// send leaves C4's identifier reservation intact.
+	f.e.sess.mu.Lock()
+	h.token = mqttNewInflightNonce()
+	f.e.sess.mu.Unlock()
+	f.e.s.finishOwedDisposals()
+	testUnitCDisposalOwned(t, w)
+	if handed {
+		t.Fatal("terminal handoff crossed an open send")
+	}
+	f.e.sess.mu.Lock()
+	h.token = _EMPTY_
+	f.e.sess.mu.Unlock()
+	f.e.s.finishOwedDisposals()
+	if !handed {
+		t.Fatal("ACK-first cleanup was not handed to C4")
+	}
+	f.e.sess.mu.Lock()
+	retained := f.e.sess.disposalCurrentLocked(w)
+	f.e.sess.mu.Unlock()
+	if retained {
+		t.Fatal("C4 handoff retained the disposal restriction")
+	}
+	f.e.s.finishOwedTerminals()
+	testCustodyEventually(t, "terminal source cleanup finishes", func() bool {
+		cur, _, err := f.e.asm.loadInflightRecord(f.subject)
+		return err == nil && cur == nil
+	})
+}
+
+// testPlantSessionWindow stores the empty QoS 2 window an acceptance creates with its generation, which
+// a resume of it reads: the fixture's authority is planted without one.
+func testPlantSessionWindow(t *testing.T, e *testInflightEnv) {
+	t.Helper()
+	auth, _, err := e.asm.jsa.servingAuthority(e.sess.id, e.asm.sessStreamEpoch)
+	if err != nil {
+		t.Fatalf("no serving authority: %v", err)
+	}
+	body, err := mqttEncodeQoS2Window(mqttNewQoS2Window(auth.Tenure))
+	if err != nil {
+		t.Fatalf("encoding the window: %v", err)
+	}
+	if _, err := e.asm.jsa.storeMsg(mqttQoS2WindowSubject(e.sess.idHash, auth.Gen), 0, body); err != nil {
+		t.Fatalf("storing the window: %v", err)
 	}
 }
 
 func TestUnitCDisposalDisplacedRecovery(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-displaced", 2)
+	f := testAbandonAdmitted(t, "c3-displaced", 1)
 	w := testUnitCInstallDisposal(t, f)
 	evidence := w.evidence
 	msg, err := f.e.asm.jsa.loadSessionMsg(f.e.asm.domainTk, f.e.sess.idHash)
@@ -547,6 +566,7 @@ func TestUnitCDisposalDisplacedRecovery(t *testing.T) {
 	if err := json.Unmarshal(msg.Data, &record); err != nil {
 		t.Fatal(err)
 	}
+	testPlantSessionWindow(t, f.e)
 	gen, tenure := testResumeHandoff(t, &f.e.asm.jsa, f.e.asm.domainTk, f.e.sess.id,
 		f.e.asm.sessStreamEpoch, &record, msg.Sequence)
 	if gen != w.key.gen || tenure == evidence.Tenure {
@@ -587,7 +607,7 @@ func TestUnitCDisposalDisplacedRecovery(t *testing.T) {
 }
 
 func TestUnitCDisposalStaleReadCompletion(t *testing.T) {
-	f := testAbandonAdmitted(t, "c3-stale-read", 2)
+	f := testAbandonAdmitted(t, "c3-stale-read", 1)
 	w := testUnitCInstallDisposal(t, f)
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
@@ -633,7 +653,7 @@ func TestUnitCDisposalStaleReadCompletion(t *testing.T) {
 }
 
 func TestUnitCDisposalTerminalHandoff(t *testing.T) {
-	f, w := testUnitCOfferedDisposal(t, 2)
+	f, w := testUnitCOfferedDisposal(t, 1)
 	r, seq := f.register(t)
 	testAdvanceTerminalPair(t, f.e, f.subject, seq, r)
 	sess := f.e.sess
@@ -657,17 +677,17 @@ func TestUnitCDisposalTerminalHandoff(t *testing.T) {
 	f.e.s.finishOwedTerminals()
 }
 
-// H7a-3. An ORDINARY abandonment's disposal reads the abandoned pair and pauses before settling;
-// a refused PUBREC captures the still-tracked entry (its terminal owner carries no binding) and ends the
-// exchange Terminal. The disposal then installs the binding from its earlier read and settles. Once
+// H7a-3. An abandonment's disposal reads the abandoned pair and pauses before settling; a PUBACK
+// captures the still-tracked entry (its terminal owner carries no binding) and ends the exchange
+// Terminal. The disposal then installs the binding from its earlier read and settles. Once
 // the terminal cleanup deletes the register, the binding must be gone: a stale one keeps its
 // identifier index, and a later abandonment of another allocation on that identifier could never
 // install its own.
 //
 // Mutation: finishTerminalSource resolves the binding from the carried refs only — the binding
 // outlives the register.
-func TestUnitCTerminalOwnerCapturedBeforeTheOrdinaryBindingReleasesIt(t *testing.T) {
-	f, w := testUnitCOfferedDisposal(t, 2)
+func TestUnitCTerminalOwnerCapturedBeforeTheDisposalsBindingReleasesIt(t *testing.T) {
+	f, w := testUnitCOfferedDisposal(t, 1)
 	sess := f.e.sess
 	var raced int
 	sess.mu.Lock()
@@ -676,8 +696,8 @@ func TestUnitCTerminalOwnerCapturedBeforeTheOrdinaryBindingReleasesIt(t *testing
 			return
 		}
 		raced++
-		if err := f.e.c.mqttProcessPublishReceived(f.pi, true, mqttReasonUnspecifiedError); err != nil {
-			t.Errorf("the racing refused PUBREC: %v", err)
+		if err := f.e.c.mqttProcessPubAck(f.pi); err != nil {
+			t.Errorf("the racing PUBACK: %v", err)
 		}
 	}
 	sess.mu.Unlock()
@@ -692,7 +712,7 @@ func TestUnitCTerminalOwnerCapturedBeforeTheOrdinaryBindingReleasesIt(t *testing
 	}
 	testCustodyEventually(t, "the abandoned exchange ended Terminal with its fact", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeRejected && x.Abandoned != nil
+		return x != nil && x.Phase == mqttExchangeTerminal && x.Abandoned != nil
 	})
 	sess.mu.Lock()
 	settled := !sess.disposalCurrentLocked(w)

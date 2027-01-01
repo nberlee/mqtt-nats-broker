@@ -21,8 +21,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // A pass settling ONE allocation of its own (the cancelled confirmation, the voided-register
@@ -368,8 +366,8 @@ func TestAVoidedRegisterCleanupReapsOnlyItsOwnMarker(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "voided-own-marker-"+map[bool]string{false: "own", true: "other"}[tc.other])
-			dur := e.sess.idHash + "_" + nuid.Next()
-			pi := e.track(t, dur, 900, 2)
+			dur := e.sharedDur(t)
+			pi := e.track(t, dur, 900, 1)
 			subject := e.regSubject(pi)
 			markerSubject := subject + "." + mqttInflightMarkerSuffix
 			rec, rmsg := e.loadRegister(t, pi)
@@ -422,9 +420,9 @@ func TestAVoidedRegisterCleanupReapsOnlyItsOwnMarker(t *testing.T) {
 // gone and does not reap the other allocation's marker.
 func TestARecoveryDropDoesNotReapASuccessorsLoneMarker(t *testing.T) {
 	e := testNewInflightEnv(t, "recovery-drop-successor-marker")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	subject := e.regSubject(pi)
 	markerSubject := subject + "." + mqttInflightMarkerSuffix
 	_, mmsg := e.loadMarker(t, pi)
@@ -482,8 +480,8 @@ func TestARecoveryDropDoesNotReapASuccessorsLoneMarker(t *testing.T) {
 func TestAnOwnedReapCapturesTheMarkerBeforeTheSibling(t *testing.T) {
 	t.Run("order", func(t *testing.T) {
 		e := testNewInflightEnv(t, "owned-reap-order")
-		dur := e.sess.idHash + "_" + nuid.Next()
-		pi := e.track(t, dur, 910, 2)
+		dur := e.sharedDur(t)
+		pi := e.track(t, dur, 910, 1)
 		subject := e.regSubject(pi)
 		markerSubject := subject + "." + mqttInflightMarkerSuffix
 		rec, rmsg := e.loadRegister(t, pi)
@@ -562,8 +560,8 @@ func TestAnOwnedReapCapturesTheMarkerBeforeTheSibling(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "owned-reap-unit-"+map[bool]string{false: "body", true: "owner"}[tc.emptyOwner])
-			dur := e.sess.idHash + "_" + nuid.Next()
-			pi := e.track(t, dur, 920, 2)
+			dur := e.sharedDur(t)
+			pi := e.track(t, dur, 920, 1)
 			subject := e.regSubject(pi)
 			markerSubject := subject + "." + mqttInflightMarkerSuffix
 			rec, rmsg := e.loadRegister(t, pi)

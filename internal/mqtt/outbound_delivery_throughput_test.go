@@ -30,6 +30,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 // The outbound delivery benchmark measures how fast stored QoS 1 and QoS 2 messages reach
@@ -72,11 +74,25 @@ type outboundDeliveryBenchCase struct {
 	// so the burst is published while the member is away and the clock starts at its reconnect.
 	shared bool
 	pub    byte
+	// away: the subscribers are gone while the burst is published, and the clock starts at their reconnect. A
+	// subscriber that is connected and only does not read has been sent what the in-flight limit allows (1,024)
+	// before the clock starts: half of a burst of 2,000, and all of one of 200. Where a delivery waits for
+	// several JetStream round trips after its PUBLISH that head start is nothing; where it does not, it is most
+	// of the measurement.
+	away bool
+	// rmax, when set, makes the subscribers MQTT 5 clients with that Receive Maximum: fewer deliveries are
+	// open at once than the in-flight limit allows, and a unit is free again only at the PUBCOMP.
+	rmax uint16
 }
 
 var outboundDeliveryBenchMatrix = []outboundDeliveryBenchCase{
 	{name: "qos1_subs1_burst500", qos: 1, subs: 1, burst: 500},
+	{name: "qos1_subs1_away20000", qos: 1, subs: 1, burst: 20000, away: true},
 	{name: "qos2_subs1_burst200", qos: 2, subs: 1, burst: 200},
+	{name: "qos2_subs1_burst2000", qos: 2, subs: 1, burst: 2000},
+	{name: "qos2_subs1_away2000", qos: 2, subs: 1, burst: 2000, away: true},
+	{name: "qos2_subs1_away20000", qos: 2, subs: 1, burst: 20000, away: true},
+	{name: "qos2_subs1_away20000_rmax64", qos: 2, subs: 1, burst: 20000, away: true, rmax: 64},
 	{name: "qos1_subs4_burst200", qos: 1, subs: 4, burst: 200},
 	{name: "qos1_subs1_idle", qos: 1, subs: 1, burst: 300, idle: 45 * time.Second, after: 20},
 	{name: "shared_qos2", qos: 2, subs: 1, burst: 200, shared: true},
@@ -156,14 +172,19 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 		filter = "$share/" + bc.name + "/" + topic
 	}
 	subs := make([]*outboundDeliveryBenchSub, bc.subs)
-	// Only MQTT 5 has shared subscriptions.
+	// Only MQTT 5 has shared subscriptions and a Receive Maximum.
+	v5 := bc.shared || bc.rmax != 0
 	connect := func(id string, resumed bool) (net.Conn, *mqttReader) {
-		if !bc.shared {
+		if !v5 {
 			c, mr := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, r.host, r.port)
 			testMQTTCheckConnAck(t, mr, mqttConnAckRCConnectionAccepted, resumed)
 			return c, mr
 		}
-		c, mr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, props: mqttV5ConnPropsSessionExpiry(3600)}, r.host, r.port)
+		props := mqttV5ConnPropsSessionExpiry(3600)
+		if bc.rmax != 0 {
+			props = append(props, mqttV5ConnPropsReceiveMax(bc.rmax)...)
+		}
+		c, mr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, props: props}, r.host, r.port)
 		if sp, reason, _ := testMQTTReadConnAckV5(t, mr); sp != resumed || reason != mqttReasonSuccess {
 			t.Fatalf("CONNACK: session present %v, reason %#x", sp, reason)
 		}
@@ -173,7 +194,7 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 		id := fmt.Sprintf("obench-%s-%d", bc.name, i)
 		c, mr := connect(id, false)
 		t.Cleanup(func() { c.Close() })
-		if bc.shared {
+		if v5 {
 			if codes := testMQTTSubV5(t, c, mr, 1, []mqttV5SubFilter{{topic: filter, opts: bc.qos}}); len(codes) != 1 || codes[0] != bc.qos {
 				t.Fatalf("SUBACK %v, want QoS %d", codes, bc.qos)
 			}
@@ -181,7 +202,7 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 			testMQTTSub(t, 1, c, mr, []*mqttFilter{{filter: filter, qos: bc.qos}}, []byte{bc.qos})
 		}
 		testMQTTFlush(t, c, nil, mr)
-		subs[i] = &outboundDeliveryBenchSub{id: id, v5: bc.shared, c: c, br: bufio.NewReader(c), gate: make(chan struct{}),
+		subs[i] = &outboundDeliveryBenchSub{id: id, v5: v5, c: c, br: bufio.NewReader(c), gate: make(chan struct{}),
 			pis: map[uint16]string{}, completed: map[string]bool{}, firstPI: map[string]uint16{}}
 	}
 	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "obench-pub-" + bc.name, cleanSess: true}, r.host, r.port)
@@ -193,7 +214,7 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 		}
 	}
 	var resumedAt time.Time
-	if bc.qos == 0 {
+	if bc.qos == 0 || bc.away {
 		for _, s := range subs {
 			testMQTTDisconnect(t, s.c, nil)
 			s.c.Close()
@@ -253,7 +274,9 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 					s.mu.Unlock()
 					t.Fatalf("subscriber %s: %v", s.id, s.err)
 				}
-				if outboundDeliveryBenchUnique(s.trace) < n || (bc.qos == 2 && len(s.completed) < n) {
+				// firstPI has one entry for each message that arrived: counting the trace at every look
+				// would hold the subscriber's lock against its reader for most of a large burst.
+				if len(s.firstPI) < n || (bc.qos == 2 && len(s.completed) < n) {
 					done = false
 				}
 				s.mu.Unlock()
@@ -264,7 +287,9 @@ func runOutboundDeliveryBenchCase(t *testing.T, r inboundAckBenchRig, bc outboun
 			if time.Now().After(deadline) {
 				t.Fatalf("the deliveries did not complete within %v", outboundDeliveryBenchTimeout)
 			}
-			time.Sleep(20 * time.Millisecond)
+			// The clock stops at this look: at 20 ms a burst of 2,000 that takes 70 ms is measured in steps
+			// of a quarter.
+			time.Sleep(time.Millisecond)
 		}
 	}
 
@@ -414,15 +439,6 @@ func (s *outboundDeliveryBenchSub) read() {
 	}
 }
 
-// outboundDeliveryBenchUnique counts the distinct payloads in a trace.
-func outboundDeliveryBenchUnique(trace []string) int {
-	seen := map[string]struct{}{}
-	for _, p := range trace {
-		seen[p] = struct{}{}
-	}
-	return len(seen)
-}
-
 // outboundDeliveryBenchOracle checks one subscriber's trace against messages m<from>..m<from+n-1>:
 // every one delivered, the FIRST delivery of each in publish order, nothing else delivered, and for
 // QoS 2 every one's exchange completed (its PUBREL answered). It returns the unique and duplicate
@@ -455,20 +471,27 @@ func outboundDeliveryBenchOracle(from, n int, trace []string, completed map[stri
 }
 
 // outboundDeliveryBenchSettled requires the broker to have settled every subscriber's deliveries:
-// nothing pending or awaiting acknowledgement on its source consumers, nor on its PUBREL consumer.
+// nothing pending or awaiting acknowledgement on its source consumers, and no QoS 2 exchange left in
+// its session window, neither in memory nor in the window record of any of its generations.
 func outboundDeliveryBenchSettled(t *testing.T, r inboundAckBenchRig, subs []*outboundDeliveryBenchSub) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		unsettled := _EMPTY_
-		for _, stream := range []string{mqttStreamName, mqttOutStreamName} {
-			for ci := range r.js.ConsumersInfo(stream) {
-				for _, s := range subs {
-					if (strings.Contains(ci.Name, s.idHash) || strings.HasPrefix(ci.Name, mqttSharedConsumerDurablePrefix)) && (ci.NumAckPending != 0 || ci.NumPending != 0) {
-						unsettled = fmt.Sprintf("%s on %s: %d pending, %d awaiting acknowledgement",
-							ci.Name, stream, ci.NumPending, ci.NumAckPending)
-					}
+		for ci := range r.js.ConsumersInfo(mqttStreamName) {
+			for _, s := range subs {
+				if (strings.Contains(ci.Name, s.idHash) || strings.HasPrefix(ci.Name, mqttSharedConsumerDurablePrefix)) && (ci.NumAckPending != 0 || ci.NumPending != 0) {
+					unsettled = fmt.Sprintf("%s: %d pending, %d awaiting acknowledgement",
+						ci.Name, ci.NumPending, ci.NumAckPending)
 				}
+			}
+		}
+		for _, s := range subs {
+			if n := testWindowEntries(testMQTTGetClient(t, r.broker, s.id).mqtt.sess); n != 0 {
+				unsettled = fmt.Sprintf("the session window of %s holds %d exchanges", s.id, n)
+			}
+			if held := outboundDeliveryBenchStoredWindows(t, r, s.idHash); held != _EMPTY_ {
+				unsettled = held
 			}
 		}
 		if unsettled == _EMPTY_ {
@@ -479,6 +502,36 @@ func outboundDeliveryBenchSettled(t *testing.T, r inboundAckBenchRig, subs []*ou
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// outboundDeliveryBenchStoredWindows names a window record of the client of idHash, of any generation,
+// that still holds an exchange, or "" when none does.
+func outboundDeliveryBenchStoredWindows(t *testing.T, r inboundAckBenchRig, idHash string) string {
+	t.Helper()
+	si, err := r.js.StreamInfo(mqttSessStreamName, &nats.StreamInfoRequest{SubjectsFilter: mqttQoS2WindowSubject(idHash, "*")})
+	if err != nil {
+		t.Fatalf("listing the window records: %v", err)
+	}
+	if len(si.State.Subjects) == 0 {
+		t.Fatalf("no window record stands for %s: a session always has one", idHash)
+	}
+	for subj := range si.State.Subjects {
+		m, err := r.js.GetLastMsg(mqttSessStreamName, subj)
+		if errors.Is(err, nats.ErrMsgNotFound) {
+			continue // its generation retired in between
+		}
+		if err != nil {
+			t.Fatalf("reading window record %s: %v", subj, err)
+		}
+		w, err := mqttDecodeQoS2Window(m.Data)
+		if err != nil {
+			t.Fatalf("decoding window record %s: %v", subj, err)
+		}
+		if len(w.E) != 0 {
+			return fmt.Sprintf("window record %s holds %d exchanges", subj, len(w.E))
+		}
+	}
+	return _EMPTY_
 }
 
 // outboundDeliveryBenchShape returns the rate per window of first deliveries and the gaps between

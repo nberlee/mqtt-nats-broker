@@ -156,8 +156,8 @@ func TestObservedExclusionAdmitsOnlyItsOwnAllocation(t *testing.T) {
 // exclusion (M4).
 func TestObservedSectionCarriesTheExclusion(t *testing.T) {
 	e := testNewInflightEnv(t, "survivor-carry")
-	dur := e.sess.idHash + "_" + nuid.Next()
-	pi := e.track(t, dur, 7, 2)
+	dur := e.sharedDur(t)
+	pi := e.track(t, dur, 7, 1)
 	e.sess.mu.Lock()
 	b := e.sess.pendingPublish[pi]
 	subject, nonce := b.slot.name.subject, b.regNonce
@@ -261,9 +261,9 @@ func TestRestoreDischargesOnlyTheAbandonedAdmissionsOwnRestriction(t *testing.T)
 // restored allocation then opens through the observation.
 func TestSameObjectRecoveryOpensTheRestoredAllocationThroughTheObservation(t *testing.T) {
 	e := testNewInflightEnv(t, "survivor-recovery")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+	pi := e.track(t, dur, sseq, 1, reply)
 	e.sess.mu.Lock()
 	b := e.sess.pendingPublish[pi]
 	subject, nonce := b.slot.name.subject, b.regNonce

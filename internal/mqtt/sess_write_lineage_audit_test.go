@@ -436,11 +436,11 @@ func TestMQTTStartupRefusalIsWiredIntoManagerInit(t *testing.T) {
 func TestMQTTProvisionedStreamsExcludeTheRetiredRegister(t *testing.T) {
 	t.Parallel()
 	specs := testBrokerStreamSpecs()
-	if len(specs) != 6 {
-		t.Fatalf("the broker provisions six streams, got %d", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("the broker provisions five streams, got %d", len(specs))
 	}
 	for _, spec := range specs {
-		for _, retired := range []string{mqttRetiredInflightStreamName, mqttRetiredSharedStreamName, mqttRetiredQoS2AssignStreamName} {
+		for _, retired := range []string{mqttRetiredInflightStreamName, mqttRetiredSharedStreamName, mqttRetiredQoS2AssignStreamName, mqttRetiredOutStreamName} {
 			if spec.name == retired {
 				t.Fatalf("%s is refused at startup and must never be provisioned", retired)
 			}

@@ -24,8 +24,8 @@ func TestAConnectWhoseReadsStraddleARivalDecidesAgain(t *testing.T) {
 		stored bool
 		// at is the read the rival lands before.
 		at testStraddledRead
-		// clean makes the CONNECT and its rival Clean Starts over a session with a PUBREL
-		// consumer, whose retirement targets name its generation.
+		// clean makes the CONNECT and its rival Clean Starts, so the record read and the authority
+		// name different generations.
 		clean bool
 		// tornDown ends the rival's session, record and all, before the CONNECT reads the record
 		// again, which then finds it absent as it first did.
@@ -49,7 +49,7 @@ func TestAConnectWhoseReadsStraddleARivalDecidesAgain(t *testing.T) {
 			create := func() error {
 				tr := testComposeCreation(t, e, id, "txn-"+id)
 				if tc.clean {
-					tr.Record.body = testRecordWithPubRelConsumer(t, id, tr.Auth.Gen)
+					tr.Record.body = testRecordWithWriteIdentity(t, id, tr.Auth.Gen)
 				}
 				_, err := e.asm.jsa.commitAuthorityTransition(tr)
 				return err
@@ -156,18 +156,11 @@ func testStoredGen(e *testOutboundEnv, id string) string {
 	return _EMPTY_
 }
 
-// testRecordWithPubRelConsumer is the record of a session whose generation owns a PUBREL
-// consumer.
-func testRecordWithPubRelConsumer(t *testing.T, id, gen string) []byte {
+// testRecordWithWriteIdentity is a session's record as a broker writes it: a Clean Start displaces no
+// record without a write identity.
+func testRecordWithWriteIdentity(t *testing.T, id, gen string) []byte {
 	t.Helper()
-	h := getHash(id)
-	cfg := func(filter, deliver, durable string) *ConsumerConfig {
-		return &ConsumerConfig{FilterSubject: filter, DeliverSubject: deliver, Durable: durable}
-	}
-	body, err := json.Marshal(&mqttPersistedSession{
-		ID: id, Gen: gen, WID: mqttNewRecordWID(),
-		PubRel: cfg(mqttPubRelNames(h, gen)),
-	})
+	body, err := json.Marshal(&mqttPersistedSession{ID: id, Gen: gen, WID: mqttNewRecordWID()})
 	if err != nil {
 		t.Fatal(err)
 	}

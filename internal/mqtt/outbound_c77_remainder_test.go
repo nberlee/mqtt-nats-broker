@@ -17,7 +17,7 @@ import (
 func TestConsult77DisplacedWindow(t *testing.T) {
 	for _, cut := range []string{"allow", "unreadable-landed"} {
 		t.Run(cut, func(t *testing.T) {
-			f, old := testUnitCOfferedDisposal(t, 2)
+			f, old := testUnitCOfferedDisposal(t, 1)
 			e, sess := f.e, f.e.sess
 			e.s.willWorkerWG.Wait()
 			testPersistAcceptedRecord(t, e)
@@ -147,11 +147,12 @@ func TestConsult77DisplacedWindow(t *testing.T) {
 			e.asm.mu.Unlock()
 			if cut == "unreadable-landed" {
 				// No offer or new deny: real resolver readback and the installed
-				// owner classify the landed pair and settle the offered source.
+				// owner classify the landed pair and settle the offered source: a shared one is
+				// handed back to its group, never acknowledged.
 				old.step()
 				f.requireAbandoned(t)
 				r, _ := f.register(t)
-				if e.asm.inflightSourceState(r) != mqttInflightSourceComplete || submissions.Load() != 1 {
+				if e.asm.inflightSourceState(r) != mqttInflightSourceLive || submissions.Load() != 1 {
 					t.Fatal("durable classification did not settle exactly the old source")
 				}
 				binding := testUnitCAbandonedBinding(t, f)
@@ -274,12 +275,12 @@ func TestConsult77OutputEvidence(t *testing.T) {
 		}
 	})
 	t.Run("closed-without-acquisition", func(t *testing.T) {
-		f := testAbandonAdmitted(t, "c77-closed-section", 2)
+		f := testAbandonAdmitted(t, "c77-closed-section", 1)
 		e, sess := f.e, f.e.sess
 		e.s.closeWillDispatch()
 		e.s.willWorkerWG.Wait()
 		sess.mu.Lock()
-		tok, opened := sess.beginSendLocked(e.c, f.pi, testRealPubRelSrcDur, f.sseq)
+		tok, opened := sess.beginSendLocked(e.c, f.pi, testSharedSrcDur, f.sseq)
 		sess.mu.Unlock()
 		if !opened {
 			t.Fatal("real send section did not open")

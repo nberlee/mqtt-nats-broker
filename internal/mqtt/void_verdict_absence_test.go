@@ -125,7 +125,7 @@ func TestAResumeRetiresAVerdictNoRegisterCanCarry(t *testing.T) {
 	}
 	f.e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
-	if f.admit() || held == nil {
+	if f.admit(t) || held == nil {
 		t.Fatal("fixture: the admission must be cancelled with its batch out")
 	}
 	f.e.sess.mu.Lock()
@@ -186,7 +186,11 @@ func TestAResumeKeepsAVerdictItCannotProveVoid(t *testing.T) {
 			return load
 		}},
 		{name: "a register of another delivery stands", fault: func(t *testing.T, f *t36Fix) {
-			f.e.trackAdmitted(t, f.dur, f.e.publishSource(t, f.dur), 2)
+			f.e.shared = nil // read again: the fixture's acquisition is a former tenure's
+			f.e.sess.mu.Lock()
+			f.e.sess.sharedTenure = mqttSharedTenure{Seq: 2, ID: f.e.sess.boundEnt.Tenure}
+			f.e.sess.mu.Unlock()
+			f.e.track(t, f.dur, f.e.publishSource(t, f.dur), 1)
 			f.e.forgetInMemory()
 		}},
 		{name: "a reservation", fault: inSess(func(f *t36Fix, sess *mqttSession) {
@@ -200,7 +204,7 @@ func TestAResumeKeepsAVerdictItCannotProveVoid(t *testing.T) {
 			sess.pendingPublish = map[uint16]*mqttPending{f.pi: mqttNewCancelledHold(f.nonce)}
 		})},
 		{name: "a PUBREL entry", fault: inSess(func(f *t36Fix, sess *mqttSession) {
-			sess.pendingPubRel = map[uint16]*mqttPending{f.pi: mqttNewPubRelPlaceholder(f.dur, f.sseq, f.nonce)}
+			sess.pendingPubRel = map[uint16]*mqttPending{f.pi: mqttNewPubRelSuccessor(nil, mqttNewCancelledHold(f.nonce))}
 		})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

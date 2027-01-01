@@ -384,11 +384,10 @@ func (sess *mqttSession) withdrawUnsentAttempt(gen, subject, nonce, lin string, 
 func (sess *mqttSession) endUnsentBeforeDestroy(subject string, seq uint64, cur *mqttInflightRecord,
 	d mqttInflightDisposition, lic mqttDestroyLicence, sink *mqttWithdrawSink) (uint64, *mqttInflightRecord, bool) {
 
-	// Not an unsent obligation, so no ending is owed and the destruction is owner-independent:
-	// a RETIRED register is past PUBREC (the client's own answer). A pure cancellation tombstone
+	// Not an unsent obligation, so no ending is owed and the destruction is owner-independent. A pure cancellation tombstone
 	// is NOT exempt here: its exchange may still stand at Publish with its marker, and is then
 	// withdrawn like any other (T14); where no withdrawal applies the destruction is refused.
-	if cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ || cur.Retired ||
+	if cur == nil || cur.State != mqttInflightPublish || cur.Lin == _EMPTY_ ||
 		(d != mqttSlotDeleteNeverTransmitted && d != mqttSlotDeleteComplete) {
 		sink.note(mqttDiscardConclusive) // no unsent obligation of this allocation to end
 		return seq, cur, true

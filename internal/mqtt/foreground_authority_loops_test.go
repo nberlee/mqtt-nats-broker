@@ -33,16 +33,27 @@ import (
 // THE PUBCOMP TERMINALIZATION was announced but had three attempts against the five background
 // writers that may each hold one attempt admitted before the announcement. Five such commits, one
 // in each of its first five windows, exhausted it: the completion went to the 2 s worker with the
-// Receive Maximum unit, the terminal reservation and the canonical PUBREL's acknowledgement held.
+// Receive Maximum unit and the terminal reservation held.
 // Now the completion is authority-free (mqttAttemptAuthorityFree): a writer committing the authority
 // inside its window is no contender, and it lands on its FIRST attempt with no wait. Mutation
 // M-L1a (the advance writes the authority again): it loses that window and waits.
 func TestMQTTPubCompOutlastsThePreAdmittedWriters(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, subr, sess, _, pi, nonce, _ := testPubRelReady(t, o, s, "fgloops-pubcomp")
+	r := testRetainedRigUp(t, "fgloops-pubcomp", "rt/fgc", 2, []byte("q2"))
+	defer r.done()
+	sub, subr := testMQTTConnect(t, &mqttConnInfo{clientID: r.id, cleanSess: false}, r.o.MQTT.Host, r.o.MQTT.Port)
+	defer func() { sub.Close() }()
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "rt/fgc", qos: 2}}, []byte{2})
+	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "rt/fgc", mqttPubQoS2|mqttPubFlagRetain, []byte("q2"))
+	r.attach(t)
+	sess := r.sess
+	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
+	testSlotRefAt(t, sess, pi, mqttInflightPubRelReady, false) // the PUBREL's action has drained
+	reg, _, err := sess.asm.loadInflightRecord(testSlotSubject(sess, pi))
+	if err != nil || reg == nil {
+		t.Fatalf("loading the stored delivery's register: %+v (%v)", reg, err)
+	}
 	seams := testObservePubComp(t, sess)
 	waits := testCountContentionWaits(t, sess)
 	w := testNewAuthorityContender(t, sess)
@@ -60,7 +71,7 @@ func TestMQTTPubCompOutlastsThePreAdmittedWriters(t *testing.T) {
 		t.Fatalf("the PUBCOMP was handed to the completion worker after %d attempts (%d contending commits): "+
 			"the pre-admitted writers exhausted it", windows.Load(), w.commits.Load())
 	}
-	testExchangePhaseIs(t, sess, nonce, mqttExchangeTerminal)
+	testExchangePhaseIs(t, sess, reg.Lin, mqttExchangeTerminal)
 	if n := windows.Load(); n != 1 {
 		t.Fatalf("the PUBCOMP made %d attempts, want 1: a pre-admitted authority writer is no contender", n)
 	}
@@ -71,80 +82,6 @@ func TestMQTTPubCompOutlastsThePreAdmittedWriters(t *testing.T) {
 		t.Fatalf("%d contention waits for a completion nothing contends with", n)
 	}
 	testSlotGone(t, sess, pi, time.Second)
-}
-
-// ROUTE B's RECOVERED PUBREC was unannounced, so a background writer admitted in each of its
-// windows defeated all three attempts. Its exhaustion is session-wide: the slot is quarantined
-// opaque and the resume marks the identifier space incomplete, so bumpPI allocates nothing until a
-// later resume completes. Announced, the writer is held and the PUBREC lands.
-func TestMQTTRouteBRecoveredPubRecHoldsTheBackgroundWriters(t *testing.T) {
-	e, pi, subject, lin := testAdmittedPublishWorld(t, "fgloops-routeb", testRealPubRelSrcSeq)
-	testStoreCanonical(t, e, pi, e.nonceOf(pi), testRealPubRelSrcSeq)
-	w := testNewAuthorityContender(t, e.sess)
-	var windows, committed atomic.Int32
-	testPresendFor(t, e.sess, "op-ack-advance", subject, func(*mqttAuthorityTransition) {
-		windows.Add(1)
-		if w.live() {
-			committed.Add(1)
-		}
-	})
-
-	if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
-		t.Fatalf("recoverInflightRegisters: %v", err)
-	}
-	e.sess.mu.Lock()
-	incomplete := e.sess.piSpaceIncomplete
-	e.sess.mu.Unlock()
-	if incomplete {
-		t.Fatalf("route B's PUBREC lost all %d attempts to a background writer admitted in each window "+
-			"(%d commits): the identifier space is incomplete and bumpPI allocates nothing (%d)",
-			windows.Load(), committed.Load(), e.sess.bumpPI())
-	}
-	if committed.Load() != 0 {
-		t.Fatalf("%d background commits landed inside the announced PUBREC", committed.Load())
-	}
-	if slot := testSlotAt(t, e, subject); slot == nil || slot.State != mqttInflightPubRelReady {
-		t.Fatalf("route B left the slot at %+v, want pubrel_ready", slot)
-	}
-	if got := testExchangePhaseOf(t, e, lin); got != mqttExchangePubRecObserved {
-		t.Fatalf("route B left the exchange at phase %d, want PUBREC-observed", got)
-	}
-}
-
-// THE PUBREL CALLBACK's acquisition and its redispatch were unannounced: a background writer
-// admitted in each window defeated every one of the outer loop's three inner acquisitions, and the
-// canonical PUBREL waited out AckWait (and lost again on every redelivery). Announced, the writer
-// is held and the PUBREL is emitted on its first offer. This is the combined witness of the
-// acquisition (its own announcement holds the writer during each inner call) and the redispatch;
-// the redispatch's own announcement is pinned by TestMQTTPubRelRedispatchAnnouncesBetweenAcquisitions.
-func TestMQTTPubRelCallbackHoldsTheBackgroundWriters(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 30 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, subr, sess, pi, _ := testQoS2Delivered(t, o, s, "fgloops-pubrel")
-	w := testNewAuthorityContender(t, sess)
-	var windows, committed atomic.Int32
-	testPresendFor(t, sess, "op-acquire-pubrel", testSlotSubject(sess, pi), func(*mqttAuthorityTransition) {
-		windows.Add(1)
-		if w.live() {
-			committed.Add(1)
-		}
-	})
-
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	b, pl, ok := testMQTTReadPacketReady(subr, 5*time.Second)
-	if !ok || b&mqttPacketMask != mqttPacketPubRel {
-		t.Fatalf("no PUBREL within 5 s (packet %x, ready %v) after %d acquisition attempts, %d lost to a background "+
-			"writer admitted in their window: it waits out AckWait", b, ok, windows.Load(), committed.Load())
-	}
-	subr.pos += pl
-	if committed.Load() != 0 {
-		t.Fatalf("%d background commits landed inside the announced PUBREL acquisition", committed.Load())
-	}
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-	testMQTTFlush(t, sub, nil, subr)
 }
 
 // THE RETAINED PUBREL's FOREGROUND ARM (the PUBREC handler's own emission) acquired unannounced, so
@@ -208,7 +145,7 @@ func TestMQTTRetainedPubRelHandlerArmHoldsTheBackgroundWriters(t *testing.T) {
 // the unit is free. The door's attempts are told apart from the loop's by the evidence seam the
 // door passes and the loop does not.
 func TestMQTTCancellationWithdrawalFreesTheOnlyUnit(t *testing.T) {
-	f := testWithdrawAdmitted(t, "fgloops-cancel", 2)
+	f := testWithdrawAdmitted(t, "fgloops-cancel", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
 	sess.rmax = 1
@@ -246,7 +183,7 @@ func TestMQTTCancellationWithdrawalFreesTheOnlyUnit(t *testing.T) {
 	})
 
 	sess.mu.Lock()
-	regs, _ := sess.purgeConsumerPendingLocked(testRealPubRelSrcDur, mqttTestLicenceLocked(sess, nil))
+	regs, _ := sess.purgeConsumerPendingLocked(testSharedSrcDur, mqttTestLicenceLocked(sess, nil))
 	sess.mu.Unlock()
 	if len(regs) != 1 || regs[0].pi != f.pi {
 		t.Fatalf("fixture: the teardown must void exactly the never-sent delivery, got %+v", regs)
@@ -284,6 +221,16 @@ type testFgArm struct {
 	refuseUncommitted func(t *testing.T) *atomic.Int32
 }
 
+// testStoredPubRelReady seeds a stored QoS 2 exchange whose PUBREC is recorded and whose PUBREL has no
+// live action, and returns its exchange key and its slot's reference.
+func testStoredPubRelReady(t *testing.T, id string) (*testInflightEnv, string, mqttInflightSlotRef) {
+	t.Helper()
+	e := testNewInflightEnv(t, id)
+	testReadyForRealPubRelDelivery(t, e)
+	seed := testSeedRealPubRelReady(t, e)
+	return e, seed.lin, testSlotRefAt(t, e.sess, seed.pi, mqttInflightPubRelReady, false)
+}
+
 type testFgArmCase struct {
 	name string
 	up   func(t *testing.T) *testFgArm
@@ -292,7 +239,7 @@ type testFgArmCase struct {
 func testFgArms() []testFgArmCase {
 	return []testFgArmCase{
 		{"cancellation withdrawal", func(t *testing.T) *testFgArm {
-			f := testWithdrawAdmitted(t, "fgarm-withdraw", 2)
+			f := testWithdrawAdmitted(t, "fgarm-withdraw", 1)
 			return testFgCancelArm(t, f, "op-withdraw-unsent", func(t *testing.T) *atomic.Int32 {
 				var n atomic.Int32
 				as := f.e.sess.asm
@@ -307,7 +254,7 @@ func testFgArms() []testFgArmCase {
 			})
 		}},
 		{"cancellation tombstone", func(t *testing.T) *testFgArm {
-			f := testWithdrawAdmitted(t, "fgarm-tombstone", 2)
+			f := testWithdrawAdmitted(t, "fgarm-tombstone", 1)
 			// No marker naming the allocation: the withdrawal has no evidence and the loop writes the
 			// standalone tombstone.
 			ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
@@ -327,41 +274,12 @@ func testFgArms() []testFgArmCase {
 				return &n
 			})
 		}},
-		{"recovered PUBREC", func(t *testing.T) *testFgArm {
-			e, pi, subject, lin := testAdmittedPublishWorld(t, "fgarm-routeb", testRealPubRelSrcSeq)
-			testStoreCanonical(t, e, pi, e.nonceOf(pi), testRealPubRelSrcSeq)
-			return &testFgArm{sess: e.sess, op: "op-ack-advance", subject: subject, completion: true,
-				run: func() bool {
-					if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
-						t.Fatalf("recoverInflightRegisters: %v", err)
-					}
-					e.sess.mu.Lock()
-					incomplete := e.sess.piSpaceIncomplete
-					e.sess.mu.Unlock()
-					slot := testSlotAt(t, e, subject)
-					return !incomplete && slot != nil && slot.State == mqttInflightPubRelReady
-				},
-				refuseUncommitted: func(t *testing.T) *atomic.Int32 {
-					var n atomic.Int32
-					testSetAckAdvance(t, e.sess, func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-						if req.To != mqttExchangePubRecObserved || req.Nonce != lin {
-							return write()
-						}
-						n.Add(1)
-						return mqttOpOutcome{}, errors.New("test: refused before the batch")
-					})
-					return &n
-				}}
-		}},
 		{"PUBREL acquisition", func(t *testing.T) *testFgArm {
-			o := testMQTTDefaultOptions()
-			s := testMQTTRunServer(t, o)
-			t.Cleanup(func() { testMQTTShutdownServer(s) })
-			_, _, sess, c, pi, _, _ := testPubRelReady(t, o, s, "fgarm-pubrel")
-			ref := testSlotRefAt(t, sess, pi, mqttInflightPubRelReady, false)
+			e, _, ref := testStoredPubRelReady(t, "fgarm-pubrel")
+			sess, c := e.sess, e.c
 			return &testFgArm{sess: sess, op: "op-acquire-pubrel", subject: ref.name.subject,
 				run: func() bool {
-					_, _, ok, _ := sess.acquirePubRelThroughAuthority(c, ref, mqttInflightPubRelReady, mqttNewInflightNonce(), nil, 0)
+					_, _, ok, _ := sess.acquirePubRelThroughAuthority(c, ref, mqttNewInflightNonce())
 					return ok
 				},
 				refuseUncommitted: func(t *testing.T) *atomic.Int32 {
@@ -378,16 +296,14 @@ func testFgArms() []testFgArmCase {
 				}}
 		}},
 		{"PUBCOMP", func(t *testing.T) *testFgArm {
-			o := testMQTTDefaultOptions()
-			s := testMQTTRunServer(t, o)
-			t.Cleanup(func() { testMQTTShutdownServer(s) })
-			_, _, sess, _, _, nonce, ref := testPubRelReady(t, o, s, "fgarm-pubcomp")
+			e, lin, ref := testStoredPubRelReady(t, "fgarm-pubcomp")
+			sess := e.sess
 			return &testFgArm{sess: sess, op: "op-ack-advance", subject: ref.name.subject, completion: true,
 				run: func() bool { return sess.mqttTerminalizeOnPubComp(ref).recorded },
 				refuseUncommitted: func(t *testing.T) *atomic.Int32 {
 					var n atomic.Int32
 					testSetAckAdvance(t, sess, func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-						if !testIsPubCompAdvance(req, nonce) {
+						if !testIsPubCompAdvance(req, lin) {
 							return write()
 						}
 						n.Add(1)
@@ -403,7 +319,7 @@ func testFgCancelArm(t *testing.T, f *testWithdrawFix, op string, refuse func(*t
 	return &testFgArm{sess: f.e.sess, op: op, subject: f.subject,
 		run: func() bool {
 			_, seq := f.register(t)
-			out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce,
+			out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce,
 				mqttTestLicence(f.e.sess, nil))
 			return err == nil && out == mqttRegCancelStored
 		},
@@ -505,71 +421,6 @@ func TestMQTTForegroundLoopsHoldWritersAdmittedDuringThem(t *testing.T) {
 	}
 }
 
-// THE REDISPATCH IS ANNOUNCED BETWEEN ITS ACQUISITIONS, not only inside them. With every
-// acquisition refused at its commit, the callback's outer loop goes round; at the first inner
-// release (the acquisition's own), the session must still be announced by the callback, so a
-// background admission started there waits. The probe runs inside the release hook, on the
-// callback's goroutine, so no next acquisition can announce in between.
-func TestMQTTPubRelRedispatchAnnouncesBetweenAcquisitions(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, _, sess, pi, _ := testQoS2Delivered(t, o, s, "fgloops-redispatch")
-	testLoseAtCommit(t, sess, "op-acquire-pubrel", testSlotSubject(sess, pi), 1<<20)
-
-	var armed, probed atomic.Bool
-	arm := func() { armed.Store(true) }
-	mqttTestPubRelBeforeAdmissionV.Store(&arm)
-	defer mqttTestPubRelBeforeAdmissionV.Store(nil)
-	waiting := make(chan struct{}, 1)
-	bw := func() {
-		select {
-		case waiting <- struct{}{}:
-		default:
-		}
-	}
-	sess.testBackgroundWait.Store(&bw)
-	defer sess.testBackgroundWait.Store(nil)
-	result := make(chan string, 1)
-	granted := make(chan struct{})
-	ann := func(announced bool, _ uint64) {
-		if announced || !armed.Load() || !probed.CompareAndSwap(false, true) {
-			return
-		}
-		go func() {
-			sess.admitBackgroundAuthority()
-			close(granted)
-		}()
-		select {
-		case <-waiting:
-			result <- "held"
-		case <-granted:
-			result <- "granted"
-		case <-time.After(5 * time.Second):
-			result <- "neither waited nor granted"
-		}
-	}
-	sess.testForegroundAnnounce.Store(&ann)
-	defer sess.testForegroundAnnounce.Store(nil)
-
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	select {
-	case r := <-result:
-		if r != "held" {
-			t.Fatalf("a background admission started between two of the callback's acquisitions was %s: the "+
-				"redispatch is not announced across its loop", r)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the callback's first acquisition never released")
-	}
-	select {
-	case <-granted:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the held admission was never granted after the callback returned")
-	}
-}
-
 // AN ADMITTING CALLER NEVER ANNOUNCES. The cancellation under a licence that admits each attempt,
 // and the PUBREL acquisition given an admission, are background calls: announcing would make their
 // own admission wait on it until shutdown. Each must complete, unannounced.
@@ -599,24 +450,20 @@ func TestMQTTForegroundLoopsLeaveAdmittingCallersUnannounced(t *testing.T) {
 		}
 	}
 	t.Run("cancellation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "fgneg-cancel", 2)
+		f := testWithdrawAdmitted(t, "fgneg-cancel", 1)
 		sess := f.e.sess
 		_, seq := f.register(t)
 		lic := mqttTestLicence(sess, nil).withAdmission(sess.admitBackgroundAuthority)
 		run(t, sess, func() bool {
-			out, err := sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce, lic)
+			out, err := sess.markInflightRegisterCancelled(f.e.c, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce, lic)
 			return err == nil && out == mqttRegCancelStored
 		})
 	})
 	t.Run("PUBREL acquisition", func(t *testing.T) {
-		o := testMQTTDefaultOptions()
-		s := testMQTTRunServer(t, o)
-		defer testMQTTShutdownServer(s)
-		_, _, sess, c, pi, _, _ := testPubRelReady(t, o, s, "fgneg-pubrel")
-		ref := testSlotRefAt(t, sess, pi, mqttInflightPubRelReady, false)
+		e, _, ref := testStoredPubRelReady(t, "fgneg-pubrel")
+		sess := e.sess
 		run(t, sess, func() bool {
-			_, _, ok, _ := sess.acquirePubRelThroughAuthority(c, ref, mqttInflightPubRelReady, mqttNewInflightNonce(),
-				nil, 0, sess.admitBackgroundAuthority)
+			_, _, ok, _ := sess.acquirePubRelThroughAuthority(e.c, ref, mqttNewInflightNonce(), sess.admitBackgroundAuthority)
 			return ok
 		})
 	})

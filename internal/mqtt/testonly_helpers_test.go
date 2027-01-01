@@ -1,8 +1,7 @@
 package mqtt
 
 import (
-	"bytes"
-	"strconv"
+	"fmt"
 	"sync"
 )
 
@@ -32,7 +31,7 @@ func mqttInflightMarkerSubjectFor(reg *mqttInflightName) string {
 // Session lock NOT held on entry: the parked continuation is extracted under the lock,
 // and the durable work it owes runs after the unlock.
 func (sess *mqttSession) endSend(c *client, pi uint16, token string) {
-	sess.endSendWith(c, pi, token, nil)
+	sess.endSendWith(c, pi, mqttSendToken{token: token}, false, nil)
 }
 
 // ---- from inflight_slot_state.go ----
@@ -99,28 +98,6 @@ func mqttEntitlementLicence(ent mqttOutboundEntitlement, ok bool) mqttDestroyLic
 }
 
 // ---- from publish_inbound.go ----
-
-// Composes a NATS message for a pending PUBREL packet. The message includes an
-// internal header containing the PI for PUBREL/PUBCOMP.
-//
-// Example (PI:123):
-//
-//		NATS/1.0\r\n
-//	 	Nmqtt-PubRel:123\r\n
-//		\r\n
-func mqttNewDeliverablePubRel(pi uint16) (natsMsg []byte, headerLen int) {
-	size := len(hdrLine) +
-		len(mqttNatsPubRelHeader) + 6 + 2 + // 6 for ':65535', and 2 for CRLF
-		2 // end-of-header CRLF
-	buf := bytes.NewBuffer(make([]byte, 0, size))
-	buf.WriteString(hdrLine)
-	buf.WriteString(mqttNatsPubRelHeader)
-	buf.WriteByte(':')
-	buf.WriteString(strconv.FormatInt(int64(pi), 10))
-	buf.WriteString(_CRLF_)
-	buf.WriteString(_CRLF_)
-	return buf.Bytes(), buf.Len()
-}
 
 // ---- from pubrel_action.go ----
 
@@ -340,4 +317,14 @@ func (d *mqttDrain) claimedCount() int {
 		}
 	}
 	return n
+}
+
+// ---- from outbound_ops.go ----
+
+// servingAuthority is the session's standing authority, required to be serving.
+func (sess *mqttSession) servingAuthority() (*mqttOutboundAuthority, uint64, error) {
+	if sess.asm == nil {
+		return nil, 0, fmt.Errorf("session %q has no account manager, so its outbound authority cannot be resolved", sess.id)
+	}
+	return sess.jsa.servingAuthority(sess.id, sess.asm.sessStreamEpoch)
 }

@@ -92,19 +92,10 @@ func TestAdvanceCarriesNothingButThePhase(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-shape")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, err := mqttAdmitPublishTransition(adm)
-	if err != nil {
-		t.Fatalf("assembling the admission failed: %v", err)
-	}
-	if _, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr)); cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
+	e.bootstrap(t, "txn-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	adv, aerr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-adv", "op-adv",
 		cur, curSeq, mqttExchangePubRecObserved)
@@ -116,7 +107,7 @@ func TestAdvanceCarriesNothingButThePhase(t *testing.T) {
 		t.Fatalf("the advance was refused: %v", cerr)
 	}
 
-	got, _ := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	got, _ := testLoadExchange(t, e, testGen, nonce)
 	if got.Phase != mqttExchangePubRecObserved {
 		t.Fatalf("the exchange stands at phase %d after PUBREC, want %d",
 			got.Phase, mqttExchangePubRecObserved)
@@ -163,15 +154,9 @@ func TestAdvanceAdmitsNothing(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-confine")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	if _, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr)); cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	e.bootstrap(t, "txn-1")
+	nonce, regSubj, reg, regSeq := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 
 	base, berr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-adv", "op-adv",
@@ -183,7 +168,7 @@ func TestAdvanceAdmitsNothing(t *testing.T) {
 	// rule that an exchange advances only beside its slot.
 	base = testWithSlotMember(t, &e.asm.jsa, base, cur.Gen, cur.Nonce, mqttExchangePubRecObserved)
 
-	regBody, merr := json.Marshal(adm.Register)
+	regBody, merr := json.Marshal(reg)
 	if merr != nil {
 		t.Fatalf("marshalling the register: %v", merr)
 	}
@@ -191,14 +176,9 @@ func TestAdvanceAdmitsNothing(t *testing.T) {
 	// the store would accept this member happily and the only thing that can refuse it is
 	// the kind's own confinement. A member the store would reject anyway proves nothing
 	// about the rule.
-	regSubj := mqttInflightSubject(getHash(e.id), testGen, 7)
-	regMsg, rerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, regSubj)
-	if rerr != nil {
-		t.Fatalf("the admission's register is not in the store: %v", rerr)
-	}
 	withReg := *base
 	withReg.Extra = append(append([]mqttTransitionMember{}, base.Extra...),
-		mqttTransitionMember{subj: regSubj, expect: regMsg.Sequence, body: regBody})
+		mqttTransitionMember{subj: regSubj, expect: regSeq, body: regBody})
 	if _, cerr := e.asm.jsa.commitAuthorityTransition(&withReg); cerr == nil {
 		t.Fatalf("an advance-exchange transition carried a register into the store")
 	}
@@ -257,64 +237,53 @@ func TestClosedGenerationsObligationStillEnds(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-crossgen")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	admSeq, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr))
-	if cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
+	auth, _ := e.bootstrap(t, "txn-1")
+	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+	stored, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	sourced, _, _, _ := testAdmitQoS(t, e, "txn-adm-src", 8, 1, "inc-src")
+	testCloseAndSucceed(t, e)
 
-	// Close G1 permanently, then claim a FRESH generation beside it.
-	closing := testClosure(e, atr.Auth, admSeq, "txn-close")
-	closeSeq, clerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing))
-	if clerr != nil {
-		t.Fatalf("the closure was refused: %v", clerr)
-	}
-	// The successor generation is CLAIMED beside the closure, by the same three steps as the
-	// first claim: there is no kind that installs a serving authority over a closure.
-	e.claim(t, closing.Auth, closeSeq, "txn-g2", testGen2, "tenure-g2")
-
-	// G1's exchange advances under G2's serving authority, all the way to terminal.
-	for _, to := range []mqttExchangePhase{
-		mqttExchangePubRecObserved, mqttExchangeTerminal,
+	// G1's exchanges advance under G2's serving authority, all the way to terminal: the stored
+	// QoS 2 one by its PUBREC and PUBCOMP, the one naming a source by its PUBACK.
+	for i, step := range []struct {
+		nonce string
+		to    mqttExchangePhase
+	}{
+		{stored, mqttExchangePubRecObserved},
+		{stored, mqttExchangeTerminal},
+		{sourced, mqttExchangeTerminal},
 	} {
-		cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+		cur, curSeq := testLoadExchange(t, e, testGen, step.nonce)
 		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 		if al.rec.Gen != testGen2 {
 			t.Fatalf("the serving authority is at generation %q, want the successor", al.rec.Gen)
 		}
-		adv, aerr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-x-"+string(rune('a'+to)),
-			"op-x", cur, curSeq, to)
+		adv, aerr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-x-"+strconv.Itoa(i),
+			"op-x", cur, curSeq, step.to)
 		if aerr != nil {
-			t.Fatalf("assembling the cross-generation advance to %d failed: %v", to, aerr)
+			t.Fatalf("assembling the cross-generation advance to %d failed: %v", step.to, aerr)
 		}
-		if to == mqttExchangeTerminal {
-			// The PUBCOMP answers a release, so its slot stands ready; G1 no longer serves, so no
-			// acquisition can take it there and the fixture plants it.
-			testReadyPubRelSlot(t, &e.asm.jsa, e.id, e.epoch, testGen, cur.Nonce)
-		}
-		adv = testWithSlotMember(t, &e.asm.jsa, adv, cur.Gen, cur.Nonce, to)
+		adv = testWithSlotMember(t, &e.asm.jsa, adv, cur.Gen, cur.Nonce, step.to)
 		// The acknowledgement ending leaves G1's source hold release-owed (issue #107 7c-lc).
-		adv = testWithHoldReleases(t, e, adv, cur, to)
+		adv = testWithHoldReleases(t, e, adv, cur, step.to)
 		if _, ccerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, adv)); ccerr != nil {
-			t.Fatalf("a closed generation's obligation could not advance to %d: %v", to, ccerr)
+			t.Fatalf("a closed generation's obligation could not advance to %d: %v", step.to, ccerr)
 		}
 	}
 	// A release-holds batch over the stored ending releases G1's hold while G2 serves: the
 	// resource member names the obligation's own, earlier, generation (P-4).
-	testReleaseOwed(t, e, adm.Exchange.Nonce)
+	testReleaseOwed(t, e, sourced)
 	testRequireDeps(t, e, "inc-src")
-	end, _ := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
-	if end.Phase != mqttExchangeTerminal {
-		t.Fatalf("the closed generation's obligation stands at phase %d, want terminal", end.Phase)
-	}
-	// It is still G1's obligation: the advance moved the phase and nothing else.
-	if end.Gen != testGen || end.Tenure != auth.Tenure {
-		t.Fatalf("advancing under the successor re-attributed the obligation to %q/%q",
-			end.Gen, end.Tenure)
+	for _, nonce := range []string{stored, sourced} {
+		end, _ := testLoadExchange(t, e, testGen, nonce)
+		if end.Phase != mqttExchangeTerminal {
+			t.Fatalf("the closed generation's obligation stands at phase %d, want terminal", end.Phase)
+		}
+		// It is still G1's obligation: the advance moved the phase and nothing else.
+		if end.Gen != testGen || end.Tenure != auth.Tenure {
+			t.Fatalf("advancing under the successor re-attributed the obligation to %q/%q",
+				end.Gen, end.Tenure)
+		}
 	}
 
 	// AND THE EXEMPTION IS NOT A GENERAL ONE. An ADMISSION naming the closed generation is
@@ -325,6 +294,29 @@ func TestClosedGenerationsObligationStillEnds(t *testing.T) {
 	if _, lerr := mqttAdmitPublishTransition(late); lerr == nil {
 		t.Fatalf("an admission into the closed generation was assembled under the successor")
 	}
+}
+
+// testCloseStandingGeneration closes the generation the standing authority serves, permanently.
+func testCloseStandingGeneration(t *testing.T, e *testOutboundEnv) (*mqttOutboundAuthority, uint64) {
+	t.Helper()
+	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
+	if al.status != mqttOutboundValid {
+		t.Fatalf("the authority does not load back: status %v", al.status)
+	}
+	closing := testClosure(e, al.rec, al.seq, "txn-close")
+	seq, err := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing))
+	if err != nil {
+		t.Fatalf("the closure was refused: %v", err)
+	}
+	return closing.Auth, seq
+}
+
+// testCloseAndSucceed closes the standing generation and claims testGen2 beside the closure, by the
+// same steps as a first claim: there is no kind that installs a serving authority over a closure.
+func testCloseAndSucceed(t *testing.T, e *testOutboundEnv) {
+	t.Helper()
+	closed, seq := testCloseStandingGeneration(t, e)
+	e.claim(t, closed, seq, "txn-g2", testGen2, "tenure-g2")
 }
 
 // testForgeAdvanceAuthority turns a composed advance into the FENCED shape
@@ -368,15 +360,9 @@ func TestAdvanceIsNotAnOwnershipEvent(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-ownership")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	if _, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr)); cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	e.bootstrap(t, "txn-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 
 	// The keys are transition-id tokens, because they are used as one: an id carrying a
@@ -434,21 +420,11 @@ func TestAdvanceCannotReopenAClosedGeneration(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-reopen")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	admSeq, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr))
-	if cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
-	closing := testClosure(e, atr.Auth, admSeq, "txn-close")
-	if _, clerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing)); clerr != nil {
-		t.Fatalf("the closure was refused: %v", clerr)
-	}
+	e.bootstrap(t, "txn-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	testCloseStandingGeneration(t, e)
 
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if al.rec.State != mqttAuthorityClosed {
 		t.Fatalf("the authority is at state %d, want closed", al.rec.State)
@@ -497,27 +473,17 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 	e, done := testNewEnv(t, "f105-advance-boundary")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	admSeq, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr))
-	if cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
+	e.bootstrap(t, "txn-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 
 	// Close the generation, so every attempt below runs under the authority state the kind
 	// is exempt for.
-	closing := testClosure(e, atr.Auth, admSeq, "txn-close")
-	if _, clerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing)); clerr != nil {
-		t.Fatalf("the closure was refused: %v", clerr)
-	}
+	testCloseStandingGeneration(t, e)
 
 	// Walk the exchange past PUBREC durably, so there is a real mid-protocol record to
 	// attack — and so the regression cases below have somewhere to regress FROM.
 	for _, to := range []mqttExchangePhase{mqttExchangePubRecObserved} {
-		cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+		cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 		adv, aerr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-step-"+strconv.Itoa(int(to)),
 			"op-step", cur, curSeq, to)
@@ -530,14 +496,13 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 		}
 	}
 
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 	if cur.Phase != mqttExchangePubRecObserved {
 		t.Fatalf("the exchange stands at phase %d, want the release owed (PUBREC observed)", cur.Phase)
 	}
 
-	// The release was sent and drained: the slot stands ready for the PUBCOMP each case answers,
-	// so every case carries its slot re-phase and is refused by the body rule alone.
-	testReadyPubRelSlot(t, &e.asm.jsa, e.id, e.epoch, testGen, cur.Nonce)
+	// The PUBREC left the slot at pubrel_ready, where the PUBCOMP each case answers finds it, so
+	// every case carries its slot re-phase and is refused by the body rule alone.
 
 	// Each case builds a LEGITIMATE advance and then substitutes the body. Everything the
 	// transition can check about itself still passes.
@@ -570,7 +535,7 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 			t.Fatalf("an advance %s was committed: the phase-only guarantee lives in the "+
 				"builder and not at the write boundary", name)
 		}
-		got, _ := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+		got, _ := testLoadExchange(t, e, testGen, nonce)
 		if got.Phase != cur.Phase || got.PI != cur.PI || got.QoS != cur.QoS ||
 			got.Tenure != cur.Tenure || got.AdmitTxn != cur.AdmitTxn {
 			t.Fatalf("a refused advance %s changed the exchange: %+v became %+v", name, cur, got)
@@ -582,7 +547,7 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 	// It needs an exchange still at its publish phase, so admit a second obligation.
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	_ = al
-	fresh, freshSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	fresh, freshSeq := testLoadExchange(t, e, testGen, nonce)
 	skip := *fresh
 	skip.Phase = mqttExchangeTerminal
 	skipBody, _ := json.Marshal(&skip)
@@ -601,7 +566,7 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 	if _, serr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, legit)); serr != nil {
 		t.Fatalf("a legitimate terminal advance was refused by the boundary check: %v", serr)
 	}
-	end, _ := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	end, _ := testLoadExchange(t, e, testGen, nonce)
 	if end.Phase != mqttExchangeTerminal {
 		t.Fatalf("the exchange stands at phase %d after its PUBCOMP, want terminal", end.Phase)
 	}
@@ -640,24 +605,18 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 	e, done := testNewEnv(t, "f105-family")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7,
-		[]mqttResourceDependency{{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay}})
-	atr, _ := mqttAdmitPublishTransition(adm)
-	admSeq, cerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr))
-	if cerr != nil {
-		t.Fatalf("the admission was refused: %v", cerr)
-	}
+	auth, _ := e.bootstrap(t, "txn-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 
 	// An action to attack, acquired the ordinary way.
 	bind := mqttBindConnection(4242)
 	act := &mqttOutboundAction{
-		ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: adm.Exchange.Nonce, Acq: 1,
+		ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: nonce, Acq: 1,
 		Kind: mqttActionPublish, PI: 7,
 		Run: bind.run, Conn: bind.conn, Tenure: auth.Tenure, AcqTxn: "txn-acq",
 	}
-	acq, aerr := mqttAcquireActionsTransition(atr.Auth, admSeq, "txn-acq", "op-acq", []*mqttOutboundAction{act})
+	standing := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
+	acq, aerr := mqttAcquireActionsTransition(standing.rec, standing.seq, "txn-acq", "op-acq", []*mqttOutboundAction{act})
 	if aerr != nil {
 		t.Fatalf("assembling the acquisition failed: %v", aerr)
 	}
@@ -668,7 +627,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 
 	// Walk the exchange forward so there is something to regress FROM.
 	for _, to := range []mqttExchangePhase{mqttExchangePubRecObserved} {
-		cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+		cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 		adv, berr := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-fam-"+strconv.Itoa(int(to)),
 			"op-fam", cur, curSeq, to)
@@ -680,7 +639,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 			t.Fatalf("the advance to %d was refused: %v", to, serr)
 		}
 	}
-	cur, curSeq := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+	cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 
 	// The regression body, identical to the standing record apart from an illegal phase.
 	regressed := *cur
@@ -689,7 +648,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 	if merr != nil {
 		t.Fatalf("marshalling the regressed exchange: %v", merr)
 	}
-	xchSubj := mqttExchangeSubject(getHash(e.id), testGen, adm.Exchange.Nonce)
+	xchSubj := mqttExchangeSubject(getHash(e.id), testGen, nonce)
 
 	// EVERY KIND THAT MAY CARRY MEMBERS UNDER A SERVING AUTHORITY is tried, not just the
 	// one the check was written for.
@@ -718,7 +677,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 			t.Fatalf("a %s transition regressed an exchange's phase: the boundary check is "+
 				"scoped to a kind rather than to the member", name)
 		}
-		got, _ := testLoadExchange(t, e, testGen, adm.Exchange.Nonce)
+		got, _ := testLoadExchange(t, e, testGen, nonce)
 		if got.Phase != cur.Phase {
 			t.Fatalf("a refused %s transition moved the exchange to phase %d", name, got.Phase)
 		}
@@ -727,7 +686,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 	// AN ACTION OVERWRITE IS REFUSED IN EVERY KIND, and does not need a store comparison to
 	// be: the record is never rewritten at all, so a nonzero expectation is the whole
 	// defect.
-	actSubj := mqttActionSubject(getHash(e.id), testGen, adm.Exchange.Nonce, 1)
+	actSubj := mqttActionSubject(getHash(e.id), testGen, nonce, 1)
 	amsg, lerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, actSubj)
 	if lerr != nil {
 		t.Fatalf("the acquired action is not in the store: %v", lerr)
@@ -768,7 +727,7 @@ func TestNoKindMayRegressAnExchangeOrRewriteAnAction(t *testing.T) {
 		t.Fatalf("the action disappeared: %v", derr)
 	}
 	still, derr2 := mqttDecodeOutboundAction(back.Data, e.id, e.epoch, testGen,
-		adm.Exchange.Nonce, 1)
+		nonce, 1)
 	if derr2 != nil {
 		t.Fatalf("decoding the action back: %v", derr2)
 	}

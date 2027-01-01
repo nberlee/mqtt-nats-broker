@@ -4,7 +4,6 @@ package mqtt
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -37,6 +36,12 @@ func testExchangeQoSAckSubject(t testing.TB, sess *mqttSession, pi uint16) strin
 	t.Helper()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if sess.win != nil && sess.win.t.byPI[pi] != nil {
+		if e := sess.win.t.byPI[pi]; e.reply != _EMPTY_ {
+			return e.reply
+		}
+		t.Fatalf("the window's entry for packet identifier %d carries no ack subject", pi)
+	}
 	ack := sess.pendingPublish[pi]
 	if ack == nil {
 		t.Fatalf("no pending entry for packet identifier %d", pi)
@@ -47,11 +52,15 @@ func testExchangeQoSAckSubject(t testing.TB, sess *mqttSession, pi uint16) strin
 	return ack.jsAckSubject
 }
 
-// testExchangeQoSEntryQoS returns the recorded exchange QoS the pending entry carries.
+// testExchangeQoSEntryQoS returns the exchange QoS recorded for pi: 2 for an exchange of the session's
+// window, which holds no other, else what the pending entry carries.
 func testExchangeQoSEntryQoS(t testing.TB, sess *mqttSession, pi uint16) byte {
 	t.Helper()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
+	if sess.win != nil && sess.win.t.byPI[pi] != nil {
+		return 2
+	}
 	ack := sess.pendingPublish[pi]
 	if ack == nil {
 		t.Fatalf("no pending entry for packet identifier %d", pi)
@@ -66,8 +75,7 @@ func testExchangeQoSEntryQoS(t testing.TB, sess *mqttSession, pi uint16) byte {
 //
 // Kills the mutation that recomputes the wire QoS from the subscription on the started
 // path. Under it the retransmission goes out at QoS 1 under the same identifier, the
-// client answers PUBACK, and mqttProcessPublishReceived deletes the QoS 2 owner slot
-// with no PUBREL ever stored — the exactly-once handshake abandoned.
+// client answers PUBACK, which ends no QoS 2 exchange — the exactly-once handshake abandoned.
 func TestExchangeQoSStableAcrossDowngrade(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -123,8 +131,8 @@ func TestExchangeQoSStableAcrossDowngrade(t *testing.T) {
 // answers the retransmission for the QoS it actually received. Because the header says
 // QoS 2, that answer is a PUBREC, and the exchange still owes a PUBREL.
 //
-// The observation point is named rather than implied — after the PUBREC, the register
-// must still exist and the session must still owe a PUBREL under pi.
+// The observation point is named rather than implied — after the PUBREC, the session must still
+// hold the exchange under pi, released and not completed.
 func TestExchangeQoSDowngradeKeepsPubRelOwed(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -159,15 +167,7 @@ func TestExchangeQoSDowngradeKeepsPubRelOwed(t *testing.T) {
 
 	// THE observation point: the second phase is live, not deleted. Under the defect
 	// the client would have answered PUBACK instead and this state would not exist.
-	checkFor(t, 2*time.Second, 15*time.Millisecond, func() error {
-		sess.mu.Lock()
-		_, owed := sess.pendingPubRel[pi]
-		sess.mu.Unlock()
-		if !owed {
-			return fmt.Errorf("the exchange must still owe a PUBREL under identifier %d", pi)
-		}
-		return nil
-	})
+	testAwaitWindowState(t, sess, pi, mqttQoS2WinReleased)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 }
 
@@ -268,20 +268,11 @@ func TestExchangeQoSFirstTransmissionHonorsNewGrant(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, firstPI)
 }
 
-// TestExchangeQoSRecoveredFromRegisterAcrossDowngrade is the fixture that exercises the
-// DURABLE half of the carrier: the in-memory entry is destroyed and rebuilt from the
-// in-flight register, so the QoS the retransmission carries can only have come from the
-// record.
-//
-// A same-server reconnect would NOT do: it keeps the session's pending maps, and
-// same-object recovery gives an existing entry precedence over the record. Only a fresh
-// session object rebuilds through mqttRecoveredPending, which is why this restarts the
-// server against the same store directory.
-//
-// This is the fixture that kills the mutation dropping the recovered register's QoS.
-// The four in-process fixtures above cannot: they never reconstruct an entry, so a
-// carrier that recovers nothing still passes every one of them.
-func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
+// TestExchangeQoSRecoveredFromTheRecordAcrossDowngrade is the fixture that exercises the
+// DURABLE half of the carrier: the in-memory entry is destroyed and rebuilt from the session's
+// window record, so the QoS the retransmission carries can only have come from the record. The
+// server is restarted against the same store directory, so nothing in memory survives.
+func TestExchangeQoSRecoveredFromTheRecordAcrossDowngrade(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	// SHORT here, unlike every fixture above, and deliberately so. Those schedule
 	// their re-offer with an explicit NAK because the downgrade has to be proven to
@@ -309,8 +300,8 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	testMQTTDisconnect(t, cp, nil)
 	cp.Close()
 
-	// Transmitted at QoS 2, PUBREC withheld: the register now holds QoS 2 for this
-	// exchange and that record is the only place the fact survives the restart.
+	// Transmitted at QoS 2, PUBREC withheld: the window record is the only place that fact
+	// survives the restart.
 	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2, []byte("msg"))
 	held := &testRetransmitted{qos: 2, pi: pi, topic: "foo", payload: "msg", since: since, ackWait: o.MQTT.AckWait}
 
@@ -333,7 +324,7 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
 
-	// QoS 2, from the register, under the original identifier — with the restored
+	// QoS 2, from the record, under the original identifier — with the restored
 	// subscription sitting at QoS 1 the whole time.
 	rpi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("msg"))
 	if rpi != pi {
@@ -345,80 +336,6 @@ func TestExchangeQoSRecoveredFromRegisterAcrossDowngrade(t *testing.T) {
 	// atomic batch, and a shutdown landing mid-batch leaves the batch's staging files in the
 	// store directory the test's TempDir cleanup then cannot remove.
 	testFlushPastPubRelRepeats(t, c, r, repeats)
-}
-
-// TestExchangeQoSDrainPubRelRecreatedUnderLoweredDrain is the drain half of this item,
-// and it is the same root cause as the fixtures above: a SUBSCRIPTION fact standing in
-// for an EXCHANGE fact.
-//
-// The three PUBREL gates keyed on the DRAIN's QoS. A re-SUBSCRIBE can lower that below
-// the QoS of exchanges already started under it, because stageDrain copies whatever
-// sub.mqtt.qos says at staging time — so a QoS 1 drain routinely holds a QoS 2 exchange,
-// and a QoS 2 exchange past PUBREC inside one never had its PUBREL recreated. That is
-// loss, not a wrong header byte.
-//
-// The ordering is load-bearing and was corrected by a review round: the PUBREC must come
-// AFTER the UNSUBSCRIBE. A successful PUBREC untracks the PUBLISH and its source mapping,
-// and staging enumerates exactly those mappings, so a PUBREC-first sequence produces a
-// drain with no intent at all and the fixture would prove nothing.
-func TestExchangeQoSDrainPubRelRecreatedUnderLoweredDrain(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = time.Second
-	s := testMQTTRunServer(t, o)
-	defer func() { testMQTTShutdownServer(s) }()
-
-	conn, sess, pi := testDrainSetup(t, s, o, "loweredrain", "loweredrain/topic", 2)
-
-	// THE DOWNGRADE, before the UNSUBSCRIBE, so the drain is staged at QoS 1 while it
-	// holds a QoS 2 exchange. This is what makes d.qos an unsound gate.
-	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: "loweredrain/topic", qos: 1}}, []byte{1})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-
-	testMQTTUnsub(t, 3, conn.c, conn.r, []*mqttFilter{{filter: "loweredrain/topic"}})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	if n := testDrainCount(sess); n != 1 {
-		t.Fatalf("expected one draining consumer, got %v", n)
-	}
-	// Positively assert the drain really is at QoS 1 — the whole premise. Asserted
-	// rather than assumed, because a drain that happened to be staged at QoS 2 would
-	// make this fixture pass against the old gate and prove nothing.
-	sess.mu.Lock()
-	var drainQoS byte = 0xff
-	for _, d := range sess.drains {
-		drainQoS = d.qos
-	}
-	sess.mu.Unlock()
-	if drainQoS != 1 {
-		t.Fatalf("the drain must be staged at QoS 1 for this fixture to reach its route, got %d", drainQoS)
-	}
-
-	// Fail only the PUBREL store. The intent is written first, so it lands; the record
-	// does not — which is the state whose recreation the drain-QoS gate prevented.
-	restore := setMQTTTestStoreMsgHook(func(subject string, _ int, _ []byte) error {
-		if strings.HasPrefix(subject, mqttPubRelSubjectPrefix) {
-			return errors.New("test: PUBREL store refused")
-		}
-		return nil
-	})
-	testMQTTSendPIPacket(mqttPacketPubRec, t, conn.c, pi)
-	testDrainWaitConnClosed(t, conn.r)
-	restore()
-	if !testDrainIntentRecorded(sess) {
-		t.Fatal("the intent must have been persisted before the failing store")
-	}
-
-	conn.c.Close()
-	s = testDrainQoS2Restart(t, s, o)
-
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "loweredrain", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-
-	// Recreated under the ORIGINAL identifier. Under the old d.qos < 2 gate the drain is
-	// skipped entirely and this read times out: the exchange can never complete.
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
-	testMQTTFlush(t, c2, nil, r2)
 }
 
 // TestExchangeQoSZeroWithholdsWithoutAcking pins the fail-closed arm: an entry carrying
@@ -442,18 +359,19 @@ func TestExchangeQoSZeroWithholdsWithoutAcking(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "sub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	c, r := testMQTTConnectFor(t, "$share/exqos/foo", &mqttConnInfo{clientID: "sub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
+	// A shared QoS 1 delivery: the one whose pending entry carries the exchange's QoS.
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "$share/exqos/foo", qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
 
 	pubc, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pubc.Close()
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pubc, pubr, 2, false, false, "foo", 1, []byte("msg"))
+	testMQTTPublish(t, pubc, pubr, 1, false, false, "foo", 1, []byte("msg"))
 
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQoS2, []byte("msg"))
+	pi := testMQTTCheckPubMsgNoAck(t, c, r, "foo", mqttPubQos1, []byte("msg"))
 	sess := testSubRevokeSession(t, s, "sub")
 	reply := testExchangeQoSAckSubject(t, sess, pi)
 
@@ -531,107 +449,4 @@ func TestExchangeQoSZeroWithholdsWithoutAcking(t *testing.T) {
 	if leakedHold {
 		t.Fatalf("the withhold leaked a send hold for identifier %d", pi)
 	}
-}
-
-// TestExchangeQoSPreRecDrainWithheldWhenPubRelSetupFails covers the drain predicate's
-// THIRD term, which the recreation fixture above cannot reach.
-//
-// The exchange here is transmitted but NOT past PUBREC, so it carries no persisted
-// intent, and its drain was staged at QoS 1 by an earlier re-SUBSCRIBE. Neither of the
-// first two terms holds. Only the recovered register's QoS says this drain may still owe
-// a PUBREL — as soon as the client answers the retransmission, which after this change
-// correctly goes out at QoS 2.
-//
-// So when re-establishing PUBREL delivery FAILS on resume, this drain must be withheld:
-// restoring source delivery for it would put a QoS 2 PUBLISH on the wire with no path
-// for the PUBREL the client is then owed. Without the third term the drain is not in the
-// withheld set at all, and the source is restored regardless — which is the mutation
-// this fixture kills.
-func TestExchangeQoSPreRecDrainWithheldWhenPubRelSetupFails(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 250 * time.Millisecond
-	s := testMQTTRunServer(t, o)
-	defer func() { testMQTTShutdownServer(s) }()
-
-	cisub := &mqttConnInfo{clientID: "prerec", cleanSess: false}
-	c, r := testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
-	defer c.Close()
-	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "prerec/topic", qos: 2}}, []byte{2})
-	testMQTTFlush(t, c, nil, r)
-
-	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "prerecpub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-	since := time.Now()
-	testMQTTPublish(t, pc, pr, 2, false, false, "prerec/topic", 1, []byte("payload"))
-	testMQTTDisconnect(t, pc, nil)
-	pc.Close()
-
-	// Transmitted at QoS 2. PUBREC is NEVER sent, so no intent is ever recorded — that is
-	// what distinguishes this fixture from the recreation one.
-	pi := testMQTTCheckPubMsgNoAck(t, c, r, "prerec/topic", mqttPubQoS2, []byte("payload"))
-	held := &testRetransmitted{qos: 2, pi: pi, topic: "prerec/topic", payload: "payload", since: since, ackWait: o.MQTT.AckWait}
-
-	// Lower the subscription, then drain it: the drain is staged at QoS 1 while holding a
-	// QoS 2 exchange.
-	testSubPastRetransmissions(t, 2, c, r, []*mqttFilter{{filter: "prerec/topic", qos: 1}}, []byte{1}, held)
-	testFlushPastRetransmissions(t, c, r, held)
-	testUnsubPastRetransmissions(t, 3, c, r, []*mqttFilter{{filter: "prerec/topic"}}, held)
-	testFlushPastRetransmissions(t, c, r, held)
-
-	sess := testSubRevokeSession(t, s, "prerec")
-	sess.mu.Lock()
-	var drainQoS byte = 0xff
-	var anyIntent bool
-	for _, d := range sess.drains {
-		drainQoS = d.qos
-		for _, st := range d.seqs {
-			if st.intent {
-				anyIntent = true
-			}
-		}
-	}
-	sess.mu.Unlock()
-	if drainQoS != 1 {
-		t.Fatalf("the drain must be staged at QoS 1, got %d", drainQoS)
-	}
-	if anyIntent {
-		t.Fatal("this fixture requires NO past-PUBREC intent; the third term is what it tests")
-	}
-
-	dir := strings.TrimSuffix(s.JetStreamConfig().StoreDir, JetStreamStoreDir)
-	s.Shutdown()
-	c.Close()
-
-	// Fail the PUBREL delivery re-establishment on resume. That is the arm which consults
-	// the withheld set, and it is the only route to it.
-	restore := setMQTTTestPubRelSubFailHook(func() error {
-		return errors.New("test: PUBREL delivery re-establishment refused")
-	})
-	defer restore()
-	o.MQTT.Port = -1
-	testSetStoreDir(o, dir)
-	s = testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s) // the restarted server; the earlier defer captured the first
-
-	c2, r2 := testMQTTConnect(t, cisub, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-
-	// WITHHELD: no PUBLISH for the drained QoS 2 exchange. Asserted as a timeout with the
-	// connection intact, so it is distinguishable from a teardown — a bare absence would
-	// not be.
-	var buf [512]byte
-	if err := r2.reader.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatalf("arming the read deadline: %v", err)
-	}
-	n, err := r2.reader.Read(buf[:])
-	if err == nil {
-		t.Fatalf("the drain must be withheld while PUBREL delivery is unavailable; got %d bytes, first %#x", n, buf[0])
-	}
-	var nerr net.Error
-	if !errors.As(err, &nerr) || !nerr.Timeout() {
-		t.Fatalf("expected a withhold with the connection intact, got %v", err)
-	}
-	_ = pi
 }
