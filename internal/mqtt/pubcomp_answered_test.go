@@ -4,6 +4,7 @@ package mqtt
 
 import (
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,63 +12,48 @@ import (
 
 // An exchange this broker has decided complete is not admitted again, and a terminal cleanup
 // carries the observation it acts on (one of three broker defects traced from issue #136).
-// Every schedule here is sequenced by the test through real PUBREC, PUBREL and PUBCOMP handling on
-// the real store: the PUBCOMP's terminal advance is held open through asm.testAckAdvance, which
+// Every schedule here is sequenced by the test through the real PUBREC, PUBREL and PUBCOMP handling
+// of a stored exchange: the PUBCOMP's terminal advance is held open through asm.testAckAdvance, which
 // runs after the handler converted the entry into its terminal reservation and before the slot
-// leaves pubrel_ready — the window a JetStream redelivery of the canonical PUBREL used to land in.
+// leaves pubrel_ready.
 
-// testAnsweredReady drives one ordinary QoS 2 exchange to pubrel_ready with its first PUBREL
-// delivered and its action drained, the source reading st, and returns the fixture and the slot's
-// canonical PUBREL coordinates.
-func testAnsweredReady(t *testing.T, st mqttInflightSourceState) (*testAbandonFix, string, uint64) {
-	t.Helper()
-	f := testOrdinaryOffered(t)
-	e := f.e
-	testRetainedSourceState(e, &st)
-	if err := e.c.mqttProcessPubRec(f.pi, mqttReasonSuccess); err != nil {
-		t.Fatal(err)
-	}
-	testCustodyEventually(t, "successful PUBREC materializes", func() bool {
-		r, _ := f.register(t)
-		return r != nil && r.State == mqttInflightPubRelReady && r.PubRelStreamSeq != 0
-	})
-	r, _ := f.register(t)
-	if n := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelCorrelated(t, e, f.pi,
-			testInflightAckSubject(r.PubRelDurable, r.PubRelStreamSeq, 1), r.Nonce, r.Dur, r.Seq)
-	}); n != 1 {
-		t.Fatalf("fixture: the first PUBREL must be written once, got %d", n)
-	}
-	e.s.finishOwedActions()
-	testCustodyEventually(t, "the first PUBREL's action drains", func() bool {
-		cur, _ := f.register(t)
-		return cur != nil && cur.ActionToken == ""
-	})
-	return f, r.PubRelDurable, r.PubRelStreamSeq
+// testAnsweredFix is a stored QoS 2 exchange at pubrel_ready, its first PUBREL written and its action
+// drained.
+type testAnsweredFix struct {
+	e    *testInflightEnv
+	seed testRealPubRelSeed
 }
 
-// testAnsweredRedeliver re-offers the canonical PUBREL (delivery count dc) and reports how many
-// PUBREL frames it wrote.
-func testAnsweredRedeliver(t *testing.T, f *testAbandonFix, relDur string, relSeq uint64, dc int) int {
+func testAnsweredReady(t *testing.T, clientID string) *testAnsweredFix {
 	t.Helper()
-	r, _ := f.register(t)
-	if r == nil {
-		t.Fatal("fixture: the slot is gone before the redelivery")
+	e := testNewInflightEnv(t, clientID)
+	testReadyForRealPubRelDelivery(t, e)
+	f := &testAnsweredFix{e: e, seed: testSeedRealPubRelReady(t, e)}
+	if n := testAnsweredReemit(t, f); n != 1 {
+		t.Fatalf("fixture: the first PUBREL must be written once, got %d", n)
 	}
-	return testCountPubRelWrites(t, f.e, func() {
-		testDeliverPubRelCorrelated(t, f.e, f.pi, testInflightAckSubject(relDur, relSeq, dc), r.Nonce, r.Dur, r.Seq)
-	})
+	testActionDrained(t, e, f.seed.pi)
+	return f
+}
+
+// testAnsweredReemit makes one more emission of the exchange's PUBREL and reports how many frames it wrote.
+func testAnsweredReemit(t *testing.T, f *testAnsweredFix) int {
+	t.Helper()
+	if testRealSlot(t, f.e, f.seed) == nil {
+		t.Fatal("fixture: the slot is gone before the emission")
+	}
+	return testCountPubRelWrites(t, f.e, func() { testEmitPubRel(f.e, f.seed) })
 }
 
 // testAnsweredHoldAdvance installs a testAckAdvance hook that runs `during` inside the FIRST
 // pubrel_ready advance for pi, before that advance is written. It is removed on cleanup.
-func testAnsweredHoldAdvance(t *testing.T, f *testAbandonFix, during func()) *atomic.Int64 {
+func testAnsweredHoldAdvance(t *testing.T, f *testAnsweredFix, during func()) *atomic.Int64 {
 	t.Helper()
 	var calls atomic.Int64
 	e := f.e
 	e.asm.mu.Lock()
 	e.asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-		if req.Register != nil && req.Register.PI == f.pi && req.Register.State == mqttInflightPubRelReady &&
+		if req.Register != nil && req.Register.PI == f.seed.pi && req.Register.State == mqttInflightPubRelReady &&
 			calls.Add(1) == 1 {
 			during()
 		}
@@ -84,51 +70,51 @@ func testAnsweredHoldAdvance(t *testing.T, f *testAbandonFix, during func()) *at
 
 // testAnsweredConverged waits for the exchange's terminal cleanup to finish: the slot deleted and
 // the identifier allocatable again (no entry, no send hold, no exclusion).
-func testAnsweredConverged(t *testing.T, f *testAbandonFix, what string) {
+func testAnsweredConverged(t *testing.T, f *testAnsweredFix, what string) {
 	t.Helper()
 	f.e.s.finishOwedTerminals()
 	testCustodyEventually(t, what, func() bool {
-		r, _ := f.register(t)
-		return r == nil && testCustodyMints(f.e.sess, f.pi) == f.pi
+		return testRealSlot(t, f.e, f.seed) == nil && testCustodyMints(f.e.sess, f.seed.pi) == f.seed.pi
 	})
 }
 
-// D1, the callback half. A redelivery of the canonical PUBREL arriving after the client's PUBCOMP
-// and before the slot leaves pubrel_ready is WITHHELD before admission: no PUBREL frame, and no
-// action acquired (the slot's transmission counter does not move).
+// D1, the entry half. An emission of the PUBREL arriving after the client's PUBCOMP and before the slot
+// leaves pubrel_ready is WITHHELD before admission: no PUBREL frame, and no action acquired (the slot's
+// transmission counter does not move).
 //
-// Mutation M1: delete the answeredByPubComp refusal in mqttDeliverPubRelCb. Admission then
-// acquires an action and the counter advances (the bind refusal still keeps the frame off the
-// wire), so this test fails on the counter.
+// Mutation M1: delete the kind check at the top of emitRetainedPubRelOnce -> the emission acquires an
+// action and the counter advances (the bind refusal still keeps the frame off the wire), so this test
+// fails on the counter.
 func TestMQTTPubCompAnsweredPubRelIsNotAdmittedAgain(t *testing.T) {
-	f, relDur, relSeq := testAnsweredReady(t, mqttInflightSourceComplete)
+	f := testAnsweredReady(t, "answered-not-readmitted")
 	e := f.e
-	before, _ := f.register(t)
+	before := testRealSlot(t, e, f.seed)
 	var writes int
 	var during *mqttInflightRecord
 	var reservation bool
 	calls := testAnsweredHoldAdvance(t, f, func() {
 		e.sess.mu.Lock()
-		reservation = e.sess.pendingPubRel[f.pi].answeredByPubComp(before.Nonce)
+		rel := e.sess.pendingPubRel[f.seed.pi]
+		reservation = rel != nil && rel.kind == mqttPendingHold && rel.regNonce == before.Nonce
 		e.sess.mu.Unlock()
-		writes = testAnsweredRedeliver(t, f, relDur, relSeq, 2)
-		during, _ = f.register(t)
+		writes = testAnsweredReemit(t, f)
+		during = testRealSlot(t, e, f.seed)
 	})
-	e.c.mqttProcessPubComp(f.pi)
+	e.c.mqttProcessPubComp(f.seed.pi)
 	if calls.Load() == 0 {
-		t.Fatal("fixture: the PUBCOMP's terminal advance never ran, so no redelivery was offered in its window")
+		t.Fatal("fixture: the PUBCOMP's terminal advance never ran, so nothing was emitted in its window")
 	}
 	if !reservation {
 		t.Fatal("fixture: the PUBCOMP must have converted its entry into the terminal reservation before its advance")
 	}
 	if during == nil || during.State != mqttInflightPubRelReady {
-		t.Fatalf("fixture: the redelivery must land while the slot is still pubrel_ready, got %+v", during)
+		t.Fatalf("fixture: the emission must run while the slot is still pubrel_ready, got %+v", during)
 	}
 	if writes != 0 {
 		t.Fatalf("a PUBREL the client already answered was written %d times after its PUBCOMP [MQTT-4.3.3]", writes)
 	}
 	if during.Acq != before.Acq || during.ActionToken != "" {
-		t.Fatalf("the answered exchange's redelivery acquired an action: counter %d -> %d, token %q",
+		t.Fatalf("the answered exchange's emission acquired an action: counter %d -> %d, token %q",
 			before.Acq, during.Acq, during.ActionToken)
 	}
 	testAnsweredConverged(t, f, "the answered exchange completes and frees its identifier")
@@ -145,90 +131,69 @@ func TestMQTTSlotRefAdoptsTheWholeObservation(t *testing.T) {
 	}
 }
 
-// testAnsweredRedeliverParked starts a redelivery of the canonical PUBREL on its own goroutine,
-// parked at mqttTestPubRelBeforeAdmissionV — PAST the callback's answered-exchange check, before
-// anything is acquired. release lets it run on; done is closed when the callback has returned
-// (its deferred action drain included).
-func testAnsweredRedeliverParked(t *testing.T, f *testAbandonFix, relDur string, relSeq uint64,
-	dc int) (release func(), done <-chan struct{}) {
+// testAnsweredEmitParked starts an emission of the PUBREL on its own goroutine, parked past its
+// answered-exchange check and before anything is acquired. release lets it run on; done is closed when
+// it has returned, its action drain included.
+func testAnsweredEmitParked(t *testing.T, f *testAnsweredFix) (release func(), done <-chan struct{}) {
 	t.Helper()
-	r, _ := f.register(t)
 	parked, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var once atomic.Bool
-	seam := func() {
+	mqttTestRetainedPubRelRefusedHook.Set(func(*mqttSession, uint16) bool {
 		if once.CompareAndSwap(false, true) {
 			close(parked)
 			<-resume
 		}
-	}
-	mqttTestPubRelBeforeAdmissionV.Store(&seam)
-	t.Cleanup(func() { mqttTestPubRelBeforeAdmissionV.Store(nil) })
+		return false
+	})
+	t.Cleanup(func() { mqttTestRetainedPubRelRefusedHook.Set(nil) })
+	release = sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(release)
 	go func() {
 		defer close(finished)
-		testDeliverPubRelCorrelated(t, f.e, f.pi, testInflightAckSubject(relDur, relSeq, dc), r.Nonce, r.Dur, r.Seq)
+		testEmitPubRel(f.e, f.seed)
 	}()
-	select {
-	case <-parked:
-	case <-time.After(testCustodyBound):
-		t.Fatal("fixture: the redelivery never reached the seam past its answered-exchange check")
-	}
-	var released atomic.Bool
-	return func() {
-		if released.CompareAndSwap(false, true) {
-			close(resume)
-		}
-	}, finished
+	testAwait(t, parked, "the emission passing its answered-exchange check")
+	return release, finished
 }
 
-// testAnsweredBetweenCheckAndAcquisition runs the PUBCOMP while a redelivery is parked past the
-// callback's check, then — inside the PUBCOMP's first terminal advance, after the conversion —
-// lets the redelivery acquire, be refused at its bind and drain. It returns the frames written
-// and the slot as the PUBCOMP's terminal advance then finds it, and the counter before.
-func testAnsweredBetweenCheckAndAcquisition(t *testing.T, f *testAbandonFix, relDur string,
-	relSeq uint64) (writes int, before, during *mqttInflightRecord) {
-	t.Helper()
-	before, _ = f.register(t)
-	writes = testCountPubRelWrites(t, f.e, func() {
-		release, done := testAnsweredRedeliverParked(t, f, relDur, relSeq, 2)
-		defer release()
+// D1's bind half and D2's terminalization: a PUBCOMP converting the entry AFTER an emission passed its
+// check but BEFORE it acquired. The emission then acquires (the counter moves past the one the handler
+// captured), its bind refuses the terminal reservation, and nothing is written; the terminalization
+// adopts the counter it observes and finishes the slot.
+//
+// Mutation M2: delete the kind refusal in bindRetainedPubRelLocked -> a PUBREL frame is written after the
+// PUBCOMP.
+// Mutation M3: in mqttTerminalizeOnPubComp's loop head, adopt only the sequence and state -> the
+// gated reap refuses the stale counter and the slot is never finished.
+func TestMQTTPubCompBetweenCheckAndAcquisitionCompletesTheExchange(t *testing.T) {
+	f := testAnsweredReady(t, "answered-between")
+	before := testRealSlot(t, f.e, f.seed)
+	var during *mqttInflightRecord
+	writes := testCountPubRelWrites(t, f.e, func() {
+		release, done := testAnsweredEmitParked(t, f)
 		calls := testAnsweredHoldAdvance(t, f, func() {
 			release()
 			select {
 			case <-done:
 			case <-time.After(testCustodyBound):
-				t.Error("fixture: the released redelivery never returned")
+				t.Error("fixture: the released emission never returned")
 			}
 			f.e.s.finishOwedActions()
-			testCustodyEventually(t, "the refused redelivery's action drains", func() bool {
-				cur, _ := f.register(t)
+			testCustodyEventually(t, "the refused emission's action drains", func() bool {
+				cur := testRealSlot(t, f.e, f.seed)
 				return cur != nil && cur.ActionToken == ""
 			})
-			during, _ = f.register(t)
+			during = testRealSlot(t, f.e, f.seed)
 		})
-		f.e.c.mqttProcessPubComp(f.pi)
+		f.e.c.mqttProcessPubComp(f.seed.pi)
 		if calls.Load() == 0 {
 			t.Fatal("fixture: the PUBCOMP's terminal advance never ran")
 		}
 	})
 	if during == nil || during.State != mqttInflightPubRelReady || during.Acq != before.Acq+1 {
-		t.Fatalf("fixture: the redelivery must acquire once AFTER the PUBCOMP captured counter %d, "+
+		t.Fatalf("fixture: the emission must acquire once AFTER the PUBCOMP captured counter %d, "+
 			"leaving the slot pubrel_ready at %d; got %+v", before.Acq, before.Acq+1, during)
 	}
-	return writes, before, during
-}
-
-// D1's bind half and D2's terminalization: a PUBCOMP converting the entry AFTER a redelivery passed
-// the callback's check but BEFORE it acquired. The redelivery then acquires (the counter moves past
-// the one the handler captured), its bind refuses the terminal reservation, and nothing is written;
-// the terminalization adopts the counter it observes and finishes the slot.
-//
-// Mutation M2: delete the answeredByPubComp refusal in bindActionToPubRelLocked -> a PUBREL frame
-// is written after the PUBCOMP.
-// Mutation M3: in mqttTerminalizeOnPubComp's loop head, adopt only the sequence and state -> the
-// gated reap refuses the stale counter and the slot is never finished.
-func TestMQTTPubCompBetweenCheckAndAcquisitionCompletesTheExchange(t *testing.T) {
-	f, relDur, relSeq := testAnsweredReady(t, mqttInflightSourceComplete)
-	writes, _, _ := testAnsweredBetweenCheckAndAcquisition(t, f, relDur, relSeq)
 	if writes != 0 {
 		t.Fatalf("a PUBREL the client already answered was written %d times after its PUBCOMP [MQTT-4.3.3]", writes)
 	}
@@ -240,82 +205,36 @@ func TestMQTTPubCompBetweenCheckAndAcquisitionCompletesTheExchange(t *testing.T)
 //
 // Mutation M3 (as above).
 func TestMQTTTerminalizeAdoptsTheObservedCounterOnATerminalSlot(t *testing.T) {
-	f, relDur, relSeq := testAnsweredReady(t, mqttInflightSourceUnknown)
+	f := testAnsweredReady(t, "answered-terminal")
 	e := f.e
-	testRetainedCleanupPacing(e, func(int) time.Duration { return testRetainedNeverOnItsOwn })
-	stale, staleSeq := f.register(t)
-	ref := *mqttSlotRefFromRecord(f.subject, staleSeq, stale)
-	if n := testAnsweredRedeliver(t, f, relDur, relSeq, 2); n != 1 {
-		t.Fatalf("fixture: an unanswered redelivery must be written, got %d", n)
+	stale, smsg, err := e.asm.loadInflightRecord(f.seed.subject)
+	if err != nil || stale == nil || smsg == nil {
+		t.Fatalf("loading the slot: %+v (%v)", stale, err)
 	}
-	e.s.finishOwedActions()
-	testCustodyEventually(t, "the redelivery's action drains", func() bool {
-		cur, _ := f.register(t)
-		return cur != nil && cur.ActionToken == ""
-	})
-	e.c.mqttProcessPubComp(f.pi)
-	testCustodyEventually(t, "PUBCOMP retains the terminal slot (source Unknown)", func() bool {
-		cur, _ := f.register(t)
-		return cur != nil && cur.State == mqttInflightPubRelTerminal
-	})
-	cur, _ := f.register(t)
-	if cur.Acq == ref.acq {
-		t.Fatalf("fixture: the reference must predate the redelivery's acquisition (both %d)", cur.Acq)
+	ref := *mqttSlotRefFromRecord(f.seed.subject, smsg.Sequence, stale)
+	if n := testAnsweredReemit(t, f); n != 1 {
+		t.Fatalf("fixture: an unanswered exchange's PUBREL must be written, got %d", n)
 	}
-	testRetainedSourceState(e, nil)
+	testActionDrained(t, e, f.seed.pi)
+	testCompleteStored(t, e, f.seed)
+	if cur := testRealSlot(t, e, f.seed); cur.Acq == ref.acq {
+		t.Fatalf("fixture: the reference must predate the second emission's acquisition (both %d)", cur.Acq)
+	}
 	if res := e.sess.mqttTerminalizeOnPubComp(ref); res.outcome != mqttTerminalDone {
 		t.Fatalf("a terminal slot observed afresh must be finished whatever counter the reference "+
 			"captured: outcome %v (recorded %v)", res.outcome, res.recorded)
 	}
-	if r, _ := f.register(t); r != nil {
+	if r := testRealSlot(t, e, f.seed); r != nil {
 		t.Fatalf("the terminal slot survived its finalization: %+v", r)
 	}
 }
 
-// D2, the retained owner (the measured TestMQTTDrainBarrierFailsClosed hold): the PUBCOMP retains
-// the slot for a source that may re-offer and enrolls the owner from the handler's captured
-// reference, which predates the redelivery's acquisition. Once the source settles, the owner
-// adopts the counter it observes and finishes the slot.
-//
-// Mutation M4: in attemptRetainedCleanup, adopt only the sequence and state -> every owner attempt
-// is refused by the gated reap and the identifier stays excluded.
-func TestMQTTRetainedTerminalCleanupAdoptsTheObservedCounter(t *testing.T) {
-	f, relDur, relSeq := testAnsweredReady(t, mqttInflightSourceUnknown)
-	e := f.e
-	testRetainedCleanupPacing(e, func(int) time.Duration { return 10 * time.Millisecond })
-	writes, _, during := testAnsweredBetweenCheckAndAcquisition(t, f, relDur, relSeq)
-	if writes != 0 {
-		t.Fatalf("a PUBREL the client already answered was written %d times after its PUBCOMP", writes)
-	}
-	testCustodyEventually(t, "PUBCOMP retains the terminal slot under an owner", func() bool {
-		cur, _ := f.register(t)
-		return cur != nil && cur.State == mqttInflightPubRelTerminal && testRetainedOwner(e) != nil
-	})
-	w := testRetainedOwner(e)
-	e.sess.mu.Lock()
-	ownerAcq := w.ref.acq
-	e.sess.mu.Unlock()
-	if ownerAcq == during.Acq {
-		t.Fatalf("fixture: the owner must hold the counter captured before the acquisition, got %d", ownerAcq)
-	}
-	testRetainedSourceState(e, nil)
-	testCustodyEventually(t, "the owner attempts over the settled source", func() bool {
-		return testRetainedOwnerAttempts(e) > 2 || testRetainedOwner(e) == nil
-	})
-	testRetainedConverged(t, f, "the owner adopts the observed counter and finishes the slot")
-}
-
-// testAckReleaseFix admits one ordinary (QoS 2) delivery whose refused PUBREC the test will process.
+// testAckReleaseFix admits one stored QoS 2 delivery whose refused PUBREC the test will process.
 func testAckReleaseFix(t *testing.T, name string) (*testInflightEnv, uint16, string) {
 	t.Helper()
 	e := testNewInflightEnv(t, name)
-	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
-	dur := e.sess.idHash + "_plain"
-	sseq, reply := e.publishOfferedSource(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
-	e.sess.mu.Lock()
-	e.sess.c = e.c
-	e.sess.mu.Unlock()
+	testReadyForRealPubRelDelivery(t, e)
+	pi := e.trackStored(t, 2)
 	return e, pi, mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 }
 
@@ -425,68 +344,4 @@ func TestMQTTAcknowledgedReleaseExhaustsToTheContinuation(t *testing.T) {
 		_, smsg, err := e.asm.loadInflightRecord(subject)
 		return err == nil && smsg == nil
 	})
-}
-
-// D1, the delegated arm (holistic review round 1). A redelivery that ACQUIRED and has not bound yet
-// is parked; the client's PUBCOMP then runs to completion: the slot carries that redelivery's live
-// token, so the completion pends its drain (HeldByAction) and the handler hands the cleanup to that
-// local action and releases the terminal reservation. The resumed redelivery finds no reservation
-// to refuse it — the action itself carries the answer, and nothing is written.
-//
-// Mutation M8: answerLocalActionLocked delegates without marking the action -> the resumed
-// redelivery binds over the empty identifier and writes a PUBREL after the PUBCOMP.
-func TestMQTTPubCompDelegatedToAnAcquiredRedeliveryWritesNothing(t *testing.T) {
-	f, relDur, relSeq := testAnsweredReady(t, mqttInflightSourceComplete)
-	e := f.e
-	r, _ := f.register(t)
-	parked, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var once atomic.Bool
-	seam := func() {
-		if once.CompareAndSwap(false, true) {
-			close(parked)
-			<-resume
-		}
-	}
-	mqttTestBeforePubRelPromotionV.Store(&seam)
-	t.Cleanup(func() { mqttTestBeforePubRelPromotionV.Store(nil) })
-	var released atomic.Bool
-	release := func() {
-		if released.CompareAndSwap(false, true) {
-			close(resume)
-		}
-	}
-	t.Cleanup(release)
-	writes := testCountPubRelWrites(t, e, func() {
-		go func() {
-			defer close(finished)
-			testDeliverPubRelCorrelated(t, e, f.pi, testInflightAckSubject(relDur, relSeq, 2), r.Nonce, r.Dur, r.Seq)
-		}()
-		select {
-		case <-parked:
-		case <-time.After(testCustodyBound):
-			t.Fatal("fixture: the redelivery never acquired and reached the promotion seam")
-		}
-		if cur, _ := f.register(t); cur == nil || cur.ActionToken == "" || cur.Acq != r.Acq+1 {
-			t.Fatalf("fixture: the parked redelivery must hold a live acquisition, got %+v", cur)
-		}
-		e.c.mqttProcessPubComp(f.pi)
-		e.sess.mu.Lock()
-		resident := e.sess.pendingPubRel[f.pi]
-		e.sess.mu.Unlock()
-		if resident != nil {
-			t.Fatalf("fixture: the PUBCOMP must have delegated to the local action and released its "+
-				"reservation, got %+v", resident)
-		}
-		release()
-		select {
-		case <-finished:
-		case <-time.After(testCustodyBound):
-			t.Fatal("the resumed redelivery never returned")
-		}
-	})
-	if writes != 0 {
-		t.Fatalf("a PUBREL the client already answered was written %d times after its PUBCOMP [MQTT-4.3.3]", writes)
-	}
-	e.s.finishOwedActions()
-	testAnsweredConverged(t, f, "the delegated drain finishes the answered exchange")
 }

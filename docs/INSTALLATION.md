@@ -39,7 +39,12 @@ a backup
 ([Conformance](CONFORMANCE.md#a-power-loss-can-leave-an-r1-batch-partially-applied--upstream)).
 With `1s` the same can still happen, but normally only to the last second or so of writes.
 That is no upper limit: the next sync is timed from the end of the previous one, so a slow
-or stalled disk leaves more unsynced. It cost no measurable publishing throughput in one
+or stalled disk leaves more unsynced. Rarely a record that is often rewritten is lost
+whole, its older versions too
+([issue #339](https://github.com/nberlee/mqtt-nats-broker/issues/339)); a client whose
+session it belongs to is refused then
+([Troubleshooting](TROUBLESHOOTING.md#after-a-power-loss-on-a-single-server)). The setting
+cost no measurable publishing throughput in one
 run. A crash of the NATS server or the broker alone loses nothing this way.
 
 Set `sync_interval: always` instead only where acknowledged state must survive a power

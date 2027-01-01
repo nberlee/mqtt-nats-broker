@@ -105,8 +105,7 @@ func TestUnitCOrdinarySourceReplyShape(t *testing.T) {
 // independently asserted. The no-fact fixture contains no disposal or source owner.
 func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 	for _, abandoned := range []bool{false, true} {
-		// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-		for _, qos := range []byte{2} {
+		for _, qos := range []byte{1} { // a register names a source at QoS 1 alone
 			t.Run(fmt.Sprintf("fact=%v/qos=%d", abandoned, qos), func(t *testing.T) {
 				f, r, seq := testUnitCTerminalSource(t, qos, abandoned)
 				sess := f.e.sess
@@ -123,6 +122,15 @@ func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 					f.e.asm.mu.Unlock()
 					rel := sess.mintSlotRelease(f.subject, r, seq)
 					d := mqttSlotDeletePublishTerminal
+					// An abandoned shared source was handed back to its group, and that proof stands in for a
+					// completion this member can never have. Without it the source contract is the same.
+					if rel.handBack.permits(f.subject, seq, r) != abandoned {
+						t.Fatalf("source=%v: the hand-back's proof is minted: %v, want %v", state, !abandoned, abandoned)
+					}
+					if abandoned && !mqttSlotDestructionAdmitted(r, ref, d, f.subject, seq, rel) {
+						t.Fatalf("source=%v: the hand-back's proof did not admit the deletion", state)
+					}
+					rel.handBack = mqttHandBackTerminalProof{}
 					if mqttValidateInflightShape(r) != nil || ref.seq != seq || !ref.matchesRecord(r) ||
 						!mqttInflightTransitionAllowed(d, r.State) || ref.acq != r.Acq || r.ActionToken != _EMPTY_ ||
 						!rel.permits(f.subject, r, seq, d) {
@@ -141,7 +149,7 @@ func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 // M-C24: submission and timeout mint no proof. A confirmed ACK can establish
 // completion even before a subsequent source read reflects the acknowledgement.
 func TestUnitCSourceCompletionRequiresConfirmation(t *testing.T) {
-	f, r, seq := testUnitCTerminalSource(t, 2, false)
+	f, r, seq := testUnitCTerminalSource(t, 1, false)
 	state := mqttInflightSourceLive
 	calls := 0
 	ackErr := errors.New("confirmation timed out")
@@ -188,11 +196,12 @@ func TestUnitCSourceCompletionRequiresConfirmation(t *testing.T) {
 }
 
 // M-C57 substrate: no delivery reply is supplied to the stage. Its only usable
-// handle is the register's persisted reply, distinct from the denial-attempt reply.
+// handle is the register's persisted reply, distinct from the denial-attempt reply. A denied delivery's
+// source went back to its group: the stage settles without acknowledging it on either reply.
 func TestUnitCTerminalStageUsesDurableReply(t *testing.T) {
 	for _, abandoned := range []bool{false, true} {
 		t.Run(fmt.Sprint(abandoned), func(t *testing.T) {
-			f, r, seq := testUnitCTerminalSource(t, 2, abandoned)
+			f, r, seq := testUnitCTerminalSource(t, 1, abandoned)
 			want := r.SourceAckReply
 			if abandoned && want == f.exchange(t).Abandoned.Reply {
 				t.Fatal("fixture does not distinguish register reply from fact reply")
@@ -210,6 +219,19 @@ func TestUnitCTerminalStageUsesDurableReply(t *testing.T) {
 			}
 			f.e.asm.mu.Unlock()
 			sess := f.e.sess
+			if abandoned {
+				if !sess.settleTerminalSource(f.subject, seq, r) || got != _EMPTY_ {
+					t.Fatalf("the handed-back source did not settle, or was acknowledged on %q", got)
+				}
+				if cur, _ := f.register(t); cur == nil {
+					t.Fatal("source settlement deleted its carrier")
+				}
+				rel := sess.mintSlotRelease(f.subject, r, seq)
+				if !mqttSlotDestructionAdmitted(r, mqttSlotRefFromRecord(f.subject, seq, r), mqttSlotDeletePublishTerminal, f.subject, seq, rel) {
+					t.Fatal("the hand-back's proof did not reach the deletion boundary")
+				}
+				return
+			}
 			if sess.settleTerminalSource(f.subject, seq, r) || got != want {
 				t.Fatalf("timeout settled or wrong durable reply: %q want %q", got, want)
 			}
@@ -285,7 +307,7 @@ func TestUnitCSourceReplySurvivesReplacement(t *testing.T) {
 // the register's own work, but it is no proof for a restored QoS 1 entry of the same source at
 // another identifier: the client may still hold that entry, so its record stays owed.
 func TestAnExpiredSourceNeverProvesARecoveryRecord(t *testing.T) {
-	f, r, seq := testUnitCTerminalSource(t, 2, false)
+	f, r, seq := testUnitCTerminalSource(t, 1, false)
 	_ = f.e.asm.jsa.deleteMsg(mqttStreamName, r.Seq, true) // the fixture's source may be absent already
 	if state, absent := f.e.asm.inflightSourceClass(r); state != mqttInflightSourceComplete || !absent {
 		t.Fatalf("fixture: the source is not gone by absence alone: %v %v", state, absent)
@@ -306,27 +328,54 @@ func TestAnExpiredSourceNeverProvesARecoveryRecord(t *testing.T) {
 }
 
 // TestAConfirmedPubRecProvesTheWaitingRecoveryRecord: a restored QoS 1 entry waits on its source,
-// which an acting QoS 2 exchange at another identifier maps. That exchange's PUBREC confirms the
-// source acknowledgement, after which no offer of the source follows: the confirmation itself
+// which a QoS 2 exchange of the session's window maps at another identifier. That exchange's answers
+// let the source acknowledgement go, after which no offer of the source follows: its confirmation
 // resolves the waiting entry, rather than leaving its identifier and unit held with nothing to send.
+// An older delivery stays unanswered, so the consumer's acknowledgement floor proves nothing meanwhile.
 func TestAConfirmedPubRecProvesTheWaitingRecoveryRecord(t *testing.T) {
-	f := testAbandonAdmitted(t, "pubrec-proves-recovery", 2)
-	e := f.e
-	e.asm.mu.Lock()
-	e.asm.testInflightSourceAck = func(string) error { return nil }
-	e.asm.mu.Unlock()
-	e.sess.mu.Lock()
-	x := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: f.pi + 100, N: testQoS1CkNonce('q'), U: testRealPubRelSrcDur, Q: f.sseq}
-	e.sess.recSetLocked().bySrc[mqttDeferredKey{jsDur: x.U, sseq: x.Q}] = &mqttRecEntry{e: x, state: mqttRecBlocked}
-	e.sess.mu.Unlock()
-	defer func() { e.sess.mu.Lock(); e.sess.fastRec = nil; e.sess.mu.Unlock() }()
-	if err := e.c.mqttProcessPubRec(f.pi, mqttReasonSuccess); err != nil {
-		t.Fatal(err)
+	const id, topic = "pubrec-proves-recovery", "recovery/proof"
+	o := testMQTTDefaultOptions()
+	s := testMQTTRunServer(t, o)
+	defer testMQTTShutdownServer(s)
+	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	defer c.Close()
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: topic, qos: 2}}, []byte{2})
+	testMQTTFlush(t, c, nil, r)
+	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	defer pc.Close()
+	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTPublish(t, pc, pr, 2, false, false, topic, 1, []byte("older"))
+	testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQoS2, []byte("older"))
+	testMQTTPublish(t, pc, pr, 2, false, false, topic, 2, []byte("mapped"))
+	pi := testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQoS2, []byte("mapped"))
+
+	sess := testMQTTResidentSession(t, s, id)
+	sess.mu.Lock()
+	var src mqttDeferredKey
+	if e := sess.win.t.byPI[pi]; e != nil {
+		src = mqttDeferredKey{jsDur: e.rec.U, sseq: e.rec.Q}
 	}
-	testCustodyEventually(t, "the PUBREC's confirmed acknowledgement proves the waiting entry", func() bool {
-		e.sess.mu.Lock()
-		defer e.sess.mu.Unlock()
-		rec := e.sess.recLocked(x.U, x.Q)
+	x := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: pi + 100, N: testQoS1CkNonce('q'), U: src.jsDur, Q: src.sseq}
+	sess.fastRecoveryAcceptLocked([]mqttQoS1CheckpointEntry{x})
+	sess.maybeCompleteFastRecoveryLocked()
+	rec := sess.recLocked(x.U, x.Q)
+	waits := src.sseq != 0 && rec != nil && rec.state == mqttRecBlocked && rec.owed()
+	sess.mu.Unlock()
+	if !waits {
+		t.Fatalf("fixture: the restored entry does not wait on the window's exchange %d of source %+v", pi, src)
+	}
+	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
+	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
+	testCustodyEventually(t, "the consumer took the source's acknowledgement and waits for the older delivery alone", func() bool {
+		ci, err := sess.jsa.lookupConsumer(mqttStreamName, src.jsDur)
+		return err == nil && ci != nil && ci.NumAckPending == 1 && ci.AckFloor.Stream < src.sseq
+	})
+	testCustodyEventually(t, "the source's confirmed acknowledgement proves the waiting entry", func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		rec := sess.recLocked(x.U, x.Q)
 		return rec == nil || rec.state == mqttRecProven
 	})
 }

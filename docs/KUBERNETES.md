@@ -32,15 +32,15 @@ manifests set `MQTTNB_STREAM_REPLICAS` to `3` in their Deployment; change it to 
 cluster size. The shared-pod values set it to the NATS chart's cluster size. Set it
 before the first start: existing streams keep the count they were created with.
 
-To check what a running deployment has, ask NATS about the six broker-owned streams,
+To check what a running deployment has, ask NATS about the five broker-owned streams,
 for example with the `nats` CLI as the broker's service user:
 
 ```sh
 nats stream info '$MQTT_sess' --json | jq .config.num_replicas
 ```
 
-All six streams carry the same count; `$MQTT_sess`, `$MQTT_msgs`, `$MQTT_out` and
-`$MQTT_rmsgs` are four of them ([Operations](OPERATIONS.md#the-six-streams)).
+All five streams carry the same count; `$MQTT_sess`, `$MQTT_msgs` and
+`$MQTT_rmsgs` are three of them ([Operations](OPERATIONS.md#the-five-streams)).
 
 ## Probes and shutdown
 
@@ -102,7 +102,7 @@ The procedures are in [Operations](OPERATIONS.md#backup-and-restore) and
   from, then end the hold.
 - **Resetting the streams across a format change**: hold at zero, delete every `data-`
   claim, deploy the new release under the hold, end it. This discards everything the
-  embedded servers store, so it applies only when they hold nothing but the six
+  embedded servers store, so it applies only when they hold nothing but the five
   broker-owned streams (the chart's configuration; the broker does not check it). An
   embedded configuration that stores other streams has no supported reset across a
   format change ([Conformance](CONFORMANCE.md#backup-and-restore-what-the-procedures-leave)).

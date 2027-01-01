@@ -227,7 +227,7 @@ var testDeliveryOps = append(append([]string(nil), testAdmitOps...), testAcquire
 // contention while its incarnation began retiring makes no further attempt; its deliveries are
 // abandoned unacknowledged and recorded withheld, and arrive once after the reopen.
 func TestRetirementStopsABatchAdmissionAtItsNextAttempt(t *testing.T) {
-	r := newTestStopRig(t, "rs-batch", 2)
+	r := newTestStopRig(t, "rs-batch", 1)
 	r.hooks(func(op string, n int, _ *mqttAuthorityTransition) {
 		if op == "op-admit-publishes" && r.tr.Load() == nil {
 			r.stale()
@@ -249,7 +249,7 @@ func TestRetirementStopsABatchAdmissionAtItsNextAttempt(t *testing.T) {
 // ladder; its first attempt loses to contention as the incarnation begins retiring, and no second
 // attempt is made.
 func TestRetirementStopsTheSingleAdmissionLadderAtItsNextAttempt(t *testing.T) {
-	r := newTestStopRig(t, "rs-ladder", 2)
+	r := newTestStopRig(t, "rs-ladder", 1)
 	r.hooks(func(op string, _ int, _ *mqttAuthorityTransition) {
 		if op == "op-admit-publish" && r.tr.Load() == nil {
 			r.stale()
@@ -270,7 +270,7 @@ func TestRetirementStopsTheSingleAdmissionLadderAtItsNextAttempt(t *testing.T) {
 // its re-read of the register fails as the incarnation begins retiring; the read failure's loop
 // back meets the stop, and no second attempt is made.
 func TestRetirementStopsTheLadderAfterAFailedReread(t *testing.T) {
-	r := newTestStopRig(t, "rs-reread", 2)
+	r := newTestStopRig(t, "rs-reread", 1)
 	var armed atomic.Value // the register subject whose next read fails
 	as := r.ss.asm
 	as.mu.Lock()
@@ -316,7 +316,7 @@ func TestRetirementStopsTheLadderAfterAFailedReread(t *testing.T) {
 // the incarnation begins retiring. Neither the prefix (a recursive segment starting inside the
 // failed attempt), nor the occupant's single ladder, nor the suffix starts.
 func TestRetirementStopsTheSegmentsOfASplitBatch(t *testing.T) {
-	r := newTestStopRig(t, "rs-split", 2)
+	r := newTestStopRig(t, "rs-split", 1)
 	sess := r.ss
 	var singles atomic.Int32
 	mqttTestAdmissionBatchSingleHook.Set(func(s *mqttSession, _ string) {
@@ -396,7 +396,7 @@ func testOccupyRegister(r *testStopRig, subject string) {
 // attempt to contention as the incarnation begins retiring; no further acquisition starts, and
 // nothing is transmitted.
 func TestRetirementStopsABatchAcquisitionAtItsNextAttempt(t *testing.T) {
-	r := newTestStopRig(t, "rs-acq-batch", 2)
+	r := newTestStopRig(t, "rs-acq-batch", 1)
 	r.hooks(func(op string, _ int, _ *mqttAuthorityTransition) {
 		if op == "op-acquire-publishes" && r.tr.Load() == nil {
 			r.stale()
@@ -420,7 +420,7 @@ func TestRetirementStopsABatchAcquisitionAtItsNextAttempt(t *testing.T) {
 func TestRetirementStopsASingleAcquisitionAtItsNextAttempt(t *testing.T) {
 	for _, last := range []int{1, mqttForegroundAcquireAttempts + 2} {
 		t.Run(fmt.Sprintf("attempt %d", last), func(t *testing.T) {
-			r := newTestStopRig(t, fmt.Sprintf("rs-acq-single-%d", last), 2)
+			r := newTestStopRig(t, fmt.Sprintf("rs-acq-single-%d", last), 1)
 			r.hooks(func(op string, n int, _ *mqttAuthorityTransition) {
 				if op == "op-acquire-publish" && r.tr.Load() == nil {
 					r.stale()
@@ -533,7 +533,7 @@ func (st *testHeldStop) wait(t *testing.T) {
 // TestRetirementStopsTheCallbacksRemainingOffers: the callback processing a run of held offers stops
 // before the next one once its incarnation begins retiring; the rest are recorded withheld.
 func TestRetirementStopsTheCallbacksRemainingOffers(t *testing.T) {
-	r := newTestStopRig(t, "rs-offers", 2)
+	r := newTestStopRig(t, "rs-offers", 1)
 	st := testStopAtHeldOffers(t, r, false)
 	const n = 12
 	r.backlog(n)
@@ -554,7 +554,7 @@ func TestRetirementStopsTheCallbacksRemainingOffers(t *testing.T) {
 // closed cycle — and each is recorded withheld although the tracker is no longer closing.
 // Callbacks dispatched after the reopen serve normally.
 func TestRetirementStopStandsAcrossAReopen(t *testing.T) {
-	r := newTestStopRig(t, "rs-reopen", 2)
+	r := newTestStopRig(t, "rs-reopen", 1)
 	st := testStopAtHeldOffers(t, r, true)
 	const n = 12
 	r.backlog(n)
@@ -571,7 +571,7 @@ func TestRetirementStopStandsAcrossAReopen(t *testing.T) {
 // TestRetirementStopsACollectedDeliveryBeforeItsAdmission: one collected delivery reaches its flush
 // as the incarnation begins retiring; no admission starts and it is abandoned.
 func TestRetirementStopsACollectedDeliveryBeforeItsAdmission(t *testing.T) {
-	r := newTestStopRig(t, "rs-flush", 2)
+	r := newTestStopRig(t, "rs-flush", 1)
 	mqttTestDeliveryFlushHook.Set(func(s *mqttSession, n int) {
 		if s == r.ss && n == 1 {
 			r.closeTracker()
@@ -591,7 +591,7 @@ func TestRetirementStopsACollectedDeliveryBeforeItsAdmission(t *testing.T) {
 // TestRetirementStopsAnAdmittedDeliveryBeforeItsAcquisition: the incarnation begins retiring once a
 // delivery is admitted and before its section acquires; no acquisition starts.
 func TestRetirementStopsAnAdmittedDeliveryBeforeItsAcquisition(t *testing.T) {
-	r := newTestStopRig(t, "rs-admitted", 2)
+	r := newTestStopRig(t, "rs-admitted", 1)
 	admitted := func(s *mqttSession, _ uint16) {
 		if s == r.ss {
 			r.closeTracker()
@@ -609,7 +609,7 @@ func TestRetirementStopsAnAdmittedDeliveryBeforeItsAcquisition(t *testing.T) {
 // TestRetirementStopsASingletonSectionBeforeItsTransmission: the incarnation begins retiring once a
 // singleton section's acquisition has landed; nothing is transmitted, no intent recorded.
 func TestRetirementStopsASingletonSectionBeforeItsTransmission(t *testing.T) {
-	r := newTestStopRig(t, "rs-transmit", 2)
+	r := newTestStopRig(t, "rs-transmit", 1)
 	r.hooks(nil, func(op string, _ int, _ *mqttAuthorityTransition, err error) {
 		if op == "op-acquire-publish" && err == nil {
 			r.closeTracker()
@@ -632,7 +632,7 @@ func TestRetirementStopsASingletonSectionBeforeItsTransmission(t *testing.T) {
 // participant fallen out, and the incarnation begins retiring before the flush's writes; the
 // fallen-out participant's single acquisition does not start.
 func TestRetirementStopsAFallOutSectionAfterTheBatch(t *testing.T) {
-	r := newTestStopRig(t, "rs-fallout", 2)
+	r := newTestStopRig(t, "rs-fallout", 1)
 	sess := r.ss
 	var calls atomic.Int32
 	var foreign atomic.Value // the fallen-out participant's register subject
@@ -699,7 +699,7 @@ func TestRetirementStopsAnExpiredDeliverysDisposal(t *testing.T) {
 	ci := &mqttV5ConnInfo{clientID: "rs-expired", cleanStart: false, props: mqttV5PropsSessionExpiryReceiveMax(300, 0)}
 	c, rd := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, rd)
-	testMQTTSubV5(t, c, rd, 1, []mqttV5SubFilter{{topic: "ae/t", opts: 2}}) // the collector is the durable path's
+	testMQTTSubV5(t, c, rd, 1, []mqttV5SubFilter{{topic: "$share/ae/ae/t", opts: 1}}) // the collector is a shared QoS 1 delivery's
 	sess := testMQTTGetClient(t, s, "rs-expired").mqtt.sess
 	c.Close()
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
@@ -719,7 +719,7 @@ func TestRetirementStopsAnExpiredDeliverysDisposal(t *testing.T) {
 		if i == 4 {
 			exp = 2
 		}
-		testMQTTPubV5Props(t, cp, rp, 2, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(exp))
+		testMQTTPubV5Props(t, cp, rp, 1, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(exp))
 	}
 	var tr atomic.Pointer[mqttIncarnationTracker]
 	var disposedWhileClosed atomic.Bool
@@ -903,18 +903,20 @@ func TestRetirementStopsASharedQoS0Transmission(t *testing.T) {
 	testSharedReadOnce(t, r, "m0", false)
 }
 
-// TestRetirementStopKeepsARetransmissionsEvidence: an unanswered delivery's AckWait re-offer is a
-// retransmission; stopped before it is written, it records no intent, and its next transmission
-// still carries DUP.
+// TestRetirementStopKeepsARetransmissionsEvidence: an unanswered delivery's re-offer on the client's next
+// connection is a retransmission; stopped before it is written, it records no intent, and its next
+// transmission still carries DUP.
 func TestRetirementStopKeepsARetransmissionsEvidence(t *testing.T) {
-	r := newTestStopRig(t, "rs-retx", 2)
+	r := newTestStopRig(t, "rs-retx", 1)
 	r.publish(2, 0)
 	r.checkPub("m0", false, false) // left unanswered
+	r.detach()
 	r.hooks(nil, func(op string, _ int, _ *mqttAuthorityTransition, err error) {
 		if op == "op-acquire-publish" && err == nil {
 			r.closeTracker()
 		}
 	})
+	r.connectSubscriber(true)
 	r.waitClosed()
 	time.Sleep(500 * time.Millisecond)
 	if d := r.transmits.Load() - r.sentAt.Load(); d != 0 {
@@ -986,7 +988,7 @@ func testLoseResponse(t *testing.T, r *testStopRig, op string, unresolved bool) 
 // records, and every message still arrives, none twice as a first transmission, once the receipt
 // is decided after the reopen.
 func TestRetirementStopLeavesAnUnresolvedBatchToItsContinuity(t *testing.T) {
-	r := newTestStopRig(t, "rs-unresolved", 2)
+	r := newTestStopRig(t, "rs-unresolved", 1)
 	verdicts := make(chan mqttTransitionVerdict, 64)
 	mqttTestAdmissionBatchSettledHook.Set(func(s *mqttSession, _ []string, v mqttTransitionVerdict) {
 		if s == r.ss {
@@ -1026,7 +1028,7 @@ func TestRetirementStopLeavesAnUnresolvedBatchToItsContinuity(t *testing.T) {
 // transmitted, no further acquisition starts, the landed token is drained, and the message arrives
 // once after the reopen.
 func TestRetirementStopLeavesAnAmbiguousAcquisitionToItsResolver(t *testing.T) {
-	r := newTestStopRig(t, "rs-ambiguous", 2)
+	r := newTestStopRig(t, "rs-ambiguous", 1)
 	var subj atomic.Value
 	admitted := func(s *mqttSession, pi uint16) {
 		if s == r.ss {
@@ -1058,7 +1060,7 @@ func TestRetirementStopLeavesAnAmbiguousAcquisitionToItsResolver(t *testing.T) {
 // ladder's give-up meets the cancellation and keeps the identifier reserved or excluded until the
 // store's truth settles it.
 func TestRetirementStopLeavesACancelledAllocationReserved(t *testing.T) {
-	r := newTestStopRig(t, "rs-cancelled", 2)
+	r := newTestStopRig(t, "rs-cancelled", 1)
 	var pi atomic.Int32
 	r.hooks(func(op string, _ int, at *mqttAuthorityTransition) {
 		if op != "op-admit-publish" || r.tr.Load() != nil {
@@ -1139,7 +1141,7 @@ func TestRetirementStopsADirectExpiryDisposal(t *testing.T) {
 // makes its first attempt, which adopts the landed register (its entry is kept, not abandoned);
 // nothing after it starts.
 func TestRetirementLetsALandedBatchSettle(t *testing.T) {
-	r := newTestStopRig(t, "rs-readback", 2)
+	r := newTestStopRig(t, "rs-readback", 1)
 	var armed, failed atomic.Value
 	as := r.ss.asm
 	as.mu.Lock()
@@ -1415,7 +1417,7 @@ func TestDeliveryOfferStartsNoWorkAfterAStoppingFlush(t *testing.T) {
 			if isFlush(x) {
 				calls++
 			}
-			if callName(x) == "awaitTransmissionGatesThen" {
+			if callName(x) == "awaitTransmissionGates" {
 				for _, a := range x.Args {
 					if sel, ok := a.(*ast.SelectorExpr); ok && sel.Sel.Name == "flushLasts" {
 						gateValues++
@@ -1554,7 +1556,7 @@ func testStopAfterPrecedingFlush(t *testing.T, r *testStopRig, inject, undo func
 // testStoppedContinuation runs one continuation witness: site must not start once the flush ahead
 // of it ended the lifecycle, and every message arrives after the reopen.
 func testStoppedContinuation(t *testing.T, id, site string, inject, undo func(r *testStopRig, sub *subscription, sseq uint64, reply string)) {
-	r := newTestStopRig(t, id, 2)
+	r := newTestStopRig(t, id, 1)
 	st := testStopAfterPrecedingFlush(t, r,
 		func(sub *subscription, sseq uint64, reply string) { inject(r, sub, sseq, reply) },
 		func(sub *subscription, sseq uint64, reply string) { undo(r, sub, sseq, reply) })
@@ -1653,7 +1655,7 @@ func TestRetirementStopStillSettlesADeclinedDrainOffer(t *testing.T) {
 		return false
 	})
 	t.Cleanup(func() { mqttTestSourceAckDropHook.Set(nil) })
-	r := newTestStopRig(t, "rs-drain-settle", 2)
+	r := newTestStopRig(t, "rs-drain-settle", 1)
 	st := testStopAfterPrecedingFlush(t, r,
 		func(sub *subscription, _ uint64, _ string) {
 			if r.ss.drainByDur == nil {

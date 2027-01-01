@@ -22,8 +22,7 @@ import (
 
 // A COMPLETION LEAVES ITS HOLDS RELEASE-OWED (issue #107 7c-lc, as amended).
 //
-// An admitted obligation takes an edge on its source consumer (and, at QoS 2, on the canonical
-// PUBREL consumer). The client's answer that ENDS it (a PUBACK, a PUBCOMP, a refused PUBREC, the
+// An obligation can hold an edge on its source consumer. The client's answer that ENDS it (a PUBACK, a PUBCOMP, a refused PUBREC, the
 // drain completion after one) does not release those edges in its own batch: the source
 // resource is the record every next admission adds its edge to, so releasing there made each
 // completion defeat the next admission's resource CAS. The release is a later, batched act of

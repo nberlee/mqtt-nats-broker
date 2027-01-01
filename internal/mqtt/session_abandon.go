@@ -42,12 +42,11 @@ import (
 )
 
 // abandonReleasableLocked reports whether a marker of durable is the abandonment's to release: an
-// ordinary non-shared source consumer, not a shared group's, not the PUBREL one.
+// ordinary non-shared source consumer, not a shared group's.
 //
 // Session lock held on entry.
 func (sess *mqttSession) abandonReleasableLocked(durable string) bool {
-	return durable != _EMPTY_ && !mqttIsSharedDurable(durable) &&
-		durable != sess.pubRelDurable()
+	return durable != _EMPTY_ && !mqttIsSharedDurable(durable)
 }
 
 // abandonClaimLocked claims k's one abandonment NAK, reporting whether it was still unclaimed.
@@ -75,6 +74,7 @@ func (sess *mqttSession) abandonLocked() []string {
 	}
 	sess.abandoned = true
 	sess.stopWithheldWakeLocked()
+	sess.stopWindowLocked() // the record has another owner: what this window still waits for is that one's to read
 	own := sess.markerOwnershipLocked()
 	var keys []mqttDeferredKey
 	for k := range sess.deferred {

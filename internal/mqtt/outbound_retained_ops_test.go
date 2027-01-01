@@ -26,64 +26,6 @@ import (
 // (issue #107 7c). These are the boundary-level oracles; the SUBSCRIBE-route tests exercise the same
 // operations through production.
 
-// testRetainedMaterialize reserves, chunks and seals one copy, returning the READY manifest and
-// its sequence.
-func testRetainedMaterialize(t *testing.T, e *testOutboundEnv, auth *mqttOutboundAuthority, payload, inc string,
-	data []byte, qos byte) (*mqttRetainedManifest, uint64) {
-	t.Helper()
-	mat := &mqttRetainedMaterial{Topic: "rt/" + payload, QoS: qos, Data: data}
-	slices, err := mqttRetainedChunkPlan(data, 0)
-	if err != nil {
-		t.Fatalf("chunk plan: %v", err)
-	}
-	m, _, err := e.asm.jsa.opReserveRetainedPayload(e.id, e.epoch, "rsv-"+payload, "op-rsv-"+payload,
-		auth.Gen, auth.Tenure, inc, payload, mat, uint64(len(slices)))
-	if err != nil {
-		t.Fatalf("reserving payload %q was refused: %v", payload, err)
-	}
-	_, mSeq, err := e.asm.jsa.loadRetainedManifest(e.id, e.epoch, auth.Gen, payload)
-	if err != nil {
-		t.Fatalf("the reserved manifest does not load back: %v", err)
-	}
-	if len(slices) > 0 {
-		m, _, err = e.asm.jsa.opWriteRetainedChunks("chk-"+payload, "op-chk-"+payload, auth.Tenure, m, mSeq, slices)
-		if err != nil {
-			t.Fatalf("writing payload %q's chunks was refused: %v", payload, err)
-		}
-		_, mSeq, _ = e.asm.jsa.loadRetainedManifest(e.id, e.epoch, auth.Gen, payload)
-	}
-	_, _, err = e.asm.jsa.opSealRetainedPayload("seal-"+payload, "op-seal-"+payload, auth.Tenure, m, mSeq)
-	if err != nil {
-		t.Fatalf("sealing payload %q was refused: %v", payload, err)
-	}
-	m, mSeq, err = e.asm.jsa.loadRetainedManifest(e.id, e.epoch, auth.Gen, payload)
-	if err != nil || m.State != mqttManifestReady {
-		t.Fatalf("the sealed manifest is %+v (%v), want READY", m, err)
-	}
-	return m, mSeq
-}
-
-// testRetainedRegister is a retained register at its publish for one allocation.
-func testRetainedRegister(pi uint16, m *mqttRetainedManifest) *mqttInflightRecord {
-	return freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, QoS: m.QoS, Nonce: mqttNewInflightNonce(),
-		Payload: m.Payload, Digest: m.Digest,
-	})
-}
-
-func testRetainedAdmit(t *testing.T, e *testOutboundEnv, auth *mqttOutboundAuthority, pi uint16,
-	m *mqttRetainedManifest, mSeq uint64) *mqttInflightRecord {
-	t.Helper()
-	reg := testRetainedRegister(pi, m)
-	if _, err := e.asm.jsa.opAdmitRetained(&mqttAdmitRetainedRequest{
-		ID: e.id, Epoch: e.epoch, Txn: "adm-" + m.Payload, Op: "op-adm-" + m.Payload,
-		Gen: auth.Gen, Tenure: auth.Tenure, Register: reg, Manifest: m, ManifestSeq: mSeq,
-	}); err != nil {
-		t.Fatalf("admitting against payload %q was refused: %v", m.Payload, err)
-	}
-	return reg
-}
-
 // TestRetainedMaterializeAndAdmit drives the four acts and asserts what each leaves standing:
 // a READY copy whose chunks reassemble to the snapshot, then an exchange, a retained register with
 // its marker, the payload's retained-material edge, and the manifest naming the exchange.

@@ -342,7 +342,7 @@ func TestRestoreDrainsMustNotReviveARetiredDrain(t *testing.T) {
 	})
 	defer restoreHook()
 
-	sess.restoreDrains(c, nil)
+	sess.restoreDrains(c)
 	restoreHook()
 
 	if !retiredOnce {
@@ -563,7 +563,7 @@ func TestRetirementDisposalRunsAfterTheRecordTransactionIsReleased(t *testing.T)
 			}
 			return resp, err
 		})
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 	restoreStore()
 
 	if ambiguousHits == 0 {
@@ -793,7 +793,7 @@ func TestReconciliationDropRefundsOnlyOnALandedSave(t *testing.T) {
 						}
 						return resp, err
 					})
-				sess.recoverDrains(c, nil)
+				sess.recoverDrains(c)
 				restore()
 				if ambiguousHits == 0 {
 					t.Fatal("the reconciliation save was never made ambiguous, so this arm " +
@@ -801,7 +801,7 @@ func TestReconciliationDropRefundsOnlyOnALandedSave(t *testing.T) {
 						"refund that only happens there")
 				}
 			} else {
-				sess.recoverDrains(c, nil)
+				sess.recoverDrains(c)
 			}
 
 			sess.mu.Lock()
@@ -922,7 +922,7 @@ func TestRetiredDrainMustNotTransmitAPastPubRecSource(t *testing.T) {
 	defer restoreDel()
 
 	// The real delivery subscription, installed the way a resume installs it.
-	sess.restoreDrains(c, nil)
+	sess.restoreDrains(c)
 	c.mu.Lock()
 	sub := c.subs[inbox]
 	c.mu.Unlock()
@@ -1018,7 +1018,7 @@ func TestRetiredDrainBarrierMustBeAtomicWithTheMapDrop(t *testing.T) {
 	restoreDel := setMQTTTestDrainDeleteHook(obs.hook)
 	defer restoreDel()
 
-	sess.restoreDrains(c, nil)
+	sess.restoreDrains(c)
 	c.mu.Lock()
 	sub := c.subs[inbox]
 	c.mu.Unlock()

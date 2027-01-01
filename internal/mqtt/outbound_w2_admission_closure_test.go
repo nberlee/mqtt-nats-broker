@@ -21,47 +21,73 @@ import (
 	"testing"
 )
 
-// An ordinary admission racing its generation's closure (issue #107 WP-F W2, row C1/M1).
+// A register-backed admission racing its generation's closure (issue #107 WP-F W2, row C1/M1).
 //
 // The closure is permanent: once it commits, nothing new may be admitted under the generation it
 // closed, because the closure's enrolment is the complete inventory recovery will work from. An
 // admission that composed against the serving authority and its open ledger, and lost the race to
-// the closure, must therefore leave NOTHING - no register, marker, exchange, resource edge or duty
-// - and must release its custody reservation, so the session's Receive Maximum is not charged for
-// an obligation that does not exist.
+// the closure, must therefore leave NOTHING - no register, marker, exchange, dependency on a stored
+// copy or an acquisition, or duty - and must release its custody reservation, so the session's Receive
+// Maximum is not charged for an obligation that does not exist.
 
-// testAdmitLosesToClosureRig is one ordinary (QoS 2) allocation, tracked and ready to admit at
-// Receive Maximum 1, on a connection whose transport records every byte.
+// testAdmitLosesToClosureRig is one allocation, tracked and ready to admit at Receive Maximum 1, on a
+// connection whose transport records every byte: a shared QoS 1 delivery, or a stored QoS 2 one.
 type testAdmitLosesToClosureRig struct {
 	e     *testInflightEnv
 	pi    uint16
 	nonce string
 	gen   string
 	tc    *testFrameConn
+	admit func(t *testing.T) bool
+	acq   *mqttSharedAcqRef // the acquisition a shared delivery depends on
 }
 
-func testNewAdmitLosesToClosureRig(t *testing.T, clientID string) *testAdmitLosesToClosureRig {
+func testNewAdmitLosesToClosureRig(t *testing.T, clientID string, stored bool) *testAdmitLosesToClosureRig {
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
 	testCustodyRM1(t, e.sess)
-	// Both dependencies claimed by name through the authority, as production claims them before CREATE:
-	// without it readiness refuses before the ladder and no race is ever staged.
-	e.admissionPrerequisites(t, testRealPubRelSrcDur, 2)
+	// What the admission depends on stands before it, as production has it: without that the admission
+	// is refused before the ladder and no race is ever staged.
+	e.installServingAuthority(t)
+	e.acceptUnderServingAuthority(t)
+	r := &testAdmitLosesToClosureRig{e: e}
+	var track func() uint16
+	if stored {
+		ent, _ := e.c.outboundEntitlement()
+		m, seq := testMaterializeCopy(t, e.asm, e.sess.id, e.asm.sessStreamEpoch,
+			&mqttOutboundAuthority{Gen: ent.Gen, Tenure: ent.Tenure}, "pay-closure", "inc-closure", []byte("stored"), 2)
+		track = func() uint16 { return e.sess.trackPublishRetained(2) }
+		r.admit = func(t *testing.T) bool {
+			first, committed := e.sess.admitRetainedCopyOnce(e.c, newMQTTRetainedReplay(nil), mqttRetainedFrame{pi: r.pi,
+				nonce: r.nonce, qos: 2, ent: ent, mat: &mqttRetainedMaterial{Topic: m.Topic, QoS: 2, Data: []byte("stored")}}, m, seq)
+			return first != nil || committed
+		}
+	} else {
+		e.admissionPrerequisites(t, testSharedSrcDur, 1)
+		acq := e.sharedDependency(t, testSharedSrcDur).Acq
+		r.acq = &acq
+		track = func() uint16 {
+			pi, _ := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq, 1), mqttOfferOrigin{})
+			return pi
+		}
+		r.admit = func(t *testing.T) bool {
+			return e.admitTracked(t, r.pi, testSharedSrcDur, testSharedSrcSeq, r.nonce, nil)
+		}
+	}
 	tc := &testFrameConn{}
 	if e.c.nc != nil {
 		t.Fatal("fixture: the rig connection already has a transport")
 	}
 	e.c.nc, e.c.rawConn = tc, tc
 	e.sess.mu.Lock()
-	pi, _ := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq, 1), mqttOfferOrigin{})
-	gen := e.sess.gen
+	r.pi, r.gen, r.tc = track(), e.sess.gen, tc
 	e.sess.mu.Unlock()
-	if pi == 0 {
+	if r.pi == 0 {
 		t.Fatal("fixture: no identifier was allocated")
 	}
-	e.acceptUnderServingAuthority(t)
-	return &testAdmitLosesToClosureRig{e: e, pi: pi, nonce: e.nonceOf(pi), gen: gen, tc: tc}
+	r.nonce = e.nonceOf(r.pi)
+	return r
 }
 
 // closeGeneration commits the production closure of the generation the admission was decided
@@ -77,11 +103,6 @@ func (r *testAdmitLosesToClosureRig) closeGeneration(t *testing.T) error {
 	_, err := testCloseGenerationOp(r.e.asm, r.e.sess.id, r.e.asm.sessStreamEpoch,
 		al.rec.Gen, al.rec.Tenure, al.rec.OwnerTxn)
 	return err
-}
-
-func (r *testAdmitLosesToClosureRig) admit() bool {
-	return r.e.sess.admitInflightPublish(r.e.c, r.pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq,
-		r.nonce, nil)
 }
 
 // requireNothingAdmitted asserts that no member of the admission stands, nothing was written, and
@@ -105,7 +126,11 @@ func (r *testAdmitLosesToClosureRig) requireNothingAdmitted(t *testing.T) {
 	if err != nil || unreadable != 0 {
 		t.Fatalf("enumerating the generation's resources: %v (%d unreadable)", err, unreadable)
 	}
-	if len(res) == 0 {
+	if r.acq != nil {
+		if derr := jsa.sharedReleaseDependants(e.sess.id, epoch, r.gen, *r.acq); derr != nil {
+			t.Fatalf("the acquisition is still depended on after the admission lost to the closure: %v", derr)
+		}
+	} else if len(res) == 0 {
 		t.Fatal("fixture: the generation enumerates no resource, so the edge assertion is vacuous")
 	}
 	for _, rr := range res {
@@ -137,14 +162,20 @@ func (r *testAdmitLosesToClosureRig) requireNothingAdmitted(t *testing.T) {
 	}
 }
 
-// TestOrdinaryAdmissionLosesToAClosure pins the race both ways the store can decide it.
+// TestOrdinaryAdmissionLosesToAClosure pins the race both ways the store can decide it, for each
+// admission a register is written by.
 func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
+	t.Run("shared", func(t *testing.T) { testAdmissionLosesToAClosure(t, false) })
+	t.Run("stored", func(t *testing.T) { testAdmissionLosesToAClosure(t, true) })
+}
+
+func testAdmissionLosesToAClosure(t *testing.T, stored bool) {
 	// The closure commits in the admission's presend window: after every one of the admission's
 	// boundary reads passed, so only the store's own sequence CAS on its batch (the authority's
 	// revision and the generation ledger the closure sealed) can refuse it.
 	t.Run("the closure commits after every boundary check", func(t *testing.T) {
 		t.Parallel()
-		r := testNewAdmitLosesToClosureRig(t, "w2-admit-closure-presend")
+		r := testNewAdmitLosesToClosureRig(t, "w2-admit-closure-presend", stored)
 		jsa := &r.e.asm.jsa
 		var fired atomic.Bool
 		var closeErr error
@@ -169,7 +200,7 @@ func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
 		jsa.testTransitionCommit.Store(&commit)
 		t.Cleanup(func() { jsa.testTransitionCommit.Store(nil) })
 
-		admitted := r.admit()
+		admitted := r.admit(t)
 		if !fired.Load() {
 			t.Fatal("fixture: the admission never reached its presend window, so no race was staged")
 		}
@@ -177,7 +208,7 @@ func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
 			t.Fatalf("fixture: the closure did not commit in the admission's window: %v", closeErr)
 		}
 		if admitted {
-			t.Fatal("an ordinary admission was admitted over its generation's closure")
+			t.Fatal("an admission was admitted over its generation's closure")
 		}
 		if admitErr == nil {
 			t.Fatal("the admission's batch committed over the closure")
@@ -193,7 +224,7 @@ func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
 	// batch reaches the store.
 	t.Run("the closure commits before the store comparisons", func(t *testing.T) {
 		t.Parallel()
-		r := testNewAdmitLosesToClosureRig(t, "w2-admit-closure-precompare")
+		r := testNewAdmitLosesToClosureRig(t, "w2-admit-closure-precompare", stored)
 		jsa := &r.e.asm.jsa
 		var fired atomic.Bool
 		var closeErr, admitErr error
@@ -209,7 +240,7 @@ func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
 		jsa.testTransitionCommit.Store(&commit)
 		t.Cleanup(func() { jsa.testTransitionCommit.Store(nil) })
 
-		admitted := r.admit()
+		admitted := r.admit(t)
 		if !fired.Load() {
 			t.Fatal("fixture: the admission never reached its commit, so no race was staged")
 		}
@@ -217,7 +248,7 @@ func TestOrdinaryAdmissionLosesToAClosure(t *testing.T) {
 			t.Fatalf("fixture: the closure did not commit before the admission's comparisons: %v", closeErr)
 		}
 		if admitted {
-			t.Fatal("an ordinary admission was admitted over its generation's closure")
+			t.Fatal("an admission was admitted over its generation's closure")
 		}
 		if admitErr == nil {
 			t.Fatal("the admission's batch committed over the closure")

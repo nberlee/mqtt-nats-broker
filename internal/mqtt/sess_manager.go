@@ -34,7 +34,7 @@ import (
 )
 
 // mqttPhaseGateWaitFor is how long a delivery waits on its transmission gates
-// (awaitTransmissionGatesThen): the connection's effective AckWait, capped at
+// (awaitTransmissionGates): the connection's effective AckWait, capped at
 // mqttPhaseGateWaitMax. A wait that runs out is withheld and recorded, so the
 // redelivery can be NAKed forward rather than left to AckWait.
 func mqttPhaseGateWaitFor(c *client) time.Duration {
@@ -590,21 +590,16 @@ type mqttAccountSessionManager struct {
 	testCustodyResolve     func(h *mqttTransitionHandle, step string) (mqttTransitionVerdict, bool)
 	testCustodyDecodeFault func(subject string) bool
 	testCustodyCensus      func() error
-	// testAdmitWrite wraps each attempt's authority write inside admitInflightPublish, so a
+	// testAdmitWrite wraps each attempt's authority write inside an admission's ladder, so a
 	// test can pause an attempt, fail it after it composed, or report a landed batch as lost.
 	// Nil in production.
 	testAdmitWrite func(sess *mqttSession, registerOnly bool, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error)
-	// testAdmitReserved runs inside admitInflightPublish right after its custody reservation
+	// testAdmitReserved runs inside an admission right after its custody reservation
 	// opened, before anything is submitted. Nil in production.
 	testAdmitReserved func(sess *mqttSession, nonce string)
 	// testWithdrawAfterEvidence runs inside opWithdrawUnsent after its evidence reads and before
 	// its commit, when the gated door withdraws: the read-to-commit window. Nil in production.
 	testWithdrawAfterEvidence func()
-	// testPubCompAck observes every JetStream acknowledgement of a canonical PUBREL that the
-	// PUBCOMP path sends — inline (byWorker false) or carried by the completion worker (true) —
-	// so a test can prove an ack was WITHHELD, not merely that a record disappeared (finalize
-	// deletes records directly). Nil in production.
-	testPubCompAck func(subject string, byWorker bool)
 	// testPubCompEnrolled observes a completion-worker enrolment (a new record or a merge), so a
 	// test can distinguish an inline completion from one handed off. Nil in production.
 	testPubCompEnrolled func(pi uint16, created bool)
@@ -648,10 +643,6 @@ type mqttAccountSessionManager struct {
 	// the wait it would have slept, so a test observes and coordinates the spacing without
 	// real time. Nil in production.
 	testAuthorityContentionWait func(d time.Duration)
-	// testInflightPubRelScan replaces the pre-resume PUBREL census. It exists to make a
-	// partial/failed scan deterministic: that failure must reserve the identifier space,
-	// and no record fixture can manufacture a failed enumeration through stored data.
-	testInflightPubRelScan func(subject string) ([]mqttStoredPubRel, int, bool)
 	// testInflightSourceState replaces both the singleton and batched source
 	// classification. It lets recovery tests stage a source changing from live to complete
 	// between its first snapshot and the retirement refresh without timing a JetStream
@@ -768,7 +759,6 @@ type mqttAccountSessionManager struct {
 	testQoS2ReleaseGrace     *time.Duration
 	testQoS2SweepRecordLimit *int
 	testQoS2SweepByteLimit   *int64
-	testPubRelAllowance      *int
 
 	// sweepQuarantine records how long each orphan-sweep candidate has been
 	// continuously observed as an orphan, on this process's monotonic clock. Created
@@ -1215,7 +1205,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 		as.cleanupRetainedMessageCache(s, closeCh)
 	})
 
-	// Provision the six broker-owned $MQTT_* streams through the one
+	// Provision the five broker-owned $MQTT_* streams through the one
 	// convergence shape (ensureBrokerStream): create-or-lose, an UNCONDITIONAL
 	// authoritative re-read, then per-owner validation over that re-read — a
 	// nonconforming stream is a startup failure with recreate guidance, never
@@ -1223,7 +1213,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// stream cannot be provisioned outside the helper without deleting its entry,
 	// which the table-coverage test refuses. Per-stream specials (the recovery
 	// epoch's generation, gate hooks and adoption, and the per-stream stamp that
-	// couples the six) live in the entries, not around this loop.
+	// couples the five) live in the entries, not around this loop.
 	maxAckPending := int(opts.MQTT.MaxAckPending)
 	if maxAckPending == 0 {
 		maxAckPending = mqttDefaultMaxAckPending
@@ -1241,8 +1231,8 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	// First: an account still holding a retired stream — the $MQTT_origin register,
 	// or $MQTT_inflight or $MQTT_shared, whose subject spaces now live on
 	// $MQTT_sess — is refused outright. Second: an account holding a PROPER SUBSET of
-	// the six broker-owned streams is refused rather than silently completed —
-	// those six are one recreation unit, and recreating a subset leaves records
+	// the five broker-owned streams is refused rather than silently completed —
+	// those five are one recreation unit, and recreating a subset leaves records
 	// referencing identities the other streams have since reissued (issue #70). Third,
 	// and only once the bundle is known to be absent or in this format: a leftover
 	// $MQTT_qos2assign. All take brokerStreamLookupAPI, so none can create what it is
@@ -1256,7 +1246,7 @@ func (s *Server) mqttCreateAccountSessionManager(acc *Account, quitCh chan struc
 	if err := mqttPreflightBrokerStreamBundle(jsa, specs, s.bundleSettleBudget, s.quitCh, abandon); err != nil {
 		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
 	}
-	if err := mqttRefuseLeftoverQoS2AssignStream(jsa); err != nil {
+	if err := mqttRefuseLeftoverStreams(jsa); err != nil {
 		return nil, fmt.Errorf("MQTT stream prerequisites: %w", err)
 	}
 	// Which purposes this attempt CONFIRMABLY created, which is the rollback's only
@@ -2334,10 +2324,7 @@ RESTORE:
 		sess.voidedRegsRev, sess.voidedRegsSavedRev, sess.voidedRegsHandoffRev = 0, 0, 0
 		sess.restoreDrainsFromRecord(ps)
 		sess.sharedSubs = ps.SharedSubs
-		sess.pubRelConsumer = ps.PubRel
-		// Wait for the deletes (like the clean-start discard): a queued no-wait
-		// delete of the deterministic PUBREL durable could otherwise race the new
-		// session recreating it.
+		// Wait for the deletes, like the clean-start discard.
 		// As in expireSessionFromRecord, the late-uncertainty refusal is UNREACHABLE on
 		// this object and gets no recovery: it was just built from the record, this
 		// function never returns it resident (only the non-overdue branch below calls
@@ -2381,7 +2368,6 @@ RESTORE:
 	sess.acqReleases = mqttAcqReleaseSet(ps.AcqReleases)
 	sess.voidedRegsRev, sess.voidedRegsSavedRev, sess.voidedRegsHandoffRev = 0, 0, 0
 	sess.restoreDrainsFromRecord(ps)
-	sess.pubRelConsumer = ps.PubRel
 	sess.expiryInterval = ps.ExpiryInterval
 	sess.disconnectedAt = ps.DisconnectedAt
 	// The BYTES of the record just restored. The parent is nil because this broker did not

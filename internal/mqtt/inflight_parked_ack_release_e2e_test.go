@@ -5,6 +5,7 @@ package mqtt
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,12 +145,13 @@ func TestMQTTInflightParkedAckReleaseLeavesReOffersSuppressed(t *testing.T) {
 	})
 }
 
-// The QoS 2 control: a source acknowledgement confirmed only after AckWait (the PUBREC's)
-// leaves no PUBLISH of the completed message after its PUBCOMP. The retirement suppression
-// carries this exchange, so this holds with or without the handoff; it is here so the QoS 1
+// The QoS 2 control: a source acknowledgement that is sent only after AckWait (the PUBCOMP's)
+// leaves no PUBLISH of the completed message after its PUBCOMP. The session's window keeps the
+// exchange until its source is settled and declines its re-offers; it is here so the QoS 1
 // test above is read against a protocol that already behaves.
+//
+// Serial: it installs a process-global hook (mqttTestSourceAckDropHook).
 func TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate(t *testing.T) {
-	t.Parallel()
 	const clientID = "inflight-qos2-slow-ack"
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
@@ -158,20 +160,20 @@ func TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate(t *testing.T) {
 
 	sub, subr := testInflightSubscriber(t, o, clientID, 2)
 	defer sub.Close()
-	asm := testMQTTGetAccountSessionManager(t, s, clientID)
 	sess := testInflightSession(t, s, clientID)
-	var hookCalls atomic.Int32
-	asm.mu.Lock()
-	asm.testInflightSourceAck = func(ackSubject string) error {
-		hookCalls.Add(1)
+	// Every acknowledgement is lost until 3*AckWait after the first one; the window sends it again.
+	first := make(chan struct{})
+	var once sync.Once
+	var landing atomic.Bool
+	lost, restore := testInflightLoseSourceAcks(sess, func(string) { once.Do(func() { close(first) }) })
+	defer restore()
+	go func() {
+		<-first
 		time.Sleep(3 * o.MQTT.AckWait)
-		r, err := sess.submitSourceAck(ackSubject, true, nil)
-		if err == nil && !r.positive() {
-			err = fmt.Errorf("the source acknowledgement was not submitted (result %d)", r)
-		}
-		return err
-	}
-	asm.mu.Unlock()
+		landing.Store(true)
+		restore()
+	}()
+	defer once.Do(func() { close(first) })
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-qos2-slow-ack", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -196,9 +198,10 @@ func TestMQTTInflightQoS2SlowSourceAckLeavesNoDuplicate(t *testing.T) {
 		}
 		subr.pos += pl
 	}
-	if hookCalls.Load() == 0 {
-		t.Fatalf("fixture: the exchange never reached the source acknowledgement")
+	if lost.Load() == 0 || !landing.Load() {
+		t.Fatalf("fixture: the source acknowledgement was not held back (%d lost, let through %v)", lost.Load(), landing.Load())
 	}
+	testInflightWaitWindowEmpty(t, sess)
 }
 
 // testInflightAckSubjectSource names the source a JetStream ack subject acknowledges.

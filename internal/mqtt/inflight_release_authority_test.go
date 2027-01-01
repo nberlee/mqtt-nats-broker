@@ -29,9 +29,15 @@ func TestSlotReleaseAuthorityPrecedence(t *testing.T) {
 	base := func() *mqttInflightRecord {
 		return &mqttInflightRecord{
 			SourceAckReply: testInflightAckSubject("$MQTT_msgs_x", 41, 1),
-			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 2, State: mqttInflightPublish,
+			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 1, State: mqttInflightPublish,
 			Nonce: nonce, Lin: nonce, Claim: other, Acq: 3,
 		}
+	}
+	// past makes the record a stored QoS 2 delivery past PUBREC, naming its canonical PUBREL.
+	past := func(r *mqttInflightRecord, st mqttInflightState) {
+		r.Dur, r.Seq, r.SourceAckReply = _EMPTY_, 0, _EMPTY_
+		r.QoS, r.Payload, r.Digest = 2, nonce, "digest"
+		r.State, r.RelSubj, r.RelID = st, mqttRetainedRelSubject("abcdefgh", "gen", nonce), nonce
 	}
 	bound := mqttSlotIdentity{subject: subj, nonce: nonce, acq: 3}
 
@@ -76,8 +82,7 @@ func TestSlotReleaseAuthorityPrecedence(t *testing.T) {
 		{
 			name: "a durable pubrel_terminal phase is terminal authority",
 			build: func(ev *mqttSlotEvidence) {
-				ev.rec.State = mqttInflightPubRelTerminal
-				ev.rec.PubRelDurable, ev.rec.PubRelStreamSeq = "PUBREL", 9
+				past(ev.rec, mqttInflightPubRelTerminal)
 				ev.marker = mqttSlotMarkerAbsent
 			},
 			want: mqttSlotTerminalAuthority,
@@ -134,27 +139,6 @@ func TestSlotReleaseAuthorityPrecedence(t *testing.T) {
 			want: mqttSlotReservedAuthority,
 		},
 		{
-			// THE SECOND CORRECTION. A PUBLISH can reach the client and be successfully
-			// PUBREC'd while the slot still says `publish`, with the retirement recorded
-			// and a cancellation surviving over it. Retirement is backed by the client's
-			// own PUBREC, so the transmission provably happened; treating either fact as
-			// unsent authority frees an outstanding exchange.
-			name: "RETIRED DOMINATES a cancellation and reserves",
-			build: func(ev *mqttSlotEvidence) {
-				ev.rec.Retired, ev.rec.Cancelled = true, true
-				ev.rec.CancelOrigin = mqttCancelOriginOccupant // issue #90: provenance
-				ev.marker = mqttSlotMarkerAbsent
-			},
-			want: mqttSlotReservedAuthority,
-		},
-		{
-			name: "RETIRED DOMINATES a present marker and reserves",
-			build: func(ev *mqttSlotEvidence) {
-				ev.rec.Retired, ev.marker = true, mqttSlotMarkerPresent
-			},
-			want: mqttSlotReservedAuthority,
-		},
-		{
 			// THE DEFAULT, and the reason the contract is a property. A transmitted
 			// exchange whose acknowledgement never came back matches no positive arm,
 			// and holding its identifier is the safe direction.
@@ -167,19 +151,8 @@ func TestSlotReleaseAuthorityPrecedence(t *testing.T) {
 			// the client answered under this identifier.
 			name: "a pubrel_ready slot with a present marker still reserves",
 			build: func(ev *mqttSlotEvidence) {
-				ev.rec.State = mqttInflightPubRelReady
-				ev.rec.PubRelDurable, ev.rec.PubRelStreamSeq = "PUBREL", 9
+				past(ev.rec, mqttInflightPubRelReady)
 				ev.marker = mqttSlotMarkerPresent
-			},
-			want: mqttSlotReservedAuthority,
-		},
-		{
-			// An owed slot is RESERVED for release purposes and that is not a stall:
-			// materialization is a separate permission and is not gated on this function.
-			name: "an owed pubrel_intended slot reserves",
-			build: func(ev *mqttSlotEvidence) {
-				ev.rec.State = mqttInflightPubRelIntended
-				ev.marker = mqttSlotMarkerAbsent
 			},
 			want: mqttSlotReservedAuthority,
 		},
@@ -261,7 +234,7 @@ func TestInflightSlotTransmissionCounterIsMonotone(t *testing.T) {
 		t.Helper()
 		subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 		rec := freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 41, QoS: 2,
+			State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 41, QoS: 1,
 			Nonce: mqttNewInflightNonce(), Acq: acq,
 		})
 		seq, err := e.asm.jsa.storeInflightCAS(subject, 0, rec)
@@ -292,7 +265,7 @@ func TestInflightSlotTransmissionCounterIsMonotone(t *testing.T) {
 			// An ordinary mark or custody write touches the counter not at all, and
 			// must not be refused for it.
 			name: "leaving the counter alone lands",
-			from: 3, set: func(r *mqttInflightRecord) { r.Retired = true }, want: true,
+			from: 3, set: func(r *mqttInflightRecord) { r.ClaimSeq++ }, want: true,
 		},
 		{
 			name: "a RESET is refused — this is the drain mutation",

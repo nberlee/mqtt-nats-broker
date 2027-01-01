@@ -119,14 +119,6 @@ var mqttTestForcedLeavePostSettleHookV atomic.Pointer[func(sess *mqttSession)]
 // Atomic for the same reason as the save hook above.
 var mqttTestQOS12SubFailHookV atomic.Pointer[func(durable string) error]
 
-// Test hook: when set, ensurePubRelConsumerSubscription fails. It is the producer of
-// the blanket QoS 2 withholding — qos2DrainDurables puts EVERY QoS 2 drain into the
-// resume's skip set when PUBREL setup fails, including drains carrying only
-// PUBLISH-phase claims, which no hold covers.
-//
-// Atomic for the same reason as the save hook above.
-var mqttTestPubRelSubFailHookV atomic.Pointer[func() error]
-
 // Test hook: when set, it is invoked in mqttDeliverMsgCbQoS12 immediately BEFORE the
 // callback takes sess.mu. That is the only point from which a test can name the
 // interleaving drain retirement has to survive — a callback already dispatched by the
@@ -424,43 +416,6 @@ var mqttTestSubsBarrierSampledHookV atomic.Pointer[func(b *mqttSubsBarrier, samp
 // genuinely did NOT land. See storeSessionMsg.
 var mqttTestSessStoreSuppressV atomic.Bool
 
-// mqttTestPubRelPreForwardHookV fires AFTER a drained exchange's claim removal has
-// been persisted and BEFORE the PUBREL is forwarded — the exact window a
-// forward-first implementation would leave open. A test can inspect the persisted
-// record there and prove the ordering, rather than inferring it from a state that
-// both orderings eventually reach.
-var mqttTestPubRelPreForwardHookV atomic.Pointer[func()]
-
-// mqttTestPublishDrainedPauseV stalls a PUBLISH send section AFTER its durable action has
-// been drained and BEFORE the local section is released — the exact window in which
-// admission refuses a stored PUBREL on the LOCAL hold alone, with no durable token to be
-// seen. Without a seam here that window is a few microseconds wide and unreachable from a
-// test, so the local-hold half of the redrive waiter could only be asserted at the unit
-// level, never on the wire.
-var mqttTestPublishDrainedPauseV atomic.Pointer[func(pi uint16)]
-
-// mqttTestPubRelDeliveryDelayV stalls PUBREL delivery, so a test can let the
-// SOURCE redelivery win the race the past-PUBREC barrier exists to settle. Without
-// it the callback always arrives first and the barrier looks redundant.
-var mqttTestPubRelDeliveryDelayV atomic.Pointer[func()]
-
-// mqttTestPubRelDeliveryDoneHookV is DEFERRED at the entry of mqttDeliverPubRelCb, so it fires
-// when that callback RETURNS, through whichever exit, with the reply of the record it was
-// handed. It is the completion signal a negative PUBREL assertion needs: the transmission is
-// written inside the callback's send section, so "this delivery wrote no PUBREL" is decidable
-// only once the callback that received it has returned, and the reply names which delivery
-// that was. Paired with mqttTestPubRelWriteBlockV, which counts the writes themselves.
-var mqttTestPubRelDeliveryDoneHookV atomic.Pointer[func(sub *subscription, reply string)]
-
-// mqttTestPubRelWriteBlockV stalls a PUBREL transmission INSIDE its send section —
-// after the identifier is reserved and before the socket write — so a test can hold a
-// duplicate's write open while the client's PUBCOMP for an earlier copy arrives on the
-// read loop. That interleaving is the whole of issue #91's primary execution, and without a
-// seam here it is unreachable from a test: the enqueue returns too quickly to be raced,
-// so a fixture would have to call the primitive directly and would then prove nothing
-// about this callback's own wiring.
-var mqttTestPubRelWriteBlockV atomic.Pointer[func()]
-
 // The two MIXED output sites (issue #107 WP-F step 1): the raw writers that still carry QoS 0
 // and actionless acknowledgements, and so stay outside both
 // boundaries. A call count cannot say which traffic a site carries; this hook lets a test watch the
@@ -522,3 +477,7 @@ func mqttStaleProofPoint(id string) {
 // session lock, with the number of markers it took; it must neither block nor take a lock. Nil in
 // production.
 var mqttTestSessionAbandonedV atomic.Pointer[func(sess *mqttSession, released int)]
+
+// mqttTestPublishDrainedPauseV runs in a PUBLISH send section AFTER its durable action has been
+// drained and BEFORE the local section is released, a window a few microseconds wide.
+var mqttTestPublishDrainedPauseV atomic.Pointer[func(pi uint16)]

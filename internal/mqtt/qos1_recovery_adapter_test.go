@@ -317,7 +317,6 @@ func TestCondemnedOldSectionHandsItsEntryBackToRecovery(t *testing.T) {
 		sess.sendsInFlight = make(map[uint16]*mqttSendHold)
 	}
 	sess.sendsInFlight[x.P] = &mqttSendHold{token: "old-section", pubIdent: "old-section"}
-	sess.mu.Unlock()
 	sess.endSendCore(nil, x.P, "old-section", nil, false)
 	sess.mu.Lock()
 	cur := sess.pendingPublish[x.P]
@@ -442,19 +441,19 @@ func TestAProofBetweenRebindAndRestoreIsNotLost(t *testing.T) {
 }
 
 // TestRestoreLeavesAnEntryWhoseSourceIsPastPubRec: an accepted entry whose exact source another
-// exchange has taken past PUBREC (its PUBREL owns the source at another identifier, with no source
-// mapping left) is not installed: a PUBLISH of that payload must never go out again. It stays owned.
+// exchange has taken past PUBREC (the QoS 2 window owes its PUBREL at another identifier) is not
+// installed: a PUBLISH of that payload must never go out again. It stays owned.
 func TestRestoreLeavesAnEntryWhoseSourceIsPastPubRec(t *testing.T) {
 	sess, done := testRecoverySession(t, "fw-past-pubrec")
 	defer done()
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	x := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: 4350, N: testQoS1CkNonce('x'), U: "dur-pubrel", Q: 5}
-	if sess.pendingPubRel == nil {
-		sess.pendingPubRel = make(map[uint16]*mqttPending)
-	}
-	sess.pendingPubRel[4351] = &mqttPending{kind: mqttPendingOrdinary, jsDur: x.U, sseq: x.Q, regRecoveryPlaceholder: true}
-	defer func() { delete(sess.pendingPubRel, 4351); delete(sess.pendingPublish, x.P); sess.cpending = nil }()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: sess.c, open: true, writing: true, reading: true} // no writer or reader runs
+	w.t.restore(mqttQoS2WindowEntry{S: mqttQoS2WinReleased, P: 4351, N: testQoS1CkNonce('r'), U: x.U, Q: x.Q, D: 1, O: 1}, _EMPTY_, false)
+	old := sess.win
+	sess.win = w
+	defer func() { sess.win = old; delete(sess.pendingPublish, x.P); sess.cpending = nil }()
 	sess.fastRecoveryAcceptLocked([]mqttQoS1CheckpointEntry{x})
 	sess.maybeCompleteFastRecoveryLocked()
 	defer func() { sess.fastRec = nil }()
@@ -501,7 +500,6 @@ func TestAParkedPubAckSurvivesQuarantineDemotion(t *testing.T) {
 		sess.sendsInFlight = make(map[uint16]*mqttSendHold)
 	}
 	sess.sendsInFlight[pi] = &mqttSendHold{token: tok, pubIdent: tok}
-	sess.mu.Unlock()
 	sess.endSendCore(nil, pi, tok, nil, false)
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -722,6 +720,31 @@ func TestAProofOutlivesItsMappingWhileItsProjectionStays(t *testing.T) {
 	sess.fastRecoveryLandedLocked(sess.fastCkWriterLocked().changes+1, nil)
 	if rec := sess.recLocked(x.U, x.Q); rec == nil {
 		t.Fatal("a landing ended the proof while its projection was still resident")
+	}
+}
+
+// TestACheckpointBehindTheWindowRestoresNoFinishedSource: the QoS 2 window finished X, and the accepted
+// checkpoint still names it open. No offer of X ever comes, so an entry restored for it would hold its
+// identifier and unit until the consumer's floor passed X. An open source beside it is restored.
+func TestACheckpointBehindTheWindowRestoresNoFinishedSource(t *testing.T) {
+	sess, done := testRecoverySession(t, "fw-window-finished")
+	defer done()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	sess.fastRestoreObserving = sess.gen
+	win := sess.win
+	defer func() { sess.win, sess.fastRec = win, nil }()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("tenure", sess.gen)}
+	w.t.settledOf("dur-wf").seqs[5] = struct{}{}
+	sess.win = w
+	finished := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: 4460, N: testQoS1CkNonce('f'), U: "dur-wf", Q: 5}
+	open := mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: 4461, N: testQoS1CkNonce('o'), U: "dur-wf", Q: 6}
+	sess.fastRecoveryAcceptLocked([]mqttQoS1CheckpointEntry{finished, open})
+	if rec := sess.recLocked(finished.U, finished.Q); rec == nil || rec.state != mqttRecProven {
+		t.Fatalf("the source the window finished is restored: %+v", rec)
+	}
+	if rec := sess.recLocked(open.U, open.Q); rec == nil || rec.state != mqttRecBlocked {
+		t.Fatalf("the open source is not restored: %+v", rec)
 	}
 }
 

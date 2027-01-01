@@ -81,7 +81,7 @@ func TestReclamationFiltersReachOnlyTheirScope(t *testing.T) {
 		}
 	}
 	for _, s := range []string{
-		mqttNameOwnershipSubject(mqttOwnedStreamMsgs, "consumer"), mqttNameOwnershipSubject(mqttOwnedStreamOut, "consumer"),
+		mqttNameOwnershipSubject(mqttOwnedStreamMsgs, "consumer"),
 		mqttLifecycleRegistrySubject(3), mqttRootSubject(3, 7), mqttSharedGroupSubject("group-key"),
 		mqttOutboundAuthoritySubject(other), mqttGenClosureSubject(other, testGen),
 	} {
@@ -90,7 +90,7 @@ func TestReclamationFiltersReachOnlyTheirScope(t *testing.T) {
 		}
 	}
 	// THE NAME-OWNERSHIP TOKEN IS NEVER A CLIENT'S: an owned stream's name cannot be an idHash.
-	for _, st := range []mqttOwnedStream{mqttOwnedStreamMsgs, mqttOwnedStreamOut} {
+	for _, st := range []mqttOwnedStream{mqttOwnedStreamMsgs} {
 		if mqttValidIDHashToken(string(st)) {
 			t.Fatalf("owned stream %q reads as a client hash, so a lifecycle purge could reach name ownership", st)
 		}

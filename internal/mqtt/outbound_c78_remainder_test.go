@@ -11,75 +11,33 @@ import (
 )
 
 // Sequential: recovery and record-save fixtures include process-wide seams.
-func testC78SourceUncertainty(t *testing.T, e *testInflightEnv) func(bool) {
-	t.Helper()
-	e.asm.mu.Lock()
-	prior := e.asm.testInflightSourceState
-	e.asm.mu.Unlock()
-	t.Cleanup(func() {
-		e.asm.mu.Lock()
-		e.asm.testInflightSourceState = prior
-		e.asm.mu.Unlock()
-	})
-	return func(unknown bool) {
-		e.asm.mu.Lock()
-		e.asm.testInflightSourceState = nil
-		if unknown {
-			e.asm.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
-				return mqttInflightSourceUnknown
-			}
-		}
-		e.asm.mu.Unlock()
-	}
-}
-
-// Allocate through trackPublish/bumpPI and admitInflightPublish. Neither the
-// allocation nor its binding, source owner, or output hold is planted in a map.
+// Admit, abandon and answer a stored delivery through production, on the reused identifier. Neither the
+// allocation nor its binding or output hold is planted in a map.
 func testC78Successor(t *testing.T, e *testInflightEnv, pi uint16) (*testAbandonFix, func()) {
 	t.Helper()
 	sess := e.sess
-	dur := sess.idHash + "_" + sess.gen + "_c78"
-	seq, reply := e.publishOfferedSource(t, dur)
 	sess.mu.Lock()
 	sess.last_pi = pi - 1
 	sess.mu.Unlock()
-	got := e.trackAdmitted(t, dur, seq, 2, reply)
-	if got != pi {
-		t.Fatalf("real allocator returned %d, want reused identifier %d", got, pi)
+	f := testAbandonStoredOn(t, e)
+	if f.pi != pi {
+		t.Fatalf("real allocator returned %d, want reused identifier %d", f.pi, pi)
 	}
-	r, msg := e.loadRegister(t, pi)
-	if r == nil || msg == nil || r.State != mqttInflightPublish {
-		t.Fatal("successor admission did not create an ordinary register")
-	}
-	f := &testAbandonFix{testWithdrawFix: &testWithdrawFix{
-		e: e, pi: pi, subject: msg.Subject, gen: sess.gen,
-		lin: r.Lin, nonce: r.Nonce, sseq: seq,
-	}, reply: reply}
-	ml := e.asm.jsa.loadOccupantMarkerLoad(f.subject)
-	if err := e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
-		t.Fatal(err)
-	}
-	w := testUnitCInstallDisposal(t, f)
-	w.step()
-	f.requireAbandoned(t)
+	f.denyStored(t)
 	binding := testUnitCAbandonedBinding(t, f)
 	if sess.intendPubRelSlot(e.c, mqttAckSnapshot(binding)) != mqttPubRelIntentConfirmed {
 		t.Fatal("successor PUBREC did not establish durable intent")
 	}
-	r, regSeq := f.register(t)
-	sess.attemptOwedMaterialization(e.c, &mqttOwedMaterialization{
-		slot: *mqttSlotRefFromRecord(f.subject, regSeq, r),
-	})
-	r, _ = f.register(t)
-	if r.State != mqttInflightPubRelReady || r.PubRelStreamSeq == 0 {
-		t.Fatal("successor did not materialize canonical PUBREL")
+	r, _ := f.register(t)
+	if r.State != mqttInflightPubRelReady || !testCanonicalStands(t, e, r.RelSubj) {
+		t.Fatal("successor has no canonical PUBREL")
 	}
 	testUnitCRecoverySuccessor(t, f, false)
 	testPersistAcceptedRecord(t, e)
 	if _, err := sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatal(err)
 	}
-	r, regSeq = f.register(t)
+	r, regSeq := f.register(t)
 	act := sess.testAcquirePubRel(e.c, *mqttSlotRefFromRecord(f.subject, regSeq, r))
 	if act == nil {
 		t.Fatal("successor did not acquire a real output action")
@@ -91,24 +49,17 @@ func testC78Successor(t *testing.T, e *testInflightEnv, pi uint16) (*testAbandon
 	sess.mu.Lock()
 	entry := sess.pendingPubRel[pi]
 	hold := sess.sendsInFlight[pi]
-	source := mqttDeferredKey{dur, seq}
-	suppression := sess.srcAckOwed[source]
 	sess.mu.Unlock()
 	wire := testRow2Wire(e)
 	check := func() {
 		t.Helper()
-		testUnitCDisposalOwned(t, w)
 		sess.mu.Lock()
-		_, indexed := sess.disposalsBySource[source][w]
 		ok := entry != nil && sess.pendingPubRel[pi] == entry &&
-			// Scanned PUBREL placeholders omit lineage; the durable slot retains it.
-			entry.regNonce == f.nonce && entry.ev.lin == _EMPTY_ &&
+			entry.regNonce == f.nonce && entry.ev.lin == f.lin &&
 			before.Lin == f.lin && binding.matchesRecord(before) &&
 			sess.pendingPublish[pi] == nil &&
 			sess.abandonedAcks[binding.index()] == binding &&
-			suppression != nil && sess.srcAckOwed[source] == suppression &&
-			suppression.nonce == f.nonce && sess.sourceRetiredLocked(dur, seq) &&
-			indexed && hold != nil && sess.sendsInFlight[pi] == hold &&
+			hold != nil && sess.sendsInFlight[pi] == hold &&
 			hold.action == act && sess.custody.holdsPI(pi) &&
 			!sess.custody.chargesPI(pi) && sess.applyProvenanceCompleteLocked() &&
 			!sess.piSpaceIncomplete
@@ -118,21 +69,9 @@ func testC78Successor(t *testing.T, e *testInflightEnv, pi uint16) (*testAbandon
 		if !ok || after == nil || *after != *before || afterSeq != beforeSeq ||
 			after.ActionToken != act.token || afterX.Phase != x.Phase ||
 			!mqttExchangeAbandonmentEqual(afterX.Abandoned, &fact) ||
+			!testCanonicalStands(t, e, before.RelSubj) ||
 			len(wire.written) != 0 || testCustodyMints(sess, pi) == pi {
-			t.Fatal("old work altered successor entry, binding, suppression, source index or output hold")
-		}
-		// Inspect the physical source without the uncertainty seam. No worker
-		// can run here: fixture admission is closed and its workers have joined.
-		e.asm.mu.Lock()
-		hook := e.asm.testInflightSourceState
-		e.asm.testInflightSourceState = nil
-		e.asm.mu.Unlock()
-		state := e.asm.inflightSourceState(after)
-		e.asm.mu.Lock()
-		e.asm.testInflightSourceState = hook
-		e.asm.mu.Unlock()
-		if state != mqttInflightSourceLive {
-			t.Fatalf("successor source was settled: %v", state)
+			t.Fatal("old work altered successor entry, binding, canonical PUBREL or output hold")
 		}
 	}
 	check()
@@ -142,16 +81,18 @@ func testC78Successor(t *testing.T, e *testInflightEnv, pi uint16) (*testAbandon
 // Reach resolvePubRelIntent's terminal-carrier arm and deferred exact binding
 // removal after a recovery handoff and actual same-generation PI reuse.
 func TestConsult78Successor(t *testing.T) {
-	f, old := testUnitCOfferedDisposal(t, 2)
+	f := testAbandonedDelivery(t, "c78-successor", 2)
 	e, sess := f.e, f.e.sess
+	e.s.closeWillDispatch()
 	e.s.willWorkerWG.Wait()
-	uncertain := testC78SourceUncertainty(t, e)
-	uncertain(true)
-	old.step()
-	f.requireAbandoned(t)
 	binding := testUnitCAbandonedBinding(t, f)
 	r, seq := f.register(t)
-	testAdvanceTerminalPair(t, e, f.subject, seq, r)
+	if _, err := sess.advanceExchangeAck(sess.jsa, &mqttAdvanceExchangeAckRequest{
+		ID: sess.id, Epoch: e.asm.sessStreamEpoch, Gen: f.gen, Txn: mqttNewInflightNonce(), Op: "op-ack-advance",
+		Nonce: r.Lin, To: mqttExchangeRejected, Acq: r.Acq, Register: r, RegisterSeq: seq,
+	}); err != nil {
+		t.Fatalf("the failed PUBREC did not end the exchange: %v", err)
+	}
 
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan mqttPubRelIntentOutcome, 1)
 	var once sync.Once
@@ -188,37 +129,18 @@ func TestConsult78Successor(t *testing.T) {
 	if _, err := sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatal(err)
 	}
-	r, seq = f.register(t)
-	ref := *mqttSlotRefFromRecord(f.subject, seq, r)
-	sess.mu.Lock()
-	owner := sess.terminalSources[mqttTerminalSourceKeyOf(ref)]
-	sess.mu.Unlock()
-	if owner == nil {
-		t.Fatal("recovery did not install the terminal source successor")
-	}
-	old.step() // C4 receives ownership before the disposal restriction goes.
-	sess.mu.Lock()
-	handed := !sess.disposalCurrentLocked(old) &&
-		sess.terminalSources[mqttTerminalSourceKeyOf(ref)] == owner
-	sess.mu.Unlock()
-	if !handed {
-		t.Fatal("recovery-to-terminal handoff was not reached")
-	}
-	uncertain(false)
-	e.s.finishOwedTerminals()
-	testCustodyEventually(t, "old terminal source and slot finish", func() bool {
+	testCustodyEventually(t, "the ended exchange's slot is cleaned up", func() bool {
 		cur, _, err := e.asm.jsa.loadInflightRecord(f.subject)
 		return err == nil && cur == nil
 	})
-	if f.exchange(t).Phase != mqttExchangeRejected || e.asm.inflightSourceState(r) != mqttInflightSourceComplete {
-		t.Fatal("old MQTT ending/source settlement was not established")
+	if f.exchange(t).Phase != mqttExchangeRejected {
+		t.Fatal("old MQTT ending was not established")
 	}
 	if _, err := sess.recoverInflightRegisters(e.c); err != nil {
 		t.Fatal(err)
 	}
-	uncertain(true)
 	next, check := testC78Successor(t, e, f.pi)
-	if next.gen != f.gen || next.nonce == f.nonce || next.lin == f.lin || next.sseq == f.sseq {
+	if next.gen != f.gen || next.nonce == f.nonce || next.lin == f.lin {
 		t.Fatal("fixture did not allocate a distinct same-generation successor")
 	}
 	once.Do(func() { close(release) })
@@ -235,15 +157,14 @@ func TestConsult78Successor(t *testing.T) {
 }
 
 // Reach clearInner -> retireIncarnationLocked -> destroy -> resetForReuseLocked,
-// then the old disposal's claimStep fence and the queued intent's generation exit.
+// then the old disposal's claimStep fence and the queued intent's generation exit. The old generation
+// owes both: a shared delivery's denial it never submitted, and a stored delivery's PUBREC.
 func TestConsult78Generation(t *testing.T) {
-	f, old := testUnitCOfferedDisposal(t, 2)
-	e, sess := f.e, f.e.sess
+	denied, old := testUnitCOfferedDisposal(t, 1)
+	e, sess := denied.e, denied.e.sess
 	e.s.willWorkerWG.Wait()
-	uncertain := testC78SourceUncertainty(t, e)
-	uncertain(true)
-	old.step()
-	f.requireAbandoned(t)
+	f := testAbandonStoredOn(t, e)
+	f.denyStored(t)
 	binding := testUnitCAbandonedBinding(t, f)
 	sess.scheduleIntentResolution(e.c, f.pi, mqttAckSnapshot(binding))
 	e.s.owedIntentsMu.Lock()
@@ -258,11 +179,12 @@ func TestConsult78Generation(t *testing.T) {
 		t.Fatal("admission-refused old PUBREC is not owned")
 	}
 	testUnitCDisposalOwned(t, old)
-	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, old.key.dur)
+	// Model an ordinary subscription, whose source consumer goes with the generation.
+	dur := testClaimedSourceConsumer(t, e, "foo.bar").name
+	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, dur)
 	if err != nil || ci == nil {
 		t.Fatal("old source consumer is absent before retirement")
 	}
-	// Model the subscription that owns the real offered source consumer.
 	sess.mu.Lock()
 	if sess.cons == nil {
 		sess.cons = make(map[string]*ConsumerConfig)
@@ -287,7 +209,7 @@ func TestConsult78Generation(t *testing.T) {
 	// the discarded generation's recovery executor rather than deleting it, so it goes once that
 	// executor — kicked by the teardown — has ended its holder and authorized its deletion.
 	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
-		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, old.key.dur)
+		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, dur)
 		if (err != nil && !IsNatsErr(err, JSConsumerNotFoundErr)) || ci != nil {
 			return fmt.Errorf("retired source consumer survived completed teardown")
 		}

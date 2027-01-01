@@ -19,7 +19,7 @@ import (
 	"github.com/nats-io/nuid"
 )
 
-// A DRAINED SOURCE'S ACKNOWLEDGEMENT RELEASES THE IDENTIFIER HOLD (issue #100). The refused PUBREC untrack
+// A DRAINED SOURCE'S ACKNOWLEDGEMENT RELEASES THE IDENTIFIER HOLD (issue #100). The PUBACK's handler
 // holds an acknowledged exchange's identifier until its terminal cleanup is confirmed, and the
 // terminal completion is what releases it. A DRAINED source never runs that completion — the
 // drain's own finalize releases the register — so the hold must be released when the handler
@@ -35,11 +35,11 @@ func TestMQTTDrainedAcknowledgementReleasesTheIdentifierHold(t *testing.T) {
 	e.sess.mu.Unlock()
 	testPersistAcceptedRecord(t, e)
 
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	// A REAL delivery and its real reply: the terminal settlement's acknowledgement is confirmed,
 	// and the server does not confirm one for a sequence it never delivered (consult 111).
 	sseq, reply := e.publishSourceDelivered(t, dur)
-	pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+	pi := e.track(t, dur, sseq, 1, reply)
 	const sid = "drainhold/topic"
 	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
 	e.sess.mu.Lock()
@@ -48,8 +48,8 @@ func TestMQTTDrainedAcknowledgementReleasesTheIdentifierHold(t *testing.T) {
 	e.sess.drainByDur = map[string]*mqttDrain{dur: d}
 	e.sess.mu.Unlock()
 
-	if err := e.c.mqttProcessPublishReceived(pi, true, mqttReasonUnspecifiedError); err != nil {
-		t.Fatalf("refused PUBREC: %v", err)
+	if err := e.c.mqttProcessPubAck(pi); err != nil {
+		t.Fatalf("PUBACK: %v", err)
 	}
 
 	e.sess.mu.Lock()

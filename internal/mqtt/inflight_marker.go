@@ -265,8 +265,8 @@ const (
 	// register it read names the marker's exchange and carries the holder's token.
 	mqttMarkerOpConsumeForClearance
 	// mqttMarkerOpCleanAfterEvidence: a consumer holding client protocol evidence that the
-	// PUBLISH was received (PUBACK, PUBREC, a rollback, an adopted Retired occupant, a
-	// post-PUBREC drain owner, a register superseded by a PUBREL record).
+	// PUBLISH was received (PUBACK, PUBREC, a rollback, a
+	// post-PUBREC drain owner).
 	mqttMarkerOpCleanAfterEvidence
 	// mqttMarkerOpReap: remove a marker that no live exchange needs — terminal cleanup, the
 	// ladder's Cancelled and Complete arms, the store retry, the sweep, clear().
@@ -1002,25 +1002,6 @@ func (as *mqttAccountSessionManager) cleanMarkerAfterEvidence(c *client, regSubj
 	}
 	if v.disposition == mqttMarkerDeleteMarker {
 		_ = as.deleteInflightMarker(mqttMarkerCallerEvidence, regSubject, markerSeq, false)
-	}
-}
-
-// cleanMarkerAfterEvidenceReloaded is the same operation for a consumer holding evidence but
-// no captured sequence — recovery's post-PUBREC drain owners, its Retired and
-// PUBREL-superseded registers, the ladder's adopted Retired occupant. The marker is
-// reload-acquired, so its body's nonce is validated against the exchange the evidence names
-// before the delete (row 22); a body naming another exchange, or a read that did not
-// resolve, refuses (row 23) and the marker is left to the sweep.
-func (as *mqttAccountSessionManager) cleanMarkerAfterEvidenceReloaded(c *client, regSubject, nonce string, load mqttMarkerLoad) {
-	mk := load.observe(mqttMarkerReloaded, nonce)
-	v, err := mqttDecideMarker(mqttMarkerContext{op: mqttMarkerOpCleanAfterEvidence, caller: mqttMarkerCallerEvidence},
-		mqttRegisterObservation{kind: mqttRegisterUnobserved}, mk)
-	if err != nil {
-		mqttErrorf(c, "MQTT: cleaning the unsent marker beside %q: %v", regSubject, err)
-		return
-	}
-	if v.disposition == mqttMarkerDeleteMarker {
-		_ = as.deleteInflightMarker(mqttMarkerCallerEvidence, regSubject, mk.seq, false)
 	}
 }
 

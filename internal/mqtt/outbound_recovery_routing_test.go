@@ -9,39 +9,32 @@ import (
 	"testing"
 )
 
-// Routing snapshots start with a real admitted pair. The abandonment row uses
-// the real atomic commit, with memory deliberately left at the pre-commit cut.
-// Successor snapshots isolate routing, not the ACK/action write boundaries.
+// Routing snapshots start with a real admitted shared QoS 1 pair, the only register that names a
+// source. The abandonment rows use the real atomic commit, with memory deliberately left at the
+// pre-commit cut; the terminal ones the PUBACK's real advance.
 func TestUnitCRecoveryRouting(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		state   mqttInflightState
-		phase   mqttExchangePhase
-		qos     byte
 		fact    bool
 		source  mqttInflightSourceState
 		bad     string
 		cleaned bool
 	}{
-		{"abandoned", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "", false},
-		{"intended", mqttInflightPubRelIntended, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "", false},
-		{"ready", mqttInflightPubRelReady, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "", false},
-		{"pending-drain", mqttInflightPubRelTerminal, mqttExchangeTerminalPendingDrain, 2, true, mqttInflightSourceUnknown, "", false},
-		// The abandoned delivery is ordinary, so QoS 2: its ending at the PUBLISH phase is Rejected
-		// (an ordinary QoS 1 delivery, which a PUBACK ended Terminal, takes no register).
-		{"fact-rejected", mqttInflightPublishTerminal, mqttExchangeRejected, 2, true, mqttInflightSourceUnknown, "", false},
-		{"rejected-live", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceLive, "", false},
-		{"rejected-unknown", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceUnknown, "", false},
-		{"rejected-complete", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceComplete, "", false},
-		{"rejected-lost", mqttInflightPublishTerminal, mqttExchangeRejected, 2, false, mqttInflightSourceLost, "", false},
-		{"ended-cleaned", mqttInflightPublishTerminal, mqttExchangeRejected, 2, true, mqttInflightSourceComplete, "", true},
-		{"pre-landing", mqttInflightPublish, mqttExchangePublish, 2, false, mqttInflightSourceLive, "", false},
-		{"missing-slot", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "missing", false},
-		{"exchange-only", mqttInflightPubRelIntended, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "exchange-only", false},
-		{"register-only", mqttInflightPubRelIntended, mqttExchangePubRecObserved, 2, true, mqttInflightSourceUnknown, "register-only", false},
-		{"inconsistent", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "allocation", false},
-		{"unreadable", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "unreadable", false},
-		{"unsupported", mqttInflightDeliveryAbandoned, mqttExchangeDeliveryAbandoned, 2, true, mqttInflightSourceUnknown, "unsupported", false},
+		{"abandoned", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "", false},
+		{"fact-terminal", mqttInflightPublishTerminal, true, mqttInflightSourceUnknown, "", false},
+		{"terminal-live", mqttInflightPublishTerminal, false, mqttInflightSourceLive, "", false},
+		{"terminal-unknown", mqttInflightPublishTerminal, false, mqttInflightSourceUnknown, "", false},
+		{"terminal-complete", mqttInflightPublishTerminal, false, mqttInflightSourceComplete, "", false},
+		{"terminal-lost", mqttInflightPublishTerminal, false, mqttInflightSourceLost, "", false},
+		{"ended-cleaned", mqttInflightPublishTerminal, true, mqttInflightSourceComplete, "", true},
+		{"pre-landing", mqttInflightPublish, false, mqttInflightSourceLive, "", false},
+		{"missing-slot", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "missing", false},
+		{"exchange-only", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "exchange-only", false},
+		{"register-only", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "register-only", false},
+		{"inconsistent", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "allocation", false},
+		{"unreadable", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "unreadable", false},
+		{"unsupported", mqttInflightDeliveryAbandoned, true, mqttInflightSourceUnknown, "unsupported", false},
 	} {
 		for _, cold := range []bool{false, true} {
 			mode := "same"
@@ -49,15 +42,14 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 				mode = "cold"
 			}
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				f := testAbandonAdmitted(t, "c5a-routing", tc.qos)
+				f := testAbandonAdmitted(t, "c5a-routing", 1)
 				e := f.e
 				initial, _ := f.register(t)
-				if tc.state != mqttInflightPubRelIntended {
-					e.s.closeWillDispatch()
-				}
+				e.s.closeWillDispatch()
 				var source atomic.Int32
 				var confirmations atomic.Int32
 				var allow atomic.Bool
+				var refuseDelete atomic.Bool
 				source.Store(int32(tc.source))
 				e.asm.mu.Lock()
 				e.asm.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState {
@@ -73,6 +65,12 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 						return nil
 					}
 					return errors.New("confirmation unavailable")
+				}
+				e.asm.testInflightDelete = func(seq uint64) error {
+					if refuseDelete.Load() {
+						return errors.New("delete unavailable")
+					}
+					return e.asm.jsa.deleteMsg(mqttSessStreamName, seq, true)
 				}
 				e.asm.mu.Unlock()
 				ev := testAbandonEvidence(t, e, f.pi, f.subject)
@@ -118,31 +116,15 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 				if tc.state == mqttInflightPublishTerminal {
 					seq = testAdvanceTerminalPair(t, e, f.subject, seq, r)
 					x = f.exchange(t)
-				} else if tc.state != r.State {
-					r.State, x.Phase = tc.state, tc.phase
-					if tc.state == mqttInflightPubRelReady || tc.state == mqttInflightPubRelTerminal {
-						_, _, r.PubRelDurable = mqttPubRelNames(e.sess.idHash, f.gen)
-						r.PubRelStreamSeq = testStoreCanonical(t, e, f.pi, f.nonce, f.sseq)
-					}
-					if tc.state == mqttInflightPubRelTerminal {
-						r.ActionToken = mqttNewInflightNonce()
-						r.ActionClaim, r.ActionClaimSeq = r.Claim, r.ClaimSeq
-					}
-					if err := mqttValidateInflightShape(r); err != nil {
-						t.Fatal(err)
-					}
-					data, _ := json.Marshal(r)
-					resp, err := e.asm.jsa.storeMsg(f.subject, 0, data)
-					if err != nil {
-						t.Fatal(err)
-					}
-					seq = resp.Sequence
 				}
 				if err := mqttValidateOutboundExchange(x, e.sess.id, e.asm.sessStreamEpoch, f.gen, f.lin); err != nil {
 					t.Fatal(err)
 				}
 				if tc.bad == "exchange-only" {
-					r.AbandonReason, r.AbandonTenure = _EMPTY_, _EMPTY_
+					r.State, r.AbandonReason, r.AbandonTenure = mqttInflightPublish, _EMPTY_, _EMPTY_
+					if err := mqttValidateInflightShape(r); err != nil {
+						t.Fatal(err)
+					}
 					body, _ := json.Marshal(r)
 					resp, err := e.asm.jsa.storeMsg(f.subject, 0, body)
 					if err != nil {
@@ -151,7 +133,7 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 					seq = resp.Sequence
 				}
 				if tc.bad == "register-only" {
-					x.Abandoned = nil
+					x.Phase, x.Abandoned = mqttExchangePublish, nil
 				}
 				if tc.bad == "allocation" {
 					x.Abandoned.Alloc = mqttNewInflightNonce()
@@ -196,17 +178,13 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 					restored.mu.Unlock()
 					testPersistAcceptedRecord(t, e)
 				}
-				if !cold && tc.state == mqttInflightPubRelIntended {
-					e.sess.mu.Lock()
-					e.sess.pendingPubRel = map[uint16]*mqttPending{
-						f.pi: mqttRecoveredPending(e.sess.idHash, f.gen, f.pi, mqttRecoveredInflightReg{rec: r, seq: seq}),
-					}
-					e.sess.mu.Unlock()
-				}
 				var handle *mqttTransitionHandle
 				if old != nil && len(old.handles) != 0 {
 					handle = old.handles[0]
 				}
+				// A handed-back source owes no confirmation, so an unhindered recovery finishes the
+				// fact's terminal slot at once: its delete is refused to observe who owns it meanwhile.
+				refuseDelete.Store(tc.fact && tc.state == mqttInflightPublishTerminal && !tc.cleaned)
 				if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
 					t.Fatal(err)
 				}
@@ -273,8 +251,8 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 				}
 				if tc.state == mqttInflightDeliveryAbandoned {
 					if binding == nil || disposal == nil || !holds || rel != nil ||
-						f.exchange(t).Phase != mqttExchangeDeliveryAbandoned || testPubRelRecordStored(e) {
-						t.Fatal("post-landing/pre-intent cut lost ownership or invented PUBREC")
+						f.exchange(t).Phase != mqttExchangeDeliveryAbandoned {
+						t.Fatal("post-landing cut lost ownership or invented an acknowledgement")
 					}
 				}
 				if tc.state == mqttInflightDeliveryAbandoned {
@@ -290,30 +268,12 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 					left := e.sess.disposals[disposal.key]
 					kept := e.sess.abandonedAcks[binding.index()] == binding
 					e.sess.mu.Unlock()
-					if left != nil || !kept || confirmations.Load() == 0 {
-						t.Fatal("post-landing owner did not settle without another offer or ACK")
+					// The group's message was handed back, so nothing here may acknowledge it.
+					if left != nil || !kept || confirmations.Load() != 0 {
+						t.Fatal("post-landing owner did not settle by handing its source back")
 					}
 					if cur, _ := f.register(t); cur == nil || cur.State != mqttInflightDeliveryAbandoned {
 						t.Fatal("source settlement ended the unanswered MQTT exchange")
-					}
-				}
-				if tc.state == mqttInflightPubRelIntended || tc.state == mqttInflightPubRelReady ||
-					tc.state == mqttInflightPubRelTerminal {
-					if disposal == nil || rel == nil {
-						t.Fatal("fact successor skipped PUBREL/source recovery")
-					}
-				}
-				if tc.state == mqttInflightPubRelIntended {
-					testCustodyEventually(t, "recovery materializes the owed PUBREL", func() bool {
-						cur, _ := f.register(t)
-						return cur != nil && cur.State == mqttInflightPubRelReady && testPubRelRecordStored(e)
-					})
-				}
-				if tc.state == mqttInflightPubRelTerminal {
-					cur, _ := f.register(t)
-					if cur == nil || cur.ActionToken != r.ActionToken ||
-						f.exchange(t).Phase != mqttExchangeTerminalPendingDrain {
-						t.Fatal("live token was completed")
 					}
 				}
 				if tc.state == mqttInflightPublishTerminal {
@@ -334,6 +294,24 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 						if f.exchange(t).Abandoned != nil {
 							t.Fatal("terminal cleanup invented abandonment")
 						}
+						return
+					}
+					if binding == nil || !binding.handBack() {
+						t.Fatal("the undeleted terminal slot of a handed-back source lost its hand-back")
+					}
+					refuseDelete.Store(false)
+					if old != nil {
+						e.sess.mu.Lock()
+						old.busy = false
+						e.sess.mu.Unlock()
+					}
+					e.s.finishOwedDisposals()
+					e.s.finishOwedTerminals()
+					e.sess.mu.Lock()
+					kept := e.sess.abandonedAcks[binding.index()]
+					e.sess.mu.Unlock()
+					if cur, _ := f.register(t); cur != nil || kept != nil || confirmations.Load() != 0 {
+						t.Fatal("the handed-back source's terminal slot was not finished without acknowledging it")
 					}
 				}
 			})
@@ -351,7 +329,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 				// A separate no-fact exchange lacks its slot; the ordinary
 				// pair below must still be recovered in this same walk.
 				testReadyForRealPubRelDelivery(t, e)
-				f := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, 2)
+				f := testWithdrawAdmitMore(t, e, testSharedSrcSeq, 1)
 				_, seq := f.register(t)
 				missingPI = f.pi
 				if err := e.asm.jsa.deleteMsg(mqttSessStreamName, seq, true); err != nil {
@@ -362,9 +340,9 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 
 			// As in marker recovery row 4, keep a real, unacknowledged source.
 			// A synthetic absent source instead permits proven-unsent release.
-			dur := e.sess.idHash + "_ordinary"
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			r, _ := e.loadRegister(t, pi)
 			_, marker := e.loadMarker(t, pi)
 			if r == nil || marker == nil || marker.Sequence == 0 {
@@ -431,7 +409,7 @@ func TestUnitCRecoveryCensusDoesNotOwnOrdinaryWalk(t *testing.T) {
 
 // Successful exact reconciliation is not a successful recovery walk.
 func TestUnitCRecoveryLocalReadKeepsIncompleteness(t *testing.T) {
-	f := testAbandonAdmitted(t, "c5a-local", 2)
+	f := testAbandonAdmitted(t, "c5a-local", 1)
 	w := testUnitCInstallDisposal(t, f)
 	acq, err := f.e.sess.abandonCurrentOutputVeto(w.evidence)
 	if err != nil {

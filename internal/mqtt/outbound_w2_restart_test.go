@@ -23,7 +23,7 @@ import (
 // WP-F W2, row D1 and §7.3 scenario 8).
 //
 // A discarding teardown releases the session's metadata while its physical cleanup is still
-// outstanding: the source and PUBREL consumers still exist and their duties are open. That is only
+// outstanding: both source consumers still exist and their duties are open. That is only
 // safe because the release gate's facts hold at that moment - the generation is closed with its
 // ledger sealed at a bound, the closure carries the discard, and the generation's recovery root is
 // ENROLLED and reachable in its directory shard - so some broker serving the account will come
@@ -39,10 +39,9 @@ func TestARestartedBrokerRetiresADiscardedGenerationsConsumers(t *testing.T) {
 	// NOT parallel: the recovery kick and the sweep interval are process-wide.
 	testDiscardParkAll(t) // never released: only the restarted broker's recovery pass may act
 	f, o := testDiscardTearDownOpts(t, "w2-restart-discard", 2, true, nil)
-	if f.pubRel == _EMPTY_ {
-		t.Fatal("fixture: the QoS 2 session has no PUBREL consumer")
+	if f.other == _EMPTY_ {
+		t.Fatal("fixture: the session has no second consumer")
 	}
-
 	// BEFORE THE RESTART, with the cleanup outstanding.
 	if _, err := f.asm.jsa.loadLastMsgFor(mqttSessStreamName,
 		mqttSessStreamSubjectPrefix+f.asm.domainTk+getHash(f.id)); err == nil {
@@ -52,7 +51,7 @@ func TestARestartedBrokerRetiresADiscardedGenerationsConsumers(t *testing.T) {
 		stream mqttOwnedStream
 		js     string
 		name   string
-	}{{mqttOwnedStreamMsgs, mqttStreamName, f.src}, {mqttOwnedStreamOut, mqttOutStreamName, f.pubRel}}
+	}{{mqttOwnedStreamMsgs, mqttStreamName, f.src}, {mqttOwnedStreamMsgs, mqttStreamName, f.other}}
 	for _, c := range consumers {
 		if !f.consumerExists(t, c.js, c.name) {
 			t.Fatalf("fixture: consumer %q is already gone, so no cleanup is outstanding", c.name)

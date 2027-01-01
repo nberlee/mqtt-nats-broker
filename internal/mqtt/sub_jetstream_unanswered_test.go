@@ -294,16 +294,6 @@ func TestSubscribeCompanionCreateUnansweredCloses(t *testing.T) {
 	}
 }
 
-// TestSubscribePubRelConsumerUnansweredCloses: the first QoS 2 filter of a session provisions the
-// PUBREL consumer, and its create goes unanswered.
-func TestSubscribePubRelConsumerUnansweredCloses(t *testing.T) {
-	testUnansweredClosesV5(t, "unanswered-pubrel", []mqttV5SubFilter{{topic: "q2/topic", opts: 2}},
-		func(*mqttAccountSessionManager, *mqttSession) func(string, []byte) bool {
-			prefix := fmt.Sprintf(JSApiDurableCreateT, mqttOutStreamName, _EMPTY_)
-			return func(subject string, _ []byte) bool { return strings.HasPrefix(subject, prefix) }
-		})
-}
-
 // TestSubscribeSourceClaimUnansweredCloses: the source consumer's name claim reads the outbound
 // authority and, through its inventory boundary, the generation closure; either read going
 // unanswered through the claim's whole retry budget refuses the filter while JetStream is silent.

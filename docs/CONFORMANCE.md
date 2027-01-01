@@ -160,17 +160,18 @@ pinned revision before the suite runs. CI counts the broker's slow-CONNECT warni
   - The released redelivery is a first transmission (DUP=0, [MQTT-3.3.1-1]): the withheld
     message was never sent. A re-offer of a message already sent is never recorded as
     withheld, so it never takes a freed slot's NAK; the resume's replay resends it.
-  - After a restart or failover a register-backed delivery (QoS 2, shared and retained
-    QoS 1) is re-offered at once by a NAK of its recorded source reply
-    (`docs/ARCHITECTURE.md`, "A restored register delivery is re-offered at once"); a
-    shared one may go to another member. It waits for AckWait only when that NAK is lost
-    or the consumer's acknowledgement floor has passed the recorded delivery; a retained
-    one is replayed from its verified material.
-  - A fast-path QoS 1 delivery restored from its checkpoint is replayed at once by any
-    resume, on this broker or another, by a NAK of the acknowledgement subject rebuilt
-    from its recorded delivery sequence (`docs/ARCHITECTURE.md`, "The QoS 1 fast path",
-    Restore). It waits for AckWait only when no sequence was recorded, when the NAK is
-    lost, or on a server that stops honouring the v1 acknowledgement layout.
+  - After a restart or failover a shared QoS 1 delivery is re-offered at once by a NAK of
+    its recorded source reply (`docs/ARCHITECTURE.md`, "A restored register delivery is
+    re-offered at once"), and may go to another member. It waits for AckWait only when
+    that NAK is lost or the consumer's acknowledgement floor has passed the recorded
+    delivery. A retained delivery and a shared QoS 2 one are replayed from the copy they
+    carry.
+  - A fast-path QoS 1 delivery restored from its checkpoint, and a QoS 2 delivery
+    restored from its window, is replayed at once by any resume, on this broker or
+    another, by a NAK of the acknowledgement subject rebuilt from its recorded delivery
+    sequence (`docs/ARCHITECTURE.md`, "The QoS 1 fast path", Restore). It waits for
+    AckWait only when no sequence was recorded, when the NAK is lost, or on a server
+    that stops honouring the v1 acknowledgement layout.
   - A withheld source already past its exchange (acknowledged, being disposed of, or past
     PUBREC) can still take one NAK, whose re-offer goes to that exchange's owner and
     transmits nothing
@@ -355,17 +356,18 @@ upstream correction.
 ### Outbound obligations across retirement (issue #107) - integrated and accepted
 
 **Status: integrated, and accepted with
-[issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108) on
-2026-10-08 by the integrated gate.** What follows is current behaviour. Labels such as
-row 5, 7a-7f and 8a-8c name units of
-[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s cutover plan; the
-mechanism (record classes, transitions, admission, output acquisition, resume, source
-consumer arbitration, discard recovery, release fence, tenures, the ownership deadline,
-closure certificates) is "The outbound obligation authority" in `docs/ARCHITECTURE.md`.
-Since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) an acceptance
-and a teardown are each one atomic batch ("Lifecycles and generations"). Ordinary QoS 2
-and shared-group QoS 1 (7a) deliveries admit through the authority (since format 3 an
-ordinary QoS 1 delivery takes the fast path and has no register).
+[issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108) on 2026-10-08 by the
+integrated gate.** What follows is current behaviour. Labels such as row 5, 7a-7f and
+8a-8c name units of [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)'s
+cutover plan; the mechanism (record classes, transitions, admission, output acquisition,
+resume, source consumer arbitration, discard recovery, release fence, tenures, the
+ownership deadline, closure certificates) is "The outbound obligation authority" in
+`docs/ARCHITECTURE.md`. Since
+[issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) an acceptance and a
+teardown are each one atomic batch ("Lifecycles and generations"). Shared-group (7a) and
+retained QoS 1/2 (7c) deliveries admit through the authority. An ordinary QoS 1 delivery
+takes the fast path and an ordinary QoS 2 delivery the QoS 2 window: neither has a
+register or an exchange, and nothing in this section applies to them unless it says so.
 
 An obligation admitted in a live generation keeps its durable representation and
 completion route across a teardown: every teardown route either cleans up under a licence
@@ -387,8 +389,8 @@ acquiring connections. Every resume lists its generation's certificates (one req
 non-empty complete listing adds a register enumeration and, per token-carrying register,
 an action read, a certificate read and a bounded clearance attempt. A truncated listing
 clears nothing (the tokens stand until a later resume or acquisition meets them). A
-standing PUBREL token is met again only by the next resume (a
-mid-session PUBREL redelivery does not clear one). A graceful shutdown joins every
+standing PUBREL token is met by the next PUBREL acquisition on its exchange (a repeated
+PUBREC's, or the continuation's) or by the next resume. A graceful shutdown joins every
 certificate write claimed before the last step of its Phase 3b; one claimed after that
 join is attempted unjoined and is usually lost, as at a crash.
 
@@ -424,12 +426,11 @@ is anchored at
 the uncertain-record resolution and the incarnation retirement before it keep their own
 bounds, so a CONNECT can overrun the budget by what those phases take.
 
-**The PUBCOMP release blocker is closed; four limits of what closed it are stated.** A
-PUBCOMP records the completion on exchange and slot in one batch, so a completed ordinary
-QoS 2 exchange never reads "release owed" (`docs/ARCHITECTURE.md`, "The recovered
-PUBREC"); the release conjunction (row 5) is delivered ("Capacity and identifier custody
-belong to the exchange" below). Four stated residuals remain, each narrow and costly to
-fix:
+**What a PUBCOMP settles, and its limits.** For a register-backed QoS 2 exchange
+(retained, or shared), a PUBCOMP records the completion on exchange and slot in one batch,
+so a completed one never reads "release owed"; the release conjunction (row 5) is
+"Capacity and identifier custody belong to the exchange" below. Four stated residuals,
+each narrow and costly to fix:
 
 - **A PUBREL holder that dies without draining, with no usable persisted certificate for
   its connection,** leaves its exchange at terminal-pending-drain ("drain owed"), holding
@@ -438,45 +439,33 @@ fix:
   attempts certificate-backed clearance (8c); a certificate never written, lost or
   unreadable, an incomplete listing, or a withheld or exhausted clearance leaves the hold
   until a later clearance succeeds or the generation is discarded.
-- **An ordinary `pubrel_ready` slot whose canonical PUBREL vanished for a reason other
-  than PUBCOMP** is re-materialised by a resume continuation (7b), which since 7f also
-  recreates a PUBREL consumer verified absent under its standing LIVE ownership, with a
-  LIVE, undecided resource and a stream whose inactivity limit cannot reap it
-  (`docs/ARCHITECTURE.md`, "Resume restores
-  from the inventory"). Residual: on an armed inactivity threshold, a stream limit, a
-  spent or foreign name, a decided resource, an indeterminate read, or a resource lacking
-  this exchange's canonical-pubrel edge, the continuation is WITHHELD and retries, holding
-  the identifier and (absent an abandonment fact) the charge, so a Receive Maximum 1
-  client receives nothing further meanwhile. The repair covers an ENROLLED continuation
-  only: a successful rebind ends it, including one whose consumer is deleted after the new
-  record was read back and before the rebind, so a later deletion of this broker-owned
-  consumer is outside the supported configuration and repaired only at the next resume;
-  the continuation is
-  process-local, and a crash leaves the durable slot for the next resume. Recovery never
-  completes such a slot: an absent record is no proof of a PUBCOMP.
+- **A `pubrel_ready` slot whose canonical PUBREL vanished for a reason other than
+  PUBCOMP** is quarantined by the next resume: its identifier and (absent an abandonment
+  fact) its charge stay held and its PUBREL is not sent, so a Receive Maximum 1 client
+  receives nothing further at QoS 1/2. Each later resume classifies it again. Recovery
+  never completes such a slot: an absent record is no proof of a PUBCOMP.
 - **A PUBREL already on the wire when the client's PUBCOMP is processed reaches it.** From
-  the PUBCOMP's conversion a redelivered PUBREL is withheld ([MQTT-4.3.3]) until the
-  completion is recorded and acknowledged; a write that entered before cannot be
-  recalled, and the client's answering PUBCOMP settles nothing further.
-- **The completion worker is process-local.** A crash loses its withheld acknowledgements
-  and unsettled cleanups; the durable state carries on (an unconfirmed completion's PUBREL
-  redelivers after the resume, or recovery finalizes the terminal slot if its batch
-  landed; a recorded cleanup's terminal slot is finalized by the next
-  recovery), so progress after a crash depends on the client reconnecting. A live action
-  token it cannot see drain blocks it until that drain or a resume. Losing durable
-  evidence, or dropping a still-authorized live worker's retries, is outside this
-  residual.
+  the PUBCOMP's conversion no other PUBREL of the exchange is sent ([MQTT-4.3.3]); a write
+  that entered before cannot be recalled, and the client's answering PUBCOMP settles
+  nothing further.
+- **The completion worker is process-local.** A crash loses its unsettled cleanups; the
+  durable state carries on (an unconfirmed completion's PUBREL is sent again after the
+  resume, or recovery finalizes the terminal slot if its batch landed), so progress after
+  a crash depends on the client reconnecting. A live action token it cannot see drain
+  blocks it until that drain or a resume. Losing durable evidence, or dropping a
+  still-authorized live worker's retries, is outside this residual.
 
 **Capacity and identifier custody belong to the exchange
-([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) row 5).**
-An ordinary obligation's Receive Maximum charge and packet identifier are held by the
+([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) row 5).** A
+register-backed obligation's Receive Maximum charge and packet identifier are held by the
 custody ledger until the EXCHANGE durably ends; a scheduling-map removal releases neither
 (`docs/ARCHITECTURE.md`, "Capacity and identifier custody belong to the exchange"). An
 unsent obligation is ended durably (`WithdrawnUnsent`) wherever its whole-exchange
-evidence stands. Limits:
+evidence stands. A delivery of the QoS 2 window holds both through its window entry, until
+its PUBCOMP or failing PUBREC. Limits:
 
-- **An ordinary exchange with no ending route holds its charge and identifier until the
-  generation is discarded.** Since
+- **A register-backed exchange with no ending route holds its charge and identifier until
+  the generation is discarded.** Since
   [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) the gated door no
   longer destroys a register without the marker evidence: a cancellation or nonce verdict
   is not that evidence, and the door's no-marker and missing-exchange rows refuse. An
@@ -485,15 +474,13 @@ evidence stands. Limits:
   ([issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99), "A late
   acknowledgement is bound before it arrives" in `docs/ARCHITECTURE.md`), and no resume
   restoring an acting entry (its register already gone, or one recovery keeps reserved).
-  There the charge and identifier stay at `Publish`, and at
-  Receive Maximum 1 the session delivers nothing further at QoS 1/2 until a Clean Start
-  or expiry: [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108)'s
-  accepted cost, a lost message reported honestly rather than a second PUBLISH sent while
-  the client may hold the first. **R-B stays a narrow residual:** a crash between
-  receiving an acknowledgement and its durable advance leaves no evidence to complete
-  from; recovery treats the exchange as possibly attempted and infers no completion.
-- **Shared-group QoS 1 (7a) and retained QoS 1/2 (7c) deliveries are charged by the
-  ledger** like ordinary ones.
+  There the charge and identifier stay at `Publish`, and at Receive Maximum 1 the session
+  delivers nothing further at QoS 1/2 until a Clean Start or expiry:
+  [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108)'s accepted cost, a
+  lost message reported honestly rather than a second PUBLISH sent while the client may
+  hold the first. **R-B stays a narrow residual:** a crash between receiving an
+  acknowledgement and its durable advance leaves no evidence to complete from; recovery
+  treats the exchange as possibly attempted and infers no completion.
 - **A PUBACK frees the slot one authority round-trip later than before**: after the
   exchange's advance lands and the custody dispatcher (below) observes it; an
   indeterminate read is retried on the dispatcher's cadence.
@@ -503,17 +490,17 @@ evidence stands. Limits:
   until a re-observation settles it. Already-admitted deliveries are kept: a validated
   register of undecided lineage keeps its identifier under PROVISIONAL custody until
   resolved live (kept, redelivery reuses the identifier) or ended (removed, freed). An
-  unreadable entry or exchange is an unsupported shape and is refused, not interpreted;
-  if it never becomes readable, allocation is withheld until the generation is discarded.
-  Two more shapes are refused the same way
-  ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)): an ordinary
-  register with no exchange that is not a positively identified pending cancellation fence
-  (with a complete census, recovery reserves its identifier, and no cancellation bit
-  exempts it), and a register whose `cancel_origin` is missing while `Cancelled`, unknown,
-  or present while not `Cancelled`, or a `pending-create` body outside the sparse fence
-  form (fails decode). Development
-  stores with cancellations written before `cancel_origin` existed reserve those
-  registers; recreating the streams is the remedy, and nothing migrates them.
+  unreadable entry or exchange is an unsupported shape and is refused, not interpreted; if
+  it never becomes readable, allocation is withheld until the generation is discarded. Two
+  more shapes are refused the same way
+  ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)): a register with no
+  exchange that is not a positively identified pending cancellation fence (with a complete
+  census, recovery reserves its identifier, and no cancellation bit exempts it), and a
+  register whose `cancel_origin` is missing while `Cancelled`, unknown, or present while
+  not `Cancelled`, or a `pending-create` body outside the sparse fence form (fails
+  decode). Development stores with cancellations written before `cancel_origin` existed
+  reserve those registers; recreating the streams is the remedy, and nothing migrates
+  them.
 - **A live generation's history is retired behind a floor; what it does not reclaim
   ([issue #114](https://github.com/nberlee/mqtt-nats-broker/issues/114),
   RESIDUAL).** A live generation retires its finished exchange duties behind a proven
@@ -538,8 +525,8 @@ evidence stands. Limits:
     ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)).
   - **An obligation that never ends in a live generation is carried, not reclaimed**: a
     delivery abandoned on an ACL deny and never acknowledged, a shared delivery stuck at
-    Publish after another member acknowledged its source, a transmitted delivery cancelled
-    by a downgrade or refused drain
+    Publish after another member acknowledged its source, a transmitted shared delivery
+    whose member unsubscribed and never acknowledged it
     ([issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108)'s accepted
     cost), and a completed QoS 1 obligation whose deleted register a store recovery
     REVIVED (MAXMSGSPER-REVIVAL in `docs/known-upstream-issues.md`; the floor carries its
@@ -582,22 +569,17 @@ evidence stands. Limits:
     every loss remains stale and the delivery lifecycle remains live; each later segment
     or fallback ladder starts a fresh budget).
   - **The converted foreground authority loops outlast the admitted background attempts,
-    and only them.** The cancellation's withdrawal or cancellation tombstone, the
-    recovered PUBREC, the
-    PUBREL acquisition and redispatch, and the PUBCOMP terminalization take one attempt
+    and only them.** The cancellation's withdrawal or cancellation tombstone, the PUBREC
+    handler's PUBREL acquisition, and the PUBCOMP terminalization take one attempt
     more than the registered background actors (never fewer than six). Others (other
     brokers, the adopted teardown, unadmitted writes, same-client foreground operations,
     store failures, the loop's own classification or cleanup) can still exhaust them, at
     the old cost: the cancellation holds its unit and identifier until a later resume
     (stalling Receive Maximum 1), and a never-landed exhaustion records no owed
-    withdrawal; route B's recovered PUBREC quarantines the slot and marks the identifier
-    space incomplete, so nothing new is allocated session-wide until a later resume
-    completes, and the drain resume skips that drain; the PUBREL callback waits out
-    AckWait and the PUBREC handler's retained PUBREL goes to the continuation; the PUBCOMP
-    goes to the completion worker after 2 s, holding the unit, the terminal reservation
-    and the canonical PUBREL acknowledgement. Nothing is lost or doubled; the cost is at
-    most six attempts and five 10-25 ms waits per call (eighteen and fifteen on the PUBREL
-    callback path) and up to six ABORTED outcomes per cancellation. A caller that admits
+    withdrawal; the PUBREC handler's PUBREL goes to the continuation; the PUBCOMP goes to
+    the completion worker after 2 s, holding the unit and the terminal reservation.
+    Nothing is lost or doubled; the cost is at most six attempts and five 10-25 ms waits
+    per call and up to six ABORTED outcomes per cancellation. A caller that admits
     each attempt (exclusion reclaim, the retained withdrawal, the retained continuation)
     is background and keeps the three-attempt budget, unannounced. Classification:
     `bounded_reattempt_census_test.go`.
@@ -644,27 +626,18 @@ evidence stands. Limits:
   PUBREC, an action token, unreadable) the refusal STANDS: the source's offers are
   withheld (never delivered twice) while the record retries at its backoff, until a
   resume restores this allocation's own entry or the generation is dropped (discard or
-  clean start). Only ordinary and shared admissions install one; retained ones do
-  not.
+  clean start). Only shared QoS 1 admissions install one: a retained replay and a shared
+  QoS 2 delivery, which carry their own message, do not.
 - **A restored delivery denied on resume is abandoned, not retransmitted, and its
   identifier remains held until valid protocol completion and cleanup or generation
   discard.** Abandoning the retransmission §4.4 would require is a deviation; the
   abandonment is durable and the IDENTIFIER held (§4.3), while the Receive Maximum charge
   is released (Spec5 §4.9). While the abandonment cannot be made durable (a send section
   open, the connection having acquired the delivery, an unresolved write) the source is
-  left unacknowledged; installed authorized owners retry without a re-offer.
-- **A restored delivery already claimed by an UNSUBSCRIBE or QoS 0 downgrade drain is NOT
-  abandoned**: terminal denial keeps the drain's disposal and source acknowledgement and
-  writes no abandonment. Since
-  [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90) a POSSIBLY ATTEMPTED
-  entry gets an AckRoute binding and keeps its register, so a late PUBACK/PUBREC completes
-  it. With no acknowledgement, or no possible-attempt evidence, the exchange stays at
-  `Publish` holding its charge and identifier (across same-generation recovery) until
-  generation discard; at Receive Maximum 1 this can stop all QoS 1/2 delivery until Clean
-  Start or expiry. An explicitly deferred
-  [issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108) limitation; this
-  population gets no durable abandonment suppression. The drain's own claim and finalizer
-  are unchanged, and nothing here completes the drain claim.
+  left unacknowledged; installed authorized owners retry without a re-offer. A denied
+  delivery of the QoS 2 window is given up the same way, but keeps its Receive Maximum
+  unit with its identifier: its entry stands until the client answers or the generation is
+  discarded.
 - **A non-abandoned `*PendingDrain` exchange whose PUBREL holder died holds its
   charge** until a certificate-backed settlement (8c: a usable certificate clears the
   token and completes a `pubrel_terminal` drain to Terminal, `op-certified-drain`,
@@ -684,20 +657,19 @@ submit its denial under successor authority. The next successful synchronous rec
 reconstructs and routes it under its own tenure before activation; thereafter owned
 disposal and cleanup converge under the stated progress assumptions.
 
-While recovery-dependent disposition remains unresolved, the affected source is not
-acknowledged, transmitted or made actionable as a drain claim; its identifier is not
-reused, and required custody and suppression evidence is not destroyed. This residual does
-not excuse a lost installed obligation, dropped retry after admission failure, unsafe
-acknowledgement handling, suppression loss, or failure of an otherwise authorized owner to
-retry.
+While recovery-dependent disposition remains unresolved, the affected source is neither
+acknowledged nor transmitted; its identifier is not reused, and required custody and
+suppression evidence is not destroyed. This residual does not excuse a lost installed
+obligation, dropped retry after admission failure, unsafe acknowledgement handling,
+suppression loss, or failure of an otherwise authorized owner to retry.
 
 P-12 f6 remains an accepted residual, not fixed or refuted: the original no-reconnect
 requirement remains unmet.
 
 "Source acknowledged" refers to JetStream source settlement; valid identity-bound MQTT
 ACKs retain their meaning. Local abandonment alone does not release the identifier; later
-valid protocol completion can, subject to source and output holds. The drain-owned
-limitation and retransmission deviation above remain.
+valid protocol completion can, subject to source and output holds. The retransmission
+deviation above remains.
 
 An unpersisted successful PUBREC is not reconstructible from an abandoned pair after
 process loss. Live admission-refused work remains owed and must be retained. ACK-first
@@ -707,9 +679,9 @@ without inventing abandonment or requiring source redelivery.
 
 **What the output boundary does not cover.**
 
-- **Abandonment evidence is process-local (accepted residual).** An ordinary acquisition
-  given up before it wrote is recorded ABANDONED only on its connection; it neither ends
-  the durable token nor is cross-process evidence. A persisted certificate
+- **Abandonment evidence is process-local (accepted residual).** An acquisition given up
+  before it wrote is recorded ABANDONED only on its connection; it neither ends the
+  durable token nor is cross-process evidence. A persisted certificate
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 8c) or the
   generation's discard governs the remaining hold. Distinct from the durable
   `DeliveryAbandoned` fact.
@@ -744,8 +716,8 @@ another member, may see duplicate application messages. This is not an at-least-
 guarantee for QoS 0, no duplicate-count or timing bound is claimed, and it never
 authorizes a denied offer or a positive acknowledgement while HandBack is held.
 
-**An accepted residual: ordinary QoS 1/2 acknowledgement-cleanup latency.** Terminal
-cleanup runs `opAdvanceExchangeAck` and THEN deletes the register, one authority
+**An accepted residual: acknowledgement-cleanup latency of register-backed deliveries.**
+Terminal cleanup runs `opAdvanceExchangeAck` and THEN deletes the register, one authority
 round-trip more than the
 pre-[issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) path. A packet
 identifier re-allocated inside that interval finds the terminal register still there and
@@ -769,7 +741,7 @@ high-water), not whether its sweep is unfinished.
 
 **What is transferred, and what is not.** Cleanup ownership is per TARGET, selected by the
 closure's discard disposition: a DISCARDING closure transfers the deletion of the
-session's subscription, drain and PUBREL consumers to the recovery pass; a preserving
+session's subscription and drain consumers to the recovery pass; a preserving
 closure leaves it the teardown's. SHARED group durables are the shared-group lifecycle's
 (`docs/ARCHITECTURE.md`, "A group durable is held by arbitration, not counted by a scan").
 
@@ -826,15 +798,16 @@ and the client retries; no timeout is substituted for an answer.
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) classes in
 `$MQTT.inflight.` that carry a generation (closures, generation-scoped outcomes, closure
 and completion certificates, readiness, resources, exchanges, actions, generation ledgers
-and duty entries) are kept until that generation retires, except the exchanges and duty
-entries a live generation retires behind its inventory floor (above).
-The per-client authority and the lifecycle-scoped outcomes are kept until the client's
-lifecycle retires. Generation and lifecycle retirement purge them below a recorded bound
+and duty entries), and the generation's QoS 1 checkpoint and QoS 2 window, are kept until
+that generation retires, except the exchanges and duty entries a live generation retires
+behind its inventory floor (above). The per-client authority and the lifecycle-scoped
+outcomes are kept until the client's lifecycle retires. Generation and lifecycle
+retirement purge them below a recorded bound
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133);
 `docs/ARCHITECTURE.md`, "Lifecycles and generations"). Before that, the only
-`$MQTT.inflight.` deletes are exact-sequence deletes of registers, unsent markers,
-retained `rel` records, retained material, recovery roots (after their completion
-certificate) and a discarded obligation's register and `rel`.
+`$MQTT.inflight.` deletes are exact-sequence deletes of registers, unsent markers, `rel`
+records, stored bodies, retained material, recovery roots (after their completion
+certificate) and a discarded obligation's register, body and `rel`.
 
 **What is kept for the recovery epoch.** Name ownership (`own`, one record per physical
 consumer name ever claimed), the lifecycle registry shards, the directory shards and the
@@ -889,17 +862,6 @@ that any of them shares the register's storage block, and no universal revival i
 enumeration exhaustion; a failed read reads as the suffix's end). The
 SUFFIX enumerations (`loadNextMsgFromSeq` over a subject filter) the supported path runs:
 
-- `scanPubRelRecords` (`unsub_drain.go`, on `$MQTT_out`), reached by a resume's
-  register recovery (`recoverInflightRegistersOnce`), the owed-PUBREL lookup
-  (`findOwedPubRelRecord`), the overflow walk of terminal PUBREL disposal
-  (`disposeTerminalPubRelRecordsWalked`) and the drain PUBREL recovery
-  (`recoverDrainPubRels`);
-- the PUBREL record index terminal disposal reads (`pubrel_index.go`, on `$MQTT_out`): its
-  suffix walk can leave a silently skipped record behind its cursor, and its point read of
-  a candidate (first for a refused record, after a failed delete for an ordinary one)
-  prunes a record a failed read answered as "no message"; either persists until the index
-  is rebuilt (past its cap) or its generation ends (neither guaranteed), and neither
-  restores a slot already deleted;
 - the account sweeps over `$MQTT_sess` (`sweepSessionExpiries`,
   `sweepOrphanedConsumersBefore`, `buildSessionRefs`, `adoptAbandonedTeardowns` and
   `sweepAcqReleaseVerdicts`), through `walkSessionRecords` (`sess_record_walk.go`): its
@@ -951,57 +913,53 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
 
 ### The source consumer's lifecycle (#107 7c-lc): what it costs and what it does not cover
 
-- **The supported-configuration boundary for consumer inactivity.** A depended-on source
-  or PUBREL consumer must be deleted by NOBODY while an obligation needs it, JetStream
-  included. The broker creates these consumers with no inactivity threshold and admission
-  refuses a consumer whose effective configuration, or whose stream, carries one; but that
-  check is a snapshot, not a fence. An inactivity limit an administrator imposes on
-  `$MQTT_msgs` or `$MQTT_out`, or on one of these consumers, AFTER an obligation was
-  admitted can still have JetStream reap it under that obligation. Running both streams
-  and their consumers without inactivity limits for their whole lifetime (provisioning,
-  readiness, admission and dependence) is a deployment requirement; it rests on the live
+- **The supported-configuration boundary for consumer inactivity.** A source consumer must
+  be deleted by NOBODY while a delivery needs it, JetStream included. The broker creates
+  these consumers with no inactivity threshold and delivers nothing fresh from one whose
+  effective configuration, or whose stream, carries one; but that check is a snapshot, not
+  a fence. An inactivity limit an administrator imposes on `$MQTT_msgs`, or on one of its
+  consumers, AFTER a delivery was admitted can still have JetStream reap the consumer
+  under that delivery. Running the stream and its consumers without inactivity limits for
+  their whole lifetime is a deployment requirement; it rests on the live
   configuration-drift residual and does not eliminate it. Deleting one of these consumers
-  by hand is under the same boundary: the PUBREL consumer is recreated only by an enrolled
-  re-materialisation continuation or the next resume
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7f), never by
-  detecting the deletion. The QoS 1 fast path
-  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)) samples the
-  condition once per consumer per connection, before that consumer's first fresh fast
-  allocation, so a limit imposed after the sample can reach even the next delivery. A
-  fast-path delivery writes no dependency: its consumer is held by the session's in-memory
-  record (a fast allocation, a Fast Hold or a settlement still confirming), which a
-  retirement waits for, but after a restart a Fast Hold no longer retains the consumer. A
-  consumer whose limit was read delivers nothing fresh while the limit stands; once it is
-  lifted, its next AckWait re-offer delivers on the fast path.
+  by hand is under the same boundary. The QoS 1 fast path and the QoS 2 window sample the
+  condition once per consumer per connection, before that consumer's first fresh delivery
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)), so a limit
+  imposed after the sample can reach even the next delivery. Neither writes a dependency:
+  the consumer is held by the session's in-memory record (a fast allocation, a Fast Hold,
+  a settlement still confirming, a window entry), which a retirement waits for. A restart
+  restores a window entry, which names its consumer; a Fast Hold no longer retains the
+  consumer after one. A consumer whose limit was read delivers nothing fresh while the
+  limit stands; once it is lifted, its next AckWait re-offer is delivered.
 - **Offline retention cost.** Plain QoS 1/2 consumers do not expire through JetStream
   inactivity while their session is offline: a consumer lives until a route disposes of it
   and nothing holds it, or its session ends. A session that subscribes and goes away keeps
   its consumers (and their interest on `$MQTT_msgs`) until its Session Expiry Interval
   ends it; the deliberate cost of never deleting a consumer an obligation may still need.
-- **A cancelled transmitted obligation retains its source consumer.** A downgrade or a
-  refused drain cancels a started delivery's register WITHOUT unsent evidence, so its
-  exchange stays at Publish until the generation is discarded
-  ([issue #108](https://github.com/nberlee/mqtt-nats-broker/issues/108)'s accepted cost)
-  and its hold retains the source consumer as long. The started delivery is not
-  redelivered; a client that acknowledges the copy it holds ends it and the consumer is
-  then retired. The added cost is the retained consumer; not client-visible.
-- **A cancelled, never-transmitted obligation can retain its source consumer too
-  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** When a
-  cancelled allocation's cancellation tombstone replaces its landed register after the
-  admission read the register back, the confirmation's second, gated pass withdraws the
-  exchange and deletes the register (`docs/ARCHITECTURE.md`, "A cancelled allocation's own
-  tombstone can move the register after the read-back"). That pass is bounded and can fail
-  (an unreadable authority read, or both withdrawal attempts losing to the session's other
-  authority commits). Until a recovery withdrawal succeeds or the generation is discarded,
-  the exchange stays at Publish, keeps the downgraded subscription's source consumer
-  (retirement withheld) and its Receive Maximum charge, which at a small Receive Maximum
-  withholds new QoS 1/2 deliveries; an accepted resume attempts the withdrawal while the
-  marker stands, and a withdrawal whose landing is unknown is retried by the custody
-  dispatcher. Nothing is sent for the cancelled exchange.
+- **A delivery the client may hold keeps its source consumer after its subscription is
+  gone.** Where an UNSUBSCRIBE or a downgrade cannot drain because the stream carries an
+  inactivity limit, a consumer that a fast-path or window delivery still names is not
+  deleted until the client acknowledges the copy it holds, or the generation is discarded.
+  The delivery is not redelivered. The added cost is the retained consumer; not
+  client-visible. A transmitted shared delivery holds its group's acquisition the same way
+  ("The release fence makes that stuck exchange hold its group too", above).
+- **A cancelled, never-transmitted shared delivery can hold its group's acquisition too
+  ([issue #207](https://github.com/nberlee/mqtt-nats-broker/issues/207)).** A shared QoS
+  1 delivery is cancelled when its member leaves or disconnects while its register store
+  is in flight. When the cancelled allocation's cancellation tombstone replaces its
+  landed register after the admission read the register back, the confirmation's second,
+  gated pass withdraws the exchange and deletes the register (`docs/ARCHITECTURE.md`, "A
+  cancelled allocation's own tombstone can move the register after the read-back"). That
+  pass is bounded and can fail (an unreadable authority read, or both withdrawal
+  attempts losing to the session's other authority commits). Until a recovery withdrawal
+  succeeds or the generation is discarded, the exchange stays at Publish, keeps the
+  group's acquisition (its release withheld) and its Receive Maximum charge, which at a
+  small Receive Maximum withholds new QoS 1/2 deliveries; an accepted resume attempts
+  the withdrawal while the marker stands, and a withdrawal whose landing is unknown is
+  retried by the custody dispatcher. Nothing is sent for the cancelled exchange.
 
-  An admission that gives up on a cancelled allocation's write (cancelled while the write
-  is in flight: its cancelled reservation stands, or a drain's staging left only its void
-  verdict) without reading its register back queues that retry itself
+  An admission that gives up on a cancelled allocation's write without reading its
+  register back queues that retry itself
   ([issue #249](https://github.com/nberlee/mqtt-nats-broker/issues/249)): a batch whose
   write landed but whose read-back and re-reads fail, or whose write cannot be resolved; a
   single admission that gives up at any point after its first write. Verdict, register,
@@ -1009,18 +967,17 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   under the allocation's lineage committed or is unsettled, a withdrawal is queued for the
   custody dispatcher under the admitting connection's licence while the session is
   connected. The dispatcher settles that attempt first, so a late write is withdrawn, not
-  stranded. A landed withdrawal ends the exchange and releases the source-consumer edge,
-  and the custody ledger drops the charge once it observes the ending; a staged verdict's
+  stranded. A landed withdrawal ends the exchange, so the acquisition can be released, and
+  the custody ledger drops the charge once it observes the ending; a staged verdict's
   parked reservation still counts toward Receive Maximum until it is saved, and the
   tombstone, marker and identifier exclusion are left to recovery. The retry is retired
-  only on evidence that this connection no longer owes it, and kept while that evidence
-  is inconclusive, subject to the store's false
-  no-message answer
+  only on evidence that this connection no longer owes it, and kept while that evidence is
+  inconclusive, subject to the store's false no-message answer
   ([issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111)); once retired,
   the exchange waits for recovery as above. The retry is in memory: after a crash, a saved
   verdict or a landed tombstone lets recovery withdraw while the unsent marker stands, but
   a verdict that was only staged can be lost, and recovery may then restore the register
-  as an ordinary delivery and send it.
+  as a live delivery and send it.
 - **In a generation that still serves, an unfinished retirement waits for the next
   accepted resume ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)
   7f).** The session's retirement owner stops when the session object is no longer
@@ -1038,10 +995,9 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   reclaims exchanges and duties, not resources), so the walk covers every consumer the
   generation ever provisioned. It runs in the background after the CONNACK and retries an
   incomplete visit with capped backoff while the session stays resident.
-- **A held unnamed source waits on its holds.** A settled consumer still held by an
-  obligation stuck at `Publish` (the shared delivery another member consumed while its
-  member was away) is decided but not retired until that obligation ends; with the stuck
-  exchange, it stays for the generation's life.
+- **A held unnamed source waits on its holds.** A settled consumer that an unanswered
+  fast-path or window delivery still names is decided but not retired until that delivery
+  ends; a window delivery the client never answers keeps it for the generation's life.
 - **A late CREATE after a retirement** (a queued create landing once the name is RETIRED)
   leaves an orphan the plain orphan sweep reclaims on a later pass that gets a paced
   delete slot, which a persistently failing delete ahead of it can withhold without bound
@@ -1072,13 +1028,12 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   reaching a root costs the pass"). An exhausted kick is reported at Warn on an
   admission's first exhaustion (later at Debug), and a few named stalls (a refused
   periodic visit, a withheld duty, owed work recovery does not perform, dropped kicks) at
-  Debug; these diagnostics are not
-  exhaustive and some stalls stay silent
+  Debug; these diagnostics are not exhaustive and some stalls stay silent
   ([issue #211](https://github.com/nberlee/mqtt-nats-broker/issues/211);
   `docs/ARCHITECTURE.md`, "What the drive and the pass report"). A stopping broker's
   prompt drive can end with work outstanding (a session that ends with the shutdown is
-  torn down while the server stops). Each landed acceptance of the client kicks
-  every outstanding generation's root
+  torn down while the server stops). Each landed acceptance of the client kicks every
+  outstanding generation's root
   ([issue #209](https://github.com/nberlee/mqtt-nats-broker/issues/209)), a bounded
   opportunity, not a guarantee. Left to the periodic pass: a client that never returns, a
   full kick set (a fresh kick dropped, or a waiting retry evicted for one), continuous
@@ -1088,7 +1043,7 @@ reviewed pin bump (`docs/known-upstream-issues.md`).
   kicked), a closed lifecycle already holding 32 outstanding generations (its reopen is
   refused before any kick), and whatever an acceptance by an older broker of the same
   format leaves (it kicks at most a Clean Start handoff's immediate predecessor). Until
-  then a torn-down session's source and PUBREL consumers stand, retaining their streams'
+  then a torn-down session's source consumers stand, retaining `$MQTT_msgs`'
   interest-retained traffic. Not client-visible: nothing delivers from them.
 - **Background consumer deletes are paced, and consumer creates can still time out while a
   backlog drains ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).**
@@ -1137,7 +1092,7 @@ leaves:
   `packet-too-large` or `acl-deny`) when possibly sent. Spec5 [3.1.2.11.4] directs a
   packet that does not fit to be discarded "as if it had completed sending"; the
   abandonment releases the charge and holds the identifier until a valid completion or the
-  generation's discard, as an ordinary abandoned delivery (the deviation stated for that
+  generation's discard, as for a denied restored delivery (the deviation stated for that
   arm applies).
 - **A snapshot whose materialization or admission definitively fails is SKIPPED** (every
   attempt proven never landed, the identifier collisions exhausted, or the copy closed
@@ -1161,19 +1116,20 @@ leaves:
   [issue #156](https://github.com/nberlee/mqtt-nats-broker/issues/156)). The SKIP and
   SUBACK-before-reservation loss dispositions still apply.
 - **An obligation this connection cannot settle closes the connection**. A retained
-  PUBLISH or PUBREL that cannot be acquired, bound or written, a withdrawal whose register
-  delete is refused, a refused PUBREL entry installation, a replay whose authorization
-  verdict is INDETERMINATE, a LANDED admission whose register cannot be read back (never
-  treated as an unadmitted copy), a materialization step whose attempt could not be
-  settled (its copy reclaimed by the next CONNECT's discovery) and an abandonment decision
-  that cannot stand are re-attempted with backoff while the connection serves; after eight
-  attempts the connection is closed so the reconnect's resume replays the exchange.
-  Authorization recovering meanwhile delivers the replay there. A restored retained
-  PUBLISH on a resume is re-attempted before any live delivery is released, so live
-  deliveries and the CONNECT wait up to the budget's backoff (about 6.4 s), and exhaustion
-  closes the connection first. A PUBREC whose advance is not recorded closes the
-  connection as an ordinary one does. A connection is therefore closed for a sustained
-  store fault, not only for a protocol violation.
+  PUBLISH or PUBREL that cannot be acquired, bound or written, a withdrawal whose
+  register delete is refused, a refused PUBREL entry installation, a replay whose
+  authorization verdict is INDETERMINATE, a LANDED admission whose register cannot be
+  read back (never treated as an unadmitted copy), a materialization step whose attempt
+  could not be settled (its copy reclaimed by the next CONNECT's discovery) and an
+  abandonment decision that cannot stand are re-attempted with backoff while the
+  connection serves; after eight attempts the connection is closed so the reconnect's
+  resume replays the exchange. Authorization recovering meanwhile delivers the replay
+  there. A restored retained PUBLISH on a resume is re-attempted before any live
+  delivery is released, so live deliveries and the CONNECT wait up to the budget's
+  backoff (about 6.4 s), and exhaustion closes the connection first. A PUBREC whose
+  advance is not recorded closes the connection, as for a shared QoS 2 delivery. A
+  connection is therefore closed for a sustained store fault, not only for a protocol
+  violation.
 - **A copy's reclamation is retried, not dropped, on a store failure** while its session
   object is resident; a store that keeps refusing keeps a capped retry running per copy
   for the session's life.
@@ -1194,13 +1150,13 @@ leaves:
   Mutually consistent forged records, concealed records, and corruption introduced outside
   the supported concurrency model may evade detection.
 - **A resume that cannot read a retained exchange is refused**, before CONNACK, rather
-  than accepted with that exchange withheld: a failed read (first or consistency re-read)
-  of its exchange, copy, chunks, marker or canonical PUBREL refuses the CONNECT, and so
-  does any walk that succeeds without installing anything (its passes exhausted, or a
-  failed enumeration, register batch, marker or PUBREL scan withholding the identifier
-  space) while its inventory cannot rule a retained exchange out. A sustained store fault,
-  or a retained exchange that keeps moving under every pass, keeps such a client from
-  resuming at all.
+  than accepted with that exchange withheld: a failed read (first or consistency
+  re-read) of its exchange, copy, chunks, marker or canonical PUBREL refuses the
+  CONNECT, and so does any walk that succeeds without installing anything (its passes
+  exhausted, or a failed enumeration, register batch or marker read withholding the
+  identifier space) while its inventory cannot rule a retained exchange out. A sustained
+  store fault, or a retained exchange that keeps moving under every pass, keeps such a
+  client from resuming at all.
 - **Unfinished material without a CONNECT or a closure**: a crash can leave the session's
   single active retained materialization unfinished, and without another CONNECT or
   generation closure its material can remain indefinitely (CONNECT discovers it and
@@ -1213,44 +1169,44 @@ leaves:
   the write boundary cannot tell the producer's own disposition from another caller of
   this broker composing from the same standing authority; only the producer's workers
   close an unadmitted copy under that arm.
-- **Foreground priority is bounded, not total.** A foreground authority operation on this
-  broker (the SUBSCRIBE name claims, the PUBREC, PUBACK and PUBCOMP advances, the delivery
-  admission and acquisition) loses at most its announcement's ALLOWANCE of attempts to
-  this broker's background writes: one per background actor of the same client registered
-  when it announced (the session workers of every session object of the client and every
-  recovery visit of its roots), so a reused client identifier's claim is covered against
-  the previous object's workers and the previous generation's recovery alike; its budget,
-  derived from that allowance, is never smaller than before. Contention from writers
-  outside the handshake can still exhaust its budget and, for a SUBSCRIBE claim, refuse
-  the subscription: another broker, the adopted teardown's completion (the one recovery
-  exclusion), background writes made without an admission (the retained PUBREL action
-  drain's completion, a PUBLISH's token drain, the denied delivery's disposal timer step,
-  `abandonOwnProposal`'s settlement, record-driven expiry's clear, the custody dispatcher's
-  units; among those the floor unit contends on the ledger and the source resource, several
-  times in a row
-  while it drains a long backlog), the same client's foreground operations contending with
-  each other, and store failures; the spacing adds 70-175 ms then and bounds no latency.
-  A PUBCOMP also WAITS for background work, with its connection's read loop: for the PUBREL
-  drain of its own exchange to finish its register writes, and, when an earlier PUBCOMP of
-  that exchange was handed to the completion worker, for that worker's terminal cleanup,
-  whose record scan has no bound (docs/ARCHITECTURE.md, "A PUBREL's drain and the PUBCOMP
-  that answers it take turns").
-  A successful PUBREC can LOSE an attempt to the token drain of the PUBLISH it answers: it
-  uses up one of its eight attempts, and the connection's read loop waits 10-25 ms and reads
-  again. Together with other contention or store failures that can use up all eight. The
-  broker then reads the exchange once more: when that read shows the PUBREC recorded it
-  goes on, and otherwise it closes the connection of a live exchange. In four traced runs
-  of 200 shared QoS 2 deliveries on one server with a disk store, 201 of 800 PUBRECs lost
-  their first attempt this way, and each landed on its second
-  ([issue #325](https://github.com/nberlee/mqtt-nats-broker/issues/325)).
+- **Foreground priority is bounded, not total.** A foreground authority operation on
+  this broker (the SUBSCRIBE name claims, the PUBREC, PUBACK and PUBCOMP advances, the
+  delivery admission and acquisition) loses at most its announcement's ALLOWANCE of
+  attempts to this broker's background writes: one per background actor of the same
+  client registered when it announced (the session workers of every session object of
+  the client and every recovery visit of its roots), so a reused client identifier's
+  claim is covered against the previous object's workers and the previous generation's
+  recovery alike; its budget, derived from that allowance, is never smaller than before.
+  Contention from writers outside the handshake can still exhaust its budget and, for a
+  SUBSCRIBE claim, refuse the subscription: another broker, the adopted teardown's
+  completion (the one recovery exclusion), background writes made without an admission
+  (the retained PUBREL action drain's completion, a PUBLISH's token drain, the denied
+  delivery's disposal timer step, `abandonOwnProposal`'s settlement, record-driven
+  expiry's clear, the custody dispatcher's units; among those the floor unit contends on
+  the ledger and the source resource, several times in a row while it drains a long
+  backlog), the same client's foreground operations contending with each other, and
+  store failures; the spacing adds 70-175 ms then and bounds no latency. A PUBCOMP also
+  WAITS for background work, with its connection's read loop: for the PUBREL drain of
+  its own exchange to finish its register writes, and, when an earlier PUBCOMP of that
+  exchange was handed to the completion worker, for that worker's terminal cleanup
+  (docs/ARCHITECTURE.md, "A PUBREL's drain and the PUBCOMP that answers it take turns").
+  A successful PUBREC can LOSE an attempt to the token drain of the PUBLISH it answers:
+  it uses up one of its eight attempts, and the connection's read loop waits 10-25 ms
+  and reads again. Together with other contention or store failures that can use up all
+  eight. The broker then reads the exchange once more: when that read shows the PUBREC
+  recorded it goes on, and otherwise it closes the connection of a live exchange. In
+  four traced runs of 200 shared QoS 2 deliveries on one server with a disk store, 201
+  of 800 PUBRECs lost their first attempt this way, and each landed on its second
+  ([issue #325](https://github.com/nberlee/mqtt-nats-broker/issues/325)). A delivery of
+  the QoS 2 window has no such token, so its PUBREC cannot lose an attempt this way.
   Background authority work waits, and recovery of the client's roots is refused, while
   any foreground operation of that client is announced, so continuous foreground traffic
-  on one client, or a foreground operation that never returns, delays its background work
-  and its previous generations' cleanup without bound. A refused root of a discarded
-  generation is retried by the prompt drive behind a 50 ms to 1 s backoff, uncharged; one
-  of a non-discarded generation waits for the periodic pass's next cycle. Nothing is
-  delayed for any other client.
-- **The other bounded re-attempt loops are unchanged.** Sixteen further loops
+  on one client, or a foreground operation that never returns, delays its background
+  work and its previous generations' cleanup without bound. A refused root of a
+  discarded generation is retried by the prompt drive behind a 50 ms to 1 s backoff,
+  uncharged; one of a non-discarded generation waits for the periodic pass's next cycle.
+  Nothing is delayed for any other client.
+- **The other bounded re-attempt loops do not outlast background work.** They
   re-attempt an authority or register write with `mqttInflightStoreAttempts` (3) and no
   spacing; each is classified, with its disposition, in `bounded_reattempt_census_test.go`
   ([issue #116](https://github.com/nberlee/mqtt-nats-broker/issues/116)).
@@ -1297,12 +1253,10 @@ cannot move, since an atomic batch is per stream and the authority commits with 
 register it authorizes. The broker does not compensate for the defect and carries no
 store-integrity layer.
 
-The broker reads its own durable records. One case is decided by them positively: an
-ORDINARY `pubrel_ready` slot beside an exchange that durably reads Terminal is a
-completion already recorded, and recovery finishes it (`docs/ARCHITECTURE.md`, "Recovery
-finishes an ordinary slot only on its exchange's word"). That is not a store repair: every
-other revived shape is restored as what it reads (a PUBLISH-phase register as a live
-pending delivery) and holds its identifier.
+The broker reads its own durable records and recognises no revived one: a shared QoS 1
+register in its PUBLISH phase is restored as a live pending delivery, and a register that
+carries its own message (retained, shared QoS 2) and contradicts its exchange is
+quarantined. Either holds its identifier.
 
 ### Authorization of the authenticated identity — CLOSED, with residuals
 
@@ -1640,10 +1594,14 @@ register still carries beside a standing marker (`inflight_marker.go`;
 next offered DUP=0, and a broker that dies before intent is recorded re-offers DUP=0 under
 the register's own identifier.
 
+A delivery of the QoS 2 window has no marker: its record lands before its PUBLISH, so one
+restored in its PUBLISH phase is sent with DUP=1, also when the broker died before the
+first copy was written.
+
 **Accepted conservative behaviour, stated rather than claimed away.** A broker that dies
-AFTER intent is confirmed and before the socket write leaves the same durable state as one
-that wrote, so recovery re-offers the same identifier with **DUP=1** and HOLDS it: Message
-Expiry, an UNSUBSCRIBE drain's withdrawal and a Maximum Packet Size refusal may not
+AFTER intent is confirmed and before the socket write leaves the same durable state as
+one that wrote, so recovery re-offers the same identifier with **DUP=1** and HOLDS it:
+Message Expiry, an UNSUBSCRIBE's withdrawal and a Maximum Packet Size refusal may not
 discard it as never sent, and on those three paths only the client's terminal
 acknowledgement or the session's destruction releases it. The record proves intent, not
 a physical write. A spurious DUP=1 is not a conformance failure: §3.3.1.1 makes DUP a
@@ -1653,43 +1611,41 @@ protected by the packet-identifier exchange.
 **Cost accepted with it.** A Maximum Packet Size refusal of a RECOVERED possibly-attempted
 exchange retains it whole (entry, register, source, identifier); it is re-offered and
 refused at AckWait cadence, occupying one in-flight slot, until the client acknowledges it
-or the session ends. A possibly-attempted exchange whose source was meanwhile acknowledged
-or reaped by its Message Expiry TTL is reserved by recovery, cannot be re-offered, and is
-held the same way across a restart, **and on the LIVE resume reap**
+or the session ends. A window delivery refused that way is not sent again, and keeps its
+identifier and slot as long. A possibly-attempted exchange whose source was meanwhile
+acknowledged or reaped by its Message Expiry TTL is reserved by recovery, cannot be
+re-offered, and is held the same way across a restart, **and on the LIVE resume reap**
 ([issue #102](https://github.com/nberlee/mqtt-nats-broker/issues/102)), which retains the
 identifier and its Receive Maximum slot: one identifier and one slot per such exchange.
 
 **The same cost now covers a NEVER-WRITTEN message whose holder's output authority was
 outstanding at recovery
 ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)).** Recovery
-classifies an ordinary register whose unsent marker stands but which still carries an
-output token as possibly attempted, keeping the marker as deletion debt
-(`docs/ARCHITECTURE.md`, "A late acknowledgement is bound before it arrives"), since the
-token's holder, a displaced tenure among them, may still record intent and write. Where
-the holder never writes (its token drains without intent, or its write is prevented, as in
+classifies a register whose unsent marker stands but which still carries an output token
+as possibly attempted, keeping the marker as deletion debt (`docs/ARCHITECTURE.md`, "A
+late acknowledgement is bound before it arrives"), since the token's holder, a displaced
+tenure among them, may still record intent and write. Where the holder never writes (its
+token drains without intent, or its write is prevented, as in
 [issue #123](https://github.com/nberlee/mqtt-nats-broker/issues/123)'s B-first ordering),
 a message the client never received keeps its identifier and Receive Maximum slot; Message
-Expiry, a drain's withdrawal, a teardown's purge and the void staging all refuse to
+Expiry, an UNSUBSCRIBE's withdrawal, a teardown's purge and the void staging all refuse to
 release it as unsent, and a later send delivers it with DUP=1. Over a Complete or Lost
 source nothing sends it again, so it stays reserved until the client's acknowledgement or
 the session's end. This is the price of two repaired failures, not a residual of either: a
 PUBLISH a displaced holder legitimately wrote, whose delivery the successor then
 cancelled, no longer loses the client's PUBACK, and a register covered by a void verdict
-that recovery restores acting is no longer fenced from every retransmission. Since
-format 3 this concerns the durable route (QoS 2): an ordinary QoS 1 delivery takes the
-fast path, which keeps no register or output token.
+that recovery restores acting is no longer fenced from every retransmission. It concerns
+shared and retained deliveries: the QoS 1 fast path and the QoS 2 window keep no register
+or output token.
 
 **Two qualifications on that hold, neither conditioned on a rollout.** A consumer
 teardown's purge no longer ends it: since
 [issue #103](https://github.com/nberlee/mqtt-nats-broker/issues/103)
 `purgeConsumerPendingLocked` reserves a possibly-attempted entry, and the void staging
-records a never-transmitted verdict only for a register proven unsent. The reap's
-reservation, unlike recovery's, **keeps** its source mapping, so drain enrolment can claim
-a vanished source; the claim floor gets a pruning opportunity in the same resume, but a
-claim staged by a live UNSUBSCRIBE after the reap has none before the next resume, and
-neither is a guarantee. And **cross-broker authority over a live incarnation's identifiers
-remains [issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s**: this
-gate reads local cached state and does not establish what a peer has consumed.
+records a never-transmitted verdict only for a register proven unsent. And **cross-broker
+authority over a live incarnation's identifiers remains
+[issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)'s**: this gate reads
+local cached state and does not establish what a peer has consumed.
 
 An exchange PROVEN unsent is discarded and completed. An intent delete whose result is
 ambiguous (a generic delete failure included) writes and releases nothing; the next offer
@@ -1715,10 +1671,10 @@ re-attempts the same exact delete.
   session's outbound QoS 1/2 capacity.
   **[issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104) changes what ends
   it, and not by much.** A fresh recovery over a `Lost` source CONSUMES an ELIGIBLE
-  surviving marker-present register (not drain-owned, cancelled or retired), so the hold
-  is released at the next resume. The memory release of the entry and its charge is under
-  the session lock; the freshness fence and the drop loop govern only the durable cleanup,
-  and the identifier stays excluded until the register's absence is confirmed ("Identifier
+  surviving marker-present register (not a cancelled one), so the hold is released at the
+  next resume. The memory release of the entry and its charge is under the session lock;
+  the freshness fence and the drop loop govern only the durable cleanup, and the
+  identifier stays excluded until the register's absence is confirmed ("Identifier
   exclusion outlives the entry" below), so a refused or unreached delete leaves the pair
   for the next resume. An entry whose transmission has not returned is condemned instead
   and keeps its charge until that send settles. A later same-object resume can also
@@ -1747,9 +1703,8 @@ re-attempts the same exact delete.
   source is consumed by recovery: its entry is released and its identifier stays excluded
   until the register's absence is confirmed.
 
-  **Eligible**: only a register reaching the routing site is a candidate, so a
-  drain-owned, cancelled or retired record is excluded from THIS arm (other arms may
-  consume it on their own evidence; a drain-owned register is excluded by nothing else).
+  **Eligible**: only a register reaching the routing site is a candidate, so a cancelled
+  record is excluded from THIS arm (other arms may consume it on their own evidence).
 
   **Conditional** applies to the durable half only: the register delete can be refused by
   the freshness fence on a same-exchange rewrite, can fail, or can be skipped when an
@@ -1765,28 +1720,27 @@ re-attempts the same exact delete.
   ([issue #123](https://github.com/nberlee/mqtt-nats-broker/issues/123)).** A displaced
   connection's send section still open across the takeover's certification can record
   intent (a confirmed delete of the unsent marker) although its sealed gate prevents the
-  write. Where the certificate clears the token before the successor's recovery read (the
-  A-first ordering), the successor classified the delivery proven unsent, its UNSUBSCRIBE
-  withdraws the entry and lands the occupant tombstone, and the exchange is left at
-  `Publish` with no entry and no AckRoute, its identifier and Receive Maximum capacity
-  held by the custody ledger until the generation is discarded (no acknowledgement is
-  forthcoming). In the B-first ordering
+  write. Where the certificate clears the token before the successor's recovery read
+  (the A-first ordering), the successor classified a shared QoS 1 delivery proven
+  unsent, its UNSUBSCRIBE withdraws the entry and lands the occupant tombstone, and the
+  exchange is left at `Publish` with no entry and no AckRoute, its identifier and
+  Receive Maximum capacity held by the custody ledger until the generation is discarded
+  (no acknowledgement is forthcoming). In the B-first ordering
   [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)'s classification
   keeps the delivery and nothing is stranded. The source's state is as the witness
   observed it, never inferred from the recovered register carrying no `jsAckSubject`.
-  Its fix needs an ordering design.
-  **Accepted as a residual on 2026-10-12:** no
-  owed delivery is lost (the message never left, and withdrawing a never-started delivery
+  Its fix needs an ordering design. **Accepted as a residual on 2026-10-12:** no owed
+  delivery is lost (the message never left, and withdrawing a never-started delivery
   after UNSUBSCRIBE is permitted, MQTT 5 §3.10.4). The cost is one identifier and one
   Receive Maximum charge per affected exchange with no time bound; repeated occurrences
-  accumulate, and at a Receive Maximum of 1 one occurrence stops further QoS 1/2 delivery
-  to that session. This says nothing about genuinely transmitted messages, and the logged
-  consumer counters establish neither source deletion nor eventual delivery. A flush of
-  deliveries acquired together does not widen it: each section asks the output gate first,
-  so per flush only a section already past that check when the seal lands can record
-  intent after it.
+  accumulate, and at a Receive Maximum of 1 one occurrence stops further QoS 1/2
+  delivery to that session. This says nothing about genuinely transmitted messages, and
+  the logged consumer counters establish neither source deletion nor eventual delivery.
+  A flush of deliveries acquired together does not widen it: each section asks the
+  output gate first, so per flush only a section already past that check when the seal
+  lands can record intent after it.
 
-  **A displaced subscription churns while its eviction is delayed
+  **A displaced shared subscription churns while its eviction is delayed
   ([issue #124](https://github.com/nberlee/mqtt-nats-broker/issues/124), accepted as a
   residual 2026-10-12).** While a takeover's eviction of the displaced broker's resident
   session is delayed, its still-live subscription keeps re-offering, each admission is
@@ -1822,26 +1776,15 @@ re-attempts the same exact delete.
   reassertion advances it, so an earlier absence cannot discharge it. A successor
   occupying the subject does not lift it: that is the case the exclusion exists for.
 
-  Of the six cases that had no prompt release, **the reclamation pass reaches three**,
-  and none of the six needs a crash or a peer:
+  Of the three cases that had no prompt release, **the reclamation pass reaches two**, and
+  none of the three needs a crash or a peer:
 
   - **A landed delete whose confirmation failed.** REACHED: the pass re-reads the subject
     and lifts on the absence recovery never re-derived.
   - **A handoff installed after its successor already finished.** REACHED: the subject is
     empty, so the next pass confirms it.
-  - **A drain that retired from a non-completing phase.** REACHED WHEN THE RECORD GOES:
-    the pass supplies the confirmed absence.
-  - **A withheld PUBREL record.** NOT REACHED, correctly: the record stands, so no absence
-    is provable, and repeated PUBCOMPs consume their debt without proving the slot
-    released; the identifier stays excluded while the withholding persists (the pending
-    PUBREL entry beside it charges capacity, the exclusion does not). Reachable only
-    through a stored PUBREL this broker refuses to interpret: failure containment.
-  - **A retired register whose source completed, preserved by recovery.** NOT REACHED,
-    correctly: `Retired` rests on the client's own PUBREC, so recovery preserves the
-    register and excludes its identifier on every pass that finds it, cold resume
-    included, while the client may still hold the identifier.
-  - **A recovery drop of an ordinary record whose delete did not land, or was refused.**
-    NOT REACHED while the record stands: the pass deletes no ordinary record, so the
+  - **A recovery drop of a register whose delete did not land, or was refused.** NOT
+    REACHED while the record stands: the pass deletes no register but a fence, so the
     identifier stays out of fresh allocation until a later resume's drop lands or a later
     resume installs the surviving exchange, which adopts the exclusion (the "Second
     residual" below). A surviving pending fence can be deleted by the pass's fence step,
@@ -1857,11 +1800,11 @@ re-attempts the same exact delete.
   register is gone, or never landed, without this broker's proof on the saved record (a
   crash or a takeover between that proof and the next session save) stays until a resume
   of the session lists no in-flight register at all and proves that none can still land
-  (`docs/ARCHITECTURE.md`, "The verdict is keyed by nonce"). A session with some
-  register standing at every resume therefore keeps such verdicts until its generation
-  ends, and their number is not bounded. Each costs one nonce on the session record, no
-  identifier and no Receive Maximum slot ([issue
-  #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)).
+  (`docs/ARCHITECTURE.md`, "The verdict is keyed by nonce"). A session with some register
+  standing at every resume therefore keeps such verdicts until its generation ends, and
+  their number is not bounded. Each costs one nonce on the session record, no identifier
+  and no Receive Maximum slot
+  ([issue #50](https://github.com/nberlee/mqtt-nats-broker/issues/50)).
 
   **A pending fence can stand longer than its verdict.** A serving generation's pending
   fence is deleted only behind a confirmed, entitlement-fenced authority advance and once
@@ -1892,30 +1835,31 @@ re-attempts the same exact delete.
   [issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)'s.
 
 **Residual, not a defect.** A message that WAS transmitted and is redelivered under a
-FRESH identifier (the drain re-offering a completion whose acknowledgement save failed,
-after the PUBACK released the original identifier) carries DUP=0 on its first send under
-the new identifier: that identifier's pair records no transmission, and `drainClaimed`
-does not force DUP. Honest per identifier and harmless to a conforming receiver
-(§3.3.1.1).
+FRESH identifier (a QoS 1 source whose acknowledgement was lost, after the PUBACK
+released the original identifier) carries DUP=0 on its first send under the new
+identifier: nothing under that identifier records a transmission. Honest per identifier
+and harmless to a conforming receiver (§3.3.1.1).
 
-**Residual: a QoS 1 re-offer dispatched before its acknowledgement landed (2026-10-15).**
-A QoS 1 source re-offer JetStream dispatched before it processed the source's
-acknowledgement can reach admission after the terminal-source suppression was released and
-is delivered again, after the client's PUBACK, with a fresh packet identifier and DUP=0:
-the at-least-once duplicate a QoS 1 receiver must tolerate. The terminal release runs off
-the delivery goroutine (docs/ARCHITECTURE.md, "An acknowledgement's release never runs on
-the delivery goroutine"), so re-offers processed while the suppression is held meet it,
-but no ordering barrier exists between a delivery callback and the acknowledgement's
-confirmation. It is reachable whenever the release outlasts AckWait (observed under CPU
-starvation at a 500 ms AckWait), and **at the 30 s default it needs only a backlog**:
-JetStream pushes up to MaxAckPending (1024) offers at once, and every one waiting longer
-than AckWait is re-offered. A re-offer of a source THIS SESSION acknowledged is declined
-at allocation and re-acknowledged (docs/ARCHITECTURE.md, "An acknowledged PUBLISH is not
-sent again"). What remains: a source acknowledged by another session or broker (a
-takeover, another shared-group member), evicted from the session's bounded record (1024
-sequences per durable, 64 durables), or re-offered after a restart (the record is in
-memory). QoS 2 is not affected: its retirement suppression carries the exchange past the
-source acknowledgement.
+**Residual: a QoS 1 re-offer dispatched before its acknowledgement landed
+(2026-10-15).** A QoS 1 source re-offer JetStream dispatched before it processed the
+source's acknowledgement can reach admission after the terminal-source suppression was
+released and is delivered again, after the client's PUBACK, with a fresh packet
+identifier and DUP=0: the at-least-once duplicate a QoS 1 receiver must tolerate. The
+terminal release runs off the delivery goroutine (docs/ARCHITECTURE.md, "An
+acknowledgement's release never runs on the delivery goroutine"), so re-offers processed
+while the suppression is held meet it, but no ordering barrier exists between a delivery
+callback and the acknowledgement's confirmation. It is reachable whenever the release
+outlasts AckWait (observed under CPU starvation at a 500 ms AckWait), and **at the 30 s
+default it needs only a backlog**: JetStream pushes up to MaxAckPending (1024) offers at
+once, and every one waiting longer than AckWait is re-offered. A re-offer of a source
+THIS SESSION acknowledged is declined at allocation and re-acknowledged
+(docs/ARCHITECTURE.md, "An acknowledged PUBLISH is not sent again"). What remains: a
+source acknowledged by another session or broker (a takeover, another shared-group
+member), evicted from the session's bounded record (1024 sequences per durable, 64
+durables), or re-offered after a restart (the record is in memory). QoS 2 is not
+affected while the broker runs: an ordinary re-offer is decided by the window, which
+remembers its finished sources, and a shared one by the group's election. After a
+restart, see "A killed nats-server can offer a finished QoS 2 delivery again".
 
 **Second residual: a recovery drop whose register delete never lands keeps its identifier
 from fresh allocation while the record stands.** Recovery drops a cancelled register whose
@@ -1925,7 +1869,7 @@ cancellation fence. Every candidate's identifier is excluded before allocation o
 lifted only on the subject's confirmed absence. What a delete that never lands leaves
 depends on how far the gated door got:
 
-- **After the withdrawal** (an ordinary register at Publish). The door ends the exchange
+- **After the withdrawal** (a register at Publish). The door ends the exchange
   as `WithdrawnUnsent`, rewrites the register as this allocation's cancellation tombstone,
   then deletes it (fire-and-forget for an unverdicted nonce, confirmed for a verdicted
   one). A lost delete leaves the tombstone and marker over an exchange that owes nothing
@@ -1941,16 +1885,16 @@ depends on how far the gated door got:
   still classified never re-offered. One whose source state cannot be read is treated as
   possibly re-offered: with its own marker and no recovered output token it is installed
   as unsent under the same identifier, restoring it emits nothing, and a payload later
-  reaching it is sent with DUP=0,
-  correctly, since the marker proves the PUBLISH never went out (over a never-re-offered
-  source, only a payload already dispatched to a callback, which the consumer's deletion
-  does not retract; [issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)).
-  A register whose marker is gone, or which carries a recovered output token, is reserved
-  as possibly attempted and next sent with DUP=1. An ordinary register without its
-  exchange is a shape admission never writes: with a complete inventory excluding its
-  lineage recovery reserves it opaque; where a surviving duty still names the missing
-  exchange (custody uncertainty) recovery may hold it provisionally with its source
-  mapping. Either way new outbound QoS 1/2 allocation is withheld for the session.
+  reaching it is sent with DUP=0, correctly, since the marker proves the PUBLISH never
+  went out (over a never-re-offered source, only a payload already dispatched to a
+  callback, which the consumer's deletion does not retract;
+  [issue #104](https://github.com/nberlee/mqtt-nats-broker/issues/104)). A register whose
+  marker is gone, or which carries a recovered output token, is reserved as possibly
+  attempted and next sent with DUP=1. A register without its exchange is a shape admission
+  never writes: with a complete inventory excluding its lineage recovery reserves it
+  opaque; where a surviving duty still names the missing exchange (custody uncertainty)
+  recovery may hold it provisionally with its source mapping. Either way new outbound QoS
+  1/2 allocation is withheld for the session.
 - **A withdrawal whose landing is unknown.** Its batch writes the tombstone and
   `WithdrawnUnsent` together, so the record is either the tombstone over an ended exchange
   or the pair as it was, its exchange keeping its Receive Maximum charge; the custody
@@ -1966,42 +1910,140 @@ lost delete: it confirms the register delete before reaping, and reaps nothing o
 
 See [issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76).
 
+### The QoS 2 window: what an ordinary QoS 2 delivery promises
+
+An ordinary outbound QoS 2 delivery is recorded in its session's QoS 2 window
+(`docs/ARCHITECTURE.md`, "The QoS 2 window";
+[issue #332](https://github.com/nberlee/mqtt-nats-broker/issues/332)). While JetStream
+keeps what it confirmed, each message reaches a client that keeps its session state
+exactly once, across reconnects, takeovers and the death of a broker at any point. What
+that rests on, and where it ends:
+
+- **The client's half.** Exactly once needs the client to keep the identifiers it
+  answered with PUBREC until it gets the PUBREL ([MQTT-4.3.3-9] to [MQTT-4.3.3-11]),
+  also over a reconnect. A client that forgets them and resumes its session takes the
+  resent PUBLISH as a new message.
+- **A power loss with `sync_interval` above zero** takes up to that interval of
+  confirmed writes from a stream of one replica, the window's and the consumers' among
+  them. The broker then continues from an older record: a message the client completed
+  can be delivered again, also under another identifier. **A message can also be lost**,
+  when the broker restarted too: it no longer knows the identifiers it allocated in the
+  lost part, and to a client that still holds one of them a new message under it is a
+  repeat, which the client drops. A broker that takes a session over allocates from 8,192
+  past the last recorded identifier, which makes that unlikely and does not exclude it.
+  The same happens where the message stream lost an unanswered message and gives its
+  sequence to a later one of the same subscription: that one is sent as the resend.
+  **The window can also be gone altogether**, since nats-server removes the older version
+  of a record from the disk before the newer one is synced
+  ([issue #339](https://github.com/nberlee/mqtt-nats-broker/issues/339)). The CONNECT of
+  that client is then refused until a Clean Start, as for any missing window (below). In
+  204 power cuts at `1s` during a burst of 3,000 messages this happened twice. In the other
+  202 no message was lost and no session stopped; 143 of them delivered messages twice, 2
+  to 730 of them.
+- **With `sync_interval: always` a power loss or a killed nats-server can still repeat
+  messages** on one replica: nats-server confirms an acknowledgement before it writes the
+  consumer's state, and offers a completed message again
+  ([issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335),
+  `docs/known-upstream-issues.md`). It happened in 13 of 68 power cuts, for 14 to 1,004
+  messages, and was the cause of every repeat. In none of the 68 was a message lost or a
+  session stopped. The broker does not compensate for it.
+- **A PUBLISH the client may hold keeps its identifier and its Receive Maximum unit**
+  until the client answers it or the session ends, also when the broker gave the
+  delivery up: its permission was withdrawn, it exceeds the Maximum Packet Size of the
+  new connection, or its message expired or is gone from the stream. A client that never
+  answers keeps the unit taken, which at Receive Maximum 1 withholds every new QoS 1
+  and 2 delivery. What the client is owed again on a new connection is sent all the same.
+- **A message that expires, or is deleted, after its first PUBLISH and before the client is
+  back is not sent again**, although the client may not have received it. The resend is read
+  from the stream; a copy that JetStream had already handed to the earlier connection ends
+  with that connection.
+- **After a broker crash a QoS 2 resend can wait up to an AckWait behind a QoS 1 one of the
+  same subscription** that the client answered just before the crash, when the checkpoint
+  did not say so yet, another subscriber keeps the message stored, and an older message is
+  unanswered. No offer of it comes then, and nothing says so. A QoS 1 resend whose offer
+  takes longer than an AckWait follows the later QoS 2 ones.
+- **A resent PUBLISH larger than the new connection's Maximum Packet Size is given up**
+  ([MQTT-3.1.2-25]): a later connection with a larger limit does not get it. The QoS 1
+  fast path would still deliver there.
+- **A message stays stored until its PUBCOMP.** The broker acknowledges it to JetStream
+  there and not at the PUBREC, so a client that answers PUBREC and never PUBCOMP keeps
+  its message in `$MQTT_msgs`. The stored message is not sent to that client again.
+  While it is stored it holds a unit of its consumer's MaxAckPending, which bounds how
+  many such exchanges one subscription has open. A message that expires or is deleted
+  gives that unit back while its exchange stays open. A client without a Receive Maximum
+  below the window's size that never sends PUBCOMP for such messages can so fill its
+  session's window, about 1,600 exchanges; from there no QoS 2 message of any of its
+  subscriptions is delivered until it completes one or the session ends.
+- **A burst of finished exchanges behind one unanswered message is bounded.** The broker
+  remembers finished sources above their consumer's acknowledgement floor, at most 8,192
+  per session. At that bound only the message holding the floor, or an older one, is
+  delivered until the floor moves.
+- **A record that is missing or does not decode refuses the CONNECT** of that client
+  (0x83). Recreating the streams, or a Clean Start, ends it.
+
 ### Outbound QoS 1/2 delivery rate per subscriber: a measured ceiling
 
-**Since format 3 an ordinary QoS 1 delivery is not under this ceiling**
+**An ordinary delivery is not under this ceiling**: at QoS 1 it takes the fast path
 ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244); `docs/ARCHITECTURE.md`,
-"The QoS 1 fast path"). Measured 2026-12-14 against `main` at 7797874 (every message
+"The QoS 1 fast path"), at QoS 2 the window (`docs/ARCHITECTURE.md`, "The QoS 2 window").
+The fast path, measured 2026-12-14 against `main` at 7797874 (every message
 delivered once, in publish order): QoS 1, one subscriber, 500: 2,452-6,153 msg/s
 standalone and 12,386-12,451 on R3; four subscribers, 200 each: about 39,500 msg/s in
 aggregate on both rigs; 1.1-1.4 JetStream requests per delivery against 61-80. Its rate
 falls when offers arrive one per dispatch callback (each then waits for a checkpoint
 snapshot write and a NAK round trip: 718-1,964 msg/s standalone, 2,362-2,596 on R3); the
 first fresh offers on a consumer of each connection also wait for its source verdict, and
-each PUBACK's source confirmation is serial for its settlement.
+each PUBACK's source confirmation is serial for its settlement. Measured as the window is
+below (2027-01-01, a burst of 20,000 to a subscriber that was away; medians of 20 runs
+standalone and 40 on R3, in turns with two identical builds of `main` at 8a3701d): 28,805
+msg/s standalone and 20,875 on R3, against 28,877 and 21,050 on `main`, whose two builds
+differ from each other by 0.1% and 2.0%. On R3 about one run in a hundred, on `main` too,
+is delivered at half that rate with a NAK round trip for each message, from its first
+message to its last
+([issue #346](https://github.com/nberlee/mqtt-nats-broker/issues/346)).
+The window, measured 2027-01-01 against `main` at 8a3701d (`make bench-outbound`, one
+machine, embedded JetStream; interleaved runs, medians of three, every message delivered
+once and in publish order), one subscriber. The subscriber is away while the burst is
+published, and the clock runs from before its CONNECT to its last PUBCOMP:
 
-**Residual, stated with its measurement.** Stored QoS 2 messages, and QoS 1 messages off
-the fast path (shared subscriptions, retained replay, and the register-backed routes "A
-fast-path QoS 1 allocation is sent at most once per connection" names), reach one
-subscriber at roughly 25-100 messages per second, against several hundred for stock
-nats-server's MQTT listener on the same storage. Shared QoS 1 deliberately stays on this
-register-backed route (owner decision, issue #244 stage 2), measured at about 55 messages
-per second on a serial MQTT 5 backlog. The number of commits is the design's:
-each delivery is admitted through the outbound obligation authority (docs/ARCHITECTURE.md,
-"The outbound obligation authority"; fresh deliveries are admitted and acquired several
-per batch, "A subscription's fresh deliveries are admitted in batches"), and every such
-delivery still makes one atomic commit of its own at its completion (one per PUBACK, on
-the client's read loop), followed by serial reads, the source settlement and the register
+| QoS 2, ordinary, burst of 20,000 | Standalone | Three nodes, R3 | 8a3701d (standalone / R3) |
+|---|---|---|---|
+| MQTT 3.1.1: up to 1,024 deliveries open | 30,411 msg/s | 28,319 msg/s | 42.6 / 138.4 (one run) |
+| MQTT 5.0, Receive Maximum 64 | 31,740 msg/s | 23,403 msg/s | not measured |
+
+It makes 1.2 to 1.3 JetStream requests per delivery, against 124 to 232. A burst of 2,000
+is over in 0.11 to 0.14 s, about half of which is the resume: 14,030 and 17,548 msg/s,
+against 42.5 and 138.2. These are one machine's figures, and a slower one measures less
+in every column. How the rate depends on the number of open deliveries is in
+`docs/ARCHITECTURE.md`, "The QoS 2 window".
+
+**Residual, stated with its measurement.** Register-backed deliveries (shared
+subscriptions and retained replay, at QoS 1 and 2) reach one subscriber at roughly
+25-100 messages per second, against several hundred for stock nats-server's MQTT
+listener on the same storage. Shared QoS 1 deliberately stays on this register-backed
+route (owner decision, issue #244 stage 2), measured at about 55 messages per second on
+a serial MQTT 5 backlog. The number of commits is the design's: each delivery is
+admitted through the outbound obligation authority (docs/ARCHITECTURE.md, "The outbound
+obligation authority"; fresh deliveries are admitted and acquired several per batch, "A
+subscription's fresh deliveries are admitted in batches"), and every such delivery still
+makes one atomic commit of its own at its completion (one per PUBACK, on the client's
+read loop), followed by serial reads, the source settlement and the register
 reclamation. Standalone the completion's atomic commit is a substantial part (about 7 of
-the 19 ms a PUBACK held the read loop; atomic batches measured about 6 ms against 0.36 ms
-for a plain store write); on R3 the write measured 1.3 ms and the write boundary's
+the 19 ms a PUBACK held the read loop; atomic batches measured about 6 ms against 0.36
+ms for a plain store write); on R3 the write measured 1.3 ms and the write boundary's
 sequential member reads made up most of the time.
 
 On an R1 file store without `sync_interval: always`, much of what each commit costs is
-nats-server's: v2.15.4 syncs a batch's staging store before the commit ("CONNECT latency on
-an R1 file-backed session stream" below). In the owner's comparison on 2026-12-24, on a
-local NVMe disk, removing only that sync (the open fix PR
-[#9095](https://github.com/nats-io/nats-server/pull/9095)) took QoS 2 to one subscriber
-from 47.7 to 212.2 msg/s and shared-subscription QoS 1 from 120.8 to 424.1 msg/s.
+nats-server's: v2.15.4 syncs a batch's staging store before the commit ("CONNECT latency
+on an R1 file-backed session stream" below). In the owner's comparison on 2026-12-24, on
+a local NVMe disk, removing only that sync (the open fix PR
+[#9095](https://github.com/nats-io/nats-server/pull/9095)) took register-backed QoS 2 to
+one subscriber from 47.7 to 212.2 msg/s and shared-subscription QoS 1 from 120.8 to
+424.1 msg/s.
+
+The measurements that follow, unless they name a shared subscription, drove ordinary
+deliveries while those were register-backed too. They stand for the register-backed path,
+not for the fast path or the window.
 
 Measured with `make bench-outbound` on 2026-10-28 (one machine, embedded JetStream on local
 disk; burst published and acknowledged before the subscribers read; every message
@@ -2029,12 +2071,7 @@ runs each: 32.0-37.8 msg/s before, 41.0-56.3 after. Shared QoS 2 on R3, three ru
 standalone, two runs each: 7.6 before, 7.7-7.8 after, unchanged. The reads that prove or
 protect a write stay serial, and so do those of a QoS 2 admission and acquisition.
 
-A prototype that records a window of ordinary QoS 2 deliveries in one write, its
-measurements and what it still owes are in
-[issue #332](https://github.com/nberlee/mqtt-nats-broker/issues/332); it is not part of the
-broker.
-
-A QoS 2 delivery's PUBREL acquisition still CASes the authority record
+A register-backed QoS 2 delivery's PUBREL acquisition still CASes the authority record
 a flush's acquisition also CASes, so the two still contend
 ([issue #132](https://github.com/nberlee/mqtt-nats-broker/issues/132)).
 
@@ -2054,16 +2091,16 @@ by that walk; the census still reads every position. A restore of the stream und
 running brokers would leave stale identities the same way, so a restore requires every
 broker stopped.
 
-**And a subscription can stall.** A delivery's admission or acquisition that loses only to
-stale expectations is re-attempted for its connection's life rather than given up (the
-re-offer can arrive behind later messages, next section).
-A subscription whose admissions or acquisitions keep losing stops delivering until they
-win or the connection closes; the session's background authority writers stay yielded
-meanwhile, and a stalled acquisition keeps its flush's sections open and their identifiers
-reserved. A QoS 2 burst stalls delivery this way temporarily: the subscription loses to
-the session's own PUBREL acquisitions, leaving 1-6 s pauses between bursts of receipts
-([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270);
-docs/ARCHITECTURE.md, "A QoS 2 burst is where it shows").
+**And a shared subscription can stall.** A delivery's admission or acquisition that
+loses only to stale expectations is re-attempted for its connection's life rather than
+given up (the re-offer can arrive behind later messages, next section). A subscription
+whose admissions or acquisitions keep losing stops delivering until they win or the
+connection closes; the session's background authority writers stay yielded meanwhile,
+and a stalled acquisition keeps its flush's sections open and their identifiers
+reserved. A shared QoS 2 burst stalls delivery this way temporarily: the subscription
+loses to the session's own PUBREL acquisitions, leaving 1-6 s pauses between bursts of
+receipts ([issue #270](https://github.com/nberlee/mqtt-nats-broker/issues/270);
+docs/ARCHITECTURE.md, "A burst of stored QoS 2 deliveries is where it shows").
 
 ### An atomic batch whose request timed out can outlive the broker's shutdown
 
@@ -2076,23 +2113,6 @@ nats-server that shuts down while it still holds a batch can create the batch's 
 store after its own Shutdown has returned; that is upstream's shutdown race (the server's
 stream loop is not joined by its Shutdown), seen as a test's temporary directory that
 cannot be removed, and it is not compensated here.
-
-### A PUBREL record stored after its exchange's terminal cleanup is left behind
-
-The writers of an outbound QoS 2 exchange's PUBREL record check the owner slot's phase and
-then store: the PUBREC handler records the slot's intent and stores (`publish_ack.go`),
-and the owed-record materialization checks `pubrel_intended`, enumerates and stores
-(`attemptOwedMaterialization`, `pubrel_action.go`). No fence joins the check to the store,
-so a writer that pauses after its check while another broker completes the exchange,
-disposes its records and deletes its terminal slot can then store a same-exchange record
-no later terminal disposal finds, because the slot it would dispose for is gone. The
-freshness fence before the slot delete does not see it: the record is on `$MQTT_out`, not
-on the slot. Terminal disposal is as complete as the store at the moment it reads, and the
-first of those reads is requested together with the source lookup before it; it does not
-close record creation, and neither did the fresh walk it replaced
-(docs/ARCHITECTURE.md, the terminal-cleanup paragraph). What becomes of such a record, and
-whether closing the window needs a coordination rule a same-version predecessor would not
-follow, is unresolved.
 
 ### Per-(Topic, QoS) delivery order: an intended implementation property
 
@@ -2131,13 +2151,11 @@ retired, or of a lifecycle the registry reads RETIRED;
 proof it RETAINS: nothing this broker can see distinguishes a dead generation from one
 live on ANOTHER broker with no record, and destroying the latter is payload loss.
 
-**Three resource classes are retained where the proof is not observable:**
+**Two resource classes are retained where the proof is not observable:**
 
 - a NONTERMINAL inbound QoS 2 hold on `$MQTT_qos2in`, carrying a full application payload,
   together with the `discarded` fence that is not written for it;
-- an absent-generation in-flight register in `$MQTT.inflight.`;
-- a `$MQTT_PUBREL_*` consumer on `$MQTT_out`, with every interest-retained PUBREL it
-  holds.
+- an absent-generation in-flight register in `$MQTT.inflight.`.
 
 **The retention lasts while the generation reads current or its standing cannot be
 read.** A noncurrent generation stays provable while its authority stands and, once its
@@ -2153,14 +2171,11 @@ The census of gated arms is today's enumeration and is **not** claimed to stay c
 no structural inventory guard enforces it.
 
 **The retained population also costs recurring WORK, bounded per pass but not per
-rotation.** The PUBREL arm discovers RETIRED PUBREL names on the in-flight walk, at most
-the walk's 512 record reads and 128 session reads and consumer lookups per pass; the
-rotation covers the whole `$MQTT.inflight.` record population and every RETIRED
-`$MQTT_out` name costs one lookup per rotation for the life of the epoch. So a consumer
-resurrected under a spent name waits up to one rotation, and a rotation grows with
-history. Eventual visitation holds only for an append rate the pass can serve against
-both budgets; fairness against an outrunning arrival rate is not claimed. The complete
-session-record walk the other arms need is a separate, also unbounded, per-pass cost.
+rotation.** The in-flight walk reads at most 512 records per pass, and its rotation covers
+the whole `$MQTT.inflight.` record population, so a rotation grows with history. Eventual
+visitation holds only for an append rate the pass can serve; fairness against an
+outrunning arrival rate is not claimed. The complete session-record walk that decides what
+is referenced is a separate, also unbounded, per-pass cost.
 
 **Why this is accepted.** A leak is preferred to a loss. No bounded variant exists:
 waiting longer does not distinguish a dead generation from a live remote one; only the
@@ -2226,15 +2241,23 @@ retirement work created after the displaced incarnation has drained, and its
 ### UNSUBSCRIBE completes what it started
 
 An UNSUBSCRIBE that leaves started QoS 1/2 deliveries behind converts the consumer into a
-**drain** (`internal/mqtt/unsub_drain.go`): started deliveries keep being redelivered and
-completed, later messages to the filter are discarded, as [MQTT-3.10.4-3] requires, across
-a disconnect, a restart and a failover. Only deliveries actually put on the wire are
-drained (one withheld by the in-flight cap is discarded); a re-SUBSCRIBE to a draining
-filter reclaims the drain. A fast-path QoS 1 delivery
-([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)) is owned by the
-QoS 1 checkpoint, not a drain claim: the drain stays, restricted, and its packet
-identifier is held until the client's PUBACK settles its source; after a crash the
-checkpoint restores it at that identifier and the drain resends it with DUP set.
+**drain** (`internal/mqtt/unsub_drain.go`): what was started is completed and later
+messages to the filter are discarded, as [MQTT-3.10.4-3] requires, across a disconnect, a
+restart and a failover. The drain itself names no delivery:
+
+- A fast-path QoS 1 delivery
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)) is owned by the
+  QoS 1 checkpoint. Its packet identifier is held until the client's PUBACK settles its
+  source; after a crash the checkpoint restores it at that identifier and the drain
+  resends it with DUP set.
+- A QoS 2 delivery is owned by the QoS 2 window. One that was never sent is withdrawn when
+  the packet's record commits, also one withheld by the client's Receive Maximum. One the
+  client may hold is completed under its identifier, before and after a reconnect.
+
+The drain stays while either names its consumer. A re-SUBSCRIBE of the filter meanwhile
+takes the consumer over and is granted, also while a delivery is past its PUBREC; a source
+JetStream offers again under it is decided by the window or the checkpoint, not by the new
+subscription.
 
 Residuals:
 
@@ -2243,22 +2266,21 @@ Residuals:
   drain is reaped; bounded only by the Session Expiry Interval and storage capacity
   (stream limits on `$MQTT_msgs` are refused at startup).
 - **Stream-level consumer inactivity limits.** Where `ConsumerLimits.InactiveThreshold` on
-  `$MQTT_msgs` is set, or cannot be read, the broker **refuses to drain** and logs a
-  warning naming the limit. The consumer is kept until the started delivery's obligation
-  ends ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)), but the
-  delivery is not RETRANSMITTED, so [MQTT-3.10.4-3] is honored only where the client
-  completes what it holds; a client that never answers holds the obligation and consumer
-  until its generation is discarded (see "A cancelled transmitted obligation retains its
-  source consumer" above). Running `$MQTT_msgs` without a stream-level consumer
-  inactivity limit is therefore a deployment requirement, exactly as it already is for
-  shared subscriptions. The startup validator adds no
-  check here (the limit can be imposed after startup), so these runtime refusals are the
-  authority; on `$MQTT_out` the same field is a startup failure ("Stream prerequisites" in
-  `docs/ARCHITECTURE.md`).
-- **Per-consumer inactivity timers.** Every plain QoS 1/2 source consumer and the PUBREL
-  consumer are created with NO inactivity threshold
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)); admission
-  refuses a consumer an administrator armed, within the limits stated in "The
+  `$MQTT_msgs` is set, the broker **refuses to drain** and logs a warning naming the
+  limit. The consumer is kept until the started delivery ends, but the delivery is not
+  RETRANSMITTED, so [MQTT-3.10.4-3] is honored only where the client completes what it
+  holds; a client that never answers holds the delivery and the consumer until its
+  generation is discarded (see "A delivery the client may hold keeps its source consumer
+  after its subscription is gone" above). Running `$MQTT_msgs` without a stream-level
+  consumer inactivity limit is therefore a deployment requirement, exactly as it already
+  is for shared subscriptions. The startup validator adds no check here (the limit can be
+  imposed after startup), so these runtime refusals are the authority. Where the stream
+  cannot be read, an UNSUBSCRIBE of a filter with a started delivery fails instead (`0x83`
+  on MQTT 5.0, a closed connection on 3.1.1) and the subscription stands.
+- **Per-consumer inactivity timers.** Every plain QoS 1/2 source consumer is created with
+  NO inactivity threshold
+  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)); one an
+  administrator armed gets no fresh delivery, within the limits stated in "The
   supported-configuration boundary for consumer inactivity" above.
 - **Plain QoS 1/2 durables are reconciled at CONNECT, and only there**, before the
   CONNACK, recreating a reaped one under a fresh identity (see "Plain QoS 1/2 consumer
@@ -2342,43 +2364,13 @@ Residuals:
   - A live re-SUBSCRIBE that matches a **stale unmatched `Cons` entry** (one with no
     subscription, which reconciliation deliberately does not verify) installs no delivery
     interest and stays unavailable until a subsequent CONNECT reconciles it.
-- **A stale source re-offer after an exchange's in-memory PUBREL-phase entry is released
-  ([issue #117](https://github.com/nberlee/mqtt-nats-broker/issues/117)).** For an
-  ordinary source delivery, a stale offer dispatched before JetStream processed the source
-  acknowledgement, but reaching admission after PUBCOMP's terminal reservation released
-  that representation, can be admitted as a fresh delivery if no other guard suppresses
-  it: the client receives the payload a second time. Terminal cleanup may still be owned
-  elsewhere at that point. It needs the source durable's delivery callback held across
-  the PUBREL delivery and the client's PUBCOMP round trip. Closing it would need a
-  queue-boundary mechanism, which is not built. See "An acknowledged PUBLISH is not sent
-  again" in `docs/ARCHITECTURE.md`.
-- **A drained QoS 2 source is held until its PUBREL is proven** (delivered, or found at
-  its sequence by the resume barrier), because a store on the interest-retained
-  `$MQTT_out` with no consumer keeps nothing. The cost is one redelivery of the source
-  where the store landed but its delivery did not.
-- **A drain carrying a past-PUBREC intent holds its filter
-  ([issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96)).** A QoS > 0
-  re-SUBSCRIBE to that filter is answered with `0x80` until the drain is retired; a QoS 0
-  re-SUBSCRIBE, or a drain holding only PUBLISH-phase claims, is unaffected.
-  - **No backlog retention is guaranteed during the refusal**: fresh deliveries may be
-    acknowledged and lost, or accumulate; the broker promises neither.
-  - **The release is retirement, not a client action.** A failed PUBREL recreate or an
-    incomplete resume scan defers it to another resume, and a client that never
-    acknowledges its drained deliveries can hold the filter refused for the session's
-    life (unless a resume proves the source absent and retires the drain). An
-    **unusable-identity** hold is operator-only.
-  - **At fork repair the refusal is not retried**: the held sid refuses the two
-    destructive rows, the whole filter counts as a conflict, and the candidate change can
-    remain unapplied; the client must re-issue it (same class as `draining -> draining,
-    differing`).
-- **A drain whose claimed delivery's register release is outstanding holds its filter
-  too ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)).** A QoS 2
-  delivery claimed by an UNSUBSCRIBE while its send section was open, and then discarded
-  as never sent (Maximum Packet Size, Message Expiry), leaves its register to the drain's
-  finalizer. Until the claim's removal lands, a QoS > 0 re-SUBSCRIBE is answered `0x80`,
-  fork repair refuses the two destructive rows, and re-offers of the claimed source are
-  withheld; while storage refuses the save this lasts as long. The client must re-issue
-  the SUBSCRIBE afterwards.
+- **A drain record that names a started delivery holds its filter.** This broker writes
+  none, but it reads one. While such an entry is past its PUBREC, or its register's
+  release is outstanding, a QoS > 0 re-SUBSCRIBE of the filter is answered `0x80`, and
+  fork repair does not change the filter; the client must issue the SUBSCRIBE again after
+  the drain retires. An entry past its PUBREC without a usable identity is held until an
+  operator removes the record
+  ([issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96)).
 - **Drain retirement proves disposal before releasing the sid, with one stated
   residual.** Retirement releases the sid and closes the delivery path under one
   `sess.mu` hold, and the drain object is terminally marked; disposal goes to the
@@ -2392,34 +2384,16 @@ Residuals:
     incarnation: a fork sibling's record that still names the drain can rebuild it on a
     fresh `*mqttDrain`, and the retiring object's disposal can delete that rebuilt
     consumer. Closing it would need a retirement fact a sibling's record could see.
-- **A drain whose completion is retried after a failed save keeps its consumer until
-  resume settlement or generation disposal
-  ([issue #126](https://github.com/nberlee/mqtt-nats-broker/issues/126)).** When the save
-  removing a drain's last claim fails, the retry runs with no connection, so the disposal
-  refuses and leaves the consumer for recovery. The exchange itself completes in-session
-  (no false non-transmission, lost completion authority, or conflicting delivery under C1
-  is demonstrated); the retained consumer is a supported-feature liveness/storage defect:
-  under
-  `InterestPolicy` it keeps retaining matching publications until the generation's next
-  accepted resume settles it
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7f) or the
-  generation is disposed of, with no time or storage bound. Characterized by the injected
-  arm of `TestRecoveredDrainClaimRetiresDespiteAFailedSave` (an MQTT 5.0 QoS 2 exchange
-  ended by a failed PUBREC), which gets no credit for in-session disposal after the
-  failure. The mechanism is in code the
-  [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)/ [issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90)
-  close-out leaves unchanged against `d784cdb`; it was observed with that change applied
-  and not separately reproduced on `d784cdb`.
 - **A live SUBSCRIBE reclaims a drain that cannot deliver.** A drain left with no
-  delivery subscription (failed PUBREL subscription setup at CONNECT, or a failed
-  `processQOS12Sub` on restore) is adopted by a QoS > 0 re-SUBSCRIBE that installs its
-  delivery subscription, or the filter is answered `0x80`. A barrier-skipped drain is
-  intent-bearing, so [issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96)'s
-  hold refuses its adoption. Two residuals remain:
+  delivery subscription (a failed `processQOS12Sub` on restore) is adopted by a QoS > 0
+  re-SUBSCRIBE that installs its delivery subscription, or the filter is answered `0x80`.
+  Two residuals remain:
   - **An already-empty drain reference whose removal write definitely failed is retried
-    only by the next resume** (`recoverDrains`); with no periodic pass, a connection that
-    never resumes can hold the reference and its consumer until a later adoption or the
-    session's destruction. Never a lost message.
+    only by the next resume** (`recoverDrains`), or when a delivery that still named the
+    consumer ends. With no periodic pass, a connection that never resumes can hold the
+    reference and its consumer until a later adoption or the session's destruction. While
+    it is not known whether that write landed, a QoS > 0 re-SUBSCRIBE of the filter is
+    answered `0x80`. Never a lost message.
   - **A closed-but-present delivery subscription under a live `cons[sid]`**: one
     SUBSCRIBE packet carrying the same filter at QoS 0 and then QoS 1 reaches the
     existing-consumer arm with a closed subscription and a deferred delete still
@@ -2441,65 +2415,53 @@ A subscription's maximum QoS is an input to a message's **first** transmission a
 nothing else. A re-SUBSCRIBE may replace a filter's maximum QoS at any time
 ([MQTT-3.8.4-3]) without interrupting a publication in flight, so once transmitted a
 message's QoS belongs to the exchange and every retransmission carries it unchanged: a
-downgrade does not abandon a QoS 2 handshake, and an upgrade does not drive a PUBREC the
-slot CAS refuses.
+downgrade does not abandon a QoS 2 handshake, and an upgrade does not turn a started QoS 1
+delivery into one.
 
-**Two limitations are stated rather than implied.**
+**One limitation is stated rather than implied.**
 
 - **The replacing allocation keeps the inherited exchange but does not serve it on this
-  connection.** Where another broker's register already exists for the delivery, an
-  admitted replacement **preserves the occupant's QoS**, and a successful confirmation
-  threads the landed QoS back onto the pending entry. A cancellation or failed store
+  connection.** Where another broker's register already exists for a shared QoS 1
+  delivery, an admitted replacement keeps that exchange. A cancellation or failed store
   destroys nothing: the identifier stays excluded (until a confirmed absence, for a
   failed store), the custody ledger keeps the charge, and a store that may have landed
   withholds the source's offers ("An admission that may have landed withholds its source
   rather than doubling it" above). No live entry is rebuilt for the inherited exchange on
-  this connection: it is neither retransmitted nor drained there, and the next resume
-  restores the register as a possibly-attempted delivery. While the replacement's store
-  is unconfirmed, a client's PUBACK or PUBREC for the inherited exchange is declined and
-  nothing replays it
+  this connection: it is not retransmitted there, and the next resume restores the
+  register as a possibly-attempted delivery. While the replacement's store is unconfirmed,
+  a client's PUBACK for the inherited exchange is declined and nothing replays it
   ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90),
   [issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)).
 
 ### A QoS 0 re-SUBSCRIBE drains rather than destroys
 
-[MQTT-3.8.4-3] requires a re-SUBSCRIBE to **replace** the subscription and [MQTT-3.8.4-4]
-forbids interrupting publications, so a QoS 0 re-SUBSCRIBE over a live QoS 1/2
-subscription is neither refused nor delayed, and its started exchanges must still
-complete. The downgrade converts the consumer into a **drain**: started exchanges are
-retransmitted and completed under their original packet identifiers (past-PUBREC ones
-through the drain's PUBREL machinery), the QoS 0 filter is served by the raw subscription
-while the drain discards its own copy, and the QoS 0 membership and the drain are written
-in one record.
+[MQTT-3.8.4-3] requires a re-SUBSCRIBE to **replace** the subscription and
+[MQTT-3.8.4-4] forbids interrupting publications, so a QoS 0 re-SUBSCRIBE over a live
+QoS 1/2 subscription is neither refused nor delayed, and its started exchanges must
+still complete. The downgrade converts the consumer into a **drain**: started exchanges
+are retransmitted and completed under their original packet identifiers by the QoS 1
+checkpoint and the QoS 2 window, a QoS 2 delivery never sent is withdrawn, the QoS 0
+filter is served by the raw subscription while the drain discards its own copy, and the
+QoS 0 membership and the drain are written in one record.
 
 **What it does not claim, each stated rather than implied.**
 
 - **A stream-imposed consumer inactivity limit disables it.** Where
-  `ConsumerLimits.InactiveThreshold` on the messages stream is set, or cannot be read, the
-  downgrade falls back to the destructive teardown and logs what it costs, as UNSUBSCRIBE
-  does.
-- **The CONNECT restore path is covered too, by a boundary of its own.** A session holding
-  a QoS 0 membership and a live consumer entry for the same filter (a failed drain
-  adoption) has the consumer converted to a drain at restore, durably, before anything is
-  torn down; `restoreDrains` gives it source interest. The same inactivity limit disables
-  it there. The drain keeps QoS 0 and each retransmission takes its QoS from the
-  exchange's own in-flight register. See "A CONNECT restore is the third entry point" in
-  `docs/ARCHITECTURE.md`.
-- **Missing exchange-QoS evidence on a QoS 0 drain.** For a claimed drained sequence whose
-  drain delivery QoS is zero and no identity-matched pending PUBLISH entry supplies a
-  nonzero exchange QoS, the PUBLISH callback withholds before allocating an identifier or
-  storing a register; it neither acknowledges the source, releases a register, nor clears
-  the claim. Missing evidence is not treated as proof that the exchange completed;
-  existing PUBREL and recovery paths keep their own authority to advance it. This can
-  retain state indefinitely: a restore-converted QoS 0 drain that completes a QoS 1
-  exchange, releases its register and then definitely fails the claim-removal save keeps
-  the claim, durable consumer and source message across storage recovery, reconnects and
-  restarts. There is no automatic repair; clearing the session discards that state rather
-  than completing an exchange. Positive-QoS drains are unaffected.
+  `ConsumerLimits.InactiveThreshold` on the messages stream is set, the downgrade falls
+  back to the teardown and logs what it costs, as UNSUBSCRIBE does. Where the stream
+  cannot be read, a downgrade with a started delivery fails and closes the connection, the
+  QoS 1/2 subscription standing.
+- **The CONNECT restore path is covered too, by a boundary of its own.** A session
+  holding a QoS 0 membership and a live consumer entry for the same filter (a failed
+  drain adoption) has the consumer converted to a drain at restore, durably, before
+  anything is torn down; `restoreDrains` gives it source interest. The same inactivity
+  limit disables it there. The drain keeps QoS 0 and each retransmission takes its QoS
+  from the record that owns the exchange, the checkpoint or the window. See "A CONNECT
+  restore is the third entry point" in `docs/ARCHITECTURE.md`.
 - **A retransmission's Subscription Identifier and Retain As Published come from the
   membership that survives**, so a restore-converted drain's retransmission can carry a
   different Subscription Identifier from its first transmission. QoS comes from the
-  register, and No Local is not applied to a claimed drained sequence.
+  exchange, and No Local is not applied to a started delivery.
 - **A send already admitted past the delivery barrier is not retracted**; cancelling
   untransmitted allocations at staging keeps the window from widening across the packet,
   but does not close it.
@@ -2529,41 +2491,33 @@ in one record.
     the retirement owner's. A **forked** or **foreign** verdict discards the
     continuation, correctly, since the session is then disposed of.
 
-**One deliberate deviation.** When a replacement preserves an occupant's QoS and that
-occupant was in fact never transmitted, the first transmission carries a QoS the current
-grant no longer matches, deviating from [MQTT-3.8.4-6] / Spec5 [3.8.4-8]
-(`min(published, granted)`). The replacing writer cannot prove the occupant was never
-transmitted, and a graded-QoS inaccuracy on one message is preferred to duplication or
-loss. The trigger is the replacement uncertainty window. What is guaranteed is only that
-the admitted replacement preserves the occupant's QoS byte and a successful confirmation
-threads the landed QoS back; after a cancellation or failed store, see the
-replacing-allocation limitation above.
-
-**A cancellation of the replacing allocation does not free the identifier.** A
-cancellation is not evidence that a PUBLISH was never sent
+**A cancellation of a replacing allocation does not free the identifier.** A cancellation
+is not evidence that a PUBLISH was never sent
 ([issue #90](https://github.com/nberlee/mqtt-nats-broker/issues/90): a never-transmitted
 release is admitted only on the allocation's standing unsent marker). A cancelled register
-is classified by its marker (possibly attempted when an output token stands beside it), a
-register-only replacement reads possibly-attempted, and the custody ledger holds the
-identifier until the exchange ends. The deviation's guarantee is still confined to the
-**QoS byte**.
+of a shared QoS 1 delivery is classified by its marker (possibly attempted when an output
+token stands beside it), a register-only replacement reads possibly-attempted, and the
+custody ledger holds the identifier until the exchange ends.
 
-**A delivery carrying no per-exchange QoS evidence is withheld, not guessed at.** The
-identifier stays reserved and the source is not acknowledged. An audit found no removal
-site that leaves a source mapping behind a missing entry, so the arm is believed
-defensive, but that is **not a proof of production unreachability**, and the behaviour is
-exercised only by an injected fixture. Where reached the delivery stalls, not necessarily
-ending at the next resume: only a recovery that rebuilds the entry from the record clears
-it.
+**A register-backed delivery carrying no per-exchange QoS evidence is withheld, not
+guessed at.** The identifier stays reserved and the source is not acknowledged. An audit
+found no removal site that leaves a source mapping behind a missing entry, so the arm is
+believed defensive, but that is **not a proof of production unreachability**, and the
+behaviour is exercised only by an injected fixture. Where reached the delivery stalls, not
+necessarily ending at the next resume: only a recovery that rebuilds the entry from the
+record clears it.
 
 ### Outbound in-flight identifiers survive a restart and a failover
 
 An unacknowledged outbound QoS 1/2 delivery is re-offered under its **original** packet
 identifier after a broker restart, a failover, or a resume on a different broker, as
 [MQTT-4.4.0-1] requires for PUBLISH and PUBREL alike, on plain subscriptions,
-shared-subscription QoS 2 and drained filters. An in-flight slot in `$MQTT.inflight.` owns
-the identifier through terminal cleanup and is confirmed before the PUBLISH is
-transmitted; see "Outbound in-flight registers" in `docs/ARCHITECTURE.md`.
+shared-subscription QoS 2 and drained filters. What owns the identifier depends on the
+delivery (`docs/ARCHITECTURE.md`): an ordinary QoS 1 one has the QoS 1 checkpoint ("The
+QoS 1 fast path"), an ordinary QoS 2 one the QoS 2 window ("The QoS 2 window"), confirmed
+before the PUBLISH is transmitted, and a shared or retained one an in-flight slot in
+`$MQTT.inflight.` ("Outbound in-flight registers"), confirmed before the PUBLISH and kept
+through terminal cleanup.
 
 Residuals:
 
@@ -2618,11 +2572,17 @@ Residuals:
   a drain even when the stream cannot be read; only when an older drain holds its
   identifier does it keep its consumer unconverted, with no delivery interest for the
   restored delivery until a later packet converts it.
-- **A lowered Receive Maximum can see more restored fast-path resends than it allows**
-  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). A restored
-  delivery's re-offer resends under its held identifier and unit without a fresh capacity
-  check (`qos_track.go`), so a client resuming with a lower Receive Maximum can receive up
-  to the earlier connection's number of resends before it acknowledges one.
+- **A lowered Receive Maximum can see more resends than it allows**
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)). The re-offer of
+  a restored fast-path or shared delivery, at the resume or when JetStream redelivers it
+  at AckWait, resends under its held identifier and unit without a fresh capacity check
+  (`qos_track.go`), so a client resuming with a lower Receive Maximum can receive up to
+  the earlier connection's number of resends before it acknowledges one. A connection
+  whose resume restored QoS 2 deliveries of the window holds all of these to the limit
+  (`docs/ARCHITECTURE.md`, "The QoS 2 window", the send quota); one whose resume restored
+  none has no send quota and is not held to it. Retained messages, and shared QoS 2 ones
+  that are sent again from their stored copy, are not held to it on any connection: a
+  resume sends them all before it reads the client's first answer.
 - **A restored fast-path delivery a lowered Maximum Packet Size refuses keeps one slot**
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244);
   `docs/ARCHITECTURE.md`, "The QoS 1 fast path", restore). The client may hold an earlier
@@ -2634,54 +2594,53 @@ Residuals:
 - **A fast-path QoS 1 allocation is sent at most once per connection**
   ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244)), MQTT 3.1.1
   included, and again with DUP set after a reconnect, the only resend MQTT 3.1.1
-  [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery (shared, retained
-  replay) follows "MQTT 3.1.1 resends an unacknowledged register-backed delivery every
-  AckWait".
-- **Publish order across withheld offers holds for an AckWait** ([issue
-  #244](https://github.com/nberlee/mqtt-nats-broker/issues/244), [issue
-  #331](https://github.com/nberlee/mqtt-nats-broker/issues/331); `docs/ARCHITECTURE.md`,
-  "Withheld offers keep their durable's order"). Until a withheld offer's re-offer reaches
-  a callback, no later offer of its ordinary durable is allocated ahead of it. A re-offer
-  delayed past AckWait (a loaded server, a short AckWait) no longer holds later offers
-  back and can be overtaken. A message an administrator removes from the stream while it
-  is withheld holds the later ones of its subscription back for that AckWait; one its
-  Message Expiry removes does not, unless it was restored after a restart or a move
-  between brokers and withdrawn before it was sent: its expiry is not known then. Nor does
-  one the client acknowledged, unless more than 1,024 later acknowledgements on its
-  subscription pushed it out of the broker's memory before its last copy arrived. When a
-  client reconnects, a message its old connection had received from JetStream and not yet
-  decided can be overtaken by those the new connection is given meanwhile. A resume's
-  restored delivery asks for its own re-offer at once (the redelivery hint), so later
-  offers wait an AckWait behind it only when its checkpoint entry recorded no delivery
-  sequence or the hint goes unanswered.
+  [MQTT-4.4.0-1] and 5.0 require. A register-backed QoS 1 delivery is not sent again on
+  its connection either: a shared subscription is MQTT 5.0 only, and nothing re-offers a
+  retained replay.
+- **Publish order across withheld offers holds for an AckWait**
+  ([issue #244](https://github.com/nberlee/mqtt-nats-broker/issues/244),
+  [issue #331](https://github.com/nberlee/mqtt-nats-broker/issues/331);
+  `docs/ARCHITECTURE.md`, "Withheld offers keep their durable's order"). Until a withheld
+  offer's re-offer reaches a callback, no later offer of its ordinary durable is allocated
+  ahead of it. A re-offer delayed past AckWait (a loaded server, a short AckWait) no
+  longer holds later offers back and can be overtaken. A message an administrator removes
+  from the stream while it is withheld holds the later ones of its subscription back for
+  that AckWait; one its Message Expiry removes does not, unless it was restored after a
+  restart or a move between brokers and withdrawn before it was sent: its expiry is not
+  known then. Nor does one the client acknowledged, unless more than 1,024 later
+  acknowledgements on its subscription pushed it out of the broker's memory before its
+  last copy arrived. When a client reconnects, a message its old connection had received
+  from JetStream and not yet decided can be overtaken by those the new connection is given
+  meanwhile. A resume's restored delivery asks for its own re-offer at once (the
+  redelivery hint), so later offers wait an AckWait behind it only when its checkpoint
+  entry recorded no delivery sequence or the hint goes unanswered.
 - **Retained-message deliveries are covered across a restart, and so is the identifier**
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c): restored like
-  an ordinary delivery (DUP when possibly sent) under the ledger's identifier. What
+  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c): restored from
+  their own copy (DUP when possibly sent) under the ledger's identifier. What
   [issue #93](https://github.com/nberlee/mqtt-nats-broker/issues/93) built covers only the
   STAGED allocation between the snapshot and the admission, which a crash loses together
   with the replay ("Retained delivery through the manifest" below).
-- **A stored PUBREL is not transmitted under an identifier another exchange owns**
-  ([issue #94](https://github.com/nberlee/mqtt-nats-broker/issues/94),
+- **A register-backed PUBLISH or PUBREL is not transmitted under an identifier another
+  exchange owns** ([issue #94](https://github.com/nberlee/mqtt-nats-broker/issues/94),
   [issue #95](https://github.com/nberlee/mqtt-nats-broker/issues/95)). One owner slot owns
-  an exchange for its whole life, and no SLOT-BACKED PUBREL bytes go out without first
-  atomically acquiring a non-revocable action on it (a live retained exchange included). A
-  record naming a different exchange is refused and **not acknowledged**, so AckWait
-  re-offers it. A completed exchange reserves no identifier or Receive Maximum slot.
+  an exchange for its whole life, and none of its bytes go out without first atomically
+  acquiring a non-revocable action on it. A completed exchange reserves no identifier or
+  Receive Maximum slot.
 
   **THE RESIDUAL: an abandoned action holds its identifier for an unbounded TIME.** An
   abandoned action is any acquired action whose holder can no longer confirm its durable
-  drain. [issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100) widens it to
-  every outbound QoS 1/2 transmission, since two brokers may legitimately serve one
-  incarnation and a process-memory hold would fence no peer: **an ordinary QoS 1 delivery,
-  or any QoS 1/2 retransmission, whose broker dies mid-send strands its identifier, its
-  Receive Maximum capacity and the drain serving that source** until one of the ends
-  listed after the bullets below.
+  drain. Every transmission of a shared or retained delivery acquires one, since two
+  brokers may legitimately serve one incarnation and a process-memory hold would fence no
+  peer ([issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100)): **one whose
+  broker dies mid-send strands its identifier and its Receive Maximum capacity** until one
+  of the ends listed after the bullets below. The QoS 1 fast path and the QoS 2 window
+  acquire no action, so nothing of theirs is stranded this way.
 
   - **A graceful shutdown joins every admitted PUBLISH send section** and re-attempts
     every unresolved drain and terminal cleanup while JetStream works
-    (`docs/ARCHITECTURE.md`, "A graceful shutdown lets every holder finish its own
-    drain"). Abrupt termination, a forced kill, or storage unavailable through the final
-    pass still strands one.
+    (`docs/ARCHITECTURE.md`, "A graceful shutdown lets every RECORDED holder finish its
+    own drain"). Abrupt termination, a forced kill, or storage unavailable through the
+    final pass still strands one.
   - **An acknowledged exchange whose terminal cleanup cannot be confirmed holds its
     IDENTIFIER, not its capacity**, until `publish -> publish_terminal -> delete` is
     confirmed, indefinitely while storage is unavailable; nothing re-mints it meanwhile. A
@@ -2747,119 +2706,61 @@ Residuals:
   stay usable, but at Receive Maximum 1 a single reserved identifier stalls further QoS
   1/2 delivery for that session, and a reconnect at 1 may find several reserved.
 
-  **A REFUSAL NOW LEAVES A CONTINUATION, with one stated exception.** A stored PUBREL
-  refused because a transmission is live on its slot (the durable action token, or the
-  local `pubIdent` naming a PUBLISH send section) registers a waiter the transmission's
-  end NAKs, so the re-offer is immediate rather than an AckWait later. A retained
-  exchange's PUBREL is no stored record: an emission that could not acquire is
-  re-attempted by the session's continuation worker.
+  **A refused PUBREL leaves a continuation.** An emission that could not acquire its
+  action is re-attempted by the session's continuation worker.
 
-  **Custody is restored at recovery.** Before source interest is restored, recovery
-  rewrites custody of every positively eligible publish or past-PUBREC slot to the current
-  acceptance (a retired `pubrel_ready` slot only beside a PUBREL record naming its exact
-  source, identifier and nonce); a slot concurrently moving into an action or terminal
-  state is withheld.
-
-  A stored PUBREL with no surviving authority remains a deliberate fail-closed residual:
-  refused rather than acknowledged, it occupies `$MQTT_out` space until generation
-  teardown or operator removal. **One schedule produces such residue on a live
-  connection** (pre-existing; stated by
-  [issue #118](https://github.com/nberlee/mqtt-nats-broker/issues/118)): an accepted
-  ending of the exchange's lineage landing while the PUBCOMP handler has released the
-  session lock for its discharges removes the entry, so the handler neither acknowledges
-  the stored PUBREL nor terminalizes the slot; with the slot gone nothing reaps the
-  record. [issue #118](https://github.com/nberlee/mqtt-nats-broker/issues/118) adds a
-  second route to the same outcome, no wider (a released delivery retired by a later
-  refused attempt on the same identifier while that PUBCOMP is mid-discharge). The
-  identifier is correctly free in both. Terminal disposal requires the terminal slot, a
-  complete same-incarnation scan, matching identity and a final reread, and a provably
-  non-reofferable source; otherwise terminal cleanup retains its phase evidence. PUBCOMP's
-  nonce-bound terminal reservation keeps the identifier from being re-minted, and an
-  indeterminate cleanup keeps it and retries until the durable consequence is proven.
+  **Custody is restored at recovery.** A register-backed exchange is restored only under a
+  lineage the custody ledger holds; one that moves into an action or a terminal state
+  during the resume is classified again. PUBCOMP's nonce-bound terminal reservation keeps
+  the identifier from being re-minted, and an indeterminate cleanup keeps it and retries
+  until the durable consequence is proven.
 
   **Related, and narrower.** A past-PUBREC exchange with a live action stays
   non-actionable until the action drains, and a successor may see one PUBREL written to
   the predecessor's closing socket for a real past-PUBREC exchange; the transmission fence
   (`action CAS -> acceptance proof -> socket write`) narrows that window but does not
-  close it. **Recovery is redelivery-driven, so completion has no fixed wall-clock
-  bound**: each failed attempt costs a further AckWait.
+  close it. **Completion has no fixed wall-clock bound**: each failed attempt waits for
+  the next AckWait re-offer (shared QoS 1) or the continuation's next retry.
 
-  **A storage-progress dependency.** A finished past-PUBREC slot whose terminal advance
-  cannot be resolved REFUSES the resume, and while the store keeps failing that refusal
-  repeats; the three attempts and the request timeout bound one attempt, not the number of
-  refused CONNECTs. A permanently malformed record goes to the opaque disposition instead.
-
-  **A past-PUBREC reservation with no record is reaped only on a resume that proves source
-  completion ([issue #101](https://github.com/nberlee/mqtt-nats-broker/issues/101)).** A
-  `pubrel_ready` slot whose completion is not proven is reserved as owed; a later resume
-  reaps it only with `mqttInflightSourceComplete`, so a LOST or UNKNOWN source retains the
-  reservation across every reconnect while it stays so, and nothing schedules a clearing
-  resume. Cost: one held identifier and one Receive Maximum slot, not a lost message.
-
-  **What is NOT repaired, and it predates this mechanism.** There is no general
-  successor-side reconciliation of stranded LOCAL PUBREL reservations. If a peer completes
-  an exchange and removes its slot and record before this broker completes its local
-  release, this broker can retain the identifier and its Receive Maximum charge
-  indefinitely (including an empty withheld reservation, or an entry whose acknowledgement
-  subject was filled before a transmission that did not happen). A same-object reconnect
-  does not guarantee release; rebuilding the session object from durable state, or a
-  whole-generation discard, clears it. At Receive Maximum 1 one such reservation blocks
-  further outbound QoS 1/2 delivery. It needs a completion overlapping a takeover or a
-  recovery (no trigger in single-broker steady state or on a clean takeover), and the
-  inline custody repair does not cause it. A malformed or marker-less PUBREL record is
-  never interpreted and costs stream space rather than an identifier.
-- **What IS enforced today, stated narrowly on purpose.** A stored PUBREL whose mandatory
-  `Nmqtt-Q2Owner` exchange identity is absent or malformed is **withheld**: never
-  transmitted and never acknowledged away, costing stream space until an operator or a
-  generation teardown removes it. A drained exchange's PUBREL intent carries an owner
-  nonce and the packet identifier, and a found record must match **both** before the drain
-  claim is finalized, else the exchange's own is recreated. Every in-flight register write
-  is validated against one legal-shape matrix and **refused rather than written** if it
-  does not conform.
+  **What is NOT repaired.** There is no general successor-side reconciliation of stranded
+  LOCAL PUBREL reservations of a retained or shared QoS 2 delivery. If a peer completes an
+  exchange and removes its slot before this broker completes its local release, this
+  broker can retain the identifier and its Receive Maximum charge indefinitely. A
+  same-object reconnect does not guarantee release; rebuilding the session object from
+  durable state, or a whole-generation discard, clears it. At Receive Maximum 1 one such
+  reservation blocks further outbound QoS 1/2 delivery. It needs a completion overlapping
+  a takeover or a recovery (no trigger in single-broker steady state or on a clean
+  takeover).
 - **An in-flight register's schema is CLOSED, and its shape is enforced on both sides of
-  the boundary.** One decoder rejects any unrecognised, case-variant or duplicate field
-  and applies the same matrix, so such a body is **unreadable** and may not authorize a
-  mutation, a deletion or an identifier release, for the destructive readers too. An
-  invalid or absent state is quarantined. An absent state is not tolerated as an older
-  writer's shape (the compatibility boundary): a developer stream carrying older records
-  resets, and the six broker-owned streams are one recreation unit
-  ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
-- **A marker-less drain intent does NOT refuse the session record, contrary to the plan.**
-  A past-PUBREC intent with no usable exchange identity or packet identifier is restored
-  **non-finalizable** (as a duplicate register is); the whole-record read-only refusal is
-  **not built**. The broker does not write such a record, so this is a tolerance for
-  records from elsewhere, not a supported shape. Its phase comes from the `PubRel` flag
-  alone, so it is never redelivered as an ordinary source; its durable joins the resume
-  SKIP set. A **SUBSCRIBE** naming such a drain is refused with a failure code and **fork
-  repair refuses the whole filter change**, each refusal covering **every sid the filter
-  owns** (a wildcard's level-up companion included). The client can restore the filter
-  only by removing the record.
-- **Adopting a drain does not erase an unfinished past-PUBREC intent
-  ([issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96)).** **Every**
-  past-PUBREC intent holds its sid against a re-SUBSCRIBE over the draining filter and
-  against fork repair's destructive rows, so the source cannot redeliver as a fresh
-  PUBLISH duplicating an answered exchange. The client sees `SUBACK 0x80` for that filter
-  until the drain is RETIRED. What remains open is not a route to a duplicate PUBLISH but
-  the three disposal residuals of the drain section above.
-- **A retained QoS 2 exchange's PUBREL survives a restart and is TRANSMITTED** from its
-  canonical record, acquired on the exchange's own register
-  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c). A `$MQTT_out`
-  PUBREL that no slot-backed exchange owns is refused.
+  the boundary.** Every register write is validated against one legal-shape matrix and
+  refused if it does not conform. One decoder rejects any unrecognised, case-variant or
+  duplicate field and applies the same matrix, so such a body is **unreadable** and may
+  not authorize a mutation, a deletion or an identifier release, for the destructive
+  readers too. An invalid or absent state is quarantined. An absent state is not
+  tolerated as an older writer's shape (the compatibility boundary): a developer stream
+  carrying older records resets, and the five broker-owned streams are one recreation
+  unit ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
+- **A retained or shared QoS 2 exchange's PUBREL survives a restart and is TRANSMITTED**
+  from its canonical record, acquired on the exchange's own register
+  ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c); an ordinary
+  one's is sent again from the window.
 - **Toward an MQTT 3.1.1 client, a retained QoS 2 exchange's PUBREL can leave in another
   order than the PUBRECs arrived.** There [MQTT-4.6.0-6] extends [MQTT-4.6.0-4] to the
-  server. It can pass the PUBREL of an ordinary delivery, which returns through a consumer
-  on `$MQTT_out`. It can also be passed itself: when the broker gave the delivery up and
-  cannot read its register as the late PUBREC arrives, that PUBREC is resolved in the
-  background, and a resume then repeats the order in which the PUBRELs were stored. A
-  client that hands a message on at PUBREL can see two messages swapped; none is lost or
-  duplicated by it. MQTT 5 sets no order for a server's PUBRELs.
-- **Promptness, not continuity, still depends on the reconnect being same-process.** A
-  register-backed identifier is restored either way, and a fast-path QoS 1 one when its
-  checkpoint carried it, but the immediate NAK-driven redelivery of a register-backed
-  delivery needs a pre-reconnect JetStream ack subject a recovered register lacks, so
-  after a restart its redelivery waits out `AckWait`. A fast-path QoS 1 delivery is
-  redelivered at once on any resume (its checkpoint's delivery sequence rebuilds the NAK
-  subject).
+  server. It can pass the PUBREL of an ordinary delivery, or be passed by it: the window
+  sends its own in the order of their PUBRECs, and nothing orders the two. It can also
+  be passed itself: when the broker gave the delivery up and cannot read its register as
+  the late PUBREC arrives, that PUBREC is resolved in the background, and a resume then
+  repeats the order in which the PUBRELs were stored. A client that hands a message on
+  at PUBREL can see two messages swapped; none is lost or duplicated by it. MQTT 5 sets
+  no order for a server's PUBRELs.
+- **An immediate resend at a resume is asked for, not guaranteed.** After a same-process
+  resume, a restart and a failover alike, the broker NAKs the source on the reply its
+  register recorded, or on the one rebuilt from the delivery sequence in its checkpoint
+  entry, so JetStream offers it again at once; a shared one is offered to the
+  group, where another member may take it. A lost NAK, or one for a delivery the
+  consumer's acknowledgement floor has passed, leaves the resend to `AckWait`. An ordinary
+  QoS 2 delivery, a retained replay and a shared QoS 2 delivery need no re-offer: the
+  first is read from the message stream, the others are sent from their own copies.
 - **An unaccountable identifier space withholds new QoS 1/2 deliveries rather than
   refusing the session.** If the identifier space cannot be fully accounted for on resume
   (the walk failed, a register body is corrupt, or two registers name one delivery on
@@ -2874,12 +2775,11 @@ Residuals:
   transient failure, so this is a stated availability cost. It clears only on a later
   resume that reconstructs with no unaccountable record and no incomplete apply, or a
   session discard; there is no live-session release.
-- **A source acknowledgement that cannot be confirmed costs one discarded redelivery.** On
-  the QoS 2 PUBREC path a failed source-ack confirmation *retires* the source: JetStream
-  re-offers it once more and that attempt is acknowledged and discarded, never shown to
-  the client twice, across a restart too (the mark is on the in-flight register). If the
-  mark cannot be written, the PUBREL is **not** acknowledged away and recovery writes the
-  mark; the cost is a legitimate PUBREL redelivery until it lands, bounded by failures.
+- **A source acknowledgement that cannot be confirmed costs a discarded redelivery.**
+  JetStream offers the source again, and the offer is acknowledged and discarded, never
+  shown to the client twice. The record that owns the delivery (the window entry, or a
+  shared QoS 1 delivery's register) stays until its source is settled, so this holds
+  across a restart too. The QoS 1 fast path is the exception stated above.
 - **A delivery lost out of band keeps its identifier reserved.** A started delivery whose
   consumer is destroyed externally, or a register whose body cannot be read, keeps its
   identifier reserved for the life of the session: one identifier and one Receive Maximum
@@ -3013,18 +2913,18 @@ Residuals:
 
 ### issue #128: a recovering session's own admissions can exhaust its PUBREC advance
 
-**Accepted, nonblocking; not fixed.** A PUBREC's authority transition (`intendPubRelSlot`)
-re-attempts up to eight times, spaced 10-25 ms, and on exhaustion rolls the PUBREC back
-and closes the connection with DISCONNECT 0x80. A resuming session's own foreground
-admissions win those CAS conflicts; `announceForegroundAuthority` makes background writers
-yield, not these. The client sees the connection close; the exchange keeps its phase and
-identifier and no message loss was observed. Whether the next reconnect recovers was **not
-measured**. The path is ordinary (a QoS 2 subscriber reconnecting with redeliveries and
-owed PUBRELs): in the JetStream path benchmark's session-recovery load the budget was
-exhausted in 4 of 30 trials on the code before that item and 6 of 30 on an intermediate
-version of its changes. The occurrence on the earlier code is confirmed; whether the
-item's changes alter its frequency is unresolved, and the proportions are this workload's,
-not a production failure rate.
+**Accepted, nonblocking; not fixed.** The PUBREC of a retained or shared QoS 2 delivery is
+an authority transition (`intendPubRelSlot`), re-attempted up to eight times, spaced 10-25
+ms; on exhaustion the PUBREC is rolled back and the connection closed with DISCONNECT
+0x80. A resuming session's own foreground admissions win those CAS conflicts;
+`announceForegroundAuthority` makes background writers yield, not these. The client sees
+the connection close; the exchange keeps its phase and identifier and no message loss was
+observed. Whether the next reconnect recovers was **not measured**. An ordinary QoS 2
+delivery cannot reach it: its PUBREC is an entry in the window's next write. The
+measurement drove ordinary deliveries while those were register-backed: in the JetStream
+path benchmark's session-recovery load the budget was exhausted in 4 of 30 trials, and in
+6 of 30 on an intermediate version of another change. The proportions are that workload's,
+not a production failure rate, and no rate is known for shared or retained deliveries.
 Evidence of loss, corruption or a persistent inability to recover would reopen it.
 Dossier: [issue #139](https://github.com/nberlee/mqtt-nats-broker/issues/139),
 "[issue #128](https://github.com/nberlee/mqtt-nats-broker/issues/128)".
@@ -3080,14 +2980,13 @@ and carried across every park). Timing residuals:
 `docs/known-upstream-issues.md` (BATCH-SYNC-UNDER-STREAM-LOCK). A CONNECT commits durable
 atomic batches on `$MQTT_sess` before its CONNACK, and nats-server v2.15.4 syncs an R1
 batch's staging store under the stream's locks, so a CONNECT can wait for other clients'
-session-stream commits, background reclamation included, as well as its own staging
-sync. The broker gives no bound on
-CONNECT latency on such a store. Not an alpha blocker. The open fix PR
-[#9095](https://github.com/nats-io/nats-server/pull/9095) drops that sync unless the
-server runs with `sync_interval: always`; with its commit on v2.15.4, on a local NVMe
-disk, the median CONNECT with 8 clients fell from 90.8 ms to 11.6 ms. What remains of this
-gap is decided by re-measuring on a release that ships it. The same sync limits QoS 2 and
-shared-subscription QoS 1 delivery on such a store ("Outbound QoS 1/2 delivery rate per
+session-stream commits, background reclamation included, as well as its own staging sync.
+The broker gives no bound on CONNECT latency on such a store. Not an alpha blocker. The
+open fix PR [#9095](https://github.com/nats-io/nats-server/pull/9095) drops that sync
+unless the server runs with `sync_interval: always`; with its commit on v2.15.4, on a
+local NVMe disk, the median CONNECT with 8 clients fell from 90.8 ms to 11.6 ms. What
+remains of this gap is decided by re-measuring on a release that ships it. The same sync
+limits shared and retained delivery on such a store ("Outbound QoS 1/2 delivery rate per
 subscriber: a measured ceiling").
 
 ### A power loss can leave an R1 batch partially applied — UPSTREAM
@@ -3119,23 +3018,23 @@ without a CONNACK.
 | Interrupted batch | Harmful cut | What the client meets | What ends it |
 |---|---|---|---|
 | First CONNECT of a client ID | Any | Every CONNECT is refused, Clean Start included | Nothing the broker does |
-| Clean Start over an existing session | From the old generation's closure up to, not including, the ownership record | The old session resumes with Session Present 1 but gets no new QoS 1/2 message, and a Clean Start is refused | Nothing the broker does |
+| Clean Start over an existing session | From the old generation's closure up to, not including, the ownership record | The old session resumes with Session Present 1. Its ordinary QoS 1 and 2 messages arrive, those of a shared group do not, and a Clean Start is refused | Nothing the broker does |
 | The same | The ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
 | End of a session | From the generation's closure up to, not including, the ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
-| First CONNECT after a session ended | The QoS 1 checkpoint | Every CONNECT is refused | The lifecycle sweep, if the ended session had already been cleaned up; otherwise nothing the broker does |
+| First CONNECT after a session ended | The QoS 1 checkpoint, or the QoS 2 window after it | Every CONNECT is refused | The lifecycle sweep, if the ended session had already been cleaned up; otherwise nothing the broker does |
 | The same | The ownership record | Every CONNECT is refused, Clean Start included | Nothing the broker does |
-| Retirement of an ended client ID's records | Any | A fresh session, on whose first connection a QoS 2 SUBSCRIBE fails | Reconnecting |
-| Admission of a non-shared QoS 2, shared QoS 1 or retained delivery | From the in-flight register up to, not including, the last duty entry (retained: the payload reference) | The session resumes; new outbound QoS 1/2 messages are withheld, and unless the generation ledger survived the interrupted one too (retained: always) | Clean Start |
+| Retirement of an ended client ID's records | Any | A fresh session, on whose first connection a SUBSCRIBE at QoS 1 or 2 fails | Reconnecting |
+| Admission of a shared QoS 1 or retained delivery | From the in-flight register up to, not including, the last duty entry (retained: the payload reference) | The session resumes; new outbound QoS 1/2 messages are withheld, and unless the generation ledger survived the interrupted one too (retained: always) | Clean Start |
 | Creation of a subscription's consumer, or reserving the stored copy of a retained message for a delivery | From the generation ledger up to, not including, the last duty entry | The session resumes and SUBSCRIBE is granted, but no QoS 1/2 message arrives | Clean Start |
-| Claim to send a PUBLISH or PUBREL | The action record | That packet is not sent; other deliveries continue. Retained or shared QoS 2 PUBLISH: the broker closes the connection because it cannot settle that message, so SUBSCRIBE and new deliveries fail too | Clean Start |
+| Claim to send a PUBLISH or PUBREL of a shared or retained delivery | The action record | That packet is not sent; other deliveries continue. Retained or shared QoS 2 PUBLISH: the broker closes the connection because it cannot settle that message, so SUBSCRIBE and new deliveries fail too | Clean Start |
 | Admission of a shared QoS 2 delivery | From the in-flight register up to, not including, the last duty entry | As the row above for that member; the group's other members are not affected | Clean Start |
 | Admission of a shared QoS 2 delivery | From the last duty entry up to, not including, the record of which member owns the message | The message is delivered from its stored copy and also elected again, so the same or another member receives it a second time | None needed |
-| Recording a PUBREC, or a shared or retained PUBACK | The exchange | Non-shared QoS 2: no PUBREL, and a new SUBSCRIBE to a filter that was unsubscribed meanwhile gets 0x80. Shared QoS 1: the message is sent again under another identifier, and the old one stays reserved. Retained, and shared QoS 2 (its PUBCOMP too): new outbound QoS 1/2 messages are withheld | Clean Start |
+| Recording the PUBACK or PUBREC of a shared or retained delivery | The exchange | Shared QoS 1: the message is sent again under another identifier, and the old one stays reserved. Retained, and shared QoS 2 (its PUBCOMP too): new outbound QoS 1/2 messages are withheld | Clean Start |
 | Joining a shared group | The group's ledger | The session resumes once, and the next resume is refused | Clean Start |
 
 Clean Start discards the session with its undelivered messages. Where nothing the broker
-does ends the state, the repair is the one for the whole unit: recreate the six streams,
-or restore a backup set (`docs/OPERATIONS.md`, "The six streams" and "Backup and
+does ends the state, the repair is the one for the whole unit: recreate the five streams,
+or restore a backup set (`docs/OPERATIONS.md`, "The five streams" and "Backup and
 restore"). Both affect every client: recreating loses all broker state, restoring loses
 what was written since the backup.
 
@@ -3153,32 +3052,40 @@ not for.
 cut after each member of a batch, for one batch of each combination of record kinds the
 exercised scenarios wrote, and a client then connected. The refusals nothing ends stood
 for 80 seconds of retries across about 16 sweeps, and the source shows no owner that
-repairs them. A missing PUBREL alone does not prove a partial batch: one whose claim
-survived whole, but which was not yet sent at a crash, is also not sent again
-("Outbound in-flight identifiers survive a restart and a failover", the residual on
-PUBREL tokens).
+repairs them. A missing PUBREL of a shared or retained delivery alone does not prove a
+partial batch: one whose claim survived whole, but which was not yet sent at a crash, is
+also not sent again ("Outbound in-flight identifiers survive a restart and a failover",
+the residual on PUBREL tokens).
 
 Not exercised: abandoning an unfinished resume, withdrawing or cancelling an unsent
-delivery, abandoning a denied one, re-binding a PUBREL, retiring inventory positions, and
+delivery, abandoning a denied one, retiring inventory positions, and
 batches that admit or claim several deliveries at once, where by the source a cut claim
 can hold back several packets. Nor was any loss but the end of this one log: a power loss
-can also drop whole acknowledged writes, leave the six streams at different moments, and
+can also drop whole acknowledged writes, leave the five streams at different moments, and
 leave a hole inside a log, since nats-server recovers each block of a stream on its own.
+One such hole is known to matter: a record that is rewritten can be lost whole, its older
+versions included ([issue #339](https://github.com/nberlee/mqtt-nats-broker/issues/339)).
+A session whose ownership record, session record, QoS 1 checkpoint or QoS 2 window is gone
+is refused, with "is absent" in the broker's log.
 
 ### A killed nats-server can offer a finished QoS 2 delivery again - UPSTREAM DEFECT
 
-[issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335),
-tracked in `docs/known-upstream-issues.md` (ACKSYNC-BEFORE-STATE-WRITE). On one replica,
+[issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335), tracked in
+`docs/known-upstream-issues.md` (ACKSYNC-BEFORE-STATE-WRITE). On one replica,
 nats-server v2.15.4 confirms an acknowledgement before it writes the consumer's state to
-its file, which it does about ten times a second. A nats-server that is killed in
-between comes back without the last acknowledgements. If the message is still in
-`$MQTT_msgs` because another session owes it, the consumer offers it again. The broker
-deletes a finished exchange's records on the acknowledgement floor it observed, so after
-a restart of the broker too, nothing says that the client completed the exchange, and
-the message is delivered a second time under a new Packet Identifier. Reproduced for an
-ordinary subscription by restarting a server and a broker from a copied store with the
-older consumer state (3 of 3 runs); the kill itself was not tried here. The broker does
-not work around it.
+its file, which it does about ten times a second. A nats-server that is killed, or loses
+its power, in between comes back without the last acknowledgements. If the message is
+still in `$MQTT_msgs`, because another session owes it or because its removal was lost
+too, the consumer offers it again. A finished exchange leaves the QoS 2 window on the
+acknowledgement floor the broker observed, and after that the broker remembers its
+message only in memory. So after a restart of the broker too, nothing says that the
+client completed the exchange, and the message is delivered a second time under a new
+Packet Identifier. A broker that stays connected to that nats-server suppresses the
+offer.
+
+Measured 2027-01-01 by cutting the power of a virtual machine under load, with
+`sync_interval: always`: 13 of 68 cuts delivered 14 to 1,004 messages twice, 2,862 in all,
+each one a completed message its consumer had forgotten. The broker does not work around it.
 
 ### A reconnect racing its own DISCONNECT
 
@@ -3257,31 +3164,31 @@ superseded shared tenure. What the classification does not establish:
 - **A purely plain packet is not gated.** Its successful filters may deliver between their
   installation and the close.
 
-### MQTT 3.1.1 resends an unacknowledged register-backed delivery every AckWait
+### MQTT 3.1.1 resends an unacknowledged delivery every AckWait
 
-When JetStream re-offers a register-backed delivery (every QoS 2 one; an ordinary QoS 1
-delivery is the fast path's, "A fast-path QoS 1 allocation is sent at most once per
-connection", and a shared one is MQTT 5.0 only) that was transmitted and is still
-unacknowledged (the consumer's AckWait, 30 s by default, passed), or a stored PUBREL whose
-PUBCOMP has not arrived, an MQTT 3.1.1 connection receives it again on the SAME
-connection: the PUBLISH under the same Packet Identifier with DUP set, the PUBREL as it
-was. This is a decision, not a gap: 3.1.1 §4.4 requires the resend on a reconnect with a
-session and does not forbid one at other times, and it is the inherited nats-server
-behavior (`TestReofferOfUnacknowledgedDeliveryIsRetransmitted`,
+An MQTT 3.1.1 connection receives an ordinary QoS 2 delivery it has not answered again on
+the SAME connection, at every AckWait (30 s by default): the PUBLISH when JetStream offers
+its message again, under the same Packet Identifier with DUP set, and the PUBREL whose
+PUBCOMP has not arrived by the QoS 2 window's own timer, as it was. No other delivery is
+sent again that way: a QoS 1 one is sent once per connection ("A fast-path QoS 1
+allocation is sent at most once per connection"), a shared one is MQTT 5.0 only, and
+nothing offers a retained one again. This is a decision, not a gap: 3.1.1 §4.4 requires
+the resend on a reconnect with a session and does not forbid one at other times, and it is
+the inherited nats-server behavior (`TestReofferOfUnacknowledgedDeliveryIsRetransmitted`,
 `TestMQTTQoS2RetriesPublish`, `TestMQTTQoS2RetriesPubRel` pin it). An MQTT 5.0 connection
 is not resent either packet while it may already hold it ([MQTT-4.4.0-1]); see
 docs/ARCHITECTURE.md, "A transmission is not repeated on the connection that may hold it".
 
-### On MQTT 5.0, an asynchronous PUBREL-intent rollback waits for a reconnect
+### A late PUBREC found unrecorded in the background waits for a reconnect
 
-One path reinstates a PUBLISH after the client's PUBREC on a connection that does not end:
-the asynchronous resolver of a PUBREL intent (`pubrel_intent_resolution.go`) rolls the
-exchange back to its PUBLISH phase when the intent is classified as never recorded. The
-client proved receipt on that connection, so on MQTT 5.0 the reinstated PUBLISH is held by
-it and not resent there; the client, which answered PUBREC, receives no PUBREL either, and
-the exchange continues only when it reconnects. A 3.1.1 connection still gets the AckWait
-resend. The synchronous rollback in the PUBREC handler ends the connection, so it has no
-such wait.
+The broker takes the PUBREC of a retained or shared QoS 2 delivery it had given up
+(denied, or too large) without closing the connection. Where the outcome of that write
+is not known, `pubrel_intent_resolution.go` decides it in the background. When it finds
+that nothing was recorded, the client receives no PUBREL, and the exchange continues
+only when it sends the PUBREC again or reconnects. The PUBREC of a delivery that was not
+given up closes the connection instead when it cannot be recorded, so it has no such
+wait. Neither has one for the QoS 2 window: it stays in the window's next write until
+one lands.
 
 ### A QoS 1 publish racing its subscriber's detach can still wait for AckWait
 
@@ -3300,13 +3207,14 @@ offer reached any broker callback. These remain:
   PUSH-DIDNOTDELIVER). The
   remaining failing rounds are consistent with this; they are not individually attributed.
 - **A late NAK can duplicate.** A NAK decided before the successor mapped the same routed
-  offer is published after it: on the durable path, one extra copy with the same packet
-  identifier and DUP set. A fast-path QoS 1 allocation absorbs it ("The QoS 1 fast path").
+  offer is published after it: a QoS 2 delivery to an MQTT 3.1.1 client is sent one extra
+  time, with the same packet identifier and DUP set. A fast-path QoS 1 allocation absorbs
+  it ("The QoS 1 fast path"), and so does an MQTT 5.0 connection.
 - **An allocation already in flight at the detach** (registration pending, or an open send
   section) is not replayed by the resume and settles on its own path or at AckWait.
 - **A marker for a durable the session no longer references** is skipped by every reader
   and stays in memory until a settled reader pass, a purge of that durable or a clear.
-- **Shared and PUBREL deliveries** keep the unsubscribe at detach, and a server shutdown
+- **Shared deliveries** keep the unsubscribe at detach, and a server shutdown
   unsubscribes every delivery subscription not already being drained.
 - **An offer the displaced broker still holds after a takeover by another broker**
   ([issue #263](https://github.com/nberlee/mqtt-nats-broker/issues/263)). The abandoned
@@ -3494,10 +3402,9 @@ What it does NOT do:
 - **The recoverable subset of the erased grant IS repaired**, and the rest is not. The
   reconnect re-asserts the DELTA between the record this broker was acknowledged for and
   its parent: plain membership with its v5 options, both consumer identities of a
-  multi-level filter, the drains an acknowledged packet staged, the void-register
-  verdicts, and the PUBREL consumer where the survivor has none. The only applier is the
-  client's own CONNECT, under the accept-save CAS (`docs/ARCHITECTURE.md`, "Repairing a
-  recognised fork"). What it does NOT repair:
+  multi-level filter, the drains an acknowledged packet staged, and the void-register
+  verdicts. The only applier is the client's own CONNECT, under the accept-save CAS
+  (`docs/ARCHITECTURE.md`, "Repairing a recognised fork"). What it does NOT repair:
   - it repairs only a fork of a record **this broker authored**, and never the first
     record after a teardown re-mint; a generationless or parentless record is repaired
     by NOTHING;
@@ -3515,20 +3422,14 @@ What it does NOT do:
     repairable state is forfeited; clients that never reconnect here and merged
     reconnects (a merge does not consume its capsule) both leave capsules, so correct
     entries reach the bound, not only stale ones;
-  - **two drains for one sid whose persisted content differs are refused, so a
-    per-sequence progression is not repaired.** The claims stay safe; what is lost is a
-    fact about one of them (a PUBREL intent, a packet identifier or a store attempt) that
-    our branch acknowledged and the survivor's did not, so recovery may resend the payload
-    of a delivery it still sees in the PUBLISH phase, as the survivor's branch would have
-    with no fork;
+  - **two drains for one sid whose persisted content differs are refused**, and the
+    survivor's stands. The deliveries stay with the QoS 1 checkpoint and the QoS 2 window,
+    which the fork does not divide;
   - a session whose record exceeds **64 KiB** (`mqttGrantBodyMax`) is not repairable, and
     a SURVIVOR over that bound refuses the whole merge for that pass; the capsule outlives
     the refusal (a re-driven pass against a readable sibling can still merge) and dies
     once a landed save makes the record this broker's own. A very
     large subscription set forgoes the repair rather than doubling its footprint;
-  - a repaired **QoS 2** membership whose PUBREL provisioning fails refuses the CONNECT
-    (`processSubs` runs before the success CONNACK;
-    [issue #54](https://github.com/nberlee/mqtt-nats-broker/issues/54));
   - **shared-subscription membership and its acquisition-release verdicts are not
     repaired** ([issue #159](https://github.com/nberlee/mqtt-nats-broker/issues/159)). An
     acknowledged shared SUBSCRIBE or UNSUBSCRIBE on the losing branch is not recovered: an
@@ -3689,21 +3590,14 @@ What it does NOT do:
   against stale applied state, the cleared in-process map, two success PubAcks to distinct
   brokers, and a second election. The replicated fork tests pin only that the pair
   survives Raft, a broker handoff and a node restart.
-- **A drain whose consumer another broker decided is NOT reinstated, and what only it
-  carried is lost
+- **A drain whose consumer another broker decided is NOT reinstated
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107)).** Fork repair
   omits (identity and contents) a DRAIN of ours whose consumer the survivor's tenure
-  disposed of. Where that drain carried drain-only work (a PUBREL intent persisted before
-  its exchange's PUBREC advance, or an identity-bound release request), an owed PUBREL can
-  stay unproduced, or a nonterminal exchange can keep its packet identifier, Receive
-  Maximum capacity and resource holds for the generation's life (a Receive Maximum 1
-  client then receives nothing further); a reconnect alone does not repair it. Scope: a
-  recognised erased branch carrying a drain the survivor lacks, AND a cross-broker
-  settlement deciding its source, AND such drain-only work. Ordinary crash and reconnect
-  recovery is unaffected; no completion is inferred and no identifier released from the
-  omitted drain. A MEMBERSHIP whose consumer was decided keeps its grant and
-  gets a fresh consumer from the resume reconcile; what that consumer could no longer
-  deliver is the vanished-durable repair's existing loss.
+  disposed of. A delivery of it the client may hold keeps its identifier and Receive
+  Maximum unit in the checkpoint or the window; its PUBLISH is not sent again, and it ends
+  with the client's answer or with the generation. A MEMBERSHIP whose consumer was decided
+  keeps its grant and gets a fresh consumer from the resume reconcile; what that consumer
+  could no longer deliver is the vanished-durable repair's existing loss.
 - **Fork repair's fence can refuse a CONNECT under sustained authority writes.** When fork
   repair reinstates a consumer, any outbound-authority write since fork repair read it (a
   disposal, or an unrelated write by a still-live predecessor connection) forces a full
@@ -4052,19 +3946,8 @@ Residuals and hard requirements:
   cannot be read. The sweep defers its finish by a pass; a CONNECT adoption finishes
   immediately by design.
 - **A whole-bundle reset loses every authority and registry**, along with everything else
-  the six streams hold
+  the five streams hold
   ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
-- **A PUBREL durable standing under a RETIRED name is reaped, and the PUBRELs it held go
-  with it.** Licensed by the name's RETIRED ownership record (written only by the batch
-  authorizing the resource's deletion, never reversed during the epoch); LIVE-owned and
-  ownerless PUBREL consumers are never deleted by the sweep. Such a consumer was left by
-  a crash before the executor's delete or resurrected by a delayed CREATE, and nothing may
-  adopt it. **It is eligible for deletion on the first pass that reaches the name**, with
-  no stable-observation grace or instance fingerprint; the only vetoes are a session
-  record that still names the generation or the durable (or cannot be read) and a
-  consumer config that does not match its name. The delete is paced: a pass without a
-  slot skips it, and it keeps its PUBRELs until a later pass
-  ([issue #212](https://github.com/nberlee/mqtt-nats-broker/issues/212)).
 - **A session record without a generation is rejected, not resumed.** A CONNECT that
   finds one fails with recreate guidance rather than falling back to hash-only names
   (whose discard could blind-purge a claimed held payload). No released broker writes
@@ -4150,10 +4033,10 @@ Four residuals follow, none conditioned on a rollout:
   replacement, a filtered purge, a compact at or below the tail, or expiry).
 
 Every sequence identity above, the fence included, is scoped to **one stream
-incarnation**; recreating `$MQTT_qos2in` alone is not SUPPORTED: the six broker-owned
+incarnation**; recreating `$MQTT_qos2in` alone is not SUPPORTED: the five broker-owned
 streams are one recreation unit, a proper subset is REFUSED at the next manager
 initialization, and the supported operation is an all-brokers-stopped reset of the whole
-bundle (`docs/ARCHITECTURE.md`, "The six streams are one recreation unit"). Refused is
+bundle (`docs/ARCHITECTURE.md`, "The five streams are one recreation unit"). Refused is
 not prevented: nothing stops an administrative deletion, a manual recreation, a partial
 restore, or a config mutation behind an already initialized manager. Two neighbouring
 consequences (a delivery after discard, and the orphan sweep condemning a live remote
@@ -4240,7 +4123,7 @@ the write, CAS, subject, acknowledgement, retention, deletion and purge semantic
 the protocol depends on). A non-conforming stream fails broker startup with
 recreate guidance rather than being mutated in place. Upgrading a pre-existing
 development store therefore means stopping **all** brokers for the account and
-resetting the whole six-stream bundle — recreating this stream alone is REFUSED at
+resetting the whole five-stream bundle — recreating this stream alone is REFUSED at
 the next startup, since the broker-owned streams are one recreation unit; it is not a
 rolling upgrade.
 
@@ -4248,41 +4131,42 @@ rolling upgrade.
 
 [issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184), tracked in
 `docs/known-upstream-issues.md` (STREAMINFO-NOTFOUND-AFTER-CREATE). On a JetStream
-cluster, nats-server v2.15.4 can answer the broker's startup re-read of a `$MQTT_*` stream
-whose creation it has just acknowledged with "stream not found"; the broker treats that as
-a refusal and exits (`lookup stream "<name>" after create: stream not found (10059)`). A
-supervisor restart brings it up once all six streams exist (another broker completes the
-bundle, or the exit came after the last create). If the exiting broker was the only one
-provisioning and left one to five streams, every restart refuses the partial bundle and the
-documented whole-bundle reset is required (see "A concurrent first start refuses only when
-a peer outlasts the settle budget" under "Broker-owned stream prerequisites", below).
-Observed once in CI with three brokers creating their streams at once; not an alpha
-blocker.
+cluster, nats-server v2.15.4 can answer the broker's startup re-read of a `$MQTT_*`
+stream whose creation it has just acknowledged with "stream not found"; the broker
+treats that as a refusal and exits (`lookup stream "<name>" after create: stream not
+found (10059)`). A supervisor restart brings it up once all five streams exist (another
+broker completes the bundle, or the exit came after the last create). If the exiting
+broker was the only one provisioning and left one to four streams, every restart refuses
+the partial bundle and the documented whole-bundle reset is required (see "A concurrent
+first start refuses only when a peer outlasts the settle budget" under "Broker-owned
+stream prerequisites", below). Observed once in CI with three brokers creating their
+streams at once; not an alpha blocker.
 
 ### Broker-owned stream prerequisites: startup refusal, a snapshot, and dropped fallbacks
 
 Every broker-owned `$MQTT_*` stream is validated at account-manager initialization against
 the list its own protocol derives (see "Stream prerequisites" in `docs/ARCHITECTURE.md`):
-**all six**, the provisioning table's closed set. Retired streams are refused, by name,
+**all five**, the provisioning table's closed set. Retired streams are refused, by name,
 by lookup-only preflights run before provisioning: `$MQTT_origin`, and `$MQTT_inflight`
 and `$MQTT_shared` (moved onto `$MQTT_sess` on 2026-11-09) and `$MQTT_teardown`
 ([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)), and, once the bundle
-is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 dropped.
+is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 dropped, and
+`$MQTT_out`, which format 7 dropped.
 
 - **A nonconforming stream fails broker startup**, with an error naming the stream, the
   offending setting, and the recovery. Nothing is repaired or updated in place.
 - **A stream mutated after initialization splits the account's brokers.** Nonconformance
   present when a broker starts is refused by every initialization alike, so no broker
-  serves the account. A config mutated
-  *after* a manager initialized leaves that manager serving on its original decision,
-  while every later initialization (another broker, or the same one restarted) refuses,
-  so that broker's `Start` fails and it does not serve. The recovery for both is
-  **stop-all**: stop every broker for the account, delete **all six** broker-owned
-  streams, restart. The six are one recreation unit; there is no in-place fix and no
-  partial procedure ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
+  serves the account. A config mutated *after* a manager initialized leaves that manager
+  serving on its original decision, while every later initialization (another broker, or
+  the same one restarted) refuses, so that broker's `Start` fails and it does not serve.
+  The recovery for both is **stop-all**: stop every broker for the account, delete **all
+  five** broker-owned streams, restart. The five are one recreation unit; there is no
+  in-place fix and no partial procedure
+  ([issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)).
 
   **What the enforcement catches, and what it does not.** A COUNT rule (lookup-only
-  preflight) refuses an account holding one to five of the six, so an absent member is no
+  preflight) refuses an account holding one to four of the five, so an absent member is no
   longer silently recreated. A per-stream EPOCH stamp, minted by `$MQTT_sess` and compared
   by every validator, refuses a complete bundle assembled from different incarnations (a
   partial restore, a replacement without the account's stamp). **Neither catches an
@@ -4299,28 +4183,27 @@ is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 drop
     restore) does not fire one either: every claim pass defers a Will not yet decided, and
     one whose publish decision was persisted is published by its recovery.
   - **Restore skew within ONE incarnation is undetectable.** A common epoch does not prove
-    six independently restored snapshots came from one coherent instant; two backups
+    five independently restored snapshots came from one coherent instant; two backups
     taken minutes apart are admitted while mutually inconsistent.
-  - **The preflight is six independent lookups, not an atomic snapshot.** Under
+  - **The preflight is five independent lookups, not an atomic snapshot.** Under
     create-only concurrency (concurrent stream provisioning with nothing deleting; not the
     per-subject message CAS that
     [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) faults) an
     admission cannot wrongfully succeed. Concurrent DELETION can defeat it: streams
-    deleted behind the scan, `$MQTT_sess` last, can be observed as six-present, and the
-    broker then recreates the other five EMPTY under the surviving epoch, a mixed bundle
+    deleted behind the scan, `$MQTT_sess` last, can be observed as five-present, and the
+    broker then recreates the other four EMPTY under the surviving epoch, a mixed bundle
     admitted. That requires violating the all-brokers-stopped precondition, which is why
     that precondition is load-bearing rather than advisory.
-  - **A concurrent first start refuses only when a peer outlasts the settle budget.**
-    A broker that observes a partial bundle rescans, read-only, for up to 30 s and admits
-    on a scan that sees all six. A slower peer leaves it refusing; `Server.Start` treats
+  - **A concurrent first start refuses only when a peer outlasts the settle budget.** A
+    broker that observes a partial bundle rescans, read-only, for up to 30 s and admits on
+    a scan that sees all five. A slower peer leaves it refusing; `Server.Start` treats
     that as fatal with no retry, so recovery is a **restart** by the supervisor. This
     applies after every whole-bundle reset, not only at first install. If the broker that
-    admitted zero dies after creating one to five streams, every peer refuses after its
+    admitted zero dies after creating one to four streams, every peer refuses after its
     budget and the documented reset is required. The same holds for a broker that waits
     longer than the budget for a peer to place one of the later streams (next bullet).
-    Concurrent DELETION during the rescans is
-    observable over the whole budget instead of one scan; it still requires violating the
-    all-brokers-stopped precondition.
+    Concurrent DELETION during the rescans is observable over the whole budget instead of
+    one scan; it still requires violating the all-brokers-stopped precondition.
   - **A first start on a cluster whose servers are at `max_ha_assets` waits instead of
     exiting.** nats-server v2.15.4 refuses the stream with "no suitable peers for placement,
     miscellaneous issue", the text it also gives for a server that is down, and nothing the
@@ -4348,25 +4231,23 @@ is known to be absent or in this format, `$MQTT_qos2assign`, which format 5 drop
   persisted-format stamp edited after initialization is seen only at the next
   initialization (see "The persisted format" in `docs/ARCHITECTURE.md`).
 
-- **A server-side consumer cap is invisible to this validation.** Four validators require
-  their stream to leave `MaxConsumers` unlimited (stream-by-stream inventory in
+- **A server-side consumer cap is invisible to this validation.** Three validators
+  require their stream to leave `MaxConsumers` unlimited (stream-by-stream inventory in
   [issue #97](https://github.com/nberlee/mqtt-nats-broker/issues/97)'s dossier). From
   nats-server v2.15.0 that shape arms the server-wide `default_max_consumers` (default
   **1000 per stream**) whenever the stream's and the account tier's `MaxConsumers` are
   both `<= 0`; `-1` cannot opt out. The option is on neither `STREAM.INFO` nor
   `$JS.API.INFO`, so startup validation cannot see it. The cap is charged on **new
-  consumer admission only** (an adopt of an existing name is exempt), so steady state and
-  an intact resume are unaffected. On a stream already at 1000 a SUBSCRIBE is refused with
-  `JSMaximumConsumersLimitErr` (10026) on `$MQTT_msgs`, and on `$MQTT_out` a new QoS 2
-  SUBSCRIBE or a restoration that must create a missing durable for a saved filter fails,
-  or a recovery accepted with its CONNACK stalls, with every stream setting conforming.
-  Every
-  JetStream peer must be configured `jetstream { limits { default_max_consumers: -1 } }`,
-  or the account tier must carry an explicit positive `max_consumers` above the working
-  set: a deployment prerequisite beside the version floor, unenforced, stated
-  unconditionally because the floor (2.15.4) is above 2.15.0. The decision (2026-10-12)
-  keeps it a prerequisite; the limitation stays open, since the broker cannot validate the
-  server setting through its own API access.
+  consumer admission only** (an adopt of an existing name is exempt), so steady state
+  and an intact resume are unaffected. With `$MQTT_msgs` already at 1000, a QoS 1/2
+  SUBSCRIBE is refused with `JSMaximumConsumersLimitErr` (10026), and so is a CONNECT
+  whose resume must create a missing durable for a saved filter, with every stream
+  setting conforming. Every JetStream peer must be configured `jetstream { limits {
+  default_max_consumers: -1 } }`, or the account tier must carry an explicit positive
+  `max_consumers` above the working set: a deployment prerequisite beside the version
+  floor, unenforced, stated unconditionally because the floor (2.15.4) is above 2.15.0.
+  The decision (2026-10-12) keeps it a prerequisite; the limitation stays open, since
+  the broker cannot validate the server setting through its own API access.
 
 - **The NATS dependency floor is checked on two servers, once.** At startup the broker
   refuses a dialed server below the floor or with header support disabled, and a JetStream
@@ -4444,8 +4325,8 @@ bundle") restore every state they capture, witnessed in
   messages, so upstream messages may arrive again or be skipped.
 - **Across a format change the MQTT state does not carry over**: no release converts
   formats, and the way back is a backup taken before the upgrade, losing everything
-  since. An embedded configuration whose NATS servers store anything besides the six
-  streams has no supported reset across a format change: deleting the six needs the
+  since. An embedded configuration whose NATS servers store anything besides the five
+  streams has no supported reset across a format change: deleting the five needs the
   server running, and in that topology it runs only inside a broker that refuses them.
 - **Two releases of one format serving together is untested** until a second release
   exists; `TestRollingRestartWithinOneBuildKeepsSessions` witnesses a rolling replacement
@@ -4633,10 +4514,10 @@ not to [issue #80](https://github.com/nberlee/mqtt-nats-broker/issues/80)'s new-
 guarantee. Closing it entirely needs a real callback-admission boundary.
 
 **The operation gate's collateral cost.** While a shared SUBSCRIBE is unresolved, the
-connection's *other* QoS 1/2 and PUBREL deliveries wait too, and its shared QoS 0
-deliveries are dropped: the gate is packet-scoped, not subscription-scoped. Plain QoS 0 is
-ungated throughout. A mixed packet therefore gates plain QoS 1/2 traffic on a shared
-filter's arbitration.
+connection's *other* QoS 1/2 deliveries wait too, and its shared QoS 0 deliveries are
+dropped: the gate is packet-scoped, not subscription-scoped. Plain QoS 0 is ungated
+throughout. A mixed packet therefore gates plain QoS 1/2 traffic on a shared filter's
+arbitration.
 
 **A foreign verdict leaves a brief window before the session is detached**: until `sess.c`
 is cleared, the session's other shared subscriptions are still live.
@@ -4667,7 +4548,7 @@ authorizes a deletion by absence: the orphan-consumer sweep stops its plain-cons
 deletion, and the QoS 2 orphan sweep stops its reclamation after its teardown-adoption
 pass (shared-consumer cleanup authorized by the group record may already have run in the
 same pass). The recovery is the compatibility boundary's: stop the account's brokers and
-reset all six broker-owned `$MQTT_*` streams, one recreation unit. This is not a rolling
+reset all five broker-owned `$MQTT_*` streams, one recreation unit. This is not a rolling
 upgrade.
 
 ### The retained index is ordered by stream sequence, and a lost application is repaired
@@ -4881,7 +4762,7 @@ For QoS 1 and 2 the operator sets the scale of that queue: each JetStream consum
 most its MaxAckPending distinct unacknowledged deliveries, and `-max-ack-pending` /
 `MQTTNB_MAX_ACK_PENDING` (1 to 65535, default 1024) is the value consumers are created with
 ([issue #175](https://github.com/nberlee/mqtt-nats-broker/issues/175)). An existing
-non-shared subscription or PUBREL consumer keeps its value across reconnects, takeovers and
+non-shared subscription's consumer keeps its value across reconnects, takeovers and
 restarts; nothing migrates it. A fresh shared-group join creates or updates the group
 durable with the joining broker's value, which changes the window for the whole group, so
 brokers serving one group should run one setting. Receive Maximum can lower the value a new
@@ -5169,7 +5050,7 @@ eight tests enforce that enumeration. What it claims is bounded:
 **So [issue #70](https://github.com/nberlee/mqtt-nats-broker/issues/70)'s completeness
 deferral is NOT discharged**, and the census says so at its head: the interpretation
 surface is an unproven closure class, so neither completeness nor that discharge is
-claimed. That issue's remedy, the all-six recreation contract, is keyed on the STREAM
+claimed. That issue's remedy, the all-five recreation contract, is keyed on the STREAM
 set rather than on the identities the streams carry, so the unclosed surface does not
 bound it.
 
@@ -5226,7 +5107,6 @@ yet, and nothing waits on it.
 | Step, in order | On a refused reap |
 |---|---|
 | `$MQTT_msgs` subscription consumers | delete ISSUED, confirmed only when `noWait` is false; in a DISCARDING generation not issued here at all, since they are the recovery executor's |
-| the PUBREL consumer on `$MQTT_out` | delete ISSUED, same caveat, or transferred in a discarding generation |
 | inbound QoS 2 release claims | `arbitrateQoS2ReleaseClaims` has run and may deliberately leave a hold and claim for the orphan sweep |
 | **the register reap** | **REFUSES here — this is the abort point**; in a discarding generation a RETAINED register is spared, its exchange's discard cleanup's |
 | the shared group durables | not here: released by the shared closing, inline before this on the record-backed routes, by the recovery executor on the clean-start route; the no-record branch has no shared acquisitions |
@@ -5341,8 +5221,8 @@ exits that survive on purpose.
    alive** until a later resume re-derives it (the refusing arms only).
 3. **The plain QoS 0 drop window is enlarged by the duration of the leave's settlement**
    for a 3.1.1 resume carrying shared memberships: the restore verdict opens after that
-   settlement and QoS 0 drops while it is unopened; QoS 1/2 and PUBREL deliveries
-   wait and are unaffected.
+   settlement and QoS 0 drops while it is unopened; QoS 1/2 deliveries wait and are
+   unaffected.
 4. **`resolutionAfterContinuations` considers only uncertainty, not an armed rejection.**
    The forced leave samples both itself; the shared helper remains incomplete for other
    continuation callers, which have not been analysed for it. A known gap.
@@ -5402,52 +5282,6 @@ then unconfirmed rather than proven absent, a record that landed with its ack lo
 later as well and the Will is published **twice**; actual loss requires that fail-safe
 publication to fail too.
 
-### A drain interrupted by its own session's clear withholds that completion
-
-The drain's finalizer captures its drain and sequence, then does JetStream work to release
-the delivery's in-flight register. A `clear()` landing in that window (a discard, an
-expiry, a takeover) retires the incarnation the captured state belongs to, and the
-finalizer refuses rather than carrying a retired delivery's decisions forward:
-
-- **Before the release**, the finalize reports the delivery as not its own, as for a drain
-  it never had; nothing is logged.
-- **After the release but before the save**, it logs *"withholding the completion of
-  drained sequence N ... the session was cleared while its in-flight register was being
-  released"* and leaves the source unacknowledged. The register release is not undone;
-  the claim removal and the acknowledgement are withheld.
-
-**The cost** is that the source message stays pending and is redelivered; the retired
-incarnation's claim state is left untouched and the fresh session is not disturbed.
-**What neither refusal covers** is a genuinely live owner of the same register on another
-broker: naming cannot separate that actor from this one, and it stays
-[issue #40](https://github.com/nberlee/mqtt-nats-broker/issues/40)'s predicate.
-
-### A drained delivery with duplicate in-flight registers does not complete
-
-When recovery finds MORE THAN ONE `$MQTT.inflight.` register naming one drained delivery on
-different packet identifiers, which one the client holds is unknowable: all are reserved,
-none is released, and new outbound QoS 1/2 allocation is withheld for the session. Since
-[issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38) the drain does not
-**finalize over** that state; the delivery is withheld.
-
-**Convergence is at the next resume, not mid-connection.** The ambiguity is not persisted:
-every complete recovery scan recomputes it over all claimed entries, clearing first. A
-lone surviving register clears it only when it is on the identifier this delivery
-addresses. A session that never resumes stays degraded, the same bound `piSpaceIncomplete`
-carries (cleared only by "the next resume that completes its scans and finds nothing
-unaccountable"). While allocation is withheld, an exchange already bound to its
-acknowledgement still completes and releases its custody
-([issue #99](https://github.com/nberlee/mqtt-nats-broker/issues/99)). Every readable
-register naming the delivery counts (still in the PUBLISH phase, quarantined, handed off
-to its stored PUBREL, or past PUBREC), so a pair stays ambiguous on every resume that
-finds both; only a cancellation fence, a retained register and a terminal PUBLISH, whose
-ended exchange its own cleanup owns, do not
-([issue #71](https://github.com/nberlee/mqtt-nats-broker/issues/71)).
-
-So the cost is one drained exchange that does not complete until the session resumes, on a
-session already unable to allocate; completing it would be the false completion
-[issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38) removed.
-
 ### An in-flight register that names another identifier is refused, never rewritten
 
 `$MQTT.inflight.` addresses a register by the packet identifier its subject names, and
@@ -5458,8 +5292,6 @@ a register and then destroys it, by delete or by overwrite, is at least as stric
 broker in this tree writes that shape, so meeting one is treated as uninterpretable state
 rather than repaired. What an operator would see:
 
-- **A QoS 2 retirement cannot be recorded**, so the exchange's PUBREL is kept rather than
-  acknowledged away; a restart re-reads it as past PUBREC.
 - **A cancellation tombstone cannot be written**, so the fact that the delivery was never
   transmitted is recorded on the session record's nonce verdict instead, so a later
   resume still does not treat the identifier as an owed delivery while the allocation's
@@ -5557,11 +5389,9 @@ supports duplicate-filter SUBSCRIBE and ends that packet coherently.
 
 **Closed.** The later occurrence REVOKES the deferred QoS 0 teardown: the consumer
 survives, the record names it, the delivery subscription reopens under the last
-occurrence's terms, and verdicts the staging recorded on transmitted registers are
-withdrawn durably in the packet's own write (a downgrade eligible to become a drain
-records none; see "A QoS 0 re-SUBSCRIBE drains rather than destroys"). Both halves of a
-multi-level wildcard are covered. Where delivery readiness cannot be established the
-filter is REFUSED `0x80` and the downgrade stands.
+occurrence's terms (see "A QoS 0 re-SUBSCRIBE drains rather than destroys"). Both halves
+of a multi-level wildcard are covered. Where delivery readiness cannot be established
+the filter is REFUSED `0x80` and the downgrade stands.
 
 **Not claimed: atomicity across duplicate occurrences of one filter in a packet.** The
 later occurrence's `processSub` still displaces the earlier raw subscription, and a
@@ -5592,44 +5422,20 @@ revocation calls no `deferredNaksLocked`, so there is nothing to NAK.
 - **Delivery is preserved subject to ordinary expiry**: stream and message TTL apply to a
   message waiting out `AckWait` as to any other.
 
-**A pre-existing staging residual, unwidened.** For a packet like
-`[{foo,0}, {$share/g/bar,1}, {foo,1}]` the shared filter's early membership persist writes
-a record MID-LOOP carrying occurrence 1's void verdict on a TRANSMITTED register beside a
-still-pre-packet plain membership. A crash in that window leaves a record saying a
-delivery the client holds was never transmitted, which licenses re-minting its identifier.
-Not closed: that would need withholding the early save's `VoidedRegs` or making the
-staging conditional on no later occurrence. On the success path the packet's own save
-withdraws the verdict. The window is asserted in both directions, so a change cannot widen
-it unnoticed.
-
 ### A possibly-transmitted PUBLISH without a deliverable source holds its identifier
 
-[issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100). A QoS 1 or QoS 2
-PUBLISH still nonterminal after its action drains, whose source can no longer be
-delivered, keeps its durable slot, packet identifier and Receive Maximum capacity (the
-shape the oversize-refusal cost above reserves). Any outstanding drain release request and
-dependent claim remain durable, with their dependent acknowledgement and drain retirement
-withheld, which keeps the two consistent across a crash. A valid identity-bound
+[issue #100](https://github.com/nberlee/mqtt-nats-broker/issues/100). A shared QoS 1
+PUBLISH still nonterminal after its action drains, whose source can no longer be offered
+to this member, keeps its durable slot, packet identifier and Receive Maximum capacity
+(the shape the oversize-refusal cost above reserves). A valid identity-bound
 acknowledgement can advance the exchange; otherwise confirmed generation discard ends the
-hold. Reconnect alone does not guarantee progress. The request's settlement is attempted
-at every resume, so what stays held is a register whose release is genuinely refused.
+hold. Reconnect alone does not guarantee progress. **Source completion is never promoted
+to terminal authority merely to end that hold**: the client may still hold the
+identifier, so freeing it would be a premature release.
 
-**A SUBSCRIBE rollback reaches this shape too.** A delivery whose send section is open on
-a consumer a SUBSCRIBE packet created, when that packet's final save fails DEFINITELY and
-it rolls back, records its intent and is possibly attempted even if its write meets the
-connection the rollback closed. The rolled-back membership installs no delivery
-subscription, so nothing re-offers the source: a Clean Session 0 reconnect does not
-retransmit the PUBLISH ([MQTT-4.4.0-1]), the exchange stays at Publish with its
-identifier, and the consumer, decided `rolled-back`, stays while the exchange holds it
-(observed for 45 s; no cleanup bound is claimed). It takes a store failure on that save
-while a delivery on a consumer the same packet created is mid-send. An admitted delivery
-whose section never opened is proven unsent: the next accepted resume withdraws it and the
-consumer is retired and deleted.
-
-A supported `publish` retirement carrying contradictory cancellation evidence stays
-reserved on the same terms. **`Retired`, or source completion, is never promoted to
-terminal authority merely to end that hold**: retirement is backed by the client's own
-PUBREC, so freeing the identifier would be the premature release this item prevents.
+A delivery of the QoS 2 window whose message is gone keeps its identifier and unit in the
+same way, until the client answers or the generation is discarded. What ends a fast-path
+one is in "Outbound in-flight identifiers survive a restart and a failover".
 
 ## Recovery reservation lifecycle (issue #113)
 

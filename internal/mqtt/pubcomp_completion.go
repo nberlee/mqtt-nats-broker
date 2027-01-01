@@ -23,32 +23,24 @@ import (
 // # Why PUBCOMP needs an owner of its own
 //
 // The client's PUBCOMP is recorded on the exchange and the slot in one batch. When that batch
-// cannot be CONFIRMED, the canonical PUBREL's JetStream ack is WITHHELD: acknowledging it would
-// remove, from interest-retained $MQTT_out, the one record that lets a retry, a redelivery or a
-// restart finish the exchange — and a recovery that then found "ready slot, no record" would have
-// to call the exchange finished on nothing but an absence.
+// cannot be CONFIRMED, something must keep trying, and it cannot live on the pending entry: the
+// entry is the identifier's terminal reservation, released nonce-keyed by cleanup. While that
+// reservation stands no PUBREL of the exchange goes out (pubRelWriteKindLocked): the client has
+// answered it.
 //
-// So something must keep trying, and it cannot live on the pending entry: the entry is the
-// identifier's terminal reservation, released nonce-keyed by cleanup and by nothing that could
-// carry an ack. AckWait still re-offers the unacked PUBREL meanwhile, and the delivery callback
-// WITHHOLDS it while that reservation stands (answeredByPubComp): the client has answered this
-// exchange, so it is neither re-sent nor acknowledged there. The worker's record is its own, and
-// its acks leave only through it.
+// # One owner for every unsettled cleanup
 //
-// # One owner for every unsettled cleanup of an ordinary exchange
-//
-// The same worker, with an empty ack set, owns every terminal cleanup of a RECORDED ordinary
-// completion that did not settle inline — the drain's, the handler's, recovery's — so none of
-// them depends on a structure a delivered entry can displace (the cleanup-ownership property;
-// consults 23-24).
+// The same worker owns every terminal cleanup of a RECORDED completion that did not settle inline
+// - the drain's and the handler's - so none of them depends on a structure a delivered entry can
+// displace (the cleanup-ownership property; consults 23-24).
 //
 // # What it does not do
 //
 // It never consumes a delivered entry's acknowledgement debt and never frees its capacity: a
 // PUBREL whose write entered before the PUBCOMP was processed is a real transmission the client
 // owes a PUBCOMP for, and that PUBCOMP (or the connection's teardown) settles the debt. It writes no durable state: process loss takes it with the
-// in-memory reservation it guards, and the durable truth — the slot, the exchange, the unacked
-// record — carries on without it. It does not settle a holder that has died: retrying cannot
+// in-memory reservation it guards, and the durable truth — the slot and the exchange — carries on
+// without it. It does not settle a holder that has died: retrying cannot
 // drain a token nobody will clear.
 
 // mqttPubCompKey names one exchange's completion: its identifier and its nonce.
@@ -59,27 +51,23 @@ type mqttPubCompKey struct {
 
 // mqttPubCompOwed is one unsettled completion.
 //
-// MAP MEMBERSHIP AND CLEANUP OWNERSHIP ARE DIFFERENT FACTS. The record is in pubCompOwed while it
-// may still gather withheld acks; once its worker has recorded the completion it DETACHES — takes
-// the acks, leaves the map — and goes on owning the cleanup privately until it settles. A later
-// withheld PUBCOMP then starts a new record; pointer identity keeps the two apart, and neither
-// revokes the other's obligation.
+// MAP MEMBERSHIP AND CLEANUP OWNERSHIP ARE DIFFERENT FACTS. The record is in pubCompOwed while its
+// completion is unconfirmed; once its worker has recorded the completion it DETACHES and goes on
+// owning the cleanup privately until it settles. A later unconfirmed PUBCOMP then starts a new
+// record; pointer identity keeps the two apart, and neither revokes the other's obligation.
 type mqttPubCompOwed struct {
-	ref  mqttInflightSlotRef
-	acks []string
+	ref mqttInflightSlotRef
 }
 
-// enrolPubCompOwed hands an unsettled completion to its worker: ack is the withheld JetStream
-// acknowledgement to send once the completion is recorded, or empty for a cleanup whose
-// completion is already recorded.
+// enrolPubCompOwed hands an unsettled completion to its worker.
 //
-// JOINS a record already gathering acks for this exchange rather than starting another worker.
+// JOINS a record already standing for this exchange rather than starting another worker.
 // Reserves the identifier with the terminal placeholder, installed
 // only when nothing reserves the identifier (never over a delivered entry, which reserves it
 // itself, or over a successor).
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) enrolPubCompOwed(c *client, ref mqttInflightSlotRef, ack string) {
+func (sess *mqttSession) enrolPubCompOwed(c *client, ref mqttInflightSlotRef) {
 	if !ref.slotOK() || ref.name.subject == _EMPTY_ || ref.name.pi == 0 {
 		return
 	}
@@ -92,18 +80,12 @@ func (sess *mqttSession) enrolPubCompOwed(c *client, ref mqttInflightSlotRef, ac
 	if sess.pendingPubRel[ref.name.pi] == nil {
 		sess.installTerminalReservationLocked(ref)
 	}
-	if rec := sess.pubCompOwed[key]; rec != nil {
-		if ack != _EMPTY_ {
-			rec.acks = append(rec.acks, ack)
-		}
+	if sess.pubCompOwed[key] != nil {
 		sess.mu.Unlock()
 		sess.notePubCompEnrolled(ref.name.pi, false)
 		return
 	}
 	rec := &mqttPubCompOwed{ref: ref}
-	if ack != _EMPTY_ {
-		rec.acks = []string{ack}
-	}
 	if sess.pubCompOwed == nil {
 		sess.pubCompOwed = make(map[mqttPubCompKey]*mqttPubCompOwed, 1)
 	}
@@ -113,28 +95,17 @@ func (sess *mqttSession) enrolPubCompOwed(c *client, ref mqttInflightSlotRef, ac
 	sess.schedulePubCompOwed(c, rec)
 }
 
-// ownTerminalCleanup is the one route an unsettled terminal cleanup of a RECORDED ordinary
-// completion takes to an owner: the completion worker, with no ack to carry.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) ownTerminalCleanup(c *client, ref mqttInflightSlotRef) {
-	sess.enrolPubCompOwed(c, ref, _EMPTY_)
-}
-
 // schedulePubCompOwed arms the worker's next attempt: unlimited attempts at a capped delay,
 // shutdown-gated exactly as the other session-owned continuations are.
 //
-// GATE REFUSED: the worker retires its own record and leaves its acks UNSENT. What continues it
-// depends on what it owned. An unconfirmed completion's canonical PUBREL is still unacked — it
-// redelivers after the resume if the batch did not land, and if it did land the terminal slot is
-// there for recovery to finalize. A recorded cleanup's continuation is the terminal slot, which
-// recovery finalizes; its record may already be acknowledged or deleted.
+// GATE REFUSED: the worker retires its own record. The continuation is durable: the slot, whose
+// client answers the PUBREL a resume sends again, or the terminal slot recovery finalizes.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) schedulePubCompOwed(c *client, rec *mqttPubCompOwed) {
 	srv := sess.serverFor(c)
 	if srv == nil || !srv.admitWillWorker() {
-		sess.retirePubCompOwed(rec)
+		sess.detachPubCompOwed(rec)
 		return
 	}
 	time.AfterFunc(mqttActionReconcileDelay, func() {
@@ -164,7 +135,7 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		// A proven generation discard: the old generation's records are teardown material. Send
 		// nothing, free only this worker's placeholder, and retire — teardown never edits the
 		// record, so the worker removes itself.
-		sess.retirePubCompOwed(rec)
+		sess.detachPubCompOwed(rec)
 		sess.releaseTerminalReservation(ref)
 		return
 	}
@@ -173,24 +144,11 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 		sess.schedulePubCompOwed(c, rec)
 		return
 	}
-	// RECORDED: detach, then send what was carried. The acks leave the record in the SAME
-	// critical section that removes it from the map, so an install either joins before (and is
-	// sent here) or finds nothing and starts a new record (sent by that record's worker). No ack
-	// is ever carried by a record nobody runs.
-	acks := sess.detachPubCompOwed(rec)
+	sess.detachPubCompOwed(rec)
 	sess.notePubCompDetached(ref.name.pi)
-	for _, subj := range acks {
-		sess.sendPubCompAck(subj, true)
-	}
 	switch res.outcome {
 	case mqttTerminalDone:
 		sess.releaseTerminalReservation(ref)
-	case mqttTerminalRetainedReoffer:
-		// The retained slot outlives this cleanup: the capacity goes, the identifier's EXCLUSION
-		// is handed on together with the slot's cleanup owner, which holds the obligation until
-		// the slot is gone (retained_terminal_cleanup.go). A blanket release here would leave a
-		// retained slot unexcluded.
-		sess.releaseRetainedTerminalReservation(c, ref)
 	case mqttTerminalHeldByAction:
 		if delegated {
 			// THIS process's live action holds exactly the observed token, so its drain carries
@@ -207,27 +165,10 @@ func (sess *mqttSession) attemptPubCompOwed(c *client, rec *mqttPubCompOwed) {
 	}
 }
 
-// detachPubCompOwed removes rec from the map — only rec, by pointer — and returns the acks it
-// carried, in ONE critical section.
+// detachPubCompOwed removes rec from the map, and only rec, by pointer.
 //
 // Takes the session lock itself.
-func (sess *mqttSession) detachPubCompOwed(rec *mqttPubCompOwed) []string {
-	key := mqttPubCompKey{pi: rec.ref.name.pi, nonce: rec.ref.nonce}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.pubCompOwed[key] != rec {
-		return nil
-	}
-	acks := rec.acks
-	rec.acks = nil
-	delete(sess.pubCompOwed, key)
-	return acks
-}
-
-// retirePubCompOwed removes rec from the map, by pointer, sending nothing.
-//
-// Takes the session lock itself.
-func (sess *mqttSession) retirePubCompOwed(rec *mqttPubCompOwed) {
+func (sess *mqttSession) detachPubCompOwed(rec *mqttPubCompOwed) {
 	key := mqttPubCompKey{pi: rec.ref.name.pi, nonce: rec.ref.nonce}
 	sess.mu.Lock()
 	if sess.pubCompOwed[key] == rec {
@@ -270,8 +211,7 @@ func (sess *mqttSession) answerLocalAction(pi uint16, token string) bool {
 // every delivery. The turn ORDERS the two in this process and decides nothing. Each write keeps its
 // exact-sequence CAS, which alone arbitrates against a peer, so a caller without a turn is only slower.
 //
-// A holder waits for JetStream replies, the contention wait and, in a PUBCOMP's own terminal cleanup,
-// the PUBREL index lock. It never waits for a background admission, an announcement, a lease or another
+// A holder waits for JetStream replies, the contention wait. It never waits for a background admission, an announcement, a lease or another
 // turn: the read loop may be waiting for it, inside an announcement of its own.
 //
 // Session lock NOT held on entry.
@@ -375,23 +315,6 @@ func (sess *mqttSession) localActionOnExchangeLocked(ref mqttInflightSlotRef) *m
 		return h.action
 	}
 	return nil
-}
-
-// sendPubCompAck sends one JetStream acknowledgement of a canonical PUBREL on the PUBCOMP path,
-// through the observer seam.
-func (sess *mqttSession) sendPubCompAck(subject string, byWorker bool) {
-	if subject == _EMPTY_ {
-		return
-	}
-	if as := sess.asm; as != nil {
-		as.mu.RLock()
-		hook := as.testPubCompAck
-		as.mu.RUnlock()
-		if hook != nil {
-			hook(subject, byWorker)
-		}
-	}
-	_, _ = sess.submitSourceAck(subject, false, nil)
 }
 
 func (sess *mqttSession) notePubCompEnrolled(pi uint16, created bool) {

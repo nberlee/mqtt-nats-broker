@@ -252,7 +252,7 @@ func TestUncertainSessionRefusesWritesAndTeardown(t *testing.T) {
 	a, _ := testNewTeardownEnv(t)
 	sess := testProvisionSession(t, a, "refuse")
 	_, seq := testLoadSessRecord(t, a, sess.idHash)
-	_, _, pubRelDur := mqttPubRelNames(sess.idHash, sess.gen)
+	srcDur := testProvisionedSource(sess)
 	hold := mqttQoS2HoldSubject(sess.idHash, sess.gen, 1)
 
 	testMarkUncertain(sess, seq, testRecordBody(t, sess))
@@ -268,8 +268,8 @@ func TestUncertainSessionRefusesWritesAndTeardown(t *testing.T) {
 	if ps, gotSeq := testLoadSessRecord(t, a, sess.idHash); ps == nil || gotSeq != seq {
 		t.Errorf("the record was removed by a refused discard: %+v at %v", ps, gotSeq)
 	}
-	if !testConsumerExists(t, a, mqttOutStreamName, pubRelDur) {
-		t.Error("the PUBREL consumer was deleted by a refused discard")
+	if !testConsumerExists(t, a, mqttStreamName, srcDur) {
+		t.Error("the source consumer was deleted by a refused discard")
 	}
 	if _, err := a.asm.jsa.loadLastMsgFor(mqttQoS2IncomingMsgsStreamName, hold); err != nil {
 		t.Errorf("the QoS2 hold was purged by a refused discard: %v", err)

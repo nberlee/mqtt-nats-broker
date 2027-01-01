@@ -82,17 +82,15 @@ func (jsa *mqttJSA) testConfirmAckRaw(ackSubject string) error {
 	return p.wait()
 }
 
-// trackSharedByGroupKey is track for a SHARED durable named only by its group key and incarnation:
-// it joins that group for this generation (once per incarnation, through the production join
-// composer), then admits the delivery through the authority with that acquisition as its
-// dependency. Supported shared delivery is QoS 1.
-func (e *testInflightEnv) trackSharedByGroupKey(t *testing.T, dur string, sseq uint64, qos byte) uint16 {
+// sharedDependency is what an admission of the shared consumer dur depends on: this generation's
+// acquisition of its group (joined once per incarnation, through the production join composer) and
+// the session's shared tenure.
+func (e *testInflightEnv) sharedDependency(t *testing.T, dur string) *mqttAdmitShared {
 	t.Helper()
-	if qos != 1 {
-		t.Fatalf("fixture error: a shared delivery at QoS %d is not a supported shape", qos)
+	if dep := e.shared[dur]; dep != nil {
+		return dep
 	}
-	tail := dur[len(mqttSharedConsumerDurablePrefix):]
-	qkey, inc, ok := mqttParseSharedIncName(tail)
+	qkey, inc, ok := mqttParseSharedIncName(dur[len(mqttSharedConsumerDurablePrefix):])
 	if !ok {
 		t.Fatalf("fixture error: %q is not a well-formed group durable", dur)
 	}
@@ -125,32 +123,10 @@ func (e *testInflightEnv) trackSharedByGroupKey(t *testing.T, dur string, sseq u
 		}
 		ref = b.Acq
 	}
-	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
-	e.sess.mu.Unlock()
-	if pi == 0 || !isNew {
-		t.Fatalf("trackPublish(%s/%d): pi=%d isNew=%v", dur, sseq, pi, isNew)
+	dep := &mqttAdmitShared{Acq: ref, Tenure: tenure, PubQoS: 1}
+	if e.shared == nil {
+		e.shared = make(map[string]*mqttAdmitShared)
 	}
-	if !e.sess.admitSharedInflightPublish(e.c, pi, 1, dur, sseq, e.nonceOf(pi), &mqttAdmitShared{Acq: ref, Tenure: tenure, PubQoS: 1}, nil) {
-		t.Fatalf("admitSharedInflightPublish(%d, %s/%d, nil) refused", pi, dur, sseq)
-	}
-	return pi
-}
-
-// trackUnsupportedSharedShape writes a shared register through the PRE-7a writer, with no exchange —
-// a shape the broker no longer writes. Only for tests that pin a still-present arm over a population
-// 7a made impossible (a retired shared QoS 2 register); every other shared fixture uses track.
-func (e *testInflightEnv) trackUnsupportedSharedShape(t *testing.T, dur string, sseq uint64, qos byte) uint16 {
-	t.Helper()
-	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
-	e.sess.mu.Unlock()
-	if pi == 0 || !isNew {
-		t.Fatalf("trackPublish(%s/%d): pi=%d isNew=%v", dur, sseq, pi, isNew)
-	}
-	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.testStoreRegister(e.c, pi, qos, dur, sseq, e.nonceOf(pi)) {
-		t.Fatalf("testStoreRegister(%d, %s/%d) refused", pi, dur, sseq)
-	}
-	return pi
+	e.shared[dur] = dep
+	return dep
 }

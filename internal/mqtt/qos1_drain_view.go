@@ -58,16 +58,19 @@ func (sess *mqttSession) fastDrainNamesDurableLocked(durable string) bool {
 	return false
 }
 
-// fastHeldDurableLocked reports whether fast state names durable: a resident fast allocation of it,
-// a Fast Hold standing for one of its frames, or a fast settlement still confirming one of its
-// sources. While it does, no drain over the durable may acknowledge one of its sources away, be
-// removed or retired, or have its consumer deleted: the durable is the route the checkpoint's
+// fastHeldDurableLocked reports whether an ordinary delivery's record names durable: a resident fast
+// allocation of it, a Fast Hold standing for one of its frames, a fast settlement still confirming one of
+// its sources, or an entry of the QoS 2 window. While it does, no drain over the durable may acknowledge one of its sources away, be
+// removed or retired, or have its consumer deleted: the durable is the route that record's
 // resend needs.
 //
 // Session lock held on entry.
 func (sess *mqttSession) fastHeldDurableLocked(durable string) bool {
 	if sess.fastRecoveryNamesLocked(durable, 0) {
 		return true // an accepted checkpoint entry a resume could not install yet
+	}
+	if sess.win != nil && sess.win.t.holdsDurable(durable) {
+		return true
 	}
 	for _, ack := range sess.pendingPublish {
 		if ack == nil {
@@ -85,8 +88,8 @@ func (sess *mqttSession) fastHeldDurableLocked(durable string) bool {
 	return false
 }
 
-// fastHeldSourceLocked reports whether fast state names source (durable, sseq): a resident fast
-// allocation of it or a settlement still confirming it. A Fast Hold names no sequence, so it holds
+// fastHeldSourceLocked reports whether an ordinary delivery's record names source (durable, sseq): a
+// resident fast allocation of it, a settlement still confirming it, or an entry of the QoS 2 window. A Fast Hold names no sequence, so it holds
 // the durable (fastHeldDurableLocked), not a source.
 //
 // Session lock held on entry.
@@ -94,7 +97,7 @@ func (sess *mqttSession) fastHeldSourceLocked(durable string, sseq uint64) bool 
 	if _, ok := sess.fastSettling[mqttDeferredKey{jsDur: durable, sseq: sseq}]; ok {
 		return true
 	}
-	if sess.fastRecoveryNamesLocked(durable, sseq) {
+	if sess.fastRecoveryNamesLocked(durable, sseq) || sess.windowHoldsSourceLocked(durable, sseq) {
 		return true
 	}
 	if pi, _ := sess.cpending.lookup(durable, sseq); pi != 0 {
@@ -138,6 +141,9 @@ var errMQTTFastCoverage = errors.New("the QoS 1 checkpoint could not be brought 
 //  2. wait, bounded by the write deadline, until no fast send section on them is open;
 //  3. sample the consumed-frame revision R and land a snapshot by the writer's own write, then
 //     require the writer's covered revision to reach R.
+//
+// A delivery of the QoS 2 window needs no such proof: its record lands before its PUBLISH, so what a
+// binding may have received is named already. The fence keeps its unsent ones from being sent.
 //
 // Any failure is returned and the packet must not drain (it fails, membership unchanged). The
 // fence stands until releaseFastFence, which the packet calls once its outcome is decided.
@@ -317,6 +323,7 @@ func (sess *mqttSession) releaseFastFence(durs []string) {
 			delete(sess.fastFence, d)
 		}
 	}
+	sess.kickWindowLocked(sess.win)
 	naks := sess.deferredNaksLocked()
 	sess.kickFastWithheldReleaseLocked() // what deferredNaksLocked's capacity or ownership left
 	sess.mu.Unlock()

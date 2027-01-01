@@ -14,7 +14,7 @@ func (e *testInflightEnv) publishOfferedSource(t *testing.T, dur string) (uint64
 	if err != nil || ci == nil {
 		t.Fatalf("load source consumer: %v", err)
 	}
-	sub, err := e.s.nrc.SubscribeSync(ci.Config.DeliverSubject)
+	sub, err := e.s.nrc.QueueSubscribeSync(ci.Config.DeliverSubject, ci.Config.DeliverGroup) // a shared one offers to its group
 	if err != nil {
 		t.Fatalf("subscribe to source delivery: %v", err)
 	}

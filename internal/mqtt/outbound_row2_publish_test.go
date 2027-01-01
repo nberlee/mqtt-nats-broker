@@ -36,7 +36,7 @@ import (
 // Mutations: M10 (adoption reports acquired), M7c/M7b (abandonment not recorded on discovery).
 func TestRow2PublishLostResponseIsAbandonedAtTheRecordsCounter(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-lost", 2)
+	s := testRow2OpenSection(t, "row2-pub-lost", 1)
 	lost := testLoseNextAcquisitionResponse(t, s.e)
 	if s.e.sess.acquirePublishAction(s.e.c, s.pi, &s.tok) {
 		t.Fatal("an acquisition whose response was lost reported acquired: nothing may be transmitted under it")
@@ -70,7 +70,7 @@ func TestRow2PublishLostResponseIsAbandonedAtTheRecordsCounter(t *testing.T) {
 // Mutation: M7c (abandonment not recorded on late discovery).
 func TestRow2PublishUnresolvedLostResponseIsAbandonedWhenReconciled(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-unresolved", 2)
+	s := testRow2OpenSection(t, "row2-pub-unresolved", 1)
 	lost := testLoseNextAcquisitionResponse(t, s.e)
 	var reading atomic.Bool
 	reading.Store(true)
@@ -120,7 +120,7 @@ func TestRow2PublishUnresolvedLostResponseIsAbandonedWhenReconciled(t *testing.T
 // Mutation: M9 (the acquisition reads the serving authority instead of the connection's own).
 func TestRow2PublishAcquisitionEndsWithTheConnectionsEntitlement(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-ended", 2)
+	s := testRow2OpenSection(t, "row2-pub-ended", 1)
 	ent, ok := s.e.c.outboundEntitlement()
 	if !ok {
 		t.Fatal("the fixture connection must start accepted")
@@ -239,8 +239,8 @@ func TestRow2SharedQoS1PublishIsAnAcquiredAction(t *testing.T) {
 // Mutations: M8 (ordinary QoS 1/2 written raw — the guard never holds the acquisition), M5
 // (consume not consulted — the duplicate is written).
 func TestRow2OrdinaryPublishExecutesItsAcquisitionOnce(t *testing.T) {
-	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-	for _, qos := range []byte{2} {
+	// A delivery that acquires its PUBLISH and names a source is a shared one, at QoS 1.
+	for _, qos := range []byte{1} {
 		qos := qos
 		t.Run(fmt.Sprintf("QoS %d", qos), func(t *testing.T) {
 			t.Parallel()
@@ -275,7 +275,7 @@ func TestRow2OrdinaryPublishExecutesItsAcquisitionOnce(t *testing.T) {
 			// the next counter and consumes that one.
 			s.e.sess.endPublishSend(s.e.c, s.pi, s.tok, mqttIntentNone, true)
 			s.e.sess.mu.Lock()
-			tok2, ok := s.e.sess.beginSendLocked(s.e.c, s.pi, testRealPubRelSrcDur, testRealPubRelSrcSeq)
+			tok2, ok := s.e.sess.beginSendLocked(s.e.c, s.pi, testSharedSrcDur, testSharedSrcSeq)
 			s.e.sess.mu.Unlock()
 			if !ok {
 				t.Fatal("the retransmission's section did not open")
@@ -308,7 +308,7 @@ func TestRow2OrdinaryPublishExecutesItsAcquisitionOnce(t *testing.T) {
 // state: the authorized write must put the identical bytes on the wire, and commit the alias.
 func TestRow2OrdinaryAliasedPublishIsTheRawEmittersFrame(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-alias", 2)
+	s := testRow2OpenSection(t, "row2-pub-alias", 1)
 	s.e.c.mqtt.proto, s.e.c.mqtt.outTopicAliasMax = mqttProtoLevel5, 10
 	s.acquire(t)
 	prep := s.prepare(t, 2)
@@ -348,7 +348,7 @@ func TestRow2OrdinaryAliasedPublishIsTheRawEmittersFrame(t *testing.T) {
 // Mutation: M6 (the gate check removed — the frame is written past the seal).
 func TestRow2SealedGatePreventsTheAuthorizedPublish(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-sealed", 2)
+	s := testRow2OpenSection(t, "row2-pub-sealed", 1)
 	s.acquire(t)
 	prep := s.prepare(t, 2)
 	sealOutput(s.e.c.outBind)
@@ -373,7 +373,7 @@ func TestRow2SealedGatePreventsTheAuthorizedPublish(t *testing.T) {
 // Mutation: M13b (missing-action ordinary traffic routed to the raw writer).
 func TestRow2OrdinaryPublishWithoutItsAcquisitionWritesNothing(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-noaction", 2)
+	s := testRow2OpenSection(t, "row2-pub-noaction", 1)
 	sub := testRow2Sub()
 	sub.mqtt.prm = []mqttRetainedFrame{{header: []byte("RH"), msg: []byte("RM")}}
 	prep := s.prepare(t, 2)
@@ -399,7 +399,7 @@ func TestRow2OrdinaryPublishWithoutItsAcquisitionWritesNothing(t *testing.T) {
 // Mutation: M7b (abandonment not recorded at the section's end).
 func TestRow2IntentFailedPublishIsAbandonedInTheGuard(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-intent", 2)
+	s := testRow2OpenSection(t, "row2-pub-intent", 1)
 	s.acquire(t)
 	acq := s.tok.out.acq
 	if st, ok := s.state(acq); ok {
@@ -420,7 +420,7 @@ func TestRow2IntentFailedPublishIsAbandonedInTheGuard(t *testing.T) {
 // Mutation: M7b' (abandonment not recorded on the in-section drain).
 func TestRow2OversizeDisposedPublishIsAbandonedInTheGuard(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-oversize", 2)
+	s := testRow2OpenSection(t, "row2-pub-oversize", 1)
 	s.e.c.mqtt.maxPacketSize = 5
 	s.acquire(t)
 	if _, admitted := s.e.c.mqttPreparePublishMsgTo(s.e.c, s.pi, 2, false, false, 0, []byte("foo"),
@@ -440,7 +440,7 @@ func TestRow2OversizeDisposedPublishIsAbandonedInTheGuard(t *testing.T) {
 // Mutation: M16 (drainPublishAction does not close the output).
 func TestRow2DrainedPublishSectionAdmitsNoSavedRequest(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "row2-pub-closed", 2)
+	s := testRow2OpenSection(t, "row2-pub-closed", 1)
 	s.acquire(t)
 	copied := s.tok
 	s.e.sess.drainPublishAction(s.e.c, copied)

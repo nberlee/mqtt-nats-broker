@@ -13,7 +13,7 @@ import (
 )
 
 // The backup procedure in docs/OPERATIONS.md is written as natscli commands, so its
-// commands are run as written: `nats backup stream` for each of the six, `nats backup
+// commands are run as written: `nats backup stream` for each of the five, `nats backup
 // validate`, `nats stream rm`, `nats backup restore stream`. The other tests in this
 // family speak the same JetStream API directly; this one proves the documented commands,
 // their backup directories and their validation reach the same result.
@@ -52,7 +52,7 @@ func TestBackupRestoreWithNatsCLI(t *testing.T) {
 	testBackupWillPending(t, js)
 	// Unlike the API test, every member is captured at once: wait for the expiring
 	// source first, so the restore does not depend on how long the commands take.
-	_, seq := testBackupInflightRegister(t, js, st.expPI)
+	seq := testBackupWindowSource(t, js, st.expPI)
 	checkFor(t, 3*testBackupExpiry*time.Second, 100*time.Millisecond, func() error {
 		if testBackupSourcePresent(js, seq) {
 			return fmt.Errorf("source %d not expired yet", seq)

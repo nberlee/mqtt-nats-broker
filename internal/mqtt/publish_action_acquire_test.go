@@ -39,7 +39,7 @@ func testAcquireEnv(t *testing.T, clientID string) (*testInflightEnv, string, mq
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq, 2)
+	pi := e.track(t, testSharedSrcDur, testSharedSrcSeq, 1)
 	testInstallPassThroughSeams(e)
 	testStampAcceptedConnection(t, e)
 	e.sess.mu.Lock()

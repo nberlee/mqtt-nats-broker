@@ -26,35 +26,23 @@ import (
 	"time"
 )
 
-// testEndedHolding is one QoS 2 obligation holding each of incs, driven by its acknowledgements
-// to Terminal: its holds stand RELEASE-OWED (outbound_release_holds.go).
+// testEndedHolding is one QoS 1 obligation holding each of incs, ended by its PUBACK: its holds stand
+// RELEASE-OWED (outbound_release_holds.go).
 func testEndedHolding(t *testing.T, client string, incs ...string) (*testOutboundEnv, func(), string) {
 	t.Helper()
 	e, done := testNewEnv(t, client)
 	e.bootstrap(t, "txn-1")
 	for _, inc := range incs {
-		kind := mqttResourceSourceConsumer
-		if strings.HasPrefix(inc, "inc-rel") {
-			kind = mqttResourcePubRelConsumer
-		}
-		testPlantResource(t, e, inc, kind)
+		testPlantResource(t, e, inc, mqttResourceSourceConsumer)
 	}
-	nonce := testAdmitOn(t, e, "txn-adm", 7, incs...)
-	jsa := &e.asm.jsa
-	if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, nonce, mqttExchangePubRecObserved); err != nil {
-		t.Fatalf("the PUBREC advance was refused: %v", err)
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, incs...)
+	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
+		t.Fatalf("the PUBACK advance was refused: %v", err)
 	}
-	for i := 0; i < 3; i++ {
-		x, _, _ := jsa.loadOutboundExchange(e.id, e.epoch, testGen, nonce)
-		if x != nil && x.Phase == mqttExchangeTerminal {
-			return e, done, nonce
-		}
-		if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
-			t.Fatalf("the PUBCOMP advance was refused: %v", err)
-		}
+	if x, _, _ := e.asm.jsa.loadOutboundExchange(e.id, e.epoch, testGen, nonce); x == nil || x.Phase != mqttExchangeTerminal {
+		t.Fatalf("fixture: obligation %q never reached Terminal: %+v", nonce, x)
 	}
-	t.Fatalf("fixture: obligation %q never reached Terminal", nonce)
-	return nil, nil, _EMPTY_
+	return e, done, nonce
 }
 
 // testReleaseOwed releases the holds an acknowledgement ending of nonce left owed.
@@ -157,7 +145,7 @@ func testDutyTerminal(t *testing.T, e *testOutboundEnv, d mqttSweptDuty) bool {
 // duties (here the recovery executor's opResolveDuty), which the released edge now earns.
 //
 // Mutation M-L0a: the completion releases in its own batch again (mqttCompletionReleasesInBatch
-// true) -> the edge is gone right after the PUBCOMP.
+// true) -> the edge is gone right after the PUBACK.
 func TestCompletionLeavesHoldReleaseOwed(t *testing.T) {
 	e, done, nonce := testEndedHolding(t, "release-owed", "inc-src")
 	defer done()
@@ -196,14 +184,14 @@ func TestCompletionLeavesHoldReleaseOwed(t *testing.T) {
 // Mutation M-L0d: opResolveDuty keeps the authority-written path for an exchange duty -> refused
 // while the hold is listed, and nothing ever releases it.
 func TestReleaseOwedResolvedFromTheInventory(t *testing.T) {
-	e, done, nonce := testEndedHolding(t, "release-discovered", "inc-src", "inc-rel")
+	e, done, nonce := testEndedHolding(t, "release-discovered", "inc-src", "inc-src2")
 	defer done()
 	duty := testDutyNaming(t, e, nonce)
 	if err := e.asm.jsa.opResolveDuty(&mqttRecoveryRoot{ID: e.id, Epoch: e.epoch, Gen: testGen}, duty,
 		mqttNewInflightNonce()); err != nil {
 		t.Fatalf("resolving a release-owed duty from the inventory: %v", err)
 	}
-	if testHoldStands(t, e, "inc-src", nonce) || testHoldStands(t, e, "inc-rel", nonce) {
+	if testHoldStands(t, e, "inc-src", nonce) || testHoldStands(t, e, "inc-src2", nonce) {
 		t.Fatal("the resolution left a hold listed")
 	}
 	if !testDutyTerminal(t, e, duty) {
@@ -236,7 +224,7 @@ func TestReleaseHoldsBoundary(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		refused(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src"}), "released by nothing else")
 	})
 	t.Run("pending drain", func(t *testing.T) {
@@ -244,11 +232,15 @@ func TestReleaseHoldsBoundary(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
-		for _, to := range []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain} {
-			if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, to); err != nil {
-				t.Fatalf("advancing to %d: %v", to, err)
-			}
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+		// Planted: only a QoS 2 exchange drains, and none of those holds a source.
+		x, xSeq := testLoadExchange(t, e, testGen, nonce)
+		draining := *x
+		draining.Phase = mqttExchangeTerminalPendingDrain
+		b, _ := json.Marshal(&draining)
+		msg, hdr := mqttFrameBatchWrite(xSeq, b, _EMPTY_, 0, false)
+		if _, err := e.asm.jsa.storeMsg(mqttExchangeSubject(getHash(e.id), testGen, nonce), hdr, msg); err != nil {
+			t.Fatalf("planting the pending drain: %v", err)
 		}
 		refused(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src"}), "released by nothing else")
 	})
@@ -257,37 +249,37 @@ func TestReleaseHoldsBoundary(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		jsa := &e.asm.jsa
 		x, _, _ := jsa.loadOutboundExchange(e.id, e.epoch, testGen, nonce)
-		// A refused PUBREC ENDS the QoS 2 obligation (Rejected): an acknowledgement ending, so
-		// its hold is release-owed and a release beside it is refused.
-		tr := testComposeAck(t, e, nonce, mqttExchangeRejected)
-		if herr := jsa.appendHoldReleases(tr, x, mqttExchangeRejected); herr != nil {
+		// A PUBACK ENDS the QoS 1 obligation: an acknowledgement ending, so its hold is
+		// release-owed and a release beside it is refused.
+		tr := testComposeAck(t, e, nonce, mqttExchangeTerminal)
+		if herr := jsa.appendHoldReleases(tr, x, mqttExchangeTerminal); herr != nil {
 			t.Fatalf("composing the in-batch release: %v", herr)
 		}
 		refused(t, e, tr, "released by nothing else")
 	})
 	t.Run("another hold listed", func(t *testing.T) {
-		e, done, nonce := testEndedHolding(t, "release-partial-resolve", "inc-src", "inc-rel")
+		e, done, nonce := testEndedHolding(t, "release-partial-resolve", "inc-src", "inc-src2")
 		defer done()
 		refused(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src"}, testDutyNaming(t, e, nonce)),
 			"still lists obligation")
 	})
 	t.Run("partial release without resolution", func(t *testing.T) {
-		e, done, nonce := testEndedHolding(t, "release-partial", "inc-src", "inc-rel")
+		e, done, nonce := testEndedHolding(t, "release-partial", "inc-src", "inc-src2")
 		defer done()
 		landed(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src"}))
-		if testHoldStands(t, e, "inc-src", nonce) || !testHoldStands(t, e, "inc-rel", nonce) {
+		if testHoldStands(t, e, "inc-src", nonce) || !testHoldStands(t, e, "inc-src2", nonce) {
 			t.Fatal("the partial release did not remove exactly the source edge")
 		}
 	})
 	t.Run("final removal resolves", func(t *testing.T) {
-		e, done, nonce := testEndedHolding(t, "release-final", "inc-src", "inc-rel")
+		e, done, nonce := testEndedHolding(t, "release-final", "inc-src", "inc-src2")
 		defer done()
 		landed(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src"}))
 		d := testDutyNaming(t, e, nonce)
-		landed(t, e, testReleaseBatch(t, e, nonce, []string{"inc-rel"}, d))
+		landed(t, e, testReleaseBatch(t, e, nonce, []string{"inc-src2"}, d))
 		if !testDutyTerminal(t, e, d) {
 			t.Fatal("the duty did not resolve beside its final removal")
 		}
@@ -331,7 +323,7 @@ func TestReleaseHoldsBoundary(t *testing.T) {
 	})
 }
 
-// testReleaseRig is one QoS 1 subscriber whose session's floor and (optionally) releaser are
+// testReleaseRig is one subscriber whose session's floor and (optionally) releaser are
 // held, so only the act under test can release a hold.
 type testReleaseRig struct {
 	s        *Server
@@ -342,6 +334,7 @@ type testReleaseRig struct {
 	asm      *mqttAccountSessionManager
 	sess     *mqttSession
 	releaser atomic.Bool // true: the releaser is held
+	held     int         // obligations deliverAcked planted
 }
 
 func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseRig {
@@ -349,7 +342,7 @@ func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseR
 	o := testMQTTDefaultOptions()
 	g := &testReleaseRig{s: testMQTTRunServer(t, o)}
 	t.Cleanup(func() { testMQTTShutdownServer(g.s) })
-	g.sub, g.subr = testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	g.sub, g.subr = testMQTTConnectFor(t, "$share/floor/bar", &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { g.sub.Close() })
 	testMQTTCheckConnAck(t, g.subr, mqttConnAckRCConnectionAccepted, false)
 	g.asm = testMQTTGetAccountSessionManager(t, g.s, cid)
@@ -367,7 +360,6 @@ func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseR
 	g.sess.testCustodyDriver.floorHeld = func(string) bool { return true }
 	g.sess.testCustodyDriver.releaseHeld = func(string) bool { return g.releaser.Load() }
 	g.sess.mu.Unlock()
-	// QoS 2: the holds, floor and releaser are the durable path's (QoS 1 takes the fast path).
 	testMQTTSub(t, 1, g.sub, g.subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
 	testMQTTFlush(t, g.sub, nil, g.subr)
 	g.pub, g.pubr = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
@@ -376,15 +368,38 @@ func testReleaseRigUp(t *testing.T, cid string, holdReleaser bool) *testReleaseR
 	return g
 }
 
-// deliverAcked publishes n QoS 2 messages and completes each exchange as it arrives.
+// deliverAcked completes n obligations that hold the subscription's source consumer and notes each
+// completion for the releaser. They are planted through the operations: the broker's own admissions
+// take no such hold (an ordinary delivery has no exchange, and a shared one's dependency is its
+// acquisition). An admission that a running releaser's write overtook is composed again, as the broker's are.
 func (g *testReleaseRig) deliverAcked(t *testing.T, n int) {
 	t.Helper()
+	src, jsa, epoch := g.source(t), &g.asm.jsa, g.asm.sessStreamEpoch
 	for i := 0; i < n; i++ {
-		testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "foo", uint16(i+1), []byte("m"))
-		pi := testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "foo", mqttPubQoS2, []byte("m"))
-		testInflightCompleteQoS2(t, g.sub, g.subr, pi)
+		g.held++
+		auth, _, err := jsa.servingAuthority(g.sess.id, epoch)
+		if err != nil {
+			t.Fatalf("the session's authority: %v", err)
+		}
+		reg := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(20000 + g.held),
+			Dur: src.Name, Seq: uint64(g.held), QoS: 1, Nonce: mqttNewInflightNonce()})
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			_, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{ID: g.sess.id, Epoch: epoch,
+				Txn: mqttNewInflightNonce(), Op: "op-admit", Gen: auth.Gen, Tenure: auth.Tenure, Register: reg,
+				Deps: []mqttAdmitDependency{{Inc: src.Inc, Role: mqttRoleSourceReplay}}})
+			if err == nil {
+				break
+			}
+			if !mqttIsStaleExpectation(err) || time.Now().After(deadline) {
+				t.Fatalf("admitting obligation %d on the source consumer: %v", g.held, err)
+			}
+		}
+		if _, err := testAdvanceLive(t, jsa, g.sess.id, epoch, auth.Gen, reg.Lin, mqttExchangeTerminal); err != nil {
+			t.Fatalf("completing obligation %d: %v", g.held, err)
+		}
+		testDropEndedSlot(t, jsa, g.sess.id, epoch, auth.Gen, reg.Lin)
+		g.sess.noteReleaseOwed(auth.Gen, reg.Lin)
 	}
-	testMQTTFlush(t, g.sub, nil, g.subr)
 }
 
 // source returns the subscription's source-consumer resource as it stands.
@@ -594,10 +609,10 @@ func TestAnAnnouncedForegroundHoldsNeitherTheFloorNorTheReleaser(t *testing.T) {
 	})
 }
 
-// THE FLOOR FOLLOWS QoS 2 TRAFFIC THAT DOES NOT PAUSE (issue #319): with eight deliveries outstanding
-// at a time and a foreground operation of the client announced throughout, the floor passes the
-// finished ones while they keep coming, and the inventory's span stays a small multiple of what one
-// advance needs instead of growing with the deliveries.
+// THE FLOOR FOLLOWS QoS 2 TRAFFIC THAT DOES NOT PAUSE (issue #319): with eight deliveries of a shared
+// group outstanding at a time and a foreground operation of the client announced throughout, the floor
+// passes the finished ones while they keep coming, and the inventory's span stays a small multiple of
+// what one advance needs instead of growing with the deliveries.
 //
 // Mutation: the floor yields to announced foreground operations -> Lo stays 1.
 func TestTheFloorFollowsQoS2TrafficThatDoesNotPause(t *testing.T) {
@@ -607,17 +622,20 @@ func TestTheFloorFollowsQoS2TrafficThatDoesNotPause(t *testing.T) {
 	g.sess.mu.Unlock()
 	release := g.sess.announceForegroundAuthority().release
 	defer release()
+	// A shared QoS 2 delivery is an exchange of the inventory; an ordinary one is its session's window's.
+	testMQTTSub(t, 2, g.sub, g.subr, []*mqttFilter{{filter: "$share/floor/bar", qos: 2}}, []byte{2})
+	testMQTTFlush(t, g.sub, nil, g.subr)
 	const window, rounds = 8, 24
 	var widest uint64
 	stood := map[uint64]bool{}
 	r := 0
 	for ; r < rounds && len(stood) < 3; r++ {
 		for i := 0; i < window; i++ {
-			testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "foo", uint16(i+1), []byte("m"))
+			testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "bar", uint16(i+1), []byte("m"))
 		}
 		var pis []uint16
 		for i := 0; i < window; i++ {
-			pis = append(pis, testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "foo", mqttPubQoS2, []byte("m")))
+			pis = append(pis, testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "bar", mqttPubQoS2, []byte("m")))
 		}
 		for _, pi := range pis {
 			testInflightCompleteQoS2(t, g.sub, g.subr, pi)

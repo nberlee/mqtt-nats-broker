@@ -151,7 +151,7 @@ func TestBrokerStreamBundlePreflightRefusesAForeignFormatMember(t *testing.T) {
 		wantOther bool
 	}{
 		{"a partial bundle in another format", names[:3], map[string]*string{names[0]: testStrPtr("4"), names[2]: testStrPtr("4")}, true},
-		{"a partial unstamped bundle", names[3:6], map[string]*string{names[3]: nil, names[4]: nil, names[5]: nil}, false},
+		{"a partial unstamped bundle", names[2:5], map[string]*string{names[2]: nil, names[3]: nil, names[4]: nil}, false},
 		{"a complete bundle with one member in another format", names, map[string]*string{names[len(names)-1]: testStrPtr("9")}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

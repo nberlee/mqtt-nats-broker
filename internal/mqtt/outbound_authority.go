@@ -279,14 +279,6 @@ const (
 	// one connection's entitlement: it requires the SERVING authority at exactly that generation
 	// and tenure, so a displaced connection's cancellation is refused, and it moves no ownership.
 	mqttTransitionTombstoneRegister mqttTransitionKind = "tombstone-register"
-	// mqttTransitionRebindCanonical re-binds an ordinary `pubrel_ready` slot whose canonical
-	// PUBREL record vanished for a reason other than PUBCOMP to a freshly published, proven
-	// record (issue #107 7b, continuation 3): the register moves `pubrel_ready(old tuple) ->
-	// pubrel_ready(new tuple)` with nothing else changed, and its exchange must stand at
-	// PubRecObserved. The slot is never re-phased, so a PUBCOMP completes it at any moment by
-	// today's arm. Choosing to re-emit is the serving connection's decision, so it requires the
-	// SERVING authority at exactly the attempt's generation and tenure and moves no ownership.
-	mqttTransitionRebindCanonical mqttTransitionKind = "rebind-canonical"
 	// mqttTransitionDiscardExchange ends one obligation of a DISCARDED generation (issue #107 7d): its
 	// exchange moves from a phase that does not yet release its holds to Discarded, and the batch
 	// releases every hold it has. Its licence is a FACT, not an entitlement: the exchange's own
@@ -389,7 +381,7 @@ func mqttValidTransitionKind(k mqttTransitionKind) bool {
 		mqttTransitionDisposeResource, mqttTransitionProvisionResource,
 		mqttTransitionAdvanceExchange, mqttTransitionMaterializePayload,
 		mqttTransitionWithdrawUnsent, mqttTransitionAbandonDelivery, mqttTransitionTombstoneRegister,
-		mqttTransitionRebindCanonical, mqttTransitionDiscardExchange, mqttTransitionFenceSharedRelease,
+		mqttTransitionDiscardExchange, mqttTransitionFenceSharedRelease,
 		mqttTransitionFencePendingDisposal, mqttTransitionAdvanceFloor, mqttTransitionReleaseHolds,
 		mqttTransitionAcceptCreate, mqttTransitionAcceptHandoff, mqttTransitionAcceptReopen, mqttTransitionAcceptDisplace, mqttTransitionBind,
 		mqttTransitionAcceptAbandon,

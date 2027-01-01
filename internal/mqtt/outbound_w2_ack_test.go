@@ -18,6 +18,7 @@ package mqtt
 import (
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,9 +34,9 @@ import (
 // acknowledgement ends (PUBACK) or advances (PUBREC) the exchange at once, and the resend that was
 // owed for it is then not owed: no DUP PUBLISH follows.
 //
-// Mutation (C5b): an acknowledgement is refused unless the slot's action is bound to THIS
-// connection (mqttActionBoundTo inserted into the ack paths). Target: the exchange reaching
-// Terminal / PubRecObserved from the new connection's acknowledgement.
+// Mutation (C5b): an acknowledgement is refused unless THIS connection carried the PUBLISH
+// (mqttActionBoundTo inserted into the PUBACK's path, the window's pubrec requiring sentOn). Target: the
+// exchange reaching Terminal / PubRecObserved from the new connection's acknowledgement.
 
 // testW2ResumeRig is one persistent subscriber whose QoS 1/2 delivery was received on its first
 // connection and never answered there.
@@ -55,6 +56,8 @@ type testW2ResumeRig struct {
 	// register and exchange on (an ordinary non-shared one takes the fast path, which writes
 	// neither).
 	v5 bool
+	// qos2 marks a QoS 2 delivery, which its session's window records.
+	qos2 bool
 }
 
 func testW2NewResumeRig(t *testing.T, cid string, qos byte, ackWait time.Duration) *testW2ResumeRig {
@@ -102,12 +105,42 @@ func testW2NewResumeRigOn(t *testing.T, cid string, qos byte, ackWait time.Durat
 	idHash := sess.idHash
 	r.id, r.gen = sess.id, sess.gen
 	sess.mu.Unlock()
+	if qos == 2 {
+		r.qos2 = true
+		if ph, err := r.windowPhase(t); err != nil || ph != mqttExchangePublish {
+			t.Fatalf("fixture: the window does not record the delivery at its publish: %d (%v)", ph, err)
+		}
+		return r
+	}
 	rec, _, err := asm.loadInflightRecord(mqttInflightSubject(idHash, r.gen, r.pi))
 	if err != nil || rec == nil || rec.Lin == _EMPTY_ {
 		t.Fatalf("fixture: the delivery's register names no exchange: %+v (%v)", rec, err)
 	}
 	r.lin = rec.Lin
 	return r
+}
+
+// windowPhase is the phase the stored window records for the QoS 2 exchange: one it no longer owes
+// the client anything for is Terminal.
+func (r *testW2ResumeRig) windowPhase(t *testing.T) (mqttExchangePhase, error) {
+	t.Helper()
+	asm := testMQTTGetAccountSessionManager(t, r.s, r.cid)
+	rd, err := asm.jsa.loadQoS2Window(getHash(r.id), r.gen)
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range rd.Body.E {
+		if e.P != r.pi {
+			continue
+		}
+		switch e.S {
+		case mqttQoS2WinPublish:
+			return mqttExchangePublish, nil
+		case mqttQoS2WinReleased:
+			return mqttExchangePubRecObserved, nil
+		}
+	}
+	return mqttExchangeTerminal, nil
 }
 
 // reconnect drops the first connection (on the store route, restarting the broker on the same
@@ -128,6 +161,9 @@ func (r *testW2ResumeRig) reconnect(t *testing.T, restart bool) {
 
 func (r *testW2ResumeRig) phase(t *testing.T) (mqttExchangePhase, error) {
 	t.Helper()
+	if r.qos2 {
+		return r.windowPhase(t)
+	}
 	asm := testMQTTGetAccountSessionManager(t, r.s, r.cid)
 	x, _, err := asm.jsa.loadOutboundExchange(r.id, asm.sessStreamEpoch, r.gen, r.lin)
 	if err != nil {
@@ -159,27 +195,41 @@ func TestResumedConnectionAcksBeforeRetransmission(t *testing.T) {
 		qos  byte
 	}{{"PUBACK", 1}, {"PUBREC", 2}} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The retransmission seam, installed before any server starts and armed only once the
-			// first connection is gone: every re-offer of the delivery is declined BEFORE tracking,
-			// so nothing is retransmitted on the second connection until the test releases it.
+			// The retransmission seam, armed only once the first connection is gone: every re-offer of
+			// the delivery waits BEFORE anything decides it, and at QoS 2 the window's reads of its message
+			// get no answer, so nothing is retransmitted on the second connection until the test releases it.
 			var holding atomic.Bool
-			var declined atomic.Int64
-			t.Cleanup(setMQTTTestInflightPreSendHook(func(string, string) bool {
+			var held atomic.Int64
+			gate := make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { holding.Store(false); close(gate) })
+			prev := mqttTestDeliveryOfferHook.Get()
+			mqttTestDeliveryOfferHook.Set(func(*subscription, string, *mqttDeliveryCollector) {
 				if holding.Load() {
-					declined.Add(1)
-					return false
+					held.Add(1)
+					<-gate
 				}
-				return true
-			}))
+			})
+			t.Cleanup(func() { mqttTestDeliveryOfferHook.Set(prev) })
+			defer releaseOnce()
 			// AckWait short, so an owed re-offer of the source would surface inside the no-DUP
 			// window below.
 			r := testW2NewResumeRig(t, "w2-ack-resume-"+tc.name, tc.qos, time.Second)
+			unanswered := func(subject string, _ []byte) bool {
+				if !holding.Load() || subject != fmt.Sprintf(JSApiMsgGetT, mqttStreamName) {
+					return false
+				}
+				held.Add(1)
+				return true
+			}
+			jsa := testMQTTGetAccountSessionManager(t, r.s, r.cid).jsa
+			jsa.testDropRequest.Store(&unanswered)
+			defer jsa.testDropRequest.Store(nil)
 			holding.Store(true)
 			r.reconnect(t, false)
 			// ROUTE WITNESS: the resumed session's retransmission was attempted and held.
 			checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
-				if declined.Load() == 0 {
-					return fmt.Errorf("the resumed session never re-offered the delivery")
+				if held.Load() == 0 {
+					return fmt.Errorf("the resumed session never came to send the delivery again")
 				}
 				return nil
 			})
@@ -197,7 +247,7 @@ func TestResumedConnectionAcksBeforeRetransmission(t *testing.T) {
 			}
 
 			// Released: the resend was owed only while the exchange was unanswered.
-			holding.Store(false)
+			releaseOnce()
 			if tc.qos == 2 {
 				testMQTTSendPIPacket(mqttPacketPubComp, t, r.sub, r.pi)
 			}
@@ -208,50 +258,29 @@ func TestResumedConnectionAcksBeforeRetransmission(t *testing.T) {
 		})
 	}
 
-	// PUBCOMP BEFORE THE PUBREL IS RE-SENT. Observed on both routes (2026-10-06): on the RESIDENT
-	// route the early PUBCOMP completes the exchange at once and the held PUBREL redelivery is then
-	// withheld ("no owner slot names exchange ..."); on the STORE-RESTORED route the early PUBCOMP
-	// is dropped (the exchange stays at PubRecObserved), the broker re-sends the PUBREL under the
-	// same identifier, and the client's second PUBCOMP completes it. The rule both must satisfy: an
-	// early PUBCOMP is either accepted - and then no PUBREL follows - or dropped, and then the
-	// PUBREL IS re-sent and the second PUBCOMP completes the exchange. A dropped PUBCOMP with no
-	// resend would strand the exchange; a PUBREL after an accepted PUBCOMP is a spurious resend.
+	// PUBCOMP BEFORE THE PUBREL IS RE-SENT. An early PUBCOMP is either accepted - and then no PUBREL
+	// follows - or dropped, and then the PUBREL IS re-sent and the second PUBCOMP completes the
+	// exchange. A dropped PUBCOMP with no resend would strand the exchange; a PUBREL after an accepted
+	// PUBCOMP is a spurious resend.
 	for _, route := range []struct {
 		name    string
 		restart bool
 	}{{"resident", false}, {"store-restored", true}} {
 		t.Run("PUBCOMP/"+route.name, func(t *testing.T) {
-			var holding atomic.Bool
-			var held atomic.Int64
-			release := make(chan struct{})
-			t.Cleanup(setMQTTTestPubRelDeliveryDelay(func() {
-				if holding.Load() {
-					held.Add(1)
-					<-release
-				}
-			}))
-			var once atomic.Bool
-			releaseOnce := func() {
-				if once.CompareAndSwap(false, true) {
-					holding.Store(false)
-					close(release)
-				}
-			}
-			// AckWait longer than the hold: a PUBREL held past it is re-offered by JetStream and
-			// every queued copy is transmitted on release, which is a duplicate-PUBREL schedule
-			// of this fixture's own making, not the early-PUBCOMP question.
+			// AckWait longer than the hold, so a repeat of the held PUBREL is not due when it ends.
 			r := testW2NewResumeRig(t, "w2-pubcomp-"+route.name, 2, 5*time.Second)
-			// Registered after the server, so it runs BEFORE the shutdown: a held callback must
-			// not outlive the test into the server's teardown.
-			t.Cleanup(releaseOnce)
+			var holding atomic.Bool
+			held, releaseOnce := testHoldWindowFrames(t, mqttPacketPubRel, func(sess *mqttSession) bool {
+				return holding.Load() && sess.id == r.cid
+			})
 			testMQTTSendPIPacket(mqttPacketPubRec, t, r.sub, r.pi)
 			testMQTTReadPIPacket(mqttPacketPubRel, t, r.subr, r.pi)
 			holding.Store(true)
 			r.reconnect(t, route.restart)
-			// ROUTE WITNESS: the resumed PUBREL redelivery is held, so the PUBCOMP below precedes it.
+			// ROUTE WITNESS: the resumed PUBREL is held, so the PUBCOMP below precedes it.
 			checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 				if held.Load() == 0 {
-					return fmt.Errorf("the resumed session never redelivered its PUBREL")
+					return fmt.Errorf("the resumed session never came to send its PUBREL")
 				}
 				return nil
 			})

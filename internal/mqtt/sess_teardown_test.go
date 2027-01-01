@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nuid"
 )
 
 // testTeardownEnv is one embedded NATS/JetStream with two account session
@@ -105,8 +107,52 @@ func testConsumerExists(t *testing.T, env *testTeardownEnv, stream, durable stri
 	return ci != nil
 }
 
+// testProvisionSource claims and creates sess's source consumer for filter, as a SUBSCRIBE does, and
+// names it in the session, returning its durable.
+func testProvisionSource(env *testTeardownEnv, sess *mqttSession, filter string) (string, error) {
+	sess.mu.Lock()
+	ent, name := sess.boundEnt, sess.idHash+"_"+nuid.Next()
+	sess.mu.Unlock()
+	if ent.isZero() {
+		auth, _, err := sess.servingAuthority()
+		if err != nil {
+			return _EMPTY_, err
+		}
+		ent = mqttOutboundEntitlement{Gen: auth.Gen, Tenure: auth.Tenure}
+	}
+	if _, err := sess.claimSourceConsumerName(ent, filter, name); err != nil {
+		return _EMPTY_, err
+	}
+	ccr := &CreateConsumerRequest{Stream: mqttStreamName, Config: ConsumerConfig{
+		DeliverSubject: mqttSubPrefix + nuid.Next(), Durable: name, AckPolicy: AckExplicit,
+		DeliverPolicy: DeliverNew, FilterSubject: mqttStreamSubjectPrefix + filter,
+	}}
+	if _, err := sess.jsa.createDurableConsumer(ccr); err != nil {
+		return _EMPTY_, err
+	}
+	// Under sess.mu, as every production writer of this field is: the session is registered with the
+	// account manager by now, and its orphan sweep reads cons from its own goroutine.
+	sess.mu.Lock()
+	if sess.cons == nil {
+		sess.cons = make(map[string]*ConsumerConfig)
+	}
+	sess.cons[filter] = &ccr.Config
+	sess.mu.Unlock()
+	return name, nil
+}
+
+// testProvisionedSource is the durable testProvisionSession created for sess.
+func testProvisionedSource(sess *mqttSession) string {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if cc := sess.cons["foo"]; cc != nil {
+		return cc.Durable
+	}
+	return _EMPTY_
+}
+
 // testProvisionSession creates a session on env with a QoS 2 subscription's worth
-// of durable state — a plain consumer, a PUBREL consumer and an inbound QoS 2 hold —
+// of durable state — its source consumer and an inbound QoS 2 hold —
 // saves its record, and returns it. Everything it creates is named after the
 // session's incarnation generation (or, for the plain durable, per-incarnation
 // unique), which is what the teardown tests assert about.
@@ -123,26 +169,9 @@ func testProvisionSession(t *testing.T, env *testTeardownEnv, clientID string) *
 	// authority serves it, so every name below is derived from the accepted generation.
 	testAcceptRigConnection(t, env.asm, sess, env.s.createInternalAccountClient())
 
-	_, _, pubRelDur := mqttPubRelNames(sess.idHash, sess.gen)
-	ccr := &CreateConsumerRequest{
-		Stream: mqttOutStreamName,
-		Config: ConsumerConfig{
-			DeliverSubject: sess.pubRelDeliverySubject,
-			Durable:        pubRelDur,
-			AckPolicy:      AckExplicit,
-			DeliverPolicy:  DeliverNew,
-			FilterSubject:  sess.pubRelSubject,
-		},
+	if _, err := testProvisionSource(env, sess, "foo"); err != nil {
+		t.Fatalf("provisioning the source consumer: %v", err)
 	}
-	if _, err := sess.jsa.createDurableConsumer(ccr); err != nil {
-		t.Fatalf("create PUBREL consumer: %v", err)
-	}
-	// Under sess.mu, as every production writer of this field is: the session is
-	// registered with the account manager by now, and its orphan sweep reads
-	// pubRelConsumer from its own goroutine (buildSessionRefs' PUBREL reference class).
-	sess.mu.Lock()
-	sess.pubRelConsumer = &ccr.Config
-	sess.mu.Unlock()
 
 	if _, err := sess.jsa.storeMsg(mqttQoS2HoldSubject(sess.idHash, sess.gen, 1), 0, []byte("held")); err != nil {
 		t.Fatalf("store QoS2 hold: %v", err)
@@ -172,7 +201,7 @@ func TestSessTeardownLostClaimDeletesNothing(t *testing.T) {
 	sessA := testProvisionSession(t, a, clientID)
 	// Captured before the teardown, which re-mints sessA.gen in memory.
 	retiredGen := sessA.gen
-	_, _, pubRelDur := mqttPubRelNames(sessA.idHash, retiredGen)
+	srcDur := testProvisionedSource(sessA)
 	retiredHold := mqttQoS2HoldSubject(sessA.idHash, retiredGen, 1)
 	staleSeq := sessA.seq
 
@@ -212,8 +241,8 @@ func TestSessTeardownLostClaimDeletesNothing(t *testing.T) {
 	if ps.Teardown != nil {
 		t.Error("A marked a record it lost the claim on")
 	}
-	if !testConsumerExists(t, b, mqttOutStreamName, pubRelDur) {
-		t.Error("A deleted the PUBREL consumer B is using after losing the teardown claim")
+	if !testConsumerExists(t, b, mqttStreamName, srcDur) {
+		t.Error("A deleted the source consumer B is using after losing the teardown claim")
 	}
 	if _, err := b.asm.jsa.loadLastMsgFor(mqttQoS2IncomingMsgsStreamName, retiredHold); err != nil {
 		t.Errorf("A purged the QoS2 hold B is using after losing the teardown claim: %v", err)
@@ -238,6 +267,7 @@ func TestSessTeardownLateDeleteIsHarmless(t *testing.T) {
 	var (
 		freshSess *mqttSession
 		freshGen  string
+		freshDur  string
 	)
 	// Park A in the post-claim window and let B do everything.
 	restore := setMQTTTestTeardownClaimedHook(func(sess *mqttSession, nonce string, markerSeq uint64) {
@@ -264,30 +294,33 @@ func TestSessTeardownLateDeleteIsHarmless(t *testing.T) {
 		if existed {
 			t.Error("a marked record must never be resumed: Session Present must be false")
 		}
+		// The new incarnation's connection is accepted before it provisions anything, over the
+		// authority the teardown closed: its source consumer's name is claimed under it. The retired
+		// generation's recovery writes that authority too, so it goes idle first.
+		for _, asm := range []*mqttAccountSessionManager{a.asm, b.asm} {
+			waitFor(t, "the retired generation's recovery to go idle", func() bool {
+				asm.recoveryKick.mu.Lock()
+				defer asm.recoveryKick.mu.Unlock()
+				return !asm.recoveryKick.running && len(asm.recoveryKick.queue) == 0
+			})
+		}
+		at, _, _ := testAcceptAndBindAs(t, &b.asm.jsa, b.asm.domainTk, clientID, b.asm.sessStreamEpoch,
+			mqttNewInflightNonce(), _EMPTY_, mqttNewInflightNonce(), false, false)
+		_, recSeq := testLoadSessRecord(t, b, sessA.idHash)
+		freshSess.mu.Lock()
+		freshSess.deriveGenerationLocked(at.Auth.Gen)
+		freshSess.seq = recSeq // the acceptance wrote the record the next save replaces
+		freshSess.mu.Unlock()
+		testAcceptRigConnection(t, b.asm, freshSess, b.s.createInternalAccountClient())
 		freshGen = freshSess.gen
 		if freshGen == retiredGen {
 			t.Error("the fresh session must not reuse the retiring generation")
 		}
 		// B provisions the new incarnation's resources, all named after freshGen.
-		_, _, freshPubRelDur := mqttPubRelNames(freshSess.idHash, freshGen)
-		ccr := &CreateConsumerRequest{
-			Stream: mqttOutStreamName,
-			Config: ConsumerConfig{
-				DeliverSubject: freshSess.pubRelDeliverySubject,
-				Durable:        freshPubRelDur,
-				AckPolicy:      AckExplicit,
-				DeliverPolicy:  DeliverNew,
-				FilterSubject:  freshSess.pubRelSubject,
-			},
-		}
-		if _, err := freshSess.jsa.createDurableConsumer(ccr); err != nil {
-			t.Errorf("B create fresh PUBREL consumer: %v", err)
+		if freshDur, err = testProvisionSource(b, freshSess, "foo"); err != nil {
+			t.Errorf("B provisioning the fresh source consumer: %v", err)
 			return
 		}
-		// Under the lock, for the reason testProvisionSession's own write is.
-		freshSess.mu.Lock()
-		freshSess.pubRelConsumer = &ccr.Config
-		freshSess.mu.Unlock()
 		if _, err := freshSess.jsa.storeMsg(mqttQoS2HoldSubject(freshSess.idHash, freshGen, 1), 0, []byte("fresh")); err != nil {
 			t.Errorf("B store fresh QoS2 hold: %v", err)
 			return
@@ -312,9 +345,8 @@ func TestSessTeardownLateDeleteIsHarmless(t *testing.T) {
 	}
 
 	// Every resource of the NEW incarnation must still be there.
-	_, _, freshPubRelDur := mqttPubRelNames(freshSess.idHash, freshGen)
-	if !testConsumerExists(t, b, mqttOutStreamName, freshPubRelDur) {
-		t.Error("the new incarnation's PUBREL consumer was deleted by the retired incarnation's late teardown")
+	if !testConsumerExists(t, b, mqttStreamName, freshDur) {
+		t.Error("the new incarnation's source consumer was deleted by the retired incarnation's late teardown")
 	}
 	if _, err := b.asm.jsa.loadLastMsgFor(mqttQoS2IncomingMsgsStreamName,
 		mqttQoS2HoldSubject(freshSess.idHash, freshGen, 1)); err != nil {
@@ -334,7 +366,7 @@ func TestSessTeardownLateDeleteIsHarmless(t *testing.T) {
 		t.Errorf("the surviving record must be the fresh one, at a sequence beyond %v, got %v", retiredSeq, seq)
 	}
 	// And the retired incarnation's own resources really are gone: the inbound QoS 2 hold the
-	// teardown walks itself. (Its PUBREL consumer belongs to the discarded generation's recovery
+	// teardown walks itself. (Its source consumer belongs to the discarded generation's recovery
 	// executor, issue #107 7d.)
 	if _, err := a.asm.jsa.loadLastMsgFor(mqttQoS2IncomingMsgsStreamName,
 		mqttQoS2HoldSubject(sessA.idHash, retiredGen, 1)); err == nil {
@@ -386,7 +418,7 @@ func TestSessTeardownAdoptedByConnect(t *testing.T) {
 	}
 	// The marker must PRESERVE the record's content, or the orphan sweep would read
 	// the durables it names as unreferenced and reap them mid-teardown.
-	if marked.Gen != retiredGen || len(marked.Subs) != len(ps.Subs) || marked.PubRel == nil {
+	if marked.Gen != retiredGen || len(marked.Subs) != len(ps.Subs) || len(marked.Cons) != len(ps.Cons) {
 		t.Errorf("the teardown marker must keep the record's content, got %+v", marked)
 	}
 
@@ -408,7 +440,7 @@ func TestSessTeardownAdoptedByConnect(t *testing.T) {
 		t.Errorf("the fresh session must not inherit the released record's sequence, got %v", fresh.seq)
 	}
 
-	// The retiring incarnation's resources are gone, and so is its record. (Its PUBREL consumer
+	// The retiring incarnation's resources are gone, and so is its record. (Its source consumer
 	// is the discarded generation's recovery executor's, issue #107 7d.)
 	if _, err := b.asm.jsa.loadLastMsgFor(mqttQoS2IncomingMsgsStreamName, retiredHold); err == nil {
 		t.Error("the adopting CONNECT left the retiring incarnation's QoS2 hold behind")

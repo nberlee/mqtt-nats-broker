@@ -246,9 +246,17 @@ func (sess *mqttSession) takeWithheldLocked(capacity int, skip func(mqttDeferred
 	// skipped, and kept while their membership may only be tentatively removed: a definite
 	// save failure restoring it must find them.
 	own := sess.markerOwnershipLocked()
+	asked := 0 // of the QoS 2 window's room, by this pass
 	for _, k := range all {
 		if first, ok := blocked[k.jsDur]; ok && k.sseq > first {
 			continue
+		}
+		if sess.deferredFast[k] && !sess.withheldExpiredLocked(k, now) {
+			if !sess.windowReadyLocked(k.jsDur, k.sseq, asked) {
+				block(k) // it would only be withheld again: the landing that makes room asks for it
+				continue
+			}
+			asked += mqttQoS2WindowEntryWorstCase(len(k.jsDur))
 		}
 		if !sess.markerOwnedLocked(&own, k) {
 			rest = true

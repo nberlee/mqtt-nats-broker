@@ -165,6 +165,14 @@ func (sess *mqttSession) fastRecoveryAcceptLocked(entries []mqttQoS1CheckpointEn
 			rec.oldSection = cur.sendNonce // its end hands the identifier back to this record
 		}
 	}
+	// The checkpoint can be behind the QoS 2 window: a source whose exchange that one finished is settled.
+	if sess.win != nil {
+		for k, rec := range r.bySrc {
+			if rec.state == mqttRecBlocked && sess.win.t.bySource[k] == nil && sess.win.t.finished(k.jsDur, k.sseq) {
+				sess.fastRecoveryProveSourceLocked(k.jsDur, k.sseq, 0, _EMPTY_)
+			}
+		}
+	}
 	// The floor observer ends an owed record whose source is proven settled meanwhile, installed or
 	// not: nothing else may ever offer it again.
 	if len(r.bySrc) != 0 {
@@ -181,10 +189,10 @@ func (sess *mqttSession) fastSourceOwnedElsewhereLocked(durable string, sseq uin
 	if _, settling := sess.fastSettling[mqttDeferredKey{jsDur: durable, sseq: sseq}]; settling {
 		return true
 	}
-	if pi, _ := sess.cpending.lookup(durable, sseq); pi != 0 {
+	if pi, _ := sess.cpending.lookup(durable, sseq); pi != 0 || sess.windowHoldsSourceLocked(durable, sseq) {
 		return true
 	}
-	return sess.sourcePendingPubRelLocked(durable, sseq) || sess.sourceRetiredLocked(durable, sseq) ||
+	return sess.sourceRetiredLocked(durable, sseq) ||
 		sess.disposalSourceLocked(durable, sseq) || sess.sourceHandBackHeldLocked(durable, sseq)
 }
 
@@ -195,6 +203,9 @@ func (sess *mqttSession) fastSourceOwnedElsewhereLocked(durable string, sseq uin
 //
 // Session lock held on entry.
 func (sess *mqttSession) maybeCompleteFastRecoveryLocked() {
+	if w := sess.win; w != nil && w.t.hasBlocked() {
+		sess.kickWindowLocked(w) // the same blockers can hold back an entry of the QoS 2 window
+	}
 	r := sess.fastRec
 	if r == nil || r.gen != sess.gen || len(r.bySrc) == 0 {
 		return
@@ -253,6 +264,9 @@ func (sess *mqttSession) maybeCompleteFastRecoveryLocked() {
 //
 // Session lock held on entry.
 func (sess *mqttSession) wakeRecoveryRepliesLocked(hints ...string) {
+	if sess.resendsTogetherLocked() {
+		hints = append(hints, sess.takeRestoredHintsLocked()...) // and the resends of the window behind it
+	}
 	var wake []mqttDeferredKey
 	subj := map[mqttDeferredKey]string{}
 	if r := sess.fastRec; r != nil {
@@ -400,8 +414,8 @@ func (sess *mqttSession) fastRecoveryHoldsPILocked(pi uint16) bool {
 }
 
 // fastRecoveryProveSourceLocked is the ONE proof exit: the exact source (durable, sseq) is settled (a
-// fast settlement confirmed, a register exchange's confirmed acknowledgement, its consumer's ack floor,
-// its consumer's proven deletion; never a message merely gone). Its record becomes Proven (created if
+// fast settlement confirmed, the confirmed acknowledgement of a register exchange or of one of the QoS 2
+// window, its consumer's ack floor, its consumer's proven deletion; never a message merely gone). Its record becomes Proven (created if
 // no accepted entry met it yet, for a restore still to come, naming the settled allocation (pi, nonce)
 // when the producer knows it, else source-only); an installed projection not consumed here leaves with
 // it, unless a section holds it (that section's end decides); the writer owes a snapshot omitting it.

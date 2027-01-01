@@ -27,12 +27,11 @@ import (
 // lease's holder ends live custody. Each case is submitted directly to commitAuthorityTransition, so
 // the refusal asserted is the boundary's own and not a composer's.
 
-// testRow2Acquired admits one ordinary exchange on identifier 7 and acquires its PUBLISH through
+// testRow2Acquired admits one stored QoS 2 exchange on identifier 7 and acquires its PUBLISH through
 // the production composer, returning the lineage and the register as the acquisition left it.
 func testRow2Acquired(t *testing.T, e *testOutboundEnv, auth *mqttOutboundAuthority) (string, *mqttInflightRecord, uint64) {
 	t.Helper()
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 	if _, _, err := e.asm.jsa.opAcquireAction(testWithRegister(t, e, 7, &mqttAcquireActionRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-acq-a", Op: "op-acq-a",
 		Gen: auth.Gen, Tenure: auth.Tenure, Nonce: nonce, Acq: 1, Kind: mqttActionPublish,
@@ -139,8 +138,7 @@ func TestRow2ThePacketBindsToTheRegisterStep(t *testing.T) {
 	e, done := testNewEnv(t, "f105-row2-kind")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, auth.Gen, nonce, mqttExchangePubRecObserved); err != nil {
 		t.Fatalf("recording the PUBREC: %v", err)
 	}
@@ -153,7 +151,7 @@ func TestRow2ThePacketBindsToTheRegisterStep(t *testing.T) {
 		t.Fatalf("reading the re-phased register: %v", merr)
 	}
 	back := *moved
-	back.State = mqttInflightPublish
+	back.State, back.RelSubj, back.RelID = mqttInflightPublish, _EMPTY_, _EMPTY_
 	if _, perr := e.asm.jsa.storeInflightCAS(regSubj, mmsg.Sequence, &back); perr != nil {
 		t.Fatalf("re-planting the register at publish: %v", perr)
 	}
@@ -168,31 +166,6 @@ func TestRow2ThePacketBindsToTheRegisterStep(t *testing.T) {
 	next.ActionToken, next.ActionClaim, next.ActionClaimSeq, next.Acq = mqttNewInflightNonce(), cur.Claim, cur.ClaimSeq, 1
 	_, cerr := e.asm.jsa.commitAuthorityTransition(testRow2AcquireBatch(t, e, "txn-rel-on-publish", rel, &next, smsg.Sequence))
 	testRow2Refused(t, cerr, "may not ride a register step")
-}
-
-// T2b: the direct arrow's rebind installs the canonical tuple and moves intended -> ready, and
-// nothing else. A member that also rewrites a shape-valid field outside the tuple is refused.
-func TestRow2TheRebindArmChangesOnlyTheTuple(t *testing.T) {
-	cur := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPubRelIntended, PI: 7, Dur: "$MQTT_src",
-		Seq: 1, QoS: 2, Nonce: mqttNewInflightNonce()})
-	good := *cur
-	good.ActionToken, good.ActionClaim, good.ActionClaimSeq, good.Acq = "tok", cur.Claim, cur.ClaimSeq, 1
-	good.State, good.PubRelDurable, good.PubRelStreamSeq = mqttInflightPubRelReady, "$MQTT_PUBREL_x", 9
-	if !mqttIsActionTokenAcquisition(cur, &good) {
-		t.Fatalf("the direct arrow's own member is not recognised")
-	}
-	bad := good
-	bad.Seq = 2
-	if mqttIsActionTokenAcquisition(cur, &bad) {
-		t.Fatalf("a rebind that also rewrites the source sequence was recognised as an acquisition")
-	}
-	named := *cur
-	named.PubRelDurable, named.PubRelStreamSeq = "$MQTT_PUBREL_x", 9
-	other := good
-	other.PubRelStreamSeq = 10
-	if mqttIsActionTokenAcquisition(&named, &other) {
-		t.Fatalf("a rebind rewrote a canonical sequence the occupant already named")
-	}
 }
 
 // T12c-iv: live custody is preserved at the boundary for every kind. An admit-exchange
@@ -240,12 +213,12 @@ func TestRow2OnlyTheHolderEndsLiveCustody(t *testing.T) {
 	}
 	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-pubrec", Op: "op-ack-advance", Gen: auth.Gen, Nonce: nonce,
-		To: to, Acq: afterA.Acq, Register: afterA, RegisterSeq: seqA,
+		To: to, Acq: afterA.Acq, Register: afterA, RegisterSeq: seqA, RelID: mqttNewInflightNonce(),
 	}); err != nil {
 		t.Fatalf("the PUBREC advance over a live PUBLISH token was refused: %v", err)
 	}
 	if cur, _, _ := e.asm.jsa.loadInflightRecord(subj); cur == nil || cur.ActionToken != afterA.ActionToken ||
-		cur.State != mqttInflightPubRelIntended {
+		cur.State != mqttInflightPubRelReady {
 		t.Fatalf("the PUBREC advance did not preserve the lease: %+v", cur)
 	}
 }
@@ -258,7 +231,7 @@ func TestRow2StoreContentionRefusesTheWholeLosingBatch(t *testing.T) {
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
 	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 	subj := mqttInflightSubject(getHash(e.id), auth.Gen, 7)
 	reqFor := func(txn string, bind uint64) *mqttAcquireActionRequest {
 		return testWithRegister(t, e, 7, &mqttAcquireActionRequest{

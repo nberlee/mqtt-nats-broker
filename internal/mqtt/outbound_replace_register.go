@@ -194,7 +194,7 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 		// AN ABANDONED REGISTER IS THE DURABLE DISPOSAL RECORD: no transition rewrites it, and
 		// only an abandon-delivery transition writes one, beside its exchange's abandonment —
 		// with ONE exception (unit C2): a client acknowledgement of the abandoned delivery moves
-		// it along its acknowledgement arrow (publish_terminal, pubrel_intended) carrying every
+		// it along its acknowledgement arrow (publish_terminal, pubrel_ready) carrying every
 		// other field, the abandonment's included, unchanged. That member is recognised here and
 		// judged below, with the exchange it pairs with, by checkAckPhaseAdvanceMembers.
 		if cur.State == mqttInflightDeliveryAbandoned &&
@@ -212,15 +212,6 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 			return fmt.Errorf("transition %q of kind %q turns the register on %q into an abandoned one: "+
 				"only an abandon-delivery transition writes one, beside the exchange it abandons",
 				a.Txn, a.Kind, e.subj)
-		}
-		// A CANONICAL RE-BIND, recognised by its own kind and judged only by its own rule: the exact
-		// untokened pubrel_ready occupant with ONLY its canonical sequence moved, beside an exchange
-		// that stands at PubRecObserved (issue #107 7b).
-		if a.Kind == mqttTransitionRebindCanonical {
-			if err := jsa.checkCanonicalRebindRegister(a, name.gen, e.subj, cur, rec); err != nil {
-				return err
-			}
-			continue
 		}
 		// A CANCELLATION DECISION, recognised by its own kind and judged only by its own rule: the
 		// exact untokened publish occupant with Cancelled set and nothing else changed.
@@ -242,8 +233,7 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 		// A TOKEN ACQUISITION IS NOT A REPLACEMENT (issue #107 row 2, §4.3 point 1). An acquire-action
 		// transition may CAS the register to install an output-custody token: the occupant's
 		// identity, delivery, lineage and QoS are all PRESERVED, and only the token, the custody it
-		// is bound to, and the acquisition counter change (plus, for the PUBREL direct arrow, the
-		// canonical tuple and `pubrel_intended -> pubrel_ready`). It is validated as an
+		// is bound to, and the acquisition counter change. It is validated as an
 		// acquisition, never as a same-delivery replacement, so the marker/mode/QoS rules below —
 		// which are about DISPLACING an occupant with a fresh allocation — must not be applied to
 		// it. The exact-sequence CAS above still fenced it.
@@ -288,7 +278,7 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 
 		// AN ACKNOWLEDGEMENT RE-PHASE IS NOT A REPLACEMENT EITHER (issue #107 row 3). An
 		// advance-exchange transition may CAS the register to publish_terminal or
-		// pubrel_intended to record a client acknowledgement beside the exchange advance: the
+		// pubrel_ready to record a client acknowledgement beside the exchange advance: the
 		// occupant's identity, delivery, lineage and QoS are PRESERVED and only its state moves.
 		// checkAckPhaseAdvanceMembers validates it against the exchange member; the
 		// marker/mode/QoS rules below — which are about DISPLACING an occupant with a fresh
@@ -437,12 +427,6 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 // and the acquisition counter advances by exactly one. Every other field — identity, delivery,
 // lineage, phase, QoS, custody — is the occupant's, unchanged. This is what distinguishes a token
 // acquisition (§4.3 point 1) from a same-delivery replacement, which re-mints the allocation.
-//
-// ONE further arm, for the PUBREL direct arrow (issue #107 row 2): from `pubrel_intended` the member may
-// ALSO move the slot to `pubrel_ready` and install the canonical PUBREL tuple the delivered record
-// proved, exactly the mutation that arrow performed as a standalone CAS before it moved into the
-// authority batch. Only that pair of fields and that state move; an occupant already naming a
-// canonical durable or sequence may not have either rewritten.
 func mqttIsActionTokenAcquisition(cur, rec *mqttInflightRecord) bool {
 	if cur == nil || rec == nil {
 		return false
@@ -462,21 +446,12 @@ func mqttIsActionTokenAcquisition(cur, rec *mqttInflightRecord) bool {
 	if mqttClearsCancellation(cur, rec) {
 		want.Cancelled, want.CancelOrigin = false, _EMPTY_
 	}
-	if cur.State == mqttInflightPubRelIntended && rec.State == mqttInflightPubRelReady &&
-		rec.PubRelDurable != _EMPTY_ && rec.PubRelStreamSeq != 0 &&
-		(cur.PubRelDurable == _EMPTY_ || cur.PubRelDurable == rec.PubRelDurable) &&
-		(cur.PubRelStreamSeq == 0 || cur.PubRelStreamSeq == rec.PubRelStreamSeq) {
-		want.State = mqttInflightPubRelReady
-		want.PubRelDurable = rec.PubRelDurable
-		want.PubRelStreamSeq = rec.PubRelStreamSeq
-	}
 	return want == *rec
 }
 
 // mqttActionKindRegisterState is the one statement of which register step an acquisition of each
 // packet may ride on (issue #107 row 2): a PUBLISH action on a slot still at `publish`, a PUBREL action
-// on a `pubrel_ready` slot or — the direct arrow — a `pubrel_intended` slot it moves to
-// `pubrel_ready`. The composer asks it before building the token member and the write boundary asks
+// on a `pubrel_ready` slot. The composer asks it before building the token member and the write boundary asks
 // it again of the member it is handed, so a PUBREL lease cannot be installed on a PUBLISH slot, nor
 // the reverse, by a batch the composer never built.
 func mqttActionKindRegisterState(kind mqttActionKind, from, to mqttInflightState) error {
@@ -486,8 +461,7 @@ func mqttActionKindRegisterState(kind mqttActionKind, from, to mqttInflightState
 			return nil
 		}
 	case mqttActionPubRel:
-		if to == mqttInflightPubRelReady &&
-			(from == mqttInflightPubRelReady || from == mqttInflightPubRelIntended) {
+		if from == mqttInflightPubRelReady && to == mqttInflightPubRelReady {
 			return nil
 		}
 	}
@@ -578,7 +552,7 @@ func (jsa *mqttJSA) checkActionTokenMembers(a *mqttTransitionAttempt, extra []mq
 		}
 		// AN ACKNOWLEDGEMENT RE-PHASE PRESERVES the occupant's token, it does not install one
 		// (issue #107 row 3). checkAckPhaseAdvanceMembers proves rec is the occupant with only its
-		// state moved, so the token in a pubrel_intended body is the lease already acquired,
+		// state moved, so the token in a pubrel_ready body is the lease already acquired,
 		// not a new one — this rule is about INSTALLATION and must not fire on it.
 		if a.Kind == mqttTransitionAdvanceExchange && mqttAdvanceKindSlotState(rec) {
 			continue
@@ -809,7 +783,7 @@ func (jsa *mqttJSA) checkAckPhaseAdvanceMembers(a *mqttTransitionAttempt, extra 
 			continue
 		}
 		// THE SLOT STATE ANSWERS THE EXCHANGE PHASE, from the slot's own origin (mqttAckSlotArrow):
-		// a PUBLISH ending takes publish_terminal, a successful PUBREC pubrel_intended, a PUBCOMP
+		// a PUBLISH ending takes publish_terminal, a successful PUBREC pubrel_ready, a PUBCOMP
 		// pubrel_terminal. A PUBLISH pending-drain ending has no slot arrow and is refused here.
 		if want, _ := mqttAckExchangeOrigin(cur.State); pred != want {
 			return fmt.Errorf("transition %q re-phases a %q slot on %q beside an exchange standing at phase %d, "+

@@ -25,13 +25,13 @@ import (
 // fenced by its own CAS, and no authority member: so it can never be what defeats the next
 // admission's authority CAS.
 
-// testCompletionWorld is one admitted QoS 2 obligation on a bootstrapped authority.
+// testCompletionWorld is one admitted stored QoS 2 obligation on a bootstrapped authority.
 func testCompletionWorld(t *testing.T, client string) (*testOutboundEnv, func(), string) {
 	t.Helper()
 	e, done := testNewEnv(t, client)
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	return e, done, testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	return e, done, nonce
 }
 
 // testComposeAck composes, without sending, the PUBREC advance of exchange nonce as the
@@ -51,10 +51,18 @@ func testComposeAck(t *testing.T, e *testOutboundEnv, nonce string, to mqttExcha
 	if al.status != mqttOutboundValid {
 		t.Fatalf("the authority does not load: status %v", al.status)
 	}
-	tr, err := mqttAdvanceExchangeAckTransition(al.rec, al.seq, &mqttAdvanceExchangeAckRequest{
+	req := &mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: mqttNewInflightNonce(), Op: "op-ack",
 		Gen: testGen, Nonce: nonce, To: to, Acq: reg.Acq, Register: reg, RegisterSeq: smsg.Sequence,
-	}, x, xSeq)
+		RelID: mqttNewInflightNonce(),
+	}
+	if reg.Payload != _EMPTY_ { // a stored delivery; a shared QoS 1 one keeps its message at its source
+		var merr error
+		if req.Manifest, req.ManifestSeq, merr = jsa.loadRetainedManifest(e.id, e.epoch, testGen, reg.Payload); merr != nil {
+			t.Fatalf("reading the manifest of exchange %q's copy: %v", nonce, merr)
+		}
+	}
+	tr, err := mqttAdvanceExchangeAckTransition(al.rec, al.seq, req, x, xSeq)
 	if err != nil {
 		t.Fatalf("composing the advance: %v", err)
 	}
@@ -129,7 +137,7 @@ func TestCompletionWritesNoOutcome(t *testing.T) {
 	if _, _, st := jsa.loadTransitionOutcome(e.id, e.epoch, attempt.Scope, attempt.Txn); st != mqttOutboundAbsent {
 		t.Fatalf("the advance's outcome reads %v, want absent: it writes none", st)
 	}
-	second := testAdmitOn(t, e, "txn-adm-2", 8, "inc-src")
+	second, _, _, _ := testAdmitQoS(t, e, "txn-adm-2", 8, 2)
 	unsent := testComposeAck(t, e, second, mqttExchangePubRecObserved)
 	if aerr := jsa.abortTransition(unsent.Attempt, nil); aerr == nil || !strings.Contains(aerr.Error(), "writes no receipt") {
 		t.Fatalf("an abort of an advance was not refused for its missing receipt: %v", aerr)
@@ -154,7 +162,7 @@ func TestCompletionLandsOverAMovedAuthority(t *testing.T) {
 		}
 		paused = true
 		before := jsa.loadOutboundAuthority(e.id, e.epoch)
-		testAdmitOn(t, e, "txn-adm-2", 8, "inc-src")
+		testAdmitQoS(t, e, "txn-adm-2", 8, 2)
 		moved = jsa.loadOutboundAuthority(e.id, e.epoch).seq != before.seq
 		return send()
 	})

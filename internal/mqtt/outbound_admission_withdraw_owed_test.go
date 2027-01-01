@@ -61,8 +61,8 @@ func testRunSingleUnread(t *testing.T, clientID string, o testSingleUnreadOpts) 
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	f := &testSingleUnread{e: e, dur: testRealPubRelSrcDur, sseq: testRealPubRelSrcSeq}
-	e.admissionPrerequisites(t, f.dur, 2)
+	f := &testSingleUnread{e: e, dur: testSharedSrcDur, sseq: testSharedSrcSeq}
+	e.admissionPrerequisites(t, f.dur, 1)
 	e.sess.mu.Lock()
 	pi, isNew := e.sess.trackPublish(f.dur, testInflightAckSubject(f.dur, f.sseq, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
@@ -132,7 +132,7 @@ func testRunSingleUnread(t *testing.T, clientID string, o testSingleUnreadOpts) 
 		e.asm.testWithdrawUnsent = nil
 		e.asm.mu.Unlock()
 	})
-	f.stored = e.sess.admitInflightPublish(e.c, pi, 2, f.dur, f.sseq, f.nonce, nil)
+	f.stored = e.admitTracked(t, pi, f.dur, f.sseq, f.nonce, nil)
 	if msg, _ := fixtureErr.Load().(string); msg != "" {
 		t.Fatalf("fixture: %s", msg)
 	}
@@ -168,22 +168,45 @@ func (f *testSingleUnread) requireQueued(t *testing.T) *mqttWithdrawOwed {
 	return w
 }
 
+// testRequireSharedDependant asserts whether the shared exchange x still withholds the release of the
+// acquisition it depends on, by the release's own enumeration: a shared delivery holds no resource.
+func testRequireSharedDependant(t *testing.T, jsa *mqttJSA, x *mqttOutboundExchange, standing bool) {
+	t.Helper()
+	if x == nil || x.SharedAcq == nil {
+		t.Fatalf("fixture: the obligation depends on no acquisition, so its release proves nothing: %+v", x)
+	}
+	census, err := mqttTraverseGenerationInventory(jsa, nil, x.ID, x.Epoch, x.Gen, nil)
+	if err != nil || len(census.uncertain) != 0 {
+		t.Fatalf("the generation's inventory does not read whole: %+v (%v)", census, err)
+	}
+	owes := false // as sharedReleaseDependants judges each exchange of the acquisition
+	for _, o := range census.live {
+		owes = owes || o.Nonce == x.Nonce && o.SharedAcq != nil && *o.SharedAcq == *x.SharedAcq && o.Phase == mqttExchangePublish
+	}
+	if owes != standing {
+		t.Fatalf("exchange %q withholds the release of its acquisition: %v, want %v", x.Nonce, owes, standing)
+	}
+	if rerr := jsa.sharedReleaseDependants(x.ID, x.Epoch, x.Gen, *x.SharedAcq); standing && !errors.Is(rerr, errMQTTSharedReleaseWithheld) {
+		t.Fatalf("the acquisition's release answers %v, want it withheld", rerr)
+	}
+}
+
 // requireWithdrawnOnRelease releases the dispatcher and waits for the withdrawal: the exchange
-// ends WithdrawnUnsent, its holds and its ledger charge go, the register is this allocation's
-// tombstone.
+// ends WithdrawnUnsent, its dependency on the group's acquisition and its ledger charge go, the
+// register is this allocation's tombstone.
 func (f *testSingleUnread) requireWithdrawnOnRelease(t *testing.T) {
 	t.Helper()
 	x := f.fix().exchange(t)
 	if x == nil || x.Phase != mqttExchangePublish {
 		t.Fatalf("the exchange did not stand at Publish before the retry: %+v", x)
 	}
-	testRequireHolds(t, &f.e.asm.jsa, x, true)
+	testRequireSharedDependant(t, &f.e.asm.jsa, x, true)
 	f.release()
 	waitFor(t, "the dispatcher to withdraw the cancelled admission", func() bool {
 		x, _, err := f.e.asm.jsa.loadOutboundExchange(f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen, f.lin)
 		return err == nil && x != nil && x.Phase == mqttExchangeWithdrawnUnsent && testOwedWithdrawal(f.e, f.lin) == nil
 	})
-	testRequireHolds(t, &f.e.asm.jsa, f.fix().exchange(t), false)
+	testRequireSharedDependant(t, &f.e.asm.jsa, f.fix().exchange(t), false)
 	if cur, _ := f.fix().register(t); cur == nil || !cur.Cancelled || cur.Nonce != f.nonce || cur.Lin != f.lin {
 		t.Errorf("the register is not this allocation's cancellation tombstone: %+v", cur)
 	}
@@ -281,7 +304,7 @@ func TestACancelledReplacementWithheldOverAnUnreadableMarkerIsWithdrawnByTheDisp
 		before: func(f *testSingleUnread) {
 			e := f.e
 			occupant = mqttNewInflightNonce()
-			e.landAdmission(t, f.pi, 2, f.dur, f.sseq, occupant)
+			e.landAdmission(t, f.pi, 1, f.dur, f.sseq, occupant)
 			e.asm.mu.Lock()
 			e.asm.testCustodyResolve = func(*mqttTransitionHandle, string) (mqttTransitionVerdict, bool) {
 				return mqttTransitionUnresolved, true
@@ -377,7 +400,7 @@ func TestAnUnsettledAttemptIsSettledBeforeItsWithdrawal(t *testing.T) {
 		x, _, err := f.e.asm.jsa.loadOutboundExchange(f.e.sess.id, f.e.asm.sessStreamEpoch, f.gen, f.lin)
 		return err == nil && x != nil && x.Phase == mqttExchangeWithdrawnUnsent && testOwedWithdrawal(f.e, f.lin) == nil
 	})
-	testRequireHolds(t, &f.e.asm.jsa, f.fix().exchange(t), false)
+	testRequireSharedDependant(t, &f.e.asm.jsa, f.fix().exchange(t), false)
 }
 
 // TestOnlyAFreshLineageAttemptOwesAWithdrawal pins the helper's evidence: a cancelled allocation
@@ -397,7 +420,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 		sseq++ // each allocation is of its own message: the mapping of an earlier one still stands
 		e.sess.mu.Lock()
 		defer e.sess.mu.Unlock()
-		dur := testRealPubRelSrcDur
+		dur := testSharedSrcDur
 		pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
 		if pi == 0 || !isNew {
 			t.Fatalf("trackPublish: pi=%d new=%v", pi, isNew)
@@ -424,7 +447,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 	t.Run("an inherited lineage owes none", func(t *testing.T) {
 		pi, nonce, subject, gen := cancelled(t, true, mqttCustodyAttempt{handle: &mqttTransitionHandle{}, lin: "inherited-" + nuid.Next()})
 		before := owed()
-		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testRealPubRelSrcDur, 0, nonce)
+		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testSharedSrcDur, 0, nonce)
 		if got := owed(); got != before {
 			t.Errorf("an inherited lineage's attempt queued %d withdrawal(s)", got-before)
 		}
@@ -434,7 +457,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 		pi, nonce, subject, gen := cancelled(t, true, mqttCustodyAttempt{handle: &mqttTransitionHandle{}, lin: inherited})
 		e.sess.recordWithdrawOwedUnlessPending(gen, "elsewhere", "another-allocation", inherited, mqttLicenceOf(e.c))
 		standing := testOwedWithdrawal(e, inherited)
-		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testRealPubRelSrcDur, 0, nonce)
+		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testSharedSrcDur, 0, nonce)
 		if got := testOwedWithdrawal(e, inherited); got != standing || got.nonce != "another-allocation" {
 			t.Errorf("the standing record was replaced: %+v", got)
 		}
@@ -442,7 +465,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 	t.Run("no custody admission owes none", func(t *testing.T) {
 		pi, nonce, subject, gen := cancelled(t, false)
 		before := owed()
-		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testRealPubRelSrcDur, 0, nonce)
+		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testSharedSrcDur, 0, nonce)
 		if got := owed(); got != before {
 			t.Errorf("an allocation with no custody admission queued %d withdrawal(s)", got-before)
 		}
@@ -453,7 +476,7 @@ func TestOnlyAFreshLineageAttemptOwesAWithdrawal(t *testing.T) {
 		e.sess.mu.Lock()
 		e.sess.custody.recordAttempt(gen, nonce, mqttCustodyAttempt{handle: &mqttTransitionHandle{}, lin: lin})
 		e.sess.mu.Unlock()
-		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testRealPubRelSrcDur, 0, nonce)
+		e.sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(e.c), gen, subject, pi, testSharedSrcDur, 0, nonce)
 		if w := testOwedWithdrawal(e, lin); w == nil || w.nonce != nonce || w.subject != subject {
 			t.Errorf("a fresh lineage's unsettled attempt queued no withdrawal: %+v", w)
 		}
@@ -608,7 +631,7 @@ func TestTheSettleFirstStepRotatesOverTheUnsettledAttempts(t *testing.T) {
 		e.asm.mu.Unlock()
 	})
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, 7, 1), mqttOfferOrigin{})
+	pi, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, 7, 1), mqttOfferOrigin{})
 	if pi == 0 || !isNew {
 		e.sess.mu.Unlock()
 		t.Fatalf("trackPublish: pi=%d new=%v", pi, isNew)

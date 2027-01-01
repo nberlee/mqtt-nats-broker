@@ -69,6 +69,42 @@ func testInflightSubscriber(t *testing.T, o *Options, clientID string, qos byte)
 	return c, r
 }
 
+// testInflightLoseSourceAcks loses every source acknowledgement of sess until restore: land, where given,
+// is called with its subject in place of the send (sess.mu held), and its confirmation never comes. The
+// hook is process-global, so a test using it is not parallel.
+func testInflightLoseSourceAcks(sess *mqttSession, land func(reply string)) (lost *atomic.Int64, restore func()) {
+	sess.mu.Lock()
+	idHash := sess.idHash
+	sess.mu.Unlock()
+	lost = new(atomic.Int64)
+	prev := mqttTestSourceAckDropHook.Get()
+	mqttTestSourceAckDropHook.Set(func(reply string) bool {
+		if !strings.Contains(reply, idHash) {
+			return prev != nil && prev(reply)
+		}
+		if land != nil {
+			land(reply)
+		}
+		lost.Add(1)
+		return true
+	})
+	return lost, sync.OnceFunc(func() { mqttTestSourceAckDropHook.Set(prev) })
+}
+
+// testInflightWaitWindowEmpty waits until the session's QoS 2 window holds nothing, in memory and stored.
+func testInflightWaitWindowEmpty(t *testing.T, sess *mqttSession) {
+	t.Helper()
+	checkFor(t, 15*time.Second, 20*time.Millisecond, func() error {
+		if n := testWindowEntries(sess); n != 0 {
+			return fmt.Errorf("the QoS 2 window still holds %d exchange(s)", n)
+		}
+		return nil
+	})
+	if w := testStoredWindow(t, sess); len(w.E) != 0 {
+		t.Fatalf("the stored QoS 2 window still names %+v", w.E)
+	}
+}
+
 // testInflightReconnect reattaches to a persistent session, expecting Session
 // Present.
 func testInflightReconnect(t *testing.T, o *Options, clientID string) (net.Conn, *mqttReader) {
@@ -138,11 +174,8 @@ func TestMQTTInflightQoS1IdentifierSurvivesRestart(t *testing.T) {
 	testMQTTFlush(t, sub, nil, subr)
 }
 
-// The same for QoS 2, stopped before PUBREC: the PUBLISH phase is the half the
-// register owns, and the whole exchange then completes under that one identifier.
-//
-// Mutation check: as above; also, removing the register write from
-// mqttDeliverMsgCbQoS12 leaves nothing to recover and the identifier changes.
+// The same for QoS 2, stopped before PUBREC: the session's QoS 2 window holds the exchange, and it
+// then completes under that one identifier.
 func TestMQTTInflightQoS2IdentifierSurvivesRestartBeforePubRec(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -192,15 +225,9 @@ func TestMQTTInflightQoS2IdentifierSurvivesRestartBeforePubRec(t *testing.T) {
 	testMQTTFlush(t, sub, nil, subr)
 }
 
-// Past PUBREC the identifier's authority is the stored PUBREL, which already
-// survived restarts. This pins that behavior alongside the new one — and pins the
-// LATENT COLLISION the barrier closes: pendingPubRel used to be empty until the
-// PUBREL callback replayed a record, so a fresh delivery arriving first could be
-// allocated the very identifier the unreplayed PUBREL owned.
-//
-// Mutation check: drop the pendingPubRel reservation loop from
-// recoverInflightRegisters and the fresh QoS 1 delivery below collides with the
-// PUBREL's identifier.
+// Past PUBREC the session's QoS 2 window owns the identifier, and a fresh delivery
+// arriving first after a restart is not allocated the identifier of a PUBREL the
+// client has not answered.
 func TestMQTTInflightPubRelIdentifierReservedAcrossRestart(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -217,7 +244,7 @@ func TestMQTTInflightPubRelIdentifierReservedAcrossRestart(t *testing.T) {
 
 	relPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("first"))
 	// PUBREC it, take the PUBREL, and never PUBCOMP: the exchange is now past PUBREC
-	// with a durable PUBREL record owning relPI.
+	// and its window entry owns relPI.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, relPI)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, relPI)
 	sub.Close()
@@ -268,7 +295,7 @@ func TestMQTTInflightPubRelIdentifierReservedAcrossRestart(t *testing.T) {
 	}
 }
 
-// A register that outlived its exchange — the delete was lost — must not survive the
+// A register that outlived its exchange (the delete was lost) must not survive the
 // next resume, and must not leave a phantom in-flight delivery behind.
 //
 // The phantom is the real damage, and it is what this test asserts. A completed
@@ -295,7 +322,8 @@ func TestMQTTInflightStaleRegisterLeavesNoPhantomSlot(t *testing.T) {
 	ci := &mqttV5ConnInfo{clientID: "inflight-complete", props: props}
 	sub, subr := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, subr)
-	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
+	// A shared QoS 1 delivery is the one with a register over its source.
+	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "$share/g/foo", opts: 1}})
 
 	// Suppress every register delete, so the register outlives the exchange exactly
 	// as a lost delete would leave it.
@@ -307,13 +335,11 @@ func TestMQTTInflightStaleRegisterLeavesNoPhantomSlot(t *testing.T) {
 	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "pub-complete", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("first"), nil)
+	testMQTTPubV5Props(t, pub, pubr, 1, false, 1, "foo", []byte("first"), nil)
 
 	_, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("first"))
 	// Complete the exchange in full.
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
 
 	// The register really did survive, or the test proves nothing below.
@@ -348,11 +374,9 @@ func TestMQTTInflightStaleRegisterLeavesNoPhantomSlot(t *testing.T) {
 	pub, pubr = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "pub-complete-2", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("second"), nil)
+	testMQTTPubV5Props(t, pub, pubr, 1, false, 1, "foo", []byte("second"), nil)
 	_, got := testMQTTReadPublishV5(t, subr, "foo", []byte("second"))
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, got)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, got)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, got)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, sub, got)
 	testMQTTFlush(t, sub, nil, subr)
 
 	// And the stale register is gone rather than accumulating.
@@ -362,40 +386,25 @@ func TestMQTTInflightStaleRegisterLeavesNoPhantomSlot(t *testing.T) {
 // A QoS 2 source acknowledgement that cannot be CONFIRMED must not produce a second
 // PUBLISH for the same message.
 //
-// At PUBREC the source's PUBLISH-phase entry — and its cpending link — are removed. If
-// the ack is then unproven the source may still be pending, so JetStream re-offers it;
-// with the link gone that redelivery misses the usedForPubRel guard, allocates a fresh
-// identifier and re-sends the payload of an exchange already past PUBREC. The client
-// would then hold the same message under two identifiers, and complete only one.
-//
-// Mutation check: remove the retireSourceLocked call from the unproven-ack branch
-// of mqttProcessPublishReceived and a second PUBLISH arrives below.
+// The acknowledgement goes out when the client's PUBCOMP ends the exchange. If it is lost
+// the source may still be pending, so JetStream re-offers it; were the exchange forgotten,
+// that re-offer would be allocated a fresh identifier and re-send a payload the client has
+// completed. So the window keeps the exchange, in memory and stored, until its source is
+// settled, and declines the re-offer.
 func TestMQTTInflightUnprovenSourceAckSendsNoSecondPublish(t *testing.T) {
-	t.Parallel()
+	// NOT parallel: the acknowledgement hook is process-global.
 	o := testMQTTDefaultOptions()
-	// The DEFAULT AckWait, deliberately long: the retirement is transient by design —
-	// the settling redelivery removes it — so a short AckWait would race every assertion
-	// below against that redelivery. The redelivery itself, and the removal it causes,
-	// are covered by TestMQTTInflightRetiredSourceSurvivesRestart.
+	// The DEFAULT AckWait, deliberately long: no re-offer and no repeated PUBREL arrives
+	// while the states below are read. The re-offer after a restart is
+	// TestMQTTInflightRetiredSourceSurvivesRestart's.
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
 	sub, subr := testInflightSubscriber(t, o, "inflight-unproven", 2)
 	defer sub.Close()
-
-	// Fail the confirmation of the source ack, and suppress the real ack with it: this
-	// is the state where the ack genuinely did not land.
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-unproven")
-	// Atomic because the hook fires on the broker's delivery goroutine while the
-	// assertion below reads it from the test's: a plain counter is a data race, and the
-	// read raced the increment.
-	var confirms atomic.Int64
-	asm.mu.Lock()
-	asm.testInflightSourceAck = func(string) error {
-		confirms.Add(1)
-		return errors.New("test: source acknowledgement not confirmed")
-	}
-	asm.mu.Unlock()
+	sess := testInflightSession(t, s, "inflight-unproven")
+	confirms, restore := testInflightLoseSourceAcks(sess, nil)
+	defer restore()
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-unproven", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -404,12 +413,27 @@ func TestMQTTInflightUnprovenSourceAckSendsNoSecondPublish(t *testing.T) {
 
 	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	// The exchange still advances: the PUBREL is stored and delivered.
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	// POLLED, not read once. The confirmation runs on the broker's delivery goroutine and
-	// nothing orders it against the PUBREL this test just read, so a single read asserts a
-	// cross-goroutine ordering the code does not establish — it merely usually wins. A
-	// paired soak caught it failing under load while the log showed the hook had fired.
+
+	// What the exchange at pi owes the client, and the source it names.
+	owes := func() (key mqttDeferredKey, pubRels int, completed bool) {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		e := sess.win.t.byPI[pi]
+		if e == nil {
+			t.Fatalf("the window holds nothing at identifier %d: a re-offer of its source would be sent "+
+				"again under another identifier", pi)
+		}
+		return e.key(), e.pubrels + e.debt, e.completed
+	}
+	key, pubRels, completed := owes()
+	if pubRels == 0 || completed {
+		t.Fatalf("identifier %d must still owe a PUBREL", pi)
+	}
+
+	// The exchange completes under its original identifier...
+	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
+	testMQTTFlush(t, sub, nil, subr)
 	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
 		if confirms.Load() == 0 {
 			return fmt.Errorf("the confirmed source acknowledgement was never attempted")
@@ -417,101 +441,43 @@ func TestMQTTInflightUnprovenSourceAckSendsNoSecondPublish(t *testing.T) {
 		return nil
 	})
 
-	// The source is unacknowledged, so JetStream will re-offer it. What must stop that
-	// re-offer becoming a second PUBLISH is the source being RETIRED — a fact recorded
-	// against the source, not against the identifier, so that it outlives the
-	// identifier's bookkeeping.
-	//
-	// Asserted on the state rather than by watching the wire: PUBREL redeliveries
-	// legitimately arrive here too (the client has not sent PUBCOMP, so [MQTT-4.4.0-1]
-	// has the server re-send them), so a "nothing arrives" window would be both wrong
-	// and timing-dependent.
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-unproven"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatalf("no resident session for the subscriber")
+	// ...and the source stays the window's ACROSS the PUBCOMP, so its re-offer is declined.
+	if _, pubRels, completed = owes(); pubRels != 0 || !completed {
+		t.Fatalf("PUBCOMP must clear the pending PUBREL for identifier %d (%d owed)", pi, pubRels)
 	}
-	// Polled, not sampled: the PUBREL read above is satisfied by an ASYNCHRONOUS
-	// delivery callback, so it does not order this connection against the readLoop frame
-	// that retires the source.
-	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		if len(sess.srcAckOwed) != 1 {
-			return fmt.Errorf("the source of identifier %d must be retired (%d retired): otherwise its redelivery "+
-				"re-sends the payload of an exchange already past PUBREC", pi, len(sess.srcAckOwed))
-		}
-		return nil
-	})
 	sess.mu.Lock()
-	_, owesPubRel := sess.pendingPubRel[pi]
-	idHash, gen := sess.idHash, sess.gen
+	owned, acknowledge := sess.offerToWindowLocked(key.jsDur, key.sseq, testInflightAckSubject(key.jsDur, key.sseq, 2), nil)
 	sess.mu.Unlock()
-	if !owesPubRel {
-		t.Fatalf("identifier %d must still owe a PUBREL", pi)
+	if !owned || acknowledge {
+		t.Fatalf("a re-offer of the completed exchange's source: owned %v, acknowledged as over %v; want it declined", owned, acknowledge)
 	}
 
-	// The exchange completes under its original identifier...
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-	testMQTTFlush(t, sub, nil, subr)
-
-	// ...and the source stays retired ACROSS the PUBCOMP that removed the identifier's
-	// bookkeeping, which is the half an identifier-keyed suppression would lose.
-	sess.mu.Lock()
-	stillRetired := len(sess.srcAckOwed)
-	_, stillPubRel := sess.pendingPubRel[pi]
-	sess.mu.Unlock()
-	if stillPubRel {
-		t.Fatalf("PUBCOMP must clear the pending PUBREL for identifier %d", pi)
-	}
-	if stillRetired != 1 {
-		t.Fatalf("the source must stay retired after PUBCOMP (%d retired)", stillRetired)
-	}
-
-	// And the durable half is on the register, which is what carries the retirement
-	// across a restart.
-	rec, _, err := asm.jsa.loadInflightRecord(mqttInflightSubject(idHash, gen, pi))
-	if err != nil {
-		t.Fatalf("load the register: %v", err)
-	}
-	if rec == nil || !rec.Retired {
-		t.Fatalf("the register must be marked retired, got %+v", rec)
+	// And the durable half is the stored window, which carries it across a restart.
+	if w := testStoredWindow(t, sess); len(w.E) != 1 || w.E[0].P != pi || w.E[0].S != mqttQoS2WinReleased ||
+		w.E[0].U != key.jsDur || w.E[0].Q != key.sseq {
+		t.Fatalf("the stored window must name the exchange past PUBREC, got %+v", w.E)
 	}
 }
 
-// A retired source stays retired ACROSS A RESTART: the completed payload is never
-// re-sent, and the source is settled on the new broker.
+// A completed exchange whose source was never acknowledged keeps that source ACROSS A
+// RESTART: the completed payload is never re-sent, and the source is settled on the new broker.
 //
-// This is the case a memory-only retirement loses. Leaving the source deliberately
-// unacknowledged is what makes the window reachable at all, so the retirement has to be
-// on the register: without it the resume sees an ordinary PUBLISH-phase register over a
-// live source — indistinguishable from a delivery that never reached PUBREC — and
-// re-sends a payload the client has already completed.
-//
-// Mutation check: drop the Retired mark (make markInflightRegisterRetired a no-op, or
-// stop routing retired registers in recoverInflightRegisters) and the PUBLISH assertion
-// below fires.
+// This is the case a memory-only record loses: without the stored window entry the resume
+// would be offered a source it knows nothing of and would re-send a payload the client has
+// already completed. The entry says the exchange is past PUBREC and not that its PUBCOMP
+// came, so the new broker sends the PUBREL once more ([MQTT-4.4.0-1]), and only that.
 func TestMQTTInflightRetiredSourceSurvivesRestart(t *testing.T) {
-	t.Parallel()
+	// NOT parallel: the acknowledgement hook is process-global.
 	o := testMQTTDefaultOptions()
-	// Long enough that JetStream does not redeliver the source between PUBREC and the register
-	// read below even under suite load: a redelivery in that window reaches the retired-source
-	// settlement, which acknowledges it WITH confirmation and releases the register — correct,
-	// and the end of the state this test stages before the restart. 3 s still lost that race
-	// under a memory-starved -race shard.
-	o.MQTT.AckWait = 10 * time.Second
+	// Long enough that no repeated PUBREL reaches the client before its PUBCOMP under suite load.
+	o.MQTT.AckWait = 3 * time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
 	sub, subr := testInflightSubscriber(t, o, "inflight-retired-restart", 2)
-
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-retired-restart")
-	asm.mu.Lock()
-	asm.testInflightSourceAck = func(string) error {
-		return errors.New("test: source acknowledgement not confirmed")
-	}
-	asm.mu.Unlock()
+	sess := testInflightSession(t, s, "inflight-retired-restart")
+	_, restore := testInflightLoseSourceAcks(sess, nil)
+	defer restore()
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-retired-restart", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -525,211 +491,57 @@ func TestMQTTInflightRetiredSourceSurvivesRestart(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
 
-	// The retirement must be durable, or the restart below proves nothing.
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-retired-restart"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatalf("no resident session for the subscriber")
-	}
-	sess.mu.Lock()
-	idHash, gen := sess.idHash, sess.gen
-	sess.mu.Unlock()
-	rec, _, err := asm.jsa.loadInflightRecord(mqttInflightSubject(idHash, gen, pi))
-	if err != nil {
-		t.Fatalf("load the register: %v", err)
-	}
-	if rec == nil || !rec.Retired {
-		t.Fatalf("the register must be marked retired before the restart, got %+v", rec)
+	// The entry must be durable, or the restart below proves nothing.
+	if w := testStoredWindow(t, sess); len(w.E) != 1 || w.E[0].P != pi || w.E[0].S != mqttQoS2WinReleased {
+		t.Fatalf("the stored window must name the exchange past PUBREC before the restart, got %+v", w.E)
 	}
 	sub.Close()
 
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
+	restore()
 
 	sub, subr = testInflightReconnect(t, o, "inflight-retired-restart")
 	defer sub.Close()
+	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
+	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 
 	// The source is still unacknowledged, so the new broker is offered it. It must
 	// discard and settle it, never deliver it: the client completed this exchange.
 	testMQTTExpectNothingFor(t, subr, 3*o.MQTT.AckWait)
 
-	// And the register is gone, because the source has been settled.
-	testInflightWaitNoRegisters(t, testMQTTGetAccountSessionManager(t, s, "inflight-retired-restart"), idHash, gen)
-}
-
-// A retirement whose DURABLE mark cannot be written does not become a residual: its
-// exchange's PUBREL is not acknowledged away while it is the only other evidence, so a
-// restart still suppresses the completed payload.
-//
-// This is the hole a best-effort mark leaves. With the mark failing and the PUBREL acked
-// away regardless, a restart sees an unmarked register over a live source —
-// indistinguishable from a delivery that never reached PUBREC — and re-sends it.
-// Withholding that acknowledgement keeps the PUBREL, which recovery reads as proof the
-// exchange is past PUBREC, and which it then converts into the mark it could not write
-// earlier.
-//
-// Mutation check: ack the PUBREL unconditionally in mqttProcessPubComp (drop the
-// insecure-retirement guard) and the PUBLISH assertion below fires.
-func TestMQTTInflightUnmarkableRetirementKeepsPubRelEvidence(t *testing.T) {
-	t.Parallel()
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, subr := testInflightSubscriber(t, o, "inflight-unmarkable", 2)
-
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-unmarkable")
-	asm.mu.Lock()
-	// The source acknowledgement cannot be confirmed, AND the register cannot be marked.
-	asm.testInflightSourceAck = func(string) error {
-		return errors.New("test: source acknowledgement not confirmed")
-	}
-	// Only the RETIREMENT write fails; the delivery's own register must still be
-	// written, or nothing is ever sent and the test proves nothing.
-	asm.testInflightStore = func(subject string, expectSeq uint64, r *mqttInflightRecord) (uint64, error) {
-		if r != nil && r.Retired {
-			return 0, errors.New("test: retirement store refused")
-		}
-		return asm.jsa.storeInflightCAS(subject, expectSeq, r)
-	}
-	asm.mu.Unlock()
-
-	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-unmarkable", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer pub.Close()
-	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
-
-	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	// The client completes the exchange. Its PUBREL must NOT be acknowledged away, because
-	// the retirement is not durable. No flush here: a withheld acknowledgement means the
-	// PUBREL is redelivered, so the next packet on the wire is not a PINGRESP.
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-unmarkable"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatalf("no resident session for the subscriber")
-	}
-	sess.mu.Lock()
-	pubRelSubject := sess.pubRelSubject
-	sess.mu.Unlock()
-
-	// Wait for the PUBCOMP to have been processed, observed as the REDELIVERED PUBREL
-	// arriving on the wire. That is the direct evidence the acknowledgement was withheld,
-	// and it is why it is not observed as the pending entry going away: a withheld
-	// exchange deliberately KEEPS its entry, so the identifier and the Receive Maximum
-	// slot stay reserved. Freeing them and then withholding would let a wrap-around
-	// re-mint track a different PUBREL under this identifier, and mqttDeliverPubRelCb's
-	// duplicate branch would then acknowledge the original — the very record this test is
-	// about — away.
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	sess.mu.Lock()
-	_, stillReserved := sess.pendingPubRel[pi]
-	sess.mu.Unlock()
-	if !stillReserved {
-		t.Fatal("the withheld exchange released its packet identifier; a redelivery of this same PUBREL " +
-			"can now be acknowledged away as a duplicate of whatever re-minted it")
-	}
-	if _, err := asm.jsa.loadNextMsgFromSeq(mqttOutStreamName, pubRelSubject, 1); err != nil {
-		t.Fatalf("the PUBREL record must be kept while the retirement is not durable: %v", err)
-	}
-	sub.Close()
-
-	// Let the register store work again, so the restart can convert the evidence.
-	asm.mu.Lock()
-	asm.testInflightStore = nil
-	asm.mu.Unlock()
-
-	s = testInflightRestart(t, s, o)
-	defer testMQTTShutdownServer(s)
-
-	sub, subr = testInflightReconnect(t, o, "inflight-unmarkable")
-	defer sub.Close()
-
-	// The completed payload must not come back. A PUBREL redelivery may (the new broker
-	// re-establishes the PUBREL path), so only a PUBLISH is a failure.
-	deadline := time.Now().Add(3 * o.MQTT.AckWait)
-	for time.Now().Before(deadline) {
-		if err := sub.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
-			t.Fatalf("set read deadline: %v", err)
-		}
-		var buf [256]byte
-		n, rerr := subr.reader.Read(buf[:])
-		for i := 0; i < n; i++ {
-			if buf[i]&mqttPacketMask == mqttPacketPub && i == 0 {
-				t.Fatalf("a completed QoS 2 payload was re-sent after the restart: %v", buf[:n])
-			}
-		}
-		if rerr != nil {
-			var netErr net.Error
-			if errors.As(rerr, &netErr) && netErr.Timeout() {
-				continue
-			}
-			t.Fatalf("connection ended while watching for a duplicate: %v", rerr)
-		}
-	}
-	if err := sub.SetReadDeadline(time.Time{}); err != nil {
-		t.Fatalf("clear read deadline: %v", err)
-	}
+	// And the exchange is gone, because the source has been settled.
+	testInflightWaitWindowEmpty(t, testInflightSession(t, s, "inflight-retired-restart"))
 }
 
 // An acknowledgement that LANDED but could not be confirmed leaves nothing behind.
 //
 // This is the likeliest shape of an unproven acknowledgement, and treating it as "may
-// still be re-offered" forever is what makes retired state accumulate: nothing would ever
-// re-offer that source, so nothing would ever settle its retirement, and every later
-// resume would re-establish it from its own register. Reading the source resolves the
-// ambiguity instead.
+// still be re-offered" forever is what would make exchanges accumulate: nothing would ever
+// re-offer that source, so nothing would ever settle it, and every later resume would
+// restore its entry. The window acknowledges it again by itself, without an offer, and settles
+// it on that one's confirmation and the consumer's floor ("The QoS 2 window", "A source is
+// settled"); until then the entry stands.
 //
-// "Landed" is ESTABLISHED, not hoped for: the hook makes the real confirmed submission
-// (which bypasses the hook) before reporting the confirmation lost, so the source's ack
-// floor has moved when resolveRetiredSource reads it. A fire-and-forget ack here left
-// that a race against the read.
-//
-// The retirement is asserted BEFORE the PUBCOMP: once the exchange completes, terminal
-// cleanup clears the retirement on its own (clearTerminalRetirementLocked_), which would
-// let the assertion pass with the resolution removed.
-//
-// Mutation check: remove the resolveRetiredSource call from the unproven-acknowledgement
-// branch and the retirement assertion fails.
+// "Landed" is ESTABLISHED, not hoped for: the hook sends the acknowledgement itself and
+// loses only its confirmation.
 func TestMQTTInflightLandedButUnconfirmedAckLeavesNothing(t *testing.T) {
-	t.Parallel()
+	// NOT parallel: the acknowledgement hook is process-global.
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
 	sub, subr := testInflightSubscriber(t, o, "inflight-ambiguous", 2)
 	defer sub.Close()
-
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-ambiguous")
-	var hookCalls atomic.Int32
+	sess := testInflightSession(t, s, "inflight-ambiguous")
 	var landingErr atomic.Pointer[error]
-	asm.mu.Lock()
 	// The acknowledgement LANDS; only its confirmation is lost. That is the ambiguity.
-	asm.testInflightSourceAck = func(ackSubject string) error {
-		hookCalls.Add(1)
-		asm.mu.RLock()
-		sess := asm.sessions["inflight-ambiguous"]
-		asm.mu.RUnlock()
-		var lerr error
-		if sess == nil {
-			lerr = errors.New("no resident session to land the acknowledgement through")
-		} else if r, err := sess.submitSourceAck(ackSubject, true, nil); err != nil {
-			lerr = err
-		} else if !r.positive() {
-			lerr = fmt.Errorf("the acknowledgement was not landed (result %d)", r)
+	lost, restore := testInflightLoseSourceAcks(sess, func(reply string) {
+		if err := s.nrc.Publish(reply, nil); err != nil {
+			landingErr.Store(&err)
 		}
-		if lerr != nil {
-			landingErr.Store(&lerr)
-		}
-		return errors.New("test: confirmation lost, but the acknowledgement landed")
-	}
-	asm.mu.Unlock()
+	})
+	defer restore()
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-ambiguous", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -739,54 +551,42 @@ func TestMQTTInflightLandedButUnconfirmedAckLeavesNothing(t *testing.T) {
 	pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	// PINGREQ/PINGRESP orders the read loop: the PUBREC handler has returned.
+	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
-	if hookCalls.Load() == 0 {
-		t.Fatalf("fixture: the PUBREC never reached the source acknowledgement")
-	}
-	if p := landingErr.Load(); p != nil {
-		t.Fatalf("fixture: the acknowledgement must really land before its confirmation is lost: %v", *p)
-	}
-
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-ambiguous"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatalf("no resident session for the subscriber")
-	}
-	sess.mu.Lock()
-	idHash, gen := sess.idHash, sess.gen
-	sess.mu.Unlock()
-
-	// No retirement is left holding state, before the exchange completes...
-	checkFor(t, 2*time.Second, 10*time.Millisecond, func() error {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		if n := len(sess.srcAckOwed); n != 0 {
-			return fmt.Errorf("%d retirement(s) left behind for a source that was acknowledged", n)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if lost.Load() == 0 {
+			return errors.New("the PUBCOMP has not reached the source acknowledgement")
 		}
 		return nil
 	})
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-	testMQTTFlush(t, sub, nil, subr)
-	// ...and no register either: both would otherwise persist for the life of the session
-	// and be re-established by every resume.
-	testInflightWaitNoRegisters(t, asm, idHash, gen)
+	if p := landingErr.Load(); p != nil {
+		t.Fatalf("fixture: the acknowledgement must really land before its confirmation is lost: %v", *p)
+	}
+	dur := testOnlyConsumerDurable(t, sess)
+	checkFor(t, 5*time.Second, 10*time.Millisecond, func() error {
+		if ci, err := sess.jsa.lookupConsumer(mqttStreamName, dur); err != nil || ci.NumAckPending != 0 || ci.NumPending != 0 {
+			return fmt.Errorf("fixture: the consumer has not taken the acknowledgement: %+v, %v", ci, err)
+		}
+		return nil
+	})
+	if got := testWindowState(sess, pi); got != mqttQoS2WinReleased {
+		t.Fatalf("the exchange stands at %q while no acknowledgement of its source was confirmed, want r", got)
+	}
+	restore()
+
+	// The entry goes, in memory and stored: either would otherwise persist for the life of the
+	// session and be restored by every resume. Nothing offers the source again.
+	testInflightWaitWindowEmpty(t, sess)
 }
 
-// A DRAINED QoS 2 exchange releases its register when it completes, so the drain's
-// consumer does not outlive it and leave a phantom behind.
+// A DRAINED QoS 2 exchange leaves nothing behind when it completes: no entry of the QoS 2
+// window outlives the drain's consumer.
 //
-// The drained branch of the PUBREC path deliberately does not delete the register — the
-// source claim is held until the PUBREL is proven — so the drain owns it and releases it in
-// its finalizer. Left behind, the register outlives the consumer that finishDrainIfEmpty
-// deletes, and the next resume reserves its identifier because a consumer-gone source is
-// deliberately not read as complete. Under a Receive Maximum of 1 that stops the session
-// receiving anything at all, which is what this test measures.
-//
-// Mutation check: remove the register release from finalizeDrainDelivery and the follow-up
-// message never arrives.
-func TestMQTTInflightDrainedQoS2ReleasesRegister(t *testing.T) {
+// Left behind, the entry would be restored by the next resume and keep its identifier and
+// its unit, since nothing re-offers the source of a deleted consumer. Under a Receive
+// Maximum of 1 that stops the session receiving anything at all, which is what this test
+// measures.
+func TestMQTTInflightDrainedQoS2LeavesNoExchangeBehind(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptionsV5()
 	o.MQTT.AckWait = time.Second
@@ -810,25 +610,16 @@ func TestMQTTInflightDrainedQoS2ReleasesRegister(t *testing.T) {
 	// a drain ([MQTT-3.10.4-3]).
 	_, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("first"))
 	testMQTTUnsubV5(t, sub, subr, 2, []string{"foo"})
+	sess := testInflightSession(t, s, "inflight-drained")
+	if got := testWindowState(sess, pi); got != mqttQoS2WinPublish {
+		t.Fatalf("fixture: the started exchange stands at %q in the window, want %q", got, mqttQoS2WinPublish)
+	}
 
 	// Complete the exchange from the drain.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-drained")
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-drained"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatalf("no resident session for the subscriber")
-	}
-	sess.mu.Lock()
-	idHash, gen := sess.idHash, sess.gen
-	sess.mu.Unlock()
-
-	// The drain released the register when the exchange completed.
-	testInflightWaitNoRegisters(t, asm, idHash, gen)
+	testInflightWaitWindowEmpty(t, sess)
 	sub.Close()
 
 	s = testInflightRestart(t, s, o)
@@ -1152,37 +943,23 @@ func TestMQTTInflightReconnectAcceptSaveCreditsInheritedVerdict(t *testing.T) {
 	})
 }
 
-// TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire is issue #94's open item #2 as a
-// client sees it, over a real connection, a real PUBREL consumer and real AckWait.
+// TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire: a slot past PUBREC that carries another
+// incarnation's claim still gets the client its PUBREL. A predecessor's drain leaves that shape: it
+// clears the action fields and leaves its claim behind. With Receive Maximum 1 an exchange refused over
+// it stalls the session completely.
 //
-// The stall: a successor resumes while a predecessor holds a live action on the slot, so
-// recovery correctly withholds the custody transfer. When the predecessor's action later
-// drains it clears the action fields and LEAVES the predecessor's claim behind. Nothing
-// re-runs custody for a connection that is already up, so admission refuses the exchange
-// on every redelivery and the client never receives its PUBREL. With Receive Maximum 1
-// that stalls the session completely.
+// The exchange is a shared QoS 2 delivery, whose slot and message are stored with the session. The
+// foreign claim is INSTALLED on the slot rather than produced by a real takeover, which would exercise
+// the takeover machinery instead. Everything after that is real: the client's duplicate PUBREC requests
+// the PUBREL ([MQTT-4.3.3]), which arrives on the unchanged connection, the client completes the exchange
+// with PUBCOMP, and the identifier's Receive Maximum slot is released for the next message. The request
+// is what drives it: this MQTT 5.0 connection already holds the PUBREL, so it is not resent unasked
+// ([MQTT-4.4.0-1]).
 //
-// The stalled state is INSTALLED on the durable slot rather than produced by a real
-// takeover: that is exactly the shape a predecessor's drain leaves — a quiescent slot
-// under another incarnation's claim — and reproducing it through two live brokers would
-// exercise the takeover machinery rather than this repair. The cost of that choice is
-// stated plainly: the recovery half of the schedule is covered by unit tests, and what
-// this test establishes is the repair and the liveness that follows it, on the wire.
-// Everything after that point is real: the client's duplicate PUBREC requests the PUBREL
-// ([MQTT-4.3.3]) and the broker answers it by NAKing the stored record, so the consumer re-offers
-// it through admission; the PUBREL arrives on the unchanged connection, the client completes it
-// with PUBCOMP, and the identifier's Receive Maximum slot is released for the next message. The
-// request is what drives it: this MQTT 5.0 connection already holds the PUBREL, so a bare
-// AckWait re-offer is not resent to it ([MQTT-4.4.0-1]).
-//
-// Mutation check (issue #107 7b, M16): re-add claim equality to the ordinary PUBREL admission and the
-// PUBREL never arrives — the read below times out, which is precisely the stall. (Before 7b this
-// was the custody repair; an ordinary slot's stamp now decides nothing and needs no repair.)
+// Mutation check: claim equality added to the PUBREL's acquisition -> the read below times out.
 func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptionsV5()
-	// A short AckWait bounds the action drain the fixture waits for before installing the
-	// stall; the PUBREL itself is driven by the duplicate PUBREC's re-offer.
 	o.MQTT.AckWait = time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
@@ -1194,15 +971,14 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 	sub, subr := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	defer sub.Close()
 	testMQTTReadConnAckV5(t, subr)
-	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
+	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "$share/g/foo", opts: 2}})
 	testMQTTFlush(t, sub, nil, subr)
 
 	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f092-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
 
-	// Take the exchange to PUBREC, which is where the owner slot is past PUBREC and its
-	// PUBREL record exists — the state a takeover can withhold custody on.
+	// Take the exchange past PUBREC, where its slot names a stored PUBREL.
 	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("stalled"), nil)
 	_, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("stalled"))
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
@@ -1223,10 +999,9 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 	// INSTALL THE STALL: the slot keeps its exchange identity and its canonical PUBREL,
 	// and only its custody becomes another incarnation's — with a strictly older
 	// acceptance sequence, which is what a predecessor's claim carries.
-	// WAIT FOR THE ACTION TO DRAIN FIRST. Immediately after the PUBREL write the slot is
-	// still in `pubrel_sending` holding its action, and that is not the state this test is
-	// about: the stall appears only once the holder's action has drained and left its
-	// claim behind. It is also the state the shape validator refuses to rewrite, correctly.
+	// WAIT FOR THE ACTION TO DRAIN FIRST. Immediately after the PUBREL write the slot still
+	// holds its action, and that is not the state this test is about: the stall appears only
+	// once the holder's action has drained and left its claim behind.
 	var rec *mqttInflightRecord
 	var smsg *StoredMsg
 	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
@@ -1256,15 +1031,13 @@ func TestMQTTQoS2ExchangeRecoversFromForeignCustodyOnTheWire(t *testing.T) {
 	}
 
 	// The client has not received an answer it can act on, so it sends PUBREC again, which
-	// owes it one PUBREL and re-offers the record at once. Under the stall that re-offer is
-	// refused by admission; with the repair it is served and the PUBREL reaches the client on
-	// this same connection.
+	// owes it one PUBREL on this same connection.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 
-	// The durable proof, since issue #107 7b: the foreign stamp DECIDES NOTHING on an ordinary slot
-	// (ownership is the connection's accepted entitlement), so the exchange was served under it
-	// and nothing had to rewrite custody. The slot still names this exchange, or it completed.
+	// The durable proof: the foreign stamp DECIDES NOTHING (ownership is the connection's accepted
+	// entitlement), so the exchange was served under it and nothing had to rewrite custody. The slot
+	// still names this exchange, or it completed.
 	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
 		cur, _, lerr := asm.jsa.loadInflightRecord(subject)
 		switch {
@@ -1344,48 +1117,35 @@ func TestMQTTRefusalBeforeTrackingSendsFirstPublishWithoutDup(t *testing.T) {
 }
 
 // T2 (N-1.4): a broker that dies AFTER the pair is confirmed and BEFORE the socket write
-// leaves the unsent marker intact, so on resume the delivery is re-offered under the
-// register's own identifier with DUP=0 — a first transmission, not a redelivery.
+// leaves the unsent marker intact, so on resume the delivery is sent under the register's own
+// identifier with DUP=0: a first transmission, not a redelivery.
+//
+// The delivery is a shared QoS 2 one, stored with its message. A shared QoS 1 one that was never
+// sent does not wait for its session: the disconnect gives it back to the group.
 //
 // Mutation M2: omit the marker from the batch, or M3: seed transmitted regardless of the
 // marker — the redelivery then arrives with DUP set.
 func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
-	// NOT parallel: the send-window hook is process-global.
+	// NOT parallel: the marker delete hook is process-global.
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-
-	sub, subr := testInflightSubscriber(t, o, "inflight-t2", 2)
-
 	// The delivery under test is not identifier 1: two completed exchanges first.
-	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-t2", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-t2", "pub-t2", 2)
 	defer pub.Close()
-	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	for _, payload := range []string{"one", "two"} {
-		since := time.Now()
-		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
-		repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-t2"), &testRetransmitted{qos: 2, pi: pi, topic: "foo",
-			payload: payload, since: since, ackWait: o.MQTT.AckWait})
-		testFlushPastPubRelRepeats(t, sub, subr, repeats)
-	}
 
-	// The seam: the FIRST send section that opens after the pair is confirmed aborts
-	// before any byte reaches the socket. That is the crash-between-confirm-and-send
+	// The seam: EVERY send section of this delivery stops at its intent, definitely refused, so
+	// nothing is recorded and no byte reaches the socket. That is the crash-between-confirm-and-send
 	// window; the pair stands, and its marker records that nothing was transmitted.
 	confirmed := make(chan uint16, 1)
 	var once sync.Once
-	restore := setMQTTTestMarkerSendWindowHook(func(sess *mqttSession, pi uint16, window string) bool {
-		if window != mqttMarkerSendReserved {
-			return true
+	restore := setMQTTTestMarkerDeleteHook(func(caller, subject string, seq uint64) error {
+		if caller != mqttMarkerCallerSender {
+			return nil
 		}
-		// Abort EVERY send section for this delivery, not just the first: AckWait would
-		// otherwise re-offer it within this broker and slip a PUBLISH out before the
-		// restart. The pair is confirmed by the time a section opens, so its marker
-		// records "never transmitted" throughout.
-		once.Do(func() { confirmed <- pi })
-		return false
+		once.Do(func() { confirmed <- testInflightPIFromMarkerSubject(t, subject) })
+		return &ApiError{Code: 400, ErrCode: uint16(JSBadRequestErr), Description: "test: refused before any mutation"}
 	})
 
 	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
@@ -1400,24 +1160,18 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	}
 	// The client saw nothing, and the marker beside the register is still present.
 	testMQTTExpectNothing(t, subr)
-	asm := testMQTTGetAccountSessionManager(t, s, "inflight-t2")
-	asm.mu.RLock()
-	sess := asm.sessions["inflight-t2"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatal("no resident session for the subscriber")
-	}
+	sess := testInflightSession(t, s, "inflight-t2")
 	sess.mu.Lock()
 	idHash, gen := sess.idHash, sess.gen
 	sess.mu.Unlock()
 	markerSubj := mqttInflightSubject(idHash, gen, firstPI) + "." + mqttInflightMarkerSuffix
-	if smsg, err := asm.jsa.loadLastMsgFor(mqttSessStreamName, markerSubj); err != nil || smsg == nil {
+	if smsg, err := sess.jsa.loadLastMsgFor(mqttSessStreamName, markerSubj); err != nil || smsg == nil {
 		t.Fatalf("the unsent marker must survive an aborted send: msg=%v err=%v", smsg, err)
 	}
-	// Close the subscriber BEFORE restoring the hook: once the connection is gone the
-	// send section is refused (sess.c != cc), so no AckWait re-offer can slip a PUBLISH
-	// out and delete the marker in the window between restore and close. The hook is
-	// still restored before the restart, so the post-resume redelivery proceeds.
+	// Close the subscriber BEFORE restoring the hook: once the connection is gone no send
+	// section opens, so none can slip a PUBLISH out and delete the marker in the window between
+	// restore and close. The hook is still restored before the restart, so the post-resume
+	// transmission proceeds.
 	sub.Close()
 	restore()
 
@@ -1433,25 +1187,16 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the register's %d", gotPI, firstPI)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-t2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-t2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
-// T4 / T10: once the PUBLISH has actually been transmitted, its marker is gone and every
-// later delivery of that identifier — an in-process AckWait redelivery, then one across a
-// restart — carries DUP=1.
-//
-// Mutation M4: drop the sender's marker delete and the redelivery arrives DUP=0.
+// T4 / T10: once the PUBLISH has actually been transmitted, every later delivery of that
+// identifier (an in-process AckWait redelivery, then one across a restart) carries DUP=1.
 //
 // AckWait is a fixture BUDGET here, not a claim: the warm-up exchanges must settle before it
-// elapses, or a re-offer JetStream dispatches before it processes their acknowledgement
-// reaches admission after their suppression lifts and is delivered again — the QoS 1
-// residual docs/CONFORMANCE.md states. Under CPU starvation a 500 ms budget did not hold
-// (a 590-680 ms release; 8 of 8 at the baseline, 7 of 8 after the parked-release handoff),
-// so it is 2 s, as issue #117 set for its own fixture; every assertion is unchanged.
-// TestMQTTInflightParkedAckReleaseLeavesReOffersSuppressed keeps 500 ms and its controlled
-// overlap for the mechanism the broker does close.
+// elapses, or a repeated PUBLISH or PUBREL of theirs meets the reads below. Under CPU starvation a
+// 500 ms budget did not hold, so it is 2 s.
 func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
@@ -1459,7 +1204,7 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
-	sub, subr := testInflightSubscriber(t, o, "inflight-t4", 2) // the marker is the durable path's: QoS 2
+	sub, subr := testInflightSubscriber(t, o, "inflight-t4", 2)
 
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: "pub-t4", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
@@ -1485,8 +1230,8 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 	}
 	sub.Close()
 
-	// And across a restart: the marker was deleted at the first transmission, so recovery
-	// installs the entry transmitted and the redelivery is still DUP=1.
+	// And across a restart: the restored window cannot know that its PUBLISH was not sent, so the
+	// redelivery is still DUP=1.
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
 	sub, subr = testInflightReconnect(t, o, "inflight-t4")
@@ -1507,29 +1252,61 @@ func TestMQTTInflightTransmittedRedeliversWithDup(t *testing.T) {
 // gone and recovery cannot know whether the write happened, so it answers DUP=1 and holds
 // the identifier — the conservative reading the user accepted in place of an attribution no
 // protocol can make. Every fixture here runs on real persisted pairs and a real restart.
+//
+// Only a shared delivery has the pair. At QoS 1 its register names the source, which the group
+// consumer re-offers at AckWait; at QoS 2 its message is stored with it and the session sends it alone.
 // ---------------------------------------------------------------------------
 
-// testInflightWarmAndTarget connects a subscriber and publisher, completes two exchanges so
-// the delivery under test is not identifier 1, and returns everything the fixture needs.
-func testInflightWarmAndTarget(t *testing.T, s *Server, o *Options, subID, pubID string) (sub net.Conn, subr *mqttReader, pub net.Conn, pubr *mqttReader) {
+// testInflightWarmAndTarget connects a subscriber to $share/g/foo at qos and a publisher, completes two
+// exchanges so the delivery under test is not identifier 1, and returns everything the fixture needs.
+func testInflightWarmAndTarget(t *testing.T, s *Server, o *Options, subID, pubID string, qos byte) (sub net.Conn, subr *mqttReader, pub net.Conn, pubr *mqttReader) {
 	t.Helper()
-	sub, subr = testInflightSubscriber(t, o, subID, 2)
+	sub, subr = testMQTTConnectFor(t, "$share/g/foo", &mqttConnInfo{clientID: subID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, subr, mqttConnAckRCConnectionAccepted, false)
+	testMQTTSub(t, 1, sub, subr, []*mqttFilter{{filter: "$share/g/foo", qos: qos}}, []byte{qos})
+	testMQTTFlush(t, sub, nil, subr)
 	pub, pubr = testMQTTConnect(t, &mqttConnInfo{clientID: pubID, cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
 	for _, payload := range []string{"one", "two"} {
 		since := time.Now()
-		testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte(payload))
-		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte(payload))
-		repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, subID), &testRetransmitted{qos: 2, pi: pi, topic: "foo",
+		testMQTTPublish(t, pub, pubr, qos, false, false, "foo", 1, []byte(payload))
+		pi := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", qos<<1, []byte(payload))
+		testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, subID), &testRetransmitted{qos: qos, pi: pi, topic: "foo",
 			payload: payload, since: since, ackWait: o.MQTT.AckWait})
-		testFlushPastPubRelRepeats(t, sub, subr, repeats)
 	}
 	return sub, subr, pub, pubr
 }
 
-// testInflightCompleteQoS2 answers a QoS 2 delivery to its end: PUBREC, the PUBREL, PUBCOMP. The
-// register, marker and intent witnesses run at QoS 2: that protocol is the durable path's, which an
-// ordinary QoS 1 delivery no longer takes (qos1_fast.go).
+// testInflightSharedReconnect reattaches testInflightWarmAndTarget's subscriber, expecting Session
+// Present: over MQTT 5 again, since a 3.1.1 connection is no member of the group.
+func testInflightSharedReconnect(t *testing.T, o *Options, clientID string) (net.Conn, *mqttReader) {
+	t.Helper()
+	c, r := testMQTTConnectFor(t, "$share/g/foo", &mqttConnInfo{clientID: clientID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
+	return c, r
+}
+
+// testInflightCompletePastRetransmissions answers the shared delivery x to its end, past the exact
+// retransmissions of it that may still arrive, and flushes the connection.
+func testInflightCompletePastRetransmissions(t *testing.T, c net.Conn, r *mqttReader, sess *mqttSession, x *testRetransmitted) {
+	t.Helper()
+	if x.qos == 2 {
+		testFlushPastPubRelRepeats(t, c, r, testCompleteQoS2PastRetransmissions(t, c, r, sess, x))
+		return
+	}
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c, x.pi)
+	checkFor(t, 5*time.Second, 2*time.Millisecond, func() error {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		if ack := sess.pendingPublish[x.pi]; ack != nil || actionHeldLocked(sess.sendsInFlight[x.pi]) {
+			return fmt.Errorf("the QoS 1 exchange %d has not ended after its PUBACK", x.pi)
+		}
+		return nil
+	})
+	testFlushPastRetransmissions(t, c, r, x)
+}
+
+// testInflightCompleteQoS2 answers a QoS 2 delivery to its end: PUBREC, the PUBREL, PUBCOMP.
 func testInflightCompleteQoS2(t *testing.T, c net.Conn, r *mqttReader, pi uint16) {
 	t.Helper()
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
@@ -1625,7 +1402,7 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2", "pub-x2")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2", "pub-x2", 1)
 	defer pub.Close()
 
 	// Abort EVERY section for this delivery at the INTENT window — intent has been
@@ -1640,7 +1417,7 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 		return false
 	})
 
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
 	var firstPI uint16
 	select {
 	case firstPI = <-intentSeen:
@@ -1676,17 +1453,16 @@ func TestMQTTInflightCrashAfterIntentRedeliversWithDup(t *testing.T) {
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
 	since := time.Now()
-	sub, subr = testInflightReconnect(t, o, "inflight-x2")
+	sub, subr = testInflightSharedReconnect(t, o, "inflight-x2")
 	defer sub.Close()
 
 	// Recovery cannot tell this from a write that happened: DUP=1, the SAME identifier.
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the resumed delivery used packet identifier %d, want the held %d", gotPI, firstPI)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2"), &testRetransmitted{qos: 1, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X2b: the intent delete's response is lost but the delete itself NEVER landed, then a crash.
@@ -1698,7 +1474,7 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2b", "pub-x2b")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x2b", "pub-x2b", 2)
 	defer pub.Close()
 
 	// Every SENDER delete answers ambiguously and is never forwarded to the stream.
@@ -1732,9 +1508,8 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 	if gotPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", gotPI)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2b"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x2b"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X3: a crash AFTER the write and before the PUBACK, with persistence STOPPED after the
@@ -1749,7 +1524,7 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x3", "pub-x3")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x3", "pub-x3", 1)
 	defer pub.Close()
 
 	// Persistence stops the instant the write returns: any SENDER delete issued after the
@@ -1771,8 +1546,8 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	})
 	defer r2()
 
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
-	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
+	firstPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
 	if firstPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", firstPI)
 	}
@@ -1783,15 +1558,14 @@ func TestMQTTInflightCrashAfterWriteRedeliversWithDup(t *testing.T) {
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
 	since := time.Now()
-	sub, subr = testInflightReconnect(t, o, "inflight-x3")
+	sub, subr = testInflightSharedReconnect(t, o, "inflight-x3")
 	defer sub.Close()
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2|mqttPubFlagDup, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	if gotPI != firstPI {
 		t.Fatalf("the redelivery after a restart used %d, want %d", gotPI, firstPI)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x3"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x3"), &testRetransmitted{qos: 1, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X4: the intent delete answers AMBIGUOUSLY and no crash follows. Nothing is written, the
@@ -1804,7 +1578,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x4", "pub-x4")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x4", "pub-x4", 1)
 	defer pub.Close()
 	defer sub.Close()
 
@@ -1847,7 +1621,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	defer r2()
 
 	since := time.Now()
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
 	select {
 	case <-firstSection:
 	case <-time.After(5 * time.Second):
@@ -1857,7 +1631,7 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	testMQTTExpectNothing(t, subr)
 	checked.Do(func() { close(silenceChecked) })
 	// The AckWait re-offer re-attempts the delete, which now lands: DUP=0, same identifier.
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
 	if gotPI <= 1 {
 		t.Fatalf("packet identifier %d is what a fresh allocator would produce", gotPI)
 	}
@@ -1881,9 +1655,8 @@ func TestMQTTInflightAmbiguousIntentWritesNothingAndReattempts(t *testing.T) {
 	if cur, tracked := testInflightEntry(t, s, "inflight-x4", gotPI); !tracked || cur.intentUnresolved || cur.markerSeq != 0 || !cur.transmitted {
 		t.Fatalf("after the landed re-attempt the entry is possibly-attempted, got tracked=%v %+v", tracked, cur)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x4"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x4"), &testRetransmitted{qos: 1, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // X5: the intent delete is DEFINITELY refused (the server answered). Nothing is written and
@@ -1896,7 +1669,7 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
-	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x5", "pub-x5")
+	sub, subr, pub, pubr := testInflightWarmAndTarget(t, s, o, "inflight-x5", "pub-x5", 1)
 	defer pub.Close()
 	defer sub.Close()
 
@@ -1919,7 +1692,7 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	defer restore()
 
 	since := time.Now()
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("payload"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("payload"))
 	var markerSeq uint64
 	select {
 	case markerSeq = <-refused:
@@ -1949,13 +1722,12 @@ func TestMQTTInflightRefusedIntentWritesNothingAndStaysProvenUnsent(t *testing.T
 	}
 	// The refusal clears; the next offer is a FIRST transmission, DUP=0, same identifier.
 	refusing.Store(false)
-	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQoS2, []byte("payload"))
+	gotPI := testMQTTCheckPubMsgNoAck(t, sub, subr, "foo", mqttPubQos1, []byte("payload"))
 	if gotPI != pi {
 		t.Fatalf("the re-offer used packet identifier %d, want the held %d", gotPI, pi)
 	}
-	repeats := testCompleteQoS2PastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x5"), &testRetransmitted{qos: 2, pi: gotPI, topic: "foo",
+	testInflightCompletePastRetransmissions(t, sub, subr, testInflightSession(t, s, "inflight-x5"), &testRetransmitted{qos: 1, pi: gotPI, topic: "foo",
 		payload: "payload", since: since, ackWait: o.MQTT.AckWait})
-	testFlushPastPubRelRepeats(t, sub, subr, repeats)
 }
 
 // testInflightPIFromMarkerSubject reads the packet identifier out of an unsent marker's
@@ -2010,7 +1782,7 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 		props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
 	defer cs.Close()
 	testMQTTReadConnAckV5(t, rs)
-	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: "x6/topic", opts: 2}}) // the intent protocol is QoS 2's
+	testMQTTSubV5(t, cs, rs, 1, []mqttV5SubFilter{{topic: "$share/g/x6/topic", opts: 1}})
 	testMQTTFlush(t, cs, nil, rs)
 
 	// THE IDENTIFIER IS CAPTURED FROM THE HOOK, not scanned for by the property under
@@ -2048,7 +1820,7 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	testMQTTReadConnAckV5(t, rp)
 	// A 30 s interval: the stored message's JetStream TTL (real time) never fires in this
 	// test, while the delivery gate's clock is jumped past the interval below.
-	testMQTTPubV5Props(t, cp, rp, 2, false, 30, "x6/topic", []byte("held"), mqttV5PropsWithExpiry(30))
+	testMQTTPubV5Props(t, cp, rp, 1, false, 30, "x6/topic", []byte("held"), mqttV5PropsWithExpiry(30))
 
 	// The first offer records an AMBIGUOUS intent and writes nothing.
 	testMQTTExpectNothing(t, rs)
@@ -2110,168 +1882,35 @@ func TestMQTTInflightExpiryDoesNotReleaseAnUnresolvedIntent(t *testing.T) {
 	if gotPI != pi || flags&mqttPubFlagDup != 0 {
 		t.Fatalf("want the held identifier %d with DUP=0, got pi=%d flags=%x", pi, gotPI, flags)
 	}
-	testInflightCompleteQoS2(t, cs, rs, gotPI)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, cs, gotPI)
 	testMQTTFlush(t, cs, nil, rs)
 }
 
-// T2 (issue #101, arm A, on the wire). The message must not be lost.
+// A PUBCOMP whose durable half fails must not cost a Receive Maximum 1 client its only in-flight slot
+// for the life of the session. The stored window still names the exchange past PUBREC, so the restart
+// sends its PUBREL again, the client answers that with another PUBCOMP, and that one ends the exchange.
 //
-// The unit test proves the durable slot survives; only this proves the client is still
-// served. A peer stores the PUBREL and re-phases the slot between the resumed pass's
-// register load and its PUBREL scan, and under the HEAD ordering recovery read its earlier
-// scan, declared the exchange finished, advanced the slot to terminal and deleted the
-// record — the client never received the PUBREL and never sent PUBCOMP.
-//
-// The staging is scoped to the RESUMED pass and returns the REAL retained record at its
-// actual sequence: a hook armed for the whole test also perturbs the pre-restart recovery,
-// and a synthetic record would not be the one admission delivers.
-func TestMQTTInflightStalePubRelScanDoesNotLoseTheClientsPubRel(t *testing.T) {
-	t.Parallel()
-	o := testMQTTDefaultOptionsV5()
-	o.MQTT.AckWait = time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	props := append(mqttV5ConnPropsReceiveMax(1), mqttV5ConnPropsSessionExpiry(3600)...)
-	ci := &mqttV5ConnInfo{clientID: "f099-wire", props: props}
-	sub, subr := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
-	testMQTTReadConnAckV5(t, subr)
-	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
-
-	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f099-wire-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-	defer pub.Close()
-	testMQTTReadConnAckV5(t, pubr)
-	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("owed"), nil)
-
-	_, pi := testMQTTReadPublishV5(t, subr, "foo", []byte("owed"))
-	// PUBREC only. The exchange is now past PUBREC with its PUBREL stored, and the client
-	// is owed that PUBREL. Read it once so the record is certainly durable, then drop the
-	// connection without ever answering PUBCOMP.
-	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	sub.Close()
-
-	s = testInflightRestart(t, s, o)
-	defer testMQTTShutdownServer(s)
-
-	// Arm the staging on the RESUMED pass only. The first call answers as the peer's store
-	// had not yet happened; every later call returns the real scan. That is precisely the
-	// window a peer's PUBREC store lands in.
-	// The session manager is per ACCOUNT, so a throwaway client on the restarted broker
-	// reaches it before the subscriber resumes. The lookup needs some connected client, and
-	// the subscriber cannot be it: arming the hook after the subscriber connects would be
-	// after the very pass this test stages.
-	arm, armr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f099-wire-arm", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
-	defer arm.Close()
-	testMQTTReadConnAckV5(t, armr)
-	asm := testMQTTGetAccountSessionManager(t, s, "f099-wire-arm")
-	// THE TRIGGER IS THE REGISTER ENUMERATION, not a call count, and the distinction is the
-	// whole test. Keyed on "the first scan returns empty", the staging fires on the pass's
-	// only scan under BOTH orderings and would fail the repaired broker too. Keyed on the
-	// enumeration, it models what actually happens: the peer's store lands after this pass
-	// has looked at the registers, so a scan taken before them misses it and a scan taken
-	// after them does not.
-	//
-	// The enumeration hook is a PASS-THROUGH — it answers exactly as the unhooked path does
-	// and only records that it ran — so nothing about the pass changes except what the scan
-	// can see.
-	var enumerated atomic.Bool
-	asm.mu.Lock()
-	asm.testInflightEnumerate = func(filter string) (map[string]uint64, error) {
-		subjects, _, err := asm.jsa.streamSubjects(mqttSessStreamName, filter)
-		enumerated.Store(true)
-		return subjects, err
-	}
-	asm.testInflightPubRelScan = func(subject string) ([]mqttStoredPubRel, int, bool) {
-		if !enumerated.Load() {
-			return nil, 0, true // read before the registers: the peer's store is not visible
-		}
-		return realPubRelScan(asm, subject)
-	}
-	asm.mu.Unlock()
-
-	sub, subr = testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
-	defer sub.Close()
-	if present, _, _ := testMQTTReadConnAckV5(t, subr); !present {
-		t.Fatalf("the session must be resumed")
-	}
-
-	// THE ORACLE. The client is still owed its PUBREL, and completing the exchange with
-	// PUBCOMP is what proves the record was not disposed of behind its back.
-	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
-	testMQTTFlush(t, sub, nil, subr)
-}
-
-// realPubRelScan is the unhooked scan, so a staged hook can answer "not yet" once and
-// then get out of the way. Duplicated rather than delegated because scanPubRelRecords
-// consults the hook at its entry, so calling it from inside the hook would recurse.
-func realPubRelScan(asm *mqttAccountSessionManager, subject string) ([]mqttStoredPubRel, int, bool) {
-	var records []mqttStoredPubRel
-	refused := 0
-	for seq := uint64(1); ; {
-		smsg, err := asm.jsa.loadNextMsgFromSeq(mqttOutStreamName, subject, seq)
-		if err != nil {
-			if isErrorOtherThan(err, JSNoMessageFoundErr) {
-				return records, refused, false
-			}
-			return records, refused, true
-		}
-		seq = smsg.Sequence + 1
-		shape, derr := mqttDecodeStoredPubRel(smsg.Header)
-		if derr != nil {
-			refused++
-		}
-		records = append(records, mqttStoredPubRel{
-			seq: smsg.Sequence, pi: shape.pi, srcDur: shape.srcDur, srcSeq: shape.srcSeq,
-			owner: shape.owner, shapeErr: derr,
-		})
-	}
-}
-
-// T3 (issue #101), re-expressed for the issue #107 PUBCOMP arm (consult 25). The protection is the same —
-// a PUBCOMP whose durable half fails must not cost a Receive Maximum 1 client its only in-flight
-// slot for the life of the session — and the contract that delivers it has changed.
-//
-// It used to be delivered by an INFERENCE. The handler acked the canonical PUBREL whatever the
-// terminal step concluded, so a failed PUBCOMP left "pubrel_ready + no record + a complete
-// source", and recovery reaped that on absence alone. Now the PUBCOMP is recorded on the exchange
-// and the slot in one batch, and the canonical PUBREL's ack is WITHHELD until that completion is
-// durable. So the record survives the failure, the restart redelivers it, the client answers it
-// with another PUBCOMP, and that PUBCOMP ends the exchange — no inference needed, and none
-// permitted: for an ordinary slot "no record" is no proof of a PUBCOMP.
-//
-// The failure is held through the shutdown so the process-local completion worker cannot win a
-// race with the restart and complete the exchange before it.
+// The failure is held through the shutdown so the window's own retry cannot win a race with the restart
+// and complete the exchange before it.
 func TestMQTTInflightFailedPubCompKeepsItsPubRelAndCompletesAfterRestart(t *testing.T) {
-	t.Parallel()
+	// NOT parallel: the window store hook is process-global.
 	o := testMQTTDefaultOptionsV5()
 	o.MQTT.AckWait = time.Second
 	s := testMQTTRunServer(t, o)
 	defer testMQTTShutdownServer(s)
 
+	const clientID = "inflight-failed-pubcomp"
 	props := append(mqttV5ConnPropsReceiveMax(1), mqttV5ConnPropsSessionExpiry(3600)...)
-	ci := &mqttV5ConnInfo{clientID: "f099-phantom", props: props}
+	ci := &mqttV5ConnInfo{clientID: clientID, props: props}
 	sub, subr := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, subr)
 	testMQTTSubV5(t, sub, subr, 1, []mqttV5SubFilter{{topic: "foo", opts: 2}})
-
-	asm := testMQTTGetAccountSessionManager(t, s, "f099-phantom")
-	asm.mu.RLock()
-	sess := asm.sessions["f099-phantom"]
-	asm.mu.RUnlock()
-	if sess == nil {
-		t.Fatal("no resident session for the subscriber")
-	}
+	sess := testInflightSession(t, s, clientID)
 	sess.mu.Lock()
-	idHash, gen := sess.idHash, sess.gen
+	windowSubject := mqttQoS2WindowSubject(sess.idHash, sess.gen)
 	sess.mu.Unlock()
-	// The STORED subject is the first return; the second is the delivery subject, where
-	// nothing is ever stored (the issue #101 original read that one, so its "the ack removed the
-	// record" check held vacuously).
-	pubRelSubject, _, _ := mqttPubRelNames(idHash, gen)
 
-	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f099-phantom-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
+	pub, pubr := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID + "-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
 	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("phantom"), nil)
@@ -2280,34 +1919,22 @@ func TestMQTTInflightFailedPubCompKeepsItsPubRelAndCompletesAfterRestart(t *test
 	testMQTTSendPIPacket(mqttPacketPubRec, t, sub, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 
-	// The PUBCOMP needs a pubrel_ready slot with no action live: the send action drains
-	// asynchronously, so wait for the durable state rather than inferring it from the wire.
-	slotSubject := mqttInflightSubject(idHash, gen, pi)
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		cur, _, err := asm.loadInflightRecord(slotSubject)
-		if err != nil || cur == nil {
-			return fmt.Errorf("the owner slot is not readable yet: %v", err)
+	// Refuse every write of THIS window for as long as the broker runs. The PUBREL above went out only
+	// after the write that names it, so the next one is the PUBCOMP's.
+	var refusals atomic.Int64
+	prev := mqttTestQoS2WindowStoreHook.Get()
+	mqttTestQoS2WindowStoreHook.Set(func(subject string, body []byte) error {
+		if subject == windowSubject {
+			refusals.Add(1)
+			return errors.New("test: the PUBCOMP completion cannot be persisted")
 		}
-		if cur.State != mqttInflightPubRelReady || cur.ActionToken != _EMPTY_ {
-			return fmt.Errorf("slot state = %q token %q, want %q with no action", cur.State, cur.ActionToken,
-				mqttInflightPubRelReady)
+		if prev != nil {
+			return prev(subject, body)
 		}
 		return nil
 	})
-
-	// Refuse THIS exchange's PUBCOMP batch for as long as the broker runs, and observe every
-	// canonical-PUBREL ack the PUBCOMP path sends.
-	var refusals, acks atomic.Int64
-	asm.mu.Lock()
-	asm.testAckAdvance = func(req *mqttAdvanceExchangeAckRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-		if req.Register != nil && req.Register.PI == pi && req.Register.State == mqttInflightPubRelReady {
-			refusals.Add(1)
-			return mqttOpOutcome{}, errors.New("test: the PUBCOMP completion cannot be persisted")
-		}
-		return write()
-	}
-	asm.testPubCompAck = func(string, bool) { acks.Add(1) }
-	asm.mu.Unlock()
+	restore := sync.OnceFunc(func() { mqttTestQoS2WindowStoreHook.Set(prev) })
+	defer restore()
 
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
@@ -2318,46 +1945,31 @@ func TestMQTTInflightFailedPubCompKeepsItsPubRelAndCompletesAfterRestart(t *test
 		}
 		return nil
 	})
-	// THE ACK IS WITHHELD and the record survives: the evidence a retry needs is still there.
-	if n := acks.Load(); n != 0 {
-		t.Fatalf("the PUBCOMP path acknowledged the canonical PUBREL %d times over an unconfirmed completion", n)
+	// The record survives: the evidence a retry needs is still there.
+	if w := testStoredWindow(t, sess); len(w.E) != 1 || w.E[0].P != pi || w.E[0].S != mqttQoS2WinReleased {
+		t.Fatalf("the stored window moved although its completion was refused: %+v", w.E)
 	}
-	if _, err := asm.jsa.loadNextMsgFromSeq(mqttOutStreamName, pubRelSubject, 1); err != nil {
-		t.Fatalf("the canonical PUBREL was removed although its completion was never recorded: %v", err)
-	}
-	cur, _, err := asm.loadInflightRecord(slotSubject)
-	if err != nil || cur == nil || cur.State != mqttInflightPubRelReady {
-		t.Fatalf("the slot moved although its completion was refused: %+v (%v)", cur, err)
-	}
-	lin := cur.Lin
 	sub.Close()
 
 	s = testInflightRestart(t, s, o)
 	defer testMQTTShutdownServer(s)
+	restore()
 
 	sub, subr = testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	defer sub.Close()
 	if present, _, _ := testMQTTReadConnAckV5(t, subr); !present {
 		t.Fatalf("the session must be resumed")
 	}
-	// The surviving PUBREL is redelivered, and the client's PUBCOMP now completes the exchange.
+	// The PUBREL is sent again, and the client's PUBCOMP now completes the exchange, durably.
 	testMQTTReadPIPacket(mqttPacketPubRel, t, subr, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	testMQTTFlush(t, sub, nil, subr)
-	asm2 := testMQTTGetAccountSessionManager(t, s, "f099-phantom")
-	asm2.mu.RLock()
-	sess2 := asm2.sessions["f099-phantom"]
-	asm2.mu.RUnlock()
-	if sess2 == nil {
-		t.Fatal("no resident session after the resume")
-	}
-	// The completion is DURABLE now: the exchange itself says so.
-	testExchangePhaseIs(t, sess2, lin, mqttExchangeTerminal)
+	testInflightWaitWindowEmpty(t, testInflightSession(t, s, clientID))
 
 	// THE ORACLE. The single Receive Maximum slot is free again, so a fresh message gets
 	// through.
 	pub.Close()
-	pub, pubr = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "f099-phantom-pub2", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
+	pub, pubr = testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: clientID + "-pub2", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 	defer pub.Close()
 	testMQTTReadConnAckV5(t, pubr)
 	testMQTTPubV5Props(t, pub, pubr, 2, false, 1, "foo", []byte("after"), nil)

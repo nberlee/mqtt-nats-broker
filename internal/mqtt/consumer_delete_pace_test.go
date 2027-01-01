@@ -228,17 +228,15 @@ func TestAPacedDeleteRefusedForWantOfASlotSendsNothing(t *testing.T) {
 // parameter, so none can be unstated; this pins WHICH each one states, each expression on its own,
 // so a background delete cannot quietly become foreground or the reverse.
 var testDeleteDispositions = map[string]string{
-	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerDefinite#1":              "mqttDeleteForeground",
-	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerBestEffort#1":            "mqttDeleteForeground",
-	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerBestEffort#2":            "mqttDeleteForeground",
-	"orphan_qos2_sweep.go:(mqttAccountSessionManager).deleteOrphanPubRelConsumers#1": "mqttDeletePaced",
-	"outbound_discard_exec.go:(mqttAccountSessionManager).deleteRecoveryConsumer#1":  "mqttDeletePaced",
-	"outbound_source_retire.go:(mqttSession).deleteRetiredConsumer#1":                "mqttDeletePaced",
-	"sess_manager.go:(mqttAccountSessionManager).sweepOrphanedConsumersBefore#1":     "mqttDeletePaced",
-	"sess_teardown.go:(mqttSession).deleteTeardownTargets#1":                         "mqttDeleteForeground",
-	"sess_teardown.go:(mqttSession).deleteTeardownTargets#2":                         "mqttDeleteForeground",
-	"shared_lifecycle_ops.go:(mqttJSA).deleteSharedIncarnationConsumer#1":            "mqttDeleteForeground",
-	"shared_lifecycle_sweep.go:(mqttAccountSessionManager).sweepSharedConsumers#1":   "mqttDeletePaced",
+	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerDefinite#1":             "mqttDeleteForeground",
+	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerBestEffort#1":           "mqttDeleteForeground",
+	"ephemeral_identity.go:(mqttJSA).deleteEphemeralConsumerBestEffort#2":           "mqttDeleteForeground",
+	"outbound_discard_exec.go:(mqttAccountSessionManager).deleteRecoveryConsumer#1": "mqttDeletePaced",
+	"outbound_source_retire.go:(mqttSession).deleteRetiredConsumer#1":               "mqttDeletePaced",
+	"sess_manager.go:(mqttAccountSessionManager).sweepOrphanedConsumersBefore#1":    "mqttDeletePaced",
+	"sess_teardown.go:(mqttSession).deleteTeardownTargets#1":                        "mqttDeleteForeground",
+	"shared_lifecycle_ops.go:(mqttJSA).deleteSharedIncarnationConsumer#1":           "mqttDeleteForeground",
+	"shared_lifecycle_sweep.go:(mqttAccountSessionManager).sweepSharedConsumers#1":  "mqttDeletePaced",
 }
 
 func TestEveryConsumerDeleteStatesItsPinnedDisposition(t *testing.T) {

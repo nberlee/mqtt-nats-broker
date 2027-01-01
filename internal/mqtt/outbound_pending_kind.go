@@ -120,7 +120,7 @@ func mqttEvidenceFromAction(act *mqttSendAction) mqttPendingEvidence {
 }
 
 // ordinaryHeldLocked is the custody condition an Ordinary entry exists under. One function,
-// applied by setPendingLocked to every Ordinary install and by the PUBREL callback's validation.
+// applied by setPendingLocked to every Ordinary install.
 //
 // Custody holds the obligation when the ledger holds its lineage — or, for an admission whose
 // attempt landed behind a lost response, still holds the ALLOCATION's own admission, which the
@@ -176,8 +176,7 @@ func mqttExpectCaptured(p *mqttPending) mqttPendingExpect {
 }
 
 // mqttExpectAny overwrites. Permitted only where the caller validated the resident itself under
-// the same lock (the PUBREL callback's commit) or put back the exact entry it removed (the
-// rollback reinsertions); the structural test records those sites.
+// the same lock or put back the exact entry it removed (the rollback reinsertions); the structural test records those sites.
 func mqttExpectAny() mqttPendingExpect { return mqttPendingExpect{mode: mqttExpectModeAny} }
 
 // setPendingLocked is the only write to either session map. It refuses — leaving the resident
@@ -315,70 +314,17 @@ func mqttNewPoisoned(seq uint64, prev *mqttPending) *mqttPending {
 		sendNonce: prev.sendNonce, sendSettle: prev.sendSettle}
 }
 
-// mqttNewPubRelPlaceholder is the scan's reservation for a recovered PUBREL record: it knows the
-// exchange nonce and the source, not the lineage, so it names nothing the ledger could release.
-func mqttNewPubRelPlaceholder(srcDur string, srcSeq uint64, nonce string) *mqttPending {
-	return &mqttPending{jsDur: srcDur, sseq: srcSeq, regNonce: nonce, regRecoveryPlaceholder: true}
-}
-
-// mqttPendingExchangeSource is the SOURCE DELIVERY an entry's exchange was admitted for: the
-// captured slot's (durable, sequence) when the entry carries a valid slot — a PUBREC successor, a
-// promoted PUBREL action entry, a terminal reservation — and the entry's own coordinates for a
-// recovered PUBREL placeholder, which knows its source before any slot is read. A sourceless
-// (retained) exchange has none.
-func mqttPendingExchangeSource(ack *mqttPending) (dur string, sseq uint64, ok bool) {
-	switch {
-	case ack == nil:
-		return _EMPTY_, 0, false
-	case ack.slot.slotOK() && ack.slot.dur != _EMPTY_ && ack.slot.sseq != 0:
-		return ack.slot.dur, ack.slot.sseq, true
-	case ack.regRecoveryPlaceholder && ack.jsDur != _EMPTY_ && ack.sseq != 0:
-		return ack.jsDur, ack.sseq, true
-	}
-	return _EMPTY_, 0, false
-}
-
-// sourcePendingPubRelLocked reports whether the source delivery (jsDur, sseq) is represented by an
-// in-memory PUBREL-phase entry: its exchange is past PUBREC on this session, so the source's
-// payload must not be admitted again (issue #117). One source delivery has at most one un-ended
-// exchange, and the PUBREC handoff removes the source's cpending link in the same critical section
-// that installs this entry, so a re-offer of the source meets one or the other.
-//
-// The answer lasts exactly as long as the entry: PUBCOMP's terminal reservation carries it until
-// that reservation is released, and nothing past the release is claimed (docs/CONFORMANCE.md).
-//
-// Session lock held on entry.
-func (sess *mqttSession) sourcePendingPubRelLocked(jsDur string, sseq uint64) bool {
-	if jsDur == _EMPTY_ || sseq == 0 {
-		return false
-	}
-	for _, ack := range sess.pendingPubRel {
-		if dur, seq, ok := mqttPendingExchangeSource(ack); ok && dur == jsDur && seq == sseq {
-			return true
-		}
-	}
-	return false
-}
-
 // mqttNewTerminalReservation holds the identifier of an exchange whose terminal cleanup is
 // under way. With prev (the same exchange's entry) it carries prev's evidence and ledger charge;
 // it never carries an ACK subject, which terminal release and reconcile require empty.
 func mqttNewTerminalReservation(ref mqttInflightSlotRef, prev *mqttPending) *mqttPending {
-	next := &mqttPending{regSeq: ref.seq, regNonce: ref.nonce, slot: ref, pubCompAnswered: true}
+	next := &mqttPending{regSeq: ref.seq, regNonce: ref.nonce, slot: ref}
 	if prev != nil {
 		// The obligation's evidence and ledger charge, and nothing of the delivery: a terminal
 		// reservation names its slot, not a source (the cleanup owners key on that shape).
 		next.ev, next.custody = prev.ev, prev.custody
 	}
 	return next
-}
-
-// answeredByPubComp reports whether p is the terminal reservation of the exchange whose nonce is
-// given: an exchange this broker has decided complete, so no PUBREL of it is owed any more. It is
-// a positive, nonce-matched fact about THIS exchange, never an inference about another record from
-// whatever entry happens to hold the identifier.
-func (p *mqttPending) answeredByPubComp(nonce string) bool {
-	return p != nil && p.pubCompAnswered && nonce != _EMPTY_ && p.regNonce == nonce
 }
 
 // mqttNewMarkerOpaque is the MARKER-OPAQUE reservation over a register whose transmission state
@@ -460,12 +406,12 @@ func mqttPromoteBodyLanded(prev *mqttPending, l mqttLandedRegister, markerSeq ui
 	return next
 }
 
-// mqttNewPubRelSuccessor is the PUBREL-phase entry that follows a PUBREC or a redelivery. It
-// inherits its predecessor's kind and evidence and never mints authority: the PUBREL
-// predecessor first, else the PUBLISH entry, else a Hold. The exchange's durable identity (slot,
-// sequence, nonce) and its ledger charge survive with it.
-func mqttNewPubRelSuccessor(rel, pub *mqttPending, jsDur string, sseq uint64, reply string) *mqttPending {
-	next := &mqttPending{jsDur: jsDur, sseq: sseq, jsAckSubject: reply}
+// mqttNewPubRelSuccessor is the PUBREL-phase entry that follows a PUBREC. It inherits its
+// predecessor's kind and evidence and never mints authority: the PUBREL predecessor first, else
+// the PUBLISH entry, else a Hold. The exchange's durable identity (slot, sequence, nonce) and its
+// ledger charge survive with it.
+func mqttNewPubRelSuccessor(rel, pub *mqttPending) *mqttPending {
+	next := &mqttPending{}
 	src := rel
 	if src == nil {
 		src = pub
@@ -476,15 +422,6 @@ func mqttNewPubRelSuccessor(rel, pub *mqttPending, jsDur string, sseq uint64, re
 		next.body = src.body
 	}
 	return next
-}
-
-// mqttPromotePubRelAction is the entry an acquired PUBREL action delivers through: Ordinary, with
-// the action's evidence and slot and the delivery's ACK subject. It exists only while the ledger
-// holds its lineage, so the ledger owns its Receive Maximum charge.
-func mqttPromotePubRelAction(act *mqttSendAction, jsDur string, sseq uint64, reply string) *mqttPending {
-	return &mqttPending{kind: mqttPendingOrdinary, ev: mqttEvidenceFromAction(act), custody: true,
-		jsDur: jsDur, sseq: sseq, jsAckSubject: reply,
-		slot: act.slot, regSeq: act.slot.seq, regNonce: act.slot.nonce}
 }
 
 // mqttRecoveredRetainedPending is a retained exchange restored by the resume (issue #107 7c): kind
@@ -557,69 +494,6 @@ func mqttAckSnapshot(b *mqttAllocationAckBinding) *mqttPending {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// The acquired PUBREL action becomes an entry in one place
-// ---------------------------------------------------------------------------
-
-// bindActionToPubRelLocked is the ONE place an acquired PUBREL action becomes a pending entry,
-// and it VALIDATES EVERYTHING BEFORE IT MUTATES ANYTHING: the resident PUBREL entry must be this
-// exchange's (absent, or carrying the action's nonce — the scan's placeholder, the PUBREC
-// successor, an earlier delivery), the resident PUBLISH entry must pass the issue #95 handoff's own
-// ownership test, and the action must be one the session may act on — one whose lineage
-// custody holds. Only then is the entry built, from the action's
-// evidence and slot, and committed with its mapping and the handoff under the same lock.
-//
-// A refusal changes nothing: the resident entries, their mappings and the PUBLISH entry stay as
-// they were. A lineage released between the acquisition and here already took its entries with
-// it, so its refusal leaves no entry and no mapping. The caller returns before write entry; the
-// drain it armed gives the durable action back and AckWait re-offers the record.
-//
-// Lock held on entry.
-func (sess *mqttSession) bindActionToPubRelLocked(pi uint16, act *mqttSendAction, reply string) bool {
-	if act == nil || sess.pubRelConsumer == nil || sess.recoveryPIHeldLocked(pi) {
-		return false
-	}
-	prev := sess.pendingPubRel[pi]
-	if prev != nil && (prev.regNonce == _EMPTY_ || prev.regNonce != act.slot.nonce) {
-		return false
-	}
-	// An exchange decided complete after the callback's own refusal check — its PUBCOMP converted
-	// the entry while this action was being acquired — is not this action's to deliver any more.
-	if prev.answeredByPubComp(act.slot.nonce) || act.pubCompAnswered {
-		return false
-	}
-	if !sess.publishHandoffCompatibleLocked(pi, act) {
-		return false
-	}
-	if !sess.ordinaryHeldLocked(mqttEvidenceFromAction(act)) {
-		return false
-	}
-	jsDur := sess.pubRelConsumer.Durable
-	sseq, _, _, _, _ := ackReplyInfo(reply)
-	next := mqttPromotePubRelAction(act, jsDur, sseq, reply)
-	// ANY: the resident was validated above under this same lock.
-	if !sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectAny(), next) {
-		return false
-	}
-	sess.mapSourceLocked(jsDur, sseq, pi)
-	// issue #95's ordered handoff, now that this exchange's PUBREL-side owner is installed. Its
-	// ownership test passed above, so it cannot refuse here.
-	sess.handOffPublishEntryLocked(pi, act)
-	return true
-}
-
-// publishHandoffCompatibleLocked is handOffPublishEntryLocked's ownership test alone: no
-// resident PUBLISH entry, or one that is this action's exchange.
-//
-// Lock held on entry.
-func (sess *mqttSession) publishHandoffCompatibleLocked(pi uint16, act *mqttSendAction) bool {
-	pub := sess.pendingPublish[pi]
-	if pub == nil {
-		return true
-	}
-	return act != nil && pub.regNonce == act.slot.nonce && pub.jsDur == act.slot.dur && pub.sseq == act.slot.sseq
-}
-
 // pubRelWriteKindLocked is the exact kind a PUBREL transmission requires of the entry at the
 // moment of write entry: an acquired action writes through an Ordinary or Retained
 // entry of its own exchange.
@@ -639,16 +513,10 @@ func (sess *mqttSession) pubRelWriteKindLocked(pi uint16, act *mqttSendAction) b
 		rel.regNonce == act.slot.nonce && !act.pubCompAnswered
 }
 
-// Test seams at the instants the pending-entry closure's schedules need held open, and
-// (mqttTestPubRelBeforeAdmissionV) the instant between the PUBREL callback's answered-exchange
-// refusal and its admission, where a PUBCOMP can still convert the entry first.
+// Test seams at the instants the pending-entry closure's schedules need held open.
 var (
-	mqttTestBeforePubRelPromotionV        atomic.Pointer[func()]
-	mqttTestPubRelBeforeAdmissionV        atomic.Pointer[func()]
-	mqttTestAfterPubRelCommitV            atomic.Pointer[func()]
 	mqttTestBeforeMarkerOpaqueConversionV atomic.Pointer[func()]
 	mqttTestAfterMarkerOpaqueConversionV  atomic.Pointer[func()]
-	mqttTestAfterPubRelPhaseCASV          atomic.Pointer[func()]
 )
 
 func mqttRunTestSeam(v *atomic.Pointer[func()]) {

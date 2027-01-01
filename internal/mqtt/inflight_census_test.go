@@ -134,8 +134,6 @@ var mqttProtectedSinks = map[string][]string{
 		"loadInflightRecord",
 		"loadInflightRecordIn",
 		"loadInflightRecordsMulti",
-		"scanPubRelRecords",
-		"walkSuffixLocked",
 	},
 	"durable-write": {
 		"storeInflightCAS",
@@ -181,7 +179,7 @@ var mqttProtectedSinks = map[string][]string{
 // This family exists because a call-only scan proves "every call to a known helper is
 // inventoried" and NOT "every census-relevant mutation goes through one" — the exact
 // insufficiency issue #94's second escalation consult identified. `delete(sess.srcAckOwed,
-// key)` in resolveRetiredSource is the concrete case: a real census edge (C05a) that no
+// key)` in clearRetiredSourceMatching is the concrete case: a real census edge (C08m) that no
 // sink call reaches, and the linter found it by failing rather than by anyone noticing.
 //
 // The scanner treats a `delete(recv.field, ...)` builtin on one of these as a site whose
@@ -250,38 +248,6 @@ var mqttCensusManifest = []mqttCensusRow{
 		why: "our own landed write, since ended by a withdrawal: the tombstone is destroyed through the door and the allocation abandoned, never adopted for an exchange no acquisition may serve",
 	},
 	{
-		id: "C05", kind: censusParent, fn: "resolveRetiredSource", status: censusLive,
-		why: "two independently mutable edges: the bookkeeping removal and the slot reap",
-	},
-	{
-		id: "C05a", kind: censusEdge, parent: "C05", fn: "resolveRetiredSource",
-		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestMQTTRetiredSourceBookkeepingRemovalIsSeparateFromTheReap",
-		mutation: "N21-C05a", oracle: "srcAckOwed membership",
-		why: "settling the source is permitted and is separately mutable from the reap",
-	},
-	{
-		id: "C05b", kind: censusEdge, parent: "C05", fn: "resolveRetiredSource",
-		sink: "reapRegisterWithVerdictGated", status: censusLive,
-		test:     "TestMQTTRetiredSourceReapRefusesAPubRelStateSlot",
-		mutation: "N21-C05b", oracle: "slot presence",
-		why: "a PUBREL-state slot is RETAINED; clearing the source does not authorize deletion",
-	},
-	{
-		id: "C08", kind: censusEdge, fn: "clearRetiredSourceMatching",
-		sink: "reapRegisterWithVerdictGated", status: censusLive,
-		test:     "TestMQTTClearRetiredSourceDoesNotAuthorizeDeletion",
-		mutation: "N21-C08", oracle: "slot presence",
-		why: "clearing the retired SOURCE is this path's business; the slot is not",
-	},
-	{
-		id: "C09", kind: censusEdge, fn: "markInflightRegisterRetired",
-		sink: "casInflightSlot", status: censusLive,
-		test:     "TestMQTTMarkRetiredIsLegalFromEveryKnownState",
-		mutation: "N21-C09", oracle: "the record's Retired field and its sequence",
-		why: "the mark is about the SOURCE, not the phase, so it is legal from any known state",
-	},
-	{
 		id: "C20", kind: censusParent, fn: "reapRegisterWithVerdictGated", status: censusLive,
 		why: "the admission check and the delete are separately mutable",
 	},
@@ -339,21 +305,6 @@ var mqttCensusManifest = []mqttCensusRow{
 		why: "same correction as C26, with confirmation forced",
 	},
 	{
-		id: "C28", kind: censusEdge, fn: "recoverInflightRegistersOnce",
-		sink: "reapRegisterWithVerdictGated", status: censusLive,
-		test:     "TestMQTTRecoverySecondRetirementDropIsGated",
-		mutation: "N21-C28", oracle: "slot presence",
-		why: "recovery proved the source, which does not authorize vacating a later phase",
-	},
-	{
-		id: "C22", kind: censusEdge, fn: "recoverInflightRegistersOnce",
-		sink: "scanPubRelRecords", status: censusLive,
-		test:     "TestMQTTInflightRecoveryScanFailureReservesTheIdentifierSpace",
-		mutation: "N21-C22", oracle: "piSpaceIncomplete after a partial PUBREL scan",
-		why: "the pre-CONNACK PUBREL census must be complete before absence can classify a " +
-			"slot as publish-only or finished",
-	},
-	{
 		id: "C22b", kind: censusEdge, fn: "recoverInflightRegistersOnce",
 		sink: "loadInflightRecordsMulti", status: censusLive,
 		test:     "TestMQTTInflightRecoveryBatchReadFailureReservesTheIdentifierSpace",
@@ -406,47 +357,9 @@ var mqttCensusManifest = []mqttCensusRow{
 	// ---- THE ADMISSION HALF'S OWN EDGES. Added with the code that created them, which is
 	// what the linter's coverage check would otherwise only notice for functions the
 	// census already spoke about (see the scoping note in this file's header).
-	{
-		id: "C29a4", kind: censusEdge, fn: "phaseSlotToPubRelReady",
-		sink: "casInflightSlotIn", status: censusLive,
-		test:     "TestMQTTLivePubRecAdvancesOwnerSlotToPubRelReady",
-		mutation: "M-phase", oracle: "the durable slot's state and canonical tuple after a live PUBREC",
-		why: "the PUBREC handoff's `publish -> pubrel_ready` arrow, which REPLACED the register " +
-			"delete that used to end a register's life at PUBREC. Discriminated by STALLING PUBREL " +
-			"delivery so only this synchronous handoff (not the direct arrow) can advance the slot; " +
-			"a broken readback (wrong store subject, or a QoS mismatch in the shape check) leaves it " +
-			"in publish and fails the test",
-	},
 	// ---- THE ADMISSION HALF'S NEW SINK-BEARING FUNCTIONS. A holistic re-review found these
 	// escaped the census (new functions are not auto-discovered; they are censused with the
 	// change that introduces them). Each reaches exactly the sink(s) named here.
-	{
-		id: "C62", kind: censusEdge, fn: "admitStoredPubRel",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestAdmissionRequiresAnAtomicallyAcquiredAction",
-		mutation: "N-adm-read", oracle: "admission's verdict on an indeterminate slot read",
-		why: "the admission read: the slot that owns the identifier is loaded and an " +
-			"indeterminate read refuses rather than being guessed into an absence",
-	},
-	{
-		id: "C63b", kind: censusEdge, fn: "advanceFinishedSlotToTerminal",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestUnresolvedTerminalAdvanceRefusesTheResume",
-		mutation: "N-advance-readback", oracle: "the resume's accept/refuse outcome per readback class",
-		why: "THE OUTCOME READBACK. A failed CAS returns one `false` for a storage failure, a " +
-			"disappearance, a replacement and a moved phase, and those owe the resume different " +
-			"things: not-ours continues, unresolved REFUSES the resume rather than accepting a " +
-			"connection whose identifier stays charged with nothing left to retry the advance",
-	},
-	{
-		id: "C63", kind: censusEdge, fn: "advanceFinishedSlotToTerminal",
-		sink: "casInflightSlot", status: censusLive,
-		test:     "TestMQTTInflightStaleRegisterLeavesNoPhantomSlot",
-		mutation: "N-advance", oracle: "the identifier's reuse after a proven-finished recovery",
-		why: "the advance a PROOF-of-finish licenses: a `pubrel_ready` slot recovery has proven " +
-			"finished goes to `pubrel_terminal`, which then licenses the delete the phase gate " +
-			"refuses directly from `pubrel_ready`",
-	},
 	{
 		id: "C64", kind: censusEdge, fn: "resolveUnacquiredAction",
 		sink: "loadInflightRecord", status: censusLive,
@@ -479,30 +392,6 @@ var mqttCensusManifest = []mqttCensusRow{
 			"once cleanup is confirmed, and never a later delivery that reused the map key",
 	},
 	{
-		id: "C37ar", kind: censusEdge, fn: "phaseRecoveredPublishSlotToReady",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestRouteBRecordsTheRecoveredPubRec",
-		mutation: "N21-C37ar", oracle: "the post-CAS slot lineage and phase",
-		why: "a rejected or ambiguous route-B CAS is resolved only from an authoritative " +
-			"reread of the same exchange already past PUBREC; the write result alone proves no handoff",
-	},
-	{
-		id: "C37a2", kind: censusEdge, fn: "phaseRecoveredPublishSlotToReady",
-		sink: "casInflightSlot", status: censusLive,
-		test:     "TestRouteBRecordsTheRecoveredPubRec",
-		mutation: "M25", oracle: "the slot at pubrel_ready beside an exchange at PUBREC-observed",
-		why: "the ORDINARY route-B rebind, from pubrel_intended once recordRecoveredPubRec has " +
-			"recorded the PUBREC the stored record proves; never an arrow from publish",
-	},
-	{
-		id: "C37ar2", kind: censusEdge, fn: "phaseRecoveredPublishSlotToReady",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestRouteBRecordsTheRecoveredPubRec",
-		mutation: "M25", oracle: "the rebind starts from the recorded pubrel_intended slot",
-		why: "the read between the recorded PUBREC and the rebind: the rebind CASes the slot as " +
-			"the PUBREC arrow left it, identity-checked, never the pre-record body",
-	},
-	{
 		id: "C35c", kind: censusEdge, fn: "startActionDrain",
 		sink: "casInflightSlot", status: censusLive,
 		test:     "TestMQTTInflightPubCompDuringABlockedPubRelWrite",
@@ -521,65 +410,13 @@ var mqttCensusManifest = []mqttCensusRow{
 			"sequence — plus the source-suppression obligation, which retains the slot while " +
 			"the source is live or its status is unknown",
 	},
-	{
-		id: "C29c", kind: censusParent, fn: "handOffPublishEntryLocked", status: censusLive,
-		why: "issue #95's ordered handoff: two map edges, and the ORDER is the correctness property",
-	},
-	{
-		id: "C29c2", kind: censusEdge, parent: "C29c", fn: "handOffPublishEntryLocked",
-		sink: "delete:pendingPublish", status: censusLive,
-		test:     "TestCompletedExchangeLeavesNoPublishEntryOrMapping",
-		mutation: "M3", oracle: "pendingPublish membership and the capacity charge",
-		why: "the compare-delete of the PUBLISH entry, AFTER the owner and the suppression are in " +
-			"place — removing it first would leave the identifier with no reservation at all",
-	},
-	{
-		id: "C29c3", kind: censusEdge, parent: "C29c", fn: "handOffPublishEntryLocked",
-		sink: "delete:cpending", status: censusLive,
-		test:     "TestCompletedExchangeLeavesNoPublishEntryOrMapping",
-		mutation: "M3", oracle: "the cpending mapping for the source",
-		why: "the compare-delete of the source mapping, GUARDED on the identifier it names — " +
-			"untrackPublishEntry deletes it unconditionally and would remove a mapping a " +
-			"different identifier now owns",
-	},
-	{
-		id: "C29c1", kind: censusEdge, parent: "C29c", fn: "handOffPublishEntryLocked",
-		sink: "retireSourceLocked", status: censusLive,
-		test:     "TestMQTTDrainPubRelRecreatedFromIntent",
-		mutation: "M-retire-scope", oracle: "the PUBREL acknowledgement and the duplicate count",
-		why: "the source suppression, installed BEFORE any removal and only where this handoff " +
-			"owns the source. Recorded as already-durable because a past-PUBREC slot IS that " +
-			"durable statement; marking it insecure made PUBCOMP withhold the acknowledgement " +
-			"for a fact the slot already implied, and the client got a duplicate PUBREL",
-	},
-	{
-		id: "C37c", kind: censusParent, fn: "recoverInflightRegistersOnce", status: censusLive,
-		why: "route B's in-memory handoff after the durable phase CAS: remove only the exact " +
-			"same PUBLISH exchange and its guarded source mapping",
-	},
-	{
-		id: "C37c2", kind: censusEdge, parent: "C37c", fn: "recoverInflightRegistersOnce",
-		sink: "delete:pendingPublish", status: censusLive,
-		test:     "TestRouteBRecordsTheRecoveredPubRec",
-		mutation: "N21-C37c2", oracle: "pendingPublish and pendingPubRel membership",
-		why: "a reused session object's exact PUBLISH entry must not survive beside the " +
-			"durable slot that route B already advanced to PUBREL",
-	},
-	{
-		id: "C37c3", kind: censusEdge, parent: "C37c", fn: "recoverInflightRegistersOnce",
-		sink: "delete:cpending", status: censusLive,
-		test:     "TestRouteBRecordsTheRecoveredPubRec",
-		mutation: "N21-C37c3", oracle: "the exact source-to-identifier mapping",
-		why: "the route-B PUBLISH mapping is compare-deleted with its entry so a later " +
-			"source offer cannot route back into the completed handoff",
-	},
 	// C37d and C37e were always edges; the scanner could not see them while they deleted
 	// through a local alias (`m := sess.cpending[dur]; delete(m, seq)`). The pending-binding
 	// type removed the alias, and the census found them by failing.
 	{
 		id: "C37d", kind: censusEdge, fn: "recoverInflightRegistersOnce",
 		sink: "delete:cpending", status: censusLive,
-		test:     "TestRecoveryOfARetiredRegisterRetiresTheResidentEntry",
+		test:     "TestRecoveryOfACompletedSourceRetiresTheResidentEntry",
 		mutation: "M-C37d", oracle: "the source mapping after the re-run",
 		why: "a consumed source retires the reused object's live entry, and its " +
 			"source mapping with it, compare-deleted on the identifier it names; left mapped, a " +
@@ -638,48 +475,6 @@ var mqttCensusManifest = []mqttCensusRow{
 			"after the subject is absent or names a different exchange",
 	},
 	{
-		id: "C35rt", kind: censusEdge, fn: "clearTerminalRetirementLocked_",
-		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestCompletedExchangeLeavesNoPublishEntryOrMapping",
-		mutation: "N21-C35rt", oracle: "srcAckOwed membership after terminal cleanup",
-		why: "a terminal exchange whose source is positively non-reofferable releases its " +
-			"matching in-memory suppression only after the slot deletion is confirmed",
-	},
-	{
-		id: "C35ds", kind: censusEdge, fn: "disposeTerminalPubRelRecordsWalked",
-		sink: "scanPubRelRecords", status: censusLive,
-		test:     "TestPubRelIndexReplacementAndOverflow",
-		mutation: "N21-C35ds", oracle: "the disposing exchange's record and terminal slot presence",
-		why: "past the index's cap terminal deletion is licensed only by a complete fresh scan " +
-			"of every PUBREL record on the incarnation subject; partial enumeration is never " +
-			"evidence of absence",
-	},
-	{
-		id: "C35di", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
-		sink: "walkSuffixLocked", status: censusLive,
-		test:     "TestPubRelIndexIncompleteWalkResumesAtTheFirstUnreadRecord",
-		mutation: "N21-C35di", oracle: "terminal slot and unread record presence",
-		why: "terminal deletion is licensed only by an index whose walk reached the end of the " +
-			"incarnation subject in this call; a failed suffix read retains the slot",
-	},
-	{
-		id: "C35dd", kind: censusEdge, fn: "disposeTerminalPubRelRecords",
-		sink: "deleteMsg", status: censusLive,
-		test:     "TestPubRelIndexKeepsAStandingRecordWhoseDeleteFailed",
-		mutation: "N21-C35dd", oracle: "standing record and terminal slot presence",
-		why: "an ordinary record of the slot's exchange is removed by a confirmed delete whose " +
-			"Success is its presence proof; a failed delete is read before the record is forgotten, " +
-			"and a standing one retains the slot",
-	},
-	{
-		id: "C35dp", kind: censusEdge, fn: "disposeTerminalPubRelRecord",
-		sink: "deleteMsg", status: censusLive,
-		test:     "TestTerminalDuplicateDisposalPrecedesSlotDeletion",
-		mutation: "N21-C35dp", oracle: "duplicate record and terminal slot presence",
-		why: "each valid same-nonce canonical or duplicate record is removed with confirmation, " +
-			"before the owner slot is deleted",
-	},
-	{
 		id: "C35cr", kind: censusEdge, fn: "startActionDrain",
 		sink: "loadInflightRecord", status: censusLive,
 		test:     "TestMQTTInflightPubCompDuringABlockedPubRelWrite",
@@ -706,7 +501,7 @@ var mqttCensusManifest = []mqttCensusRow{
 		sink: "delete:srcAckOwed", status: censusLive,
 		test:     "TestMQTTInflightRetiredSourceSurvivesPubComp",
 		mutation: "N21-C08m", oracle: "srcAckOwed membership",
-		why: "C08's sibling: the retirement bookkeeping removal, separately mutable from the reap it precedes",
+		why: "the retirement bookkeeping removal once the source's acknowledgement is confirmed",
 	},
 	{
 		id: "X01r", kind: censusEdge, fn: "reconcileOrphanInflight",
@@ -718,32 +513,18 @@ var mqttCensusManifest = []mqttCensusRow{
 	{
 		id: "C23", kind: censusEdge, fn: "recoverInflightRegistersOnce",
 		sink: "delete:pendingPublish", status: censusLive,
-		test:     "TestRecoveryOfARetiredRegisterRetiresTheResidentEntry",
+		test:     "TestRecoveryOfACompletedSourceRetiresTheResidentEntry",
 		mutation: "N21-C23", oracle: "pendingPublish membership",
 		why: "recovery's consumed-entry map removal, ahead of any source removal; its distinct " +
-			"input is the retired register whose source completed: the register is preserved, so no drop's " +
-			"handoff retires the entry",
+			"input is a resident entry, never sent, whose source completed: it is no recovery " +
+			"reservation, so no drop's handoff retires it",
 	},
 	{
 		id: "C24", kind: censusEdge, fn: "recoverInflightRegistersOnce",
 		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestMQTTInflightRecoveryDropsCompletedSource",
+		test:     "TestRecoveryOfACompletedSourceRetiresTheResidentEntry",
 		mutation: "N21-C24", oracle: "srcAckOwed membership",
-		why: "recovery's retirement removals; TWO sites, so two rows — see C24b",
-	},
-	{
-		id: "C24b", kind: censusEdge, fn: "recoverInflightRegistersOnce",
-		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestMQTTInflightRecoveryPreservesARetiredRegisterWhoseSourceCompleted",
-		mutation: "N21-C24b", oracle: "srcAckOwed membership",
-		why: "the second of recovery's two retirement removals; multiplicity is part of the inventory",
-	},
-	{
-		id: "C25a", kind: censusEdge, fn: "recoverInflightRegistersOnce",
-		sink: "retireSourceLocked", status: censusLive,
-		test:     "TestMQTTInflightRecoveryPubRelRetiresRegisterWhenSourceLive",
-		mutation: "N21-C25a", oracle: "the retirement's durable flag and the entry's actionability",
-		why: "recovery reinstalling a retirement: must become a withheld reservation for an active slot, never an actionable owner",
+		why: "the suppression of a source whose exchange recovery consumed goes with it",
 	},
 	{
 		id: "C39ar", kind: censusEdge, fn: "releaseBoundInflightRegister",
@@ -772,13 +553,6 @@ var mqttCensusManifest = []mqttCensusRow{
 		test:     "TestABatchItemWhoseReReadFindsAnotherAllocationTouchesNothing",
 		mutation: "a non-adopt verdict handed to the single ladder", oracle: "the admission-write count and the other allocation's record",
 		why: "a landed batch item's re-read after a failed read-back: only a record of its own nonce is settled (the ladder's adopt arm), any other answer abandons without touching the slot",
-	},
-	{
-		id: "C56", kind: censusEdge, fn: "runInflightAdmission",
-		sink: "retireSourceLocked", status: censusLive,
-		test:     "TestMQTTStoreConflictRetirementAdoptionRefusesAPubRelSlot",
-		mutation: "N21-C56", oracle: "srcAckOwed membership and the abandon count",
-		why: "the retirement-ADOPTION arm: must not adopt-and-abandon over a PUBREL-state slot, where the allocation is not a fresh first transmission",
 	},
 	{
 		id: "C55m", kind: censusEdge, fn: "confirmInflightRegister",
@@ -1215,8 +989,7 @@ func TestInflightCensusSiteBijection(t *testing.T) {
 	// other test — see this file's header ("The coverage check's OWN scope"): the package
 	// has many pre-existing functions reaching these sinks under their own guards, so the
 	// scan compares a new EDGE in known code, and a new FUNCTION is censused by the change
-	// that introduces it. (The admission half's own new sink-bearing functions are censused:
-	// e.g. admitStoredPubRel's loadInflightRecord is C62.) This restriction keeps
+	// that introduces it. (The admission half's own new sink-bearing functions are censused.) This restriction keeps
 	// that deliberate scope explicit rather than promising a check that does not exist.
 	censusedFn := map[string]bool{}
 	for _, r := range mqttCensusManifest {

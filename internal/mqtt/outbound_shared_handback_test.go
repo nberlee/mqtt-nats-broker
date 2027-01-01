@@ -215,24 +215,16 @@ func TestSharedDenyNeverAcksTheGroupSource(t *testing.T) {
 		t.Fatalf("the group source was positively acknowledged %d time(s) after its hand-back", pos)
 	}
 
-	// CONTROL: an ordinary deny still acknowledges its own source.
-	g := testAbandonAdmitted(t, "shared-handback-t7-control", 2)
-	olog := &testSourceAckLog{dur: testRealPubRelSrcDur}
+	// CONTROL: a delivery that was not denied acknowledges its source on its PUBACK, which the same
+	// observer records.
+	g := testSharedTransmitted(t, "shared-handback-t7-control")
 	mqttTestSourceAckObserver.Store(nil)
-	ofn := olog.record
-	mqttTestSourceAckObserver.Store(&ofn)
-	g.e.asm.mu.Lock()
-	g.e.asm.testInflightSourceAck = func(string) error { return nil }
-	g.e.asm.testInflightSourceState = func(*mqttInflightRecord) mqttInflightSourceState { return mqttInflightSourceLive }
-	g.e.asm.mu.Unlock()
-	g.e.sess.mu.Lock()
-	g.e.sess.c = g.e.c
-	g.e.sess.mu.Unlock()
-	if r := g.deny(); r != mqttAbandonDone {
-		t.Fatalf("control deny: %v", r)
+	glog := testObserveSourceAcks(t, g.dur)
+	if err := g.e.c.mqttProcessPublishReceived(g.pi, false, mqttReasonSuccess); err != nil {
+		t.Fatal(err)
 	}
-	testCustodyEventually(t, "control: the ordinary abandoned source acknowledged", func() bool {
-		pos, _ := olog.counts()
+	testCustodyEventually(t, "control: the answered delivery's source acknowledged", func() bool {
+		pos, _ := glog.counts()
 		return pos > 0
 	})
 }

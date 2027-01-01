@@ -227,14 +227,14 @@ func (jsa *mqttJSA) newCertPersistCtx(id, epoch, gen string) *mqttCertPersistCtx
 //
 // Derived from the register steps that preserve a live token: a PUBLISH token is installed in
 // `publish` (mqttActionKindRegisterState) and survives a successful PUBREC, which re-phases the
-// slot to `pubrel_intended` (ordinary) or straight to `pubrel_ready` (retained) beside the token;
+// slot to `pubrel_ready` beside the token;
 // an acknowledgement can terminalise neither while it stands. A PUBREL token is installed into
 // `pubrel_ready` and survives the PUBCOMP into `pubrel_terminal`, which is pending-drain exactly
 // while it stands. Any other pairing is a register this broker does not write.
 func mqttActionKindSurvivesInto(kind mqttActionKind, st mqttInflightState) bool {
 	switch kind {
 	case mqttActionPublish:
-		return st == mqttInflightPublish || st == mqttInflightPubRelIntended || st == mqttInflightPubRelReady
+		return st == mqttInflightPublish || st == mqttInflightPubRelReady
 	case mqttActionPubRel:
 		return st == mqttInflightPubRelReady || st == mqttInflightPubRelTerminal
 	}

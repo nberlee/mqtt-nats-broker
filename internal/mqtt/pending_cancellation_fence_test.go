@@ -135,12 +135,12 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	}
 
 	// An admitted ordinary register to copy, as the copy-and-CAS fallback does.
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
 	e.sess.mu.Lock()
 	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()
-	admitted := e.landAdmission(t, pi, 2, dur, sseq, mqttNewInflightNonce())
+	admitted := e.landAdmission(t, pi, 1, dur, sseq, mqttNewInflightNonce())
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	_, amsg := e.loadRegister(t, pi)
 
@@ -161,7 +161,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	// `pending-create` would be refused at the member check above, so the cancellation would not
 	// land at all: the forged provenance is caught by the boundary AND by this assertion.
 	t.Run("(b) production: the copy-and-CAS fallback writes an occupant cancellation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "f088-t34b-prod", 2)
+		f := testWithdrawAdmitted(t, "f088-t34b-prod", 1)
 		ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 		if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 			t.Fatalf("fixture: consuming the marker: %v", err)
@@ -175,7 +175,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 		if before == nil || before.Cancelled {
 			t.Fatalf("fixture: an uncancelled admitted register is required, got %+v", before)
 		}
-		out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce,
+		out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce,
 			mqttLicenceOf(f.e.c))
 		rec, rseq := f.register(t)
 		if err != nil || out != mqttRegCancelStored || rec == nil || rseq == seq || !rec.Cancelled ||
@@ -194,7 +194,6 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 			"QoS 2":         func(r *mqttInflightRecord) { r.QoS = 2 },
 			"Acq 1":         func(r *mqttInflightRecord) { r.Acq = 1 },
 			"Lin != Nonce":  func(r *mqttInflightRecord) { r.Lin = mqttNewInflightNonce() },
-			"retired":       func(r *mqttInflightRecord) { r.Retired = true },
 			"not cancelled": func(r *mqttInflightRecord) { r.Cancelled = false },
 		} {
 			bad := *base
@@ -207,7 +206,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 	t.Run("(d) an ack re-phase, an acquisition and a replacement over a fence are refused", func(t *testing.T) {
 		fe := testNewInflightEnv(t, "f088-t34d")
 		fe.acceptUnderServingAuthority(t)
-		fdur := fe.sess.idHash + "_" + nuid.Next()
+		fdur := fe.sharedDur(t)
 		fe.sess.mu.Lock()
 		fpi := fe.sess.bumpPI()
 		fe.sess.mu.Unlock()
@@ -242,7 +241,7 @@ func TestPendingFenceProvenanceIsEnforcedAtTheBoundary(t *testing.T) {
 			t.Error("storeInflightCAS must refuse a pending-create body")
 		}
 		ref := mqttSlotRefFromRecord(subject, amsg.Sequence, admitted)
-		if _, ok := e.sess.casInflightSlot(e.c, *ref, _EMPTY_, mqttSlotMarkRetired, func(r *mqttInflightRecord) {
+		if _, ok := e.sess.casInflightSlot(e.c, *ref, _EMPTY_, mqttSlotMarkCancelled, func(r *mqttInflightRecord) {
 			r.Cancelled, r.CancelOrigin = true, mqttCancelOriginPendingCreate
 		}); ok {
 			t.Error("casInflightSlot must refuse a rewrite minting pending-create")
@@ -563,12 +562,26 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 					"a cancelled allocation's placeholder unsettled", fn, got, frozen)
 			}
 		}
-		body := funcs["admitThroughAuthority"]
+		body := funcs["admitSharedInflightPublish"]
 		if body == nil {
-			t.Fatal("admitThroughAuthority is gone: re-derive this assertion")
+			t.Fatal("admitSharedInflightPublish is gone: re-derive this assertion")
 		}
-		deferAt, refusalAt, earlyReturns := -1, -1, 0
+		calls := func(st ast.Node, name string) bool {
+			found := false
+			ast.Inspect(st, func(x ast.Node) bool {
+				if sel, ok := x.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+					found = true
+				}
+				return true
+			})
+			return found
+		}
+		deferAt, refusalAt, earlyReturns, opening := -1, -1, 0, false
 		for i, st := range body.Body.List {
+			opening = opening || calls(st, "openAdmissionCustodyLocked")
+			if !opening && calls(st, "abandonInflightRegister") {
+				continue // a refusal before the opening settles the allocation itself
+			}
 			if d, ok := st.(*ast.DeferStmt); ok {
 				if sel, ok := d.Call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "finishAdmissionCustody" {
 					deferAt = i
@@ -609,9 +622,9 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "f088-t41-"+map[bool]string{false: "pre", true: "post"}[tc.afterOpening])
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			e.admissionPrerequisites(t, dur, 2)
+			e.admissionPrerequisites(t, dur, 1)
 			e.acceptUnderServingAuthority(t)
 			e.sess.mu.Lock()
 			pi, _ := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
@@ -636,7 +649,7 @@ func TestCancellationBeforeOpeningLeavesNoUnsettledPlaceholder(t *testing.T) {
 			} else {
 				cancel()
 			}
-			if e.sess.admitInflightPublish(e.c, pi, 2, dur, sseq, nonce, nil) {
+			if e.admitTracked(t, pi, dur, sseq, nonce, nil) {
 				t.Fatal("a cancelled allocation must not be admitted")
 			}
 			if tc.afterOpening && !reached {

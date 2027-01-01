@@ -15,8 +15,6 @@ package mqtt
 
 import (
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // The recovery claim FLOOR, the third disposition of staging, and the rollback
@@ -97,12 +95,12 @@ func TestFloorEnrolsAPossiblyAttemptedPostAdoptionDelivery(t *testing.T) {
 func TestRecoveryAppliesTheFloorEndToEnd(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-floor-e2e")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// A real source and a real exchange, TRANSMITTED — so the marker is gone and recovery
 	// classifies the entry possibly-attempted, which is what makes the delivery owed.
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 
@@ -142,9 +140,9 @@ func TestRecoveryAppliesTheFloorEndToEnd(t *testing.T) {
 func TestAFailedWalkLeavesTheApplyProvenanceBehind(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-floor-failed-walk")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 	e.transmit(t, pi, dur, sseq, true)
 	e.waitMarkerAbsent(t, pi)
 

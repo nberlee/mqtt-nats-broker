@@ -39,8 +39,6 @@
 //     purge. Keyed on refs.hasInbound.
 //   - reconcileOrphanInflight: the absent-generation register delete. Also
 //     refs.hasInbound.
-//   - (deleteOrphanPubRelConsumers is no longer an arm of this premise: since issue #107 7c-lc its
-//     licence is the name's RETIRED ownership alone, consult 14 finding 2.)
 //
 // A structural inventory guard over these was designed, reviewed three times and DELETED.
 // A primitive-only AST inventory cannot catch a new unsafe CALLER of an

@@ -105,16 +105,7 @@ func (r *mqttIntentResolution) attempt(final bool) bool {
 			sess.continueAbandonedRetainedPubRel(r.c, r.key.name.pi, &r.ack)
 			return true
 		}
-		if r.ack.slot.state == mqttInflightPubRelIntended {
-			// A materializer timer can be refused when shutdown closes admission
-			// during an already-running resolver. Keep this owner until the durable
-			// intent has actually been handed to a canonical PUBREL (also off shutdown).
-			sess.attemptOwedMaterialization(r.c, &mqttOwedMaterialization{slot: r.ack.slot})
-			out = sess.resolvePubRelIntent(r.c, &r.ack)
-			return out == mqttPubRelIntentEnded || out == mqttPubRelIntentOther ||
-				(out == mqttPubRelIntentConfirmed && r.ack.slot.state != mqttInflightPubRelIntended)
-		}
-		return true // The existing materializer owns the durable intent.
+		return true // the entry the PUBREC installed owns the PUBREL
 	case mqttPubRelIntentEnded, mqttPubRelIntentOther:
 		return true
 	default:

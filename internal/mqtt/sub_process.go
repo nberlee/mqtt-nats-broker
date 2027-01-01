@@ -674,7 +674,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		// publishes on these subjects: every QoS 1/2 PUBLISH is stored to
 		// $MQTT.msgs.<subject> and every retained message to $MQTT.rmsgs.<key>,
 		// alongside $MQTT.sess.*, $MQTT.accept.*, $MQTT.JSA.*, $MQTT.willq.*,
-		// $MQTT.qos2.in.* and $MQTT.out.*. So a client subscribing to
+		// and $MQTT.qos2.in.*. So a client subscribing to
 		// "$MQTT/msgs/#" would read every QoS 1/2 message in the account
 		// regardless of its own per-topic NATS permissions -- a read-side bypass
 		// of its subscribe ACL. Deny the prefix outright; the three delivery
@@ -692,23 +692,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			f.qos = mqttSubAckFailure
 			f.reasonStr = "cannot subscribe to internal server subject"
 			continue
-		}
-
-		// This filter's unanswered window opens here, before its first JetStream work. See
-		// sub_jetstream_unanswered.go.
-		window := sess.jsa.unansweredMark()
-		if f.qos == 2 {
-			err := sess.ensurePubRelConsumerSubscription(c)
-			if err == nil {
-				err = as.filterExitFail(fromSubProto, "pubrel", f.sessionKey())
-			}
-			if err != nil {
-				c.Errorf("failed to initialize PUBREL processing: %v", err)
-				f.qos = mqttSubAckFailure
-				f.reasonStr = err.Error()
-				facts.noteRefusal(f, err, sess.jsa.unansweredSince(window))
-				continue
-			}
 		}
 
 		// Shared subscriptions never receive retained messages. Spec5 [4.8.2].

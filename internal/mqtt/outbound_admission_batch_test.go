@@ -134,7 +134,9 @@ func TestAdmissionBatchResourceStepRefusesAReleaseBesideAdditions(t *testing.T) 
 	}
 }
 
-// testBatchRig is a broker, a persistent subscriber on "ab/t" and a publisher.
+// testBatchRig is a broker, a persistent subscriber on "ab/t" and a publisher. The subscriber is its shared
+// group's only member: a shared group's QoS 1 deliveries, and none of an ordinary subscription, are admitted
+// through the obligation authority and its batches (a QoS 2 one is admitted with its stored body).
 type testBatchRig struct {
 	t      *testing.T
 	s      *Server
@@ -143,9 +145,16 @@ type testBatchRig struct {
 	sc, pc net.Conn
 	sr, pr *mqttReader
 	qos    byte
+	filter string
 }
 
 func newTestBatchRig(t *testing.T, id string, qos byte, tune func(o *Options)) *testBatchRig {
+	t.Helper()
+	return newTestBatchRigOn(t, id, "$share/ab/ab/t", qos, tune)
+}
+
+// newTestBatchRigOn is newTestBatchRig with the subscriber's filter given.
+func newTestBatchRigOn(t *testing.T, id, filter string, qos byte, tune func(o *Options)) *testBatchRig {
 	t.Helper()
 	o := testMQTTDefaultOptions()
 	if tune != nil {
@@ -153,9 +162,9 @@ func newTestBatchRig(t *testing.T, id string, qos byte, tune func(o *Options)) *
 	}
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	rig := &testBatchRig{t: t, s: s, o: o, id: id, qos: qos}
+	rig := &testBatchRig{t: t, s: s, o: o, id: id, qos: qos, filter: filter}
 	rig.connectSubscriber(false)
-	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: "ab/t", qos: qos}}, []byte{qos})
+	testMQTTSub(t, 1, rig.sc, rig.sr, []*mqttFilter{{filter: filter, qos: qos}}, []byte{qos})
 	testMQTTFlush(t, rig.sc, nil, rig.sr)
 	rig.pc, rig.pr = testMQTTConnect(t, &mqttConnInfo{clientID: id + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { rig.pc.Close() })
@@ -165,7 +174,7 @@ func newTestBatchRig(t *testing.T, id string, qos byte, tune func(o *Options)) *
 
 func (rig *testBatchRig) connectSubscriber(present bool) {
 	rig.t.Helper()
-	rig.sc, rig.sr = testMQTTConnect(rig.t, &mqttConnInfo{clientID: rig.id, cleanSess: false}, rig.o.MQTT.Host, rig.o.MQTT.Port)
+	rig.sc, rig.sr = testMQTTConnectFor(rig.t, rig.filter, &mqttConnInfo{clientID: rig.id, cleanSess: false}, rig.o.MQTT.Host, rig.o.MQTT.Port)
 	sc := rig.sc
 	rig.t.Cleanup(func() { sc.Close() })
 	testMQTTCheckConnAck(rig.t, rig.sr, mqttConnAckRCConnectionAccepted, present)
@@ -358,7 +367,7 @@ func (r *testBatchRecorder) landedBatches() int {
 // admitted several deliveries per committed batch, and reaches the client once each, in publish
 // order, as first transmissions.
 func TestAdmissionBatchAdmitsABacklogTogether(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-backlog", 2, nil)
+	rig := newTestBatchRig(t, "ab-backlog", 1, nil)
 	rec := testRecordBatches(t)
 	const n = 40
 	rig.backlog(n)
@@ -376,7 +385,7 @@ func TestAdmissionBatchAdmitsABacklogTogether(t *testing.T) {
 // TestAdmissionBatchDoesNotHoldAnOfferAtRest: a delivery with nothing queued behind it is
 // processed by the callback that received it: nothing is held, and it reaches the client at once.
 func TestAdmissionBatchDoesNotHoldAnOfferAtRest(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-rest", 2, nil)
+	rig := newTestBatchRig(t, "ab-rest", 1, nil)
 	rec := testRecordBatches(t)
 	for i := 0; i < 5; i++ {
 		rig.publish(rig.qos, i)
@@ -398,7 +407,7 @@ func TestAdmissionBatchDoesNotHoldAnOfferAtRest(t *testing.T) {
 // TestAdmissionBatchHoldsAtMostTheBatchBound: however large the backlog, a subscription holds at
 // most the batch bound less the offer that processes them, and no batch exceeds the bound.
 func TestAdmissionBatchHoldsAtMostTheBatchBound(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-bound", 2, nil)
+	rig := newTestBatchRig(t, "ab-bound", 1, nil)
 	rec := testRecordBatches(t)
 	const n = 100
 	rig.backlog(n)
@@ -422,7 +431,7 @@ func TestAdmissionBatchHoldsAtMostTheBatchBound(t *testing.T) {
 // closes are neither allocated nor acknowledged; the next connection receives every message once,
 // in order.
 func TestAdmissionBatchHeldOffersDieWithTheirConnection(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-close", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "ab-close", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
 	rec := testRecordBatches(t)
 	const n = 30
 	// The connection closes as soon as the first offers are held.
@@ -613,7 +622,7 @@ func testNothingBeforeTheVerdict(t *testing.T, evs []testBatchEvent, i int) {
 // response is lost. Nothing is submitted for any participant until the one receipt is resolved;
 // every participant settles LANDED from it, at once; and no reservation outlives the batch.
 func TestAdmissionBatchLostResponseSettlesEveryParticipantOnce(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-lost", 2, nil)
+	rig := newTestBatchRig(t, "ab-lost", 1, nil)
 	sess := rig.sess()
 	var checked atomic.Int32
 	var mu *sync.Mutex
@@ -670,7 +679,7 @@ func TestAdmissionBatchLostResponseSettlesEveryParticipantOnce(t *testing.T) {
 // authority revision; SUPERSEDED means it committed, so every participant is charged at once and
 // none is submitted again.
 func TestAdmissionBatchSupersededReceiptIsALanding(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-super", 2, func(o *Options) { o.MQTT.JSAPITimeout = time.Second })
+	rig := newTestBatchRig(t, "ab-super", 1, func(o *Options) { o.MQTT.JSAPITimeout = time.Second })
 	sess := rig.sess()
 	authSubject := mqttOutboundAuthoritySubject(getHash(sess.id))
 	var lost atomic.Bool
@@ -729,7 +738,7 @@ func TestAdmissionBatchSupersededReceiptIsALanding(t *testing.T) {
 // handle was frozen is settled NEVER LANDED by its abort before the batch is attempted again, and
 // the retry lands; nothing is delivered twice.
 func TestAdmissionBatchNeverLandedIsSettledBeforeItsRetry(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-never", 2, nil)
+	rig := newTestBatchRig(t, "ab-never", 1, nil)
 	sess := rig.sess()
 	testCountContentionWaits(t, sess)
 	mu, evs := testRecordBatchOrder(t, nil)
@@ -764,7 +773,7 @@ func TestAdmissionBatchNeverLandedIsSettledBeforeItsRetry(t *testing.T) {
 // attempts than the ladder's budget, is extended and re-attempted with the same participants until
 // it lands; nothing is abandoned and publish order holds.
 func TestAdmissionBatchContentionKeepsTheWholeBatch(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-stale", 2, nil)
+	rig := newTestBatchRig(t, "ab-stale", 1, nil)
 	sess := rig.sess()
 	testCountContentionWaits(t, sess)
 	var extended atomic.Int32
@@ -874,7 +883,7 @@ func TestDeliveryOfferHasOneUnflushedExit(t *testing.T) {
 // takeover reaches the displaced connection. A backlog's first offer can arrive alone and be
 // admitted singly before the first batch; that delivery precedes the takeover and may arrive.
 func TestAdmissionBatchRefusedAfterATakeoverBeforeItsCommit(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-takeover", 2, nil)
+	rig := newTestBatchRig(t, "ab-takeover", 1, nil)
 	var moved atomic.Int32
 	var participants []string
 	var pmu sync.Mutex
@@ -947,7 +956,7 @@ func TestAdmissionBatchRefusedAfterATakeoverBeforeItsCommit(t *testing.T) {
 // TestAdmissionBatchHeldOffersKeepTheirOwnHeaders: held offers whose NATS headers differ in length
 // (retained and not) are each decoded with their own, and delivered byte-exact.
 func TestAdmissionBatchHeldOffersKeepTheirOwnHeaders(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-hdr", 2, nil)
+	rig := newTestBatchRig(t, "ab-hdr", 1, nil)
 	rec := testRecordBatches(t)
 	rig.detach()
 	const n = 24
@@ -1044,10 +1053,28 @@ func TestAdmissionBatchSharedSubscriptionBatchesItsBacklog(t *testing.T) {
 // fresh delivery in the same callback is sent after it, as offered: the collector is flushed before
 // any delivery it did not admit is sent.
 func TestAdmissionBatchRetransmissionFollowsTheCollectedDeliveries(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-retx", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
-	// A is sent and left unanswered, so its AckWait re-offer is a retransmission.
+	rig := newTestBatchRig(t, "ab-retx", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
+	// A is sent and left unanswered, so its re-offer on the next connection is a retransmission. Those
+	// that arrive before B is queued are declined, each to be offered again an AckWait later.
 	rig.publish(rig.qos, 0)
 	rig.checkPub("m0", false, false)
+	rig.detach()
+	var decline atomic.Bool
+	decline.Store(true)
+	declined := make(chan struct{}, 16)
+	t.Cleanup(setMQTTTestInflightPreSendHook(func(_, reply string) bool {
+		if seq, _, _, _, _ := ackReplyInfo(reply); seq != 1 || !decline.Load() {
+			return true
+		}
+		declined <- struct{}{}
+		return false
+	}))
+	rig.connectSubscriber(true)
+	select {
+	case <-declined: // none is on its way until its next AckWait
+	case <-time.After(10 * time.Second):
+		t.Fatal("fixture: A was never offered again")
+	}
 	// X is processed alone, and its processing is held until B and A's re-offer are both queued
 	// behind it, so the next run is [B, A's re-offer]: a fresh delivery, then a retransmission.
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -1068,7 +1095,8 @@ func TestAdmissionBatchRetransmissionFollowsTheCollectedDeliveries(t *testing.T)
 	case <-time.After(5 * time.Second):
 		t.Fatal("fixture: X was never processed")
 	}
-	rig.publish(rig.qos, 2)             // B, stream sequence 3
+	rig.publish(rig.qos, 2) // B, stream sequence 3
+	decline.Store(false)
 	time.Sleep(1500 * time.Millisecond) // A's AckWait passes: its re-offer queues behind B
 	close(release)
 	rig.checkPub("m1", false, true)
@@ -1082,7 +1110,7 @@ func TestAdmissionBatchRetransmissionFollowsTheCollectedDeliveries(t *testing.T)
 // splits at that participant: the ones before it are admitted as a batch, the occupant's delivery
 // takes the single ladder, and the rest are admitted after it, in that order.
 func TestAdmissionBatchSplitsAtAnOccupiedSlot(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-split", 2, nil)
+	rig := newTestBatchRig(t, "ab-split", 1, nil)
 	sess := rig.sess()
 	testCountContentionWaits(t, sess)
 	mu, evs := testRecordBatchOrder(t, nil)
@@ -1261,7 +1289,7 @@ func testBatchParsePublishV5(t *testing.T, r *mqttReader, b byte, pl int) ([]byt
 	return payload, pi, me
 }
 
-// testBatchExpiryRig is a v5 persistent subscriber on "ae/t" whose session holds a backlog of n
+// testBatchExpiryRig is a v5 persistent subscriber on "$share/ae/ae/t" whose session holds a backlog of n
 // messages published with Message Expiry Interval expiry, aged by age before it reconnects.
 func testBatchExpiryRig(t *testing.T, id string, n int, expiry uint32, age time.Duration) (net.Conn, *mqttReader) {
 	t.Helper()
@@ -1271,8 +1299,8 @@ func testBatchExpiryRig(t *testing.T, id string, n int, expiry uint32, age time.
 	ci := &mqttV5ConnInfo{clientID: id, cleanStart: false, props: mqttV5PropsSessionExpiryReceiveMax(300, 0)}
 	c, r := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, r)
-	// QoS 2: the collector and its flush are the durable path's (a QoS 1 delivery takes the fast path).
-	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "ae/t", opts: 2}})
+	// Shared at QoS 1: the collector and its flush are its deliveries' (an ordinary one takes the fast path).
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "$share/ae/ae/t", opts: 1}})
 	sess := testMQTTGetClient(t, s, id).mqtt.sess
 	c.Close()
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
@@ -1287,7 +1315,7 @@ func testBatchExpiryRig(t *testing.T, id string, n int, expiry uint32, age time.
 	t.Cleanup(func() { cp.Close() })
 	testMQTTReadConnAckV5(t, rp)
 	for i := 0; i < n; i++ {
-		testMQTTPubV5Props(t, cp, rp, 2, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(expiry))
+		testMQTTPubV5Props(t, cp, rp, 1, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(expiry))
 	}
 	time.Sleep(age)
 	c2, r2 := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
@@ -1422,7 +1450,7 @@ func testRecordAdmittedSends(t *testing.T, o *testFlushOrder) {
 // resolved Withheld when its processing begins records its withholding only after the delivery
 // collected ahead of it was flushed.
 func TestAdmissionBatchFlushesBeforeAWithheldOffer(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-withheld", 2, nil)
+	rig := newTestBatchRig(t, "ab-withheld", 1, nil)
 	sess := rig.sess()
 	order := &testFlushOrder{}
 	testRecordAdmittedSends(t, order)
@@ -1455,7 +1483,7 @@ func TestAdmissionBatchFlushesBeforeAWithheldOffer(t *testing.T) {
 // TestAdmissionBatchFlushesBeforeAGateWait: an offer whose transmission gate is still pending when
 // its processing begins waits only after the delivery collected ahead of it was flushed.
 func TestAdmissionBatchFlushesBeforeAGateWait(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-gatewait", 2, nil)
+	rig := newTestBatchRig(t, "ab-gatewait", 1, nil)
 	sess := rig.sess()
 	order := &testFlushOrder{}
 	testRecordAdmittedSends(t, order)
@@ -1486,7 +1514,7 @@ func TestAdmissionBatchFlushesBeforeAGateWait(t *testing.T) {
 // already acknowledged is re-acknowledged only after the delivery collected ahead of it was
 // flushed.
 func TestAdmissionBatchFlushesBeforeADeclinedReofferIsAcknowledged(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-declined", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "ab-declined", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
 	sess := rig.sess()
 	order := &testFlushOrder{}
 	// B (stream sequence 1) is a source the session's record says it acknowledged while JetStream
@@ -1588,7 +1616,7 @@ func (rig *testBatchRig) readAllOnce(n int, within time.Duration) {
 // ladder abandons on exhaustion, none is retried or split, and every message still reaches the
 // client, none twice as a first transmission.
 func TestAdmissionBatchUnresolvedOutcomeAbandonsEveryParticipant(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-unres", 2, nil)
+	rig := newTestBatchRig(t, "ab-unres", 1, nil)
 	sess := rig.sess()
 	mu, evs := testRecordBatchOrder(t, nil)
 	lostTxn := testOnFirstBatchCommit(t, sess, func(send func() (uint64, error)) (uint64, error) {
@@ -1637,7 +1665,7 @@ func TestAdmissionBatchUnresolvedOutcomeAbandonsEveryParticipant(t *testing.T) {
 // for one participant settles that participant from a re-read of its slot, which adopts its
 // standing register by nonce; it is delivered in its position.
 func TestAdmissionBatchFailedReadBackIsSettledByItsReRead(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-readback", 2, nil)
+	rig := newTestBatchRig(t, "ab-readback", 1, nil)
 	sess := rig.sess()
 	var target atomic.Value // the register subject whose read-back fails once
 	var failed atomic.Bool
@@ -1693,7 +1721,7 @@ func TestAdmissionBatchExpiredDeliveryWaitsForTheLiveOnesAheadOfIt(t *testing.T)
 	ci := &mqttV5ConnInfo{clientID: "ae-mixed", cleanStart: false, props: mqttV5PropsSessionExpiryReceiveMax(300, 0)}
 	c, r := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 	testMQTTReadConnAckV5(t, r)
-	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "ae/t", opts: 2}}) // the collector is the durable path's
+	testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "$share/ae/ae/t", opts: 1}}) // the collector is a shared QoS 1 delivery's
 	sess := testMQTTGetClient(t, s, "ae-mixed").mqtt.sess
 	c.Close()
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
@@ -1713,7 +1741,7 @@ func TestAdmissionBatchExpiredDeliveryWaitsForTheLiveOnesAheadOfIt(t *testing.T)
 		if i == 4 {
 			exp = 2
 		}
-		testMQTTPubV5Props(t, cp, rp, 2, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(exp))
+		testMQTTPubV5Props(t, cp, rp, 1, false, uint16(i+1), "ae/t", []byte(fmt.Sprintf("m%d", i)), mqttV5PropsWithExpiry(exp))
 	}
 	order := &testFlushOrder{}
 	testRecordAdmittedSends(t, order)
@@ -1746,7 +1774,7 @@ func TestAdmissionBatchExpiredDeliveryWaitsForTheLiveOnesAheadOfIt(t *testing.T)
 		if string(payload) != want {
 			t.Fatalf("received %s, want %s", payload, want)
 		}
-		testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi)
+		testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
 	}
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 		if order.index("disposed:5") < 0 {
@@ -1793,14 +1821,17 @@ func newTestBatchPeersOn(t *testing.T, cid string, n int, oA *Options, sA *Serve
 	return p.seed(t, n)
 }
 
-// seed subscribes the persistent subscriber on A at QoS 2, detaches it and publishes n messages.
+// testPeersFilter is the peers' subscription: batched admission and acquisition are a shared QoS 1
+// delivery's (an ordinary one takes the fast path).
+const testPeersFilter = "$share/ab/ab/t"
+
+// seed subscribes the persistent subscriber on A at QoS 1, detaches it and publishes n messages.
 func (p *testBatchPeers) seed(t *testing.T, n int) *testBatchPeers {
 	t.Helper()
 	cid := p.cid
-	sc, sr := testMQTTConnect(t, &mqttConnInfo{clientID: cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
+	sc, sr := testMQTTConnectFor(t, testPeersFilter, &mqttConnInfo{clientID: cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
 	testMQTTCheckConnAck(t, sr, mqttConnAckRCConnectionAccepted, false)
-	// QoS 2: batched admission and acquisition are the durable path's (QoS 1 takes the fast path).
-	testMQTTSub(t, 1, sc, sr, []*mqttFilter{{filter: "ab/t", qos: 2}}, []byte{2})
+	testMQTTSub(t, 1, sc, sr, []*mqttFilter{{filter: testPeersFilter, qos: 1}}, []byte{1})
 	testMQTTFlush(t, sc, nil, sr)
 	sess := testMQTTGetClient(t, p.sA, cid).mqtt.sess
 	sc.Close()
@@ -1816,7 +1847,7 @@ func (p *testBatchPeers) seed(t *testing.T, n int) *testBatchPeers {
 	t.Cleanup(func() { pc.Close() })
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
 	for i := 0; i < n; i++ {
-		testMQTTPublish(t, pc, pr, 2, false, false, "ab/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
+		testMQTTPublish(t, pc, pr, 1, false, false, "ab/t", uint16(i+1), []byte(fmt.Sprintf("m%d", i)))
 	}
 	return p
 }
@@ -1831,7 +1862,7 @@ func (p *testBatchPeers) takeOver(t *testing.T, release func()) (net.Conn, *mqtt
 	}
 	got := make(chan conn, 1)
 	go func() {
-		c, r := testMQTTConnect(t, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oB.MQTT.Host, p.oB.MQTT.Port)
+		c, r := testMQTTConnectFor(t, testPeersFilter, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oB.MQTT.Host, p.oB.MQTT.Port)
 		got <- conn{c, r}
 	}()
 	var cB conn
@@ -1915,7 +1946,7 @@ func TestAdmissionBatchDisplacedBrokersBatchAdmitsNothing(t *testing.T) {
 	})
 	t.Cleanup(func() { mqttTestAdmitBatchBeforeAuthorityHook.Set(nil) })
 	t.Cleanup(func() { rel.Do(func() { close(release) }) })
-	cA, rA := testMQTTConnect(t, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
+	cA, rA := testMQTTConnectFor(t, testPeersFilter, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
 	t.Cleanup(func() { cA.Close() })
 	testMQTTCheckConnAck(t, rA, mqttConnAckRCConnectionAccepted, true)
 	select {
@@ -1950,7 +1981,7 @@ func TestAdmissionBatchDisplacedBrokerSendsNothingItAdmitted(t *testing.T) {
 	mqttTestDeliveryAdmittedPauseV.Store(&admitted)
 	t.Cleanup(func() { mqttTestDeliveryAdmittedPauseV.Store(nil) })
 	t.Cleanup(func() { rel.Do(func() { close(release) }) })
-	cA, rA := testMQTTConnect(t, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
+	cA, rA := testMQTTConnectFor(t, testPeersFilter, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
 	t.Cleanup(func() { cA.Close() })
 	testMQTTCheckConnAck(t, rA, mqttConnAckRCConnectionAccepted, true)
 	select {
@@ -1969,7 +2000,7 @@ func TestAdmissionBatchDisplacedBrokerSendsNothingItAdmitted(t *testing.T) {
 // contention is settled, its first delivery taken by the single ladder, and the rest attempted
 // again as a batch, in that order.
 func TestAdmissionBatchRefusalHandsItsHeadToTheLadder(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-refused", 2, nil)
+	rig := newTestBatchRig(t, "ab-refused", 1, nil)
 	sess := rig.sess()
 	mu, evs := testRecordBatchOrder(t, nil)
 	mqttTestAdmissionBatchSingleHook.Set(func(_ *mqttSession, nonce string) {
@@ -2030,7 +2061,7 @@ func TestAdmissionBatchRefusalHandsItsHeadToTheLadder(t *testing.T) {
 // TestAdmissionBatchFlushesBeforeADrainedOffer: an offer whose durable has a drain when its
 // processing begins acts only after the delivery collected ahead of it was flushed.
 func TestAdmissionBatchFlushesBeforeADrainedOffer(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-drained", 2, nil)
+	rig := newTestBatchRig(t, "ab-drained", 1, nil)
 	sess := rig.sess()
 	order := &testFlushOrder{}
 	testRecordAdmittedSends(t, order)
@@ -2159,11 +2190,10 @@ func TestAdmissionBatchCompetingBatchesOfOneSession(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	const id = "ab-compete"
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	const id, filterX, filterY = "ab-compete", "$share/ab/ab/x", "$share/ab/ab/y"
+	c, r := testMQTTConnectFor(t, filterX, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	// QoS 2: batched admission is the durable path's (QoS 1 takes the fast path).
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: "ab/x", qos: 2}, {filter: "ab/y", qos: 2}}, []byte{2, 2})
+	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filterX, qos: 1}, {filter: filterY, qos: 1}}, []byte{1, 1})
 	testMQTTFlush(t, c, nil, r)
 	sess := testMQTTGetClient(t, s, id).mqtt.sess
 	c.Close()
@@ -2180,8 +2210,8 @@ func TestAdmissionBatchCompetingBatchesOfOneSession(t *testing.T) {
 	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
 	const n = 16
 	for i := 0; i < n; i++ {
-		testMQTTPublish(t, pc, pr, 2, false, false, "ab/x", uint16(2*i+1), []byte(fmt.Sprintf("x%d", i)))
-		testMQTTPublish(t, pc, pr, 2, false, false, "ab/y", uint16(2*i+2), []byte(fmt.Sprintf("y%d", i)))
+		testMQTTPublish(t, pc, pr, 1, false, false, "ab/x", uint16(2*i+1), []byte(fmt.Sprintf("x%d", i)))
+		testMQTTPublish(t, pc, pr, 1, false, false, "ab/y", uint16(2*i+2), []byte(fmt.Sprintf("y%d", i)))
 	}
 	testCountContentionWaits(t, sess)
 	mu, evs := testRecordBatchOrder(t, nil)
@@ -2211,33 +2241,23 @@ func TestAdmissionBatchCompetingBatchesOfOneSession(t *testing.T) {
 			stale.Add(1)
 		}
 	})
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	c2, r2 := testMQTTConnectFor(t, filterX, &mqttConnInfo{clientID: id, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { c2.Close() })
 	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-	// Every message in each topic's order, and every exchange completed: one PUBREL per delivery,
-	// each answered.
+	// Every message in each topic's order, each answered.
 	next := map[string]int{"x": 0, "y": 0}
-	for rels := 0; next["x"] < n || next["y"] < n || rels < 2*n; {
+	for next["x"] < n || next["y"] < n {
 		b, pl := testMQTTReadPacket(t, r2)
-		switch b & mqttPacketMask {
-		case mqttPacketPub:
-			_, pi, topic, payload := testMQTTGetPubMsgExEx(t, c2, r2, b, pl, _EMPTY_, nil)
-			k := topic[len(topic)-1:]
-			if want := fmt.Sprintf("%s%d", k, next[k]); string(payload) != want {
-				t.Fatalf("on %s received %s, want %s", topic, payload, want)
-			}
-			next[k]++
-			testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi)
-		case mqttPacketPubRel:
-			pi, err := r2.readUint16("packet identifier")
-			if err != nil {
-				t.Fatal(err)
-			}
-			testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
-			rels++
-		default:
-			t.Fatalf("expected a PUBLISH or PUBREL, got %x", b&mqttPacketMask)
+		if pt := b & mqttPacketMask; pt != mqttPacketPub {
+			t.Fatalf("expected a PUBLISH, got %x", pt)
 		}
+		_, pi, topic, payload := testMQTTGetPubMsgExEx(t, c2, r2, b, pl, _EMPTY_, nil)
+		k := topic[len(topic)-1:]
+		if want := fmt.Sprintf("%s%d", k, next[k]); string(payload) != want {
+			t.Fatalf("on %s received %s, want %s", topic, payload, want)
+		}
+		next[k]++
+		testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi)
 	}
 	if arrived.Load() < 2 {
 		t.Fatalf("fixture: only %d batch(es) reached the store", arrived.Load())
@@ -2332,51 +2352,16 @@ func TestAdmissionBatchReceiveMaximumWithholdsAndReleases(t *testing.T) {
 	})
 }
 
-// TestAdmissionBatchOfMixedQoSAdmitsOnlyTheQoS2Deliveries: a QoS 2 subscription receiving QoS 1 and
-// QoS 2 messages admits only the QoS 2 ones in its batches (each holding the source and the PUBREL
-// consumer), sends the QoS 1 ones on the fast path in between, keeps publish order on the wire, and
-// completes every exchange.
-func TestAdmissionBatchOfMixedQoSAdmitsOnlyTheQoS2Deliveries(t *testing.T) {
-	rig := newTestBatchRig(t, "ab-mixed", 2, nil)
+// TestMixedQoSBacklogKeepsPublishOrderAcrossTheWindowAndTheFastPath: a QoS 2 subscription receiving
+// QoS 1 and QoS 2 messages carries the QoS 2 ones in its session window and the QoS 1 ones on the fast
+// path in between, keeps publish order on the wire, completes every exchange and leaves the window empty.
+func TestMixedQoSBacklogKeepsPublishOrderAcrossTheWindowAndTheFastPath(t *testing.T) {
+	rig := newTestBatchRigOn(t, "ab-mixed", "ab/t", 2, nil)
 	sess := rig.sess()
-	var mixed atomic.Int32
-	var bad atomic.Value
-	mqttTestAdmissionBatchSettledHook.Set(func(s *mqttSession, nonces []string, v mqttTransitionVerdict) {
-		if s != sess || len(nonces) < 2 || v != mqttTransitionLanded {
-			return
-		}
-		s.mu.Lock()
-		gen, epoch := s.gen, s.asm.sessStreamEpoch
-		s.mu.Unlock()
-		q := map[byte]int{}
-		for _, nn := range nonces {
-			x, _, err := s.jsa.loadOutboundExchange(s.id, epoch, gen, nn)
-			if err != nil || x == nil {
-				bad.Store(fmt.Sprintf("exchange %s unreadable: %v", nn, err))
-				return
-			}
-			q[x.QoS]++
-			src, rel := false, false
-			for _, h := range x.Holds {
-				src = src || h.Role == mqttRoleSourceReplay
-				rel = rel || h.Role == mqttRoleCanonicalPubRel
-			}
-			if !src || rel != (x.QoS == 2) {
-				bad.Store(fmt.Sprintf("QoS %d exchange %s holds %+v", x.QoS, nn, x.Holds))
-			}
-		}
-		if q[1] > 0 {
-			bad.Store(fmt.Sprintf("a batch admitted %d QoS 1 deliveries: QoS 1 takes the fast path", q[1]))
-		}
-		if q[2] > 1 {
-			mixed.Add(1)
-		}
-	})
-	t.Cleanup(func() { mqttTestAdmissionBatchSettledHook.Set(nil) })
 	rig.detach()
 	const n = 20
 	for i := 0; i < n; i++ {
-		// QoS 2, QoS 2, QoS 1: consecutive QoS 2 deliveries can share a batch, a QoS 1 one flushes it.
+		// QoS 2, QoS 2, QoS 1: consecutive QoS 2 deliveries can share a window write.
 		qos := byte(2)
 		if i%3 == 2 {
 			qos = 1
@@ -2401,6 +2386,9 @@ func TestAdmissionBatchOfMixedQoSAdmitsOnlyTheQoS2Deliveries(t *testing.T) {
 			}
 			seen[string(payload)] = true
 			if mqttGetQoS(flags) == 2 {
+				if st := testWindowState(sess, pi); st != "p" {
+					t.Fatalf("the unanswered QoS 2 delivery at %d stands at %q in the session window, want p", pi, st)
+				}
 				owed[pi] = true
 				testMQTTSendPIPacket(mqttPacketPubRec, t, rig.sc, pi)
 			} else {
@@ -2420,12 +2408,12 @@ func TestAdmissionBatchOfMixedQoSAdmitsOnlyTheQoS2Deliveries(t *testing.T) {
 	if len(seen) < n || len(owed) > 0 {
 		t.Fatalf("%d of %d delivered, %d QoS 2 exchanges unfinished", len(seen), n, len(owed))
 	}
-	if v, _ := bad.Load().(string); v != "" {
-		t.Fatal(v)
-	}
-	if mixed.Load() == 0 {
-		t.Fatalf("fixture: no committed batch carried more than one QoS 2 delivery")
-	}
+	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
+		if k, stored := testWindowEntries(sess), len(testStoredWindow(t, sess).E); k != 0 || stored != 0 {
+			return fmt.Errorf("the session window still holds %d exchanges, its record %d", k, stored)
+		}
+		return nil
+	})
 }
 
 // testNextPublishAnsweringPubRel reads up to the next PUBLISH, answering every PUBREL with its PUBCOMP,

@@ -97,6 +97,14 @@ func testCertifiedStandingTokenAfter(t *testing.T, clientID string, qos byte, pe
 	if after != nil {
 		after(s)
 	}
+	pre, seq := testCertifyHolder(t, s, persist)
+	return s, pre, seq
+}
+
+// testCertifyHolder certifies the connection of an acquired section closed, with the holder's own
+// drain never run, and returns the register the token stands on.
+func testCertifyHolder(t *testing.T, s *testRow2PubSection, persist bool) (*mqttInflightRecord, uint64) {
+	t.Helper()
 	pre, smsg, err := s.e.asm.loadInflightRecord(s.subject)
 	if err != nil || smsg == nil || pre == nil || pre.ActionToken == _EMPTY_ {
 		t.Fatalf("the fixture needs a standing token: %+v (%v)", pre, err)
@@ -108,7 +116,7 @@ func testCertifiedStandingTokenAfter(t *testing.T, clientID string, qos byte, pe
 	if persist {
 		testAwaitDurableCert(t, s.e, b)
 	}
-	return s, pre, smsg.Sequence
+	return pre, smsg.Sequence
 }
 
 // testResumeOnPeer resumes the fixture's session on a second broker and runs its register walk.
@@ -140,7 +148,7 @@ func testResumeOnPeer(t *testing.T, s *testRow2PubSection, clientID string,
 // P: the certificate of a connection that acquired is persisted, naming the connection and the
 // generation it acquired under.
 func TestCertificateOfAnAcquiringConnectionIsPersisted(t *testing.T) {
-	s := testRow2OpenSection(t, "cert-persist", 2)
+	s := testRow2OpenSection(t, "cert-persist", 1)
 	s.acquire(t)
 	b := s.e.c.outBind
 	got := testObserveCertPersist(t, b, true)
@@ -230,7 +238,7 @@ func TestExternalCertifierPersistsASealedBinding(t *testing.T) {
 // whose answer never comes back still has its connection's certificate persisted. Certified from
 // INSIDE the commit, before the batch is sent.
 func TestAcquisitionRegistersItsCertificateBeforeItsBatch(t *testing.T) {
-	s := testRow2OpenSection(t, "cert-elig", 2)
+	s := testRow2OpenSection(t, "cert-elig", 1)
 	b := s.e.c.outBind
 	got := testObserveCertPersist(t, b, false)
 	var once sync.Once
@@ -258,7 +266,7 @@ func TestAcquisitionRegistersItsCertificateBeforeItsBatch(t *testing.T) {
 // recovery boundary — before any acquisition could run — and writes nothing but the end of
 // custody: not the phase, not the counter, not the unsent marker (Rc-unsent).
 func TestResumeClearsACertifiedConnectionsToken(t *testing.T) {
-	s, pre, _ := testCertifiedStandingToken(t, "cert-rc", 2, true)
+	s, pre, _ := testCertifiedStandingToken(t, "cert-rc", 1, true)
 	var atWalk *mqttInflightRecord
 	reached := false
 	testResumeOnPeer(t, s, "cert-rc", func(asm *mqttAccountSessionManager) {
@@ -281,7 +289,7 @@ func TestResumeClearsACertifiedConnectionsToken(t *testing.T) {
 
 // Rc-absent: with no durable certificate, the token stands.
 func TestResumeWithoutACertificateLeavesTheToken(t *testing.T) {
-	s, pre, _ := testCertifiedStandingToken(t, "cert-absent", 2, false)
+	s, pre, _ := testCertifiedStandingToken(t, "cert-absent", 1, false)
 	testResumeOnPeer(t, s, "cert-absent", nil)
 	cur, _, err := s.e.asm.loadInflightRecord(s.subject)
 	if err != nil || cur == nil || cur.ActionToken != pre.ActionToken {
@@ -291,7 +299,7 @@ func TestResumeWithoutACertificateLeavesTheToken(t *testing.T) {
 
 // Rc-wrong: a certificate of ANOTHER connection of the same run and generation licenses nothing.
 func TestResumeIgnoresAnotherConnectionsCertificate(t *testing.T) {
-	s, pre, _ := testCertifiedStandingToken(t, "cert-wrong", 2, false)
+	s, pre, _ := testCertifiedStandingToken(t, "cert-wrong", 1, false)
 	b := s.e.c.outBind
 	other := &mqttDurableCloseCert{ID: s.e.sess.id, Epoch: s.e.asm.sessStreamEpoch, Gen: s.e.sess.gen,
 		Run: b.run, Conn: b.conn + "9"}
@@ -307,7 +315,7 @@ func TestResumeIgnoresAnotherConnectionsCertificate(t *testing.T) {
 
 // Rc-absent (b): a body at the right subject naming another generation is unusable, not a licence.
 func TestResumeRefusesAForeignCertificateBody(t *testing.T) {
-	s, pre, _ := testCertifiedStandingToken(t, "cert-foreign", 2, false)
+	s, pre, _ := testCertifiedStandingToken(t, "cert-foreign", 1, false)
 	b := s.e.c.outBind
 	if _, err := s.e.asm.jsa.storeMsg(mqttCloseCertSubject(s.e.sess.idHash, s.e.sess.gen, b.run, b.conn),
 		0, []byte(`{"id":"`+s.e.sess.id+`","epoch":"`+s.e.asm.sessStreamEpoch+`","gen":"othergen","run":"`+
@@ -325,7 +333,7 @@ func TestResumeRefusesAForeignCertificateBody(t *testing.T) {
 // first submission carries the ORIGINAL sequence and is rejected; the clearance then re-reads and
 // proves its licence again before the submission that lands.
 func TestCertifiedClearanceNeverRebases(t *testing.T) {
-	s, pre, preSeq := testCertifiedStandingToken(t, "cert-stale", 2, true)
+	s, pre, preSeq := testCertifiedStandingToken(t, "cert-stale", 1, true)
 	var seqs []uint64
 	var mu sync.Mutex
 	moved := false
@@ -367,7 +375,7 @@ func TestCertifiedClearanceNeverRebases(t *testing.T) {
 // in-process state behind (its hold and its open section), which is what the holder's process
 // no longer has after it is gone: only the durable token and the certificate decide.
 func TestAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
-	s, pre, _ := testCertifiedStandingToken(t, "cert-revisit", 2, false)
+	s, pre, _ := testCertifiedStandingToken(t, "cert-revisit", 1, false)
 	e := s.e
 	c3 := e.s.createInternalAccountClient()
 	testConnIdentity(t, e, c3)
@@ -386,7 +394,7 @@ func TestAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
 			ack.sendSettle = mqttSendSettle{}
 		}
 		delete(e.sess.sendsInFlight, s.pi)
-		tok, ok := e.sess.beginSendLocked(c3, s.pi, testRealPubRelSrcDur, testRealPubRelSrcSeq)
+		tok, ok := e.sess.beginSendLocked(c3, s.pi, testSharedSrcDur, testSharedSrcSeq)
 		if !ok {
 			t.Fatal("the reconnected session could not open a send section for the delivery")
 		}
@@ -414,7 +422,7 @@ func TestAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
 // Rc-resident: the resident reference follows the clearance only from the exact pre-clearance
 // sequence; an entry another writer already moved keeps its fact.
 func TestClearanceWriteBackIsConditionedOnTheExactSequence(t *testing.T) {
-	s := testRow2OpenSection(t, "cert-resident", 2)
+	s := testRow2OpenSection(t, "cert-resident", 1)
 	pre := &mqttInflightRecord{PI: s.pi, Nonce: "nonce-1", ActionToken: "tok-1"}
 	mk := func(seq uint64) *mqttPending {
 		p := &mqttPending{regSeq: seq, regNonce: "nonce-1"}
@@ -438,7 +446,7 @@ func TestClearanceWriteBackIsConditionedOnTheExactSequence(t *testing.T) {
 // Rc-resident (lost response): a clearance whose answer is lost is recognized by the identical
 // body it left, and adopted at the sequence it landed at.
 func TestCertifiedClearanceAdoptsALostResponse(t *testing.T) {
-	s, pre, preSeq := testCertifiedStandingToken(t, "cert-lost", 2, true)
+	s, pre, preSeq := testCertifiedStandingToken(t, "cert-lost", 1, true)
 	s.e.asm.mu.Lock()
 	s.e.asm.testInflightStore = func(subject string, expect uint64, r *mqttInflightRecord) (uint64, error) {
 		seq, err := s.e.asm.jsa.storeInflightCAS(subject, expect, r)
@@ -468,14 +476,12 @@ func TestCertifiedClearanceKindTable(t *testing.T) {
 		ok   bool
 	}{
 		{mqttActionPublish, mqttInflightPublish, true},
-		{mqttActionPublish, mqttInflightPubRelIntended, true},
 		{mqttActionPublish, mqttInflightPubRelReady, true},
 		{mqttActionPublish, mqttInflightPubRelTerminal, false},
 		{mqttActionPublish, mqttInflightPublishTerminal, false},
 		{mqttActionPubRel, mqttInflightPubRelReady, true},
 		{mqttActionPubRel, mqttInflightPubRelTerminal, true},
 		{mqttActionPubRel, mqttInflightPublish, false},
-		{mqttActionPubRel, mqttInflightPubRelIntended, false},
 	} {
 		if got := mqttActionKindSurvivesInto(tc.kind, tc.st); got != tc.ok {
 			t.Errorf("%s token in %s: survives=%v, want %v", tc.kind, tc.st, got, tc.ok)
@@ -501,24 +507,37 @@ func testAtWalk(t *testing.T, s *testRow2PubSection, clientID string, subjects .
 	return at
 }
 
-// Rc-qos2: a PUBLISH token survives a successful PUBREC into pubrel_intended, and the certificate
-// of its connection still clears it there.
+// Rc-qos2: a stored delivery's PUBLISH token survives a successful PUBREC into pubrel_ready, and the
+// certificate of its connection still clears it there.
 func TestResumeClearsAPublishTokenThatSurvivedPubRec(t *testing.T) {
-	s, pre, _ := testCertifiedStandingTokenAfter(t, "cert-qos2", 2, true, func(s *testRow2PubSection) {
-		held, hsmsg, err := s.e.asm.loadInflightRecord(s.subject)
-		if err != nil || held == nil || held.ActionToken == _EMPTY_ {
-			t.Fatalf("the fixture needs the live token before the PUBREC: %+v (%v)", held, err)
-		}
-		if _, err := s.e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
-			ID: s.e.sess.id, Epoch: s.e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-test-pubrec",
-			Gen: s.e.sess.gen, Nonce: held.Lin, To: mqttExchangePubRecObserved, Acq: held.Acq,
-			Register: held, RegisterSeq: hsmsg.Sequence,
-		}); err != nil {
-			t.Fatalf("the PUBREC over the live token was refused: %v", err)
-		}
-	})
-	if pre.State != mqttInflightPubRelIntended {
-		t.Fatalf("the fixture's token must stand in pubrel_intended, not %s", pre.State)
+	e := testNewInflightEnv(t, "cert-qos2")
+	testReadyForRealPubRelDelivery(t, e)
+	pi := e.trackStored(t, 2)
+	testInstallPassThroughSeams(e)
+	testStampAcceptedConnection(t, e)
+	e.sess.mu.Lock()
+	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
+	tok, ok := e.sess.beginSendLocked(e.c, pi, _EMPTY_, 0)
+	e.sess.mu.Unlock()
+	if !ok {
+		t.Fatal("the stored delivery's send section did not open")
+	}
+	s := &testRow2PubSection{e: e, pi: pi, subject: subject, tok: tok}
+	s.acquire(t)
+	held, hsmsg, err := e.asm.loadInflightRecord(subject)
+	if err != nil || held == nil || held.ActionToken == _EMPTY_ {
+		t.Fatalf("the fixture needs the live token before the PUBREC: %+v (%v)", held, err)
+	}
+	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+		ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-test-pubrec",
+		Gen: e.sess.gen, Nonce: held.Lin, To: mqttExchangePubRecObserved, Acq: held.Acq,
+		Register: held, RegisterSeq: hsmsg.Sequence, RelID: mqttNewInflightNonce(),
+	}); err != nil {
+		t.Fatalf("the PUBREC over the live token was refused: %v", err)
+	}
+	pre, _ := testCertifyHolder(t, s, true)
+	if pre.State != mqttInflightPubRelReady {
+		t.Fatalf("the fixture's token must stand in pubrel_ready, not %s", pre.State)
 	}
 	at := testAtWalk(t, s, "cert-qos2", s.subject)
 	if at[0] == nil || *at[0] != testClearedBody(pre) {
@@ -529,11 +548,11 @@ func TestResumeClearsAPublishTokenThatSurvivedPubRec(t *testing.T) {
 
 // Rc-many: every certified register of the generation is cleared by one resume.
 func TestResumeClearsEveryCertifiedToken(t *testing.T) {
-	s, pre, _ := testCertifiedStandingTokenAfter(t, "cert-many", 2, true, func(s *testRow2PubSection) {
+	s, pre, _ := testCertifiedStandingTokenAfter(t, "cert-many", 1, true, func(s *testRow2PubSection) {
 		for i := uint64(1); i <= 3; i++ {
-			pi := s.e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq+i, 2)
+			pi := s.e.track(t, testSharedSrcDur, testSharedSrcSeq+i, 1)
 			s.e.sess.mu.Lock()
-			tok, ok := s.e.sess.beginSendLocked(s.e.c, pi, testRealPubRelSrcDur, testRealPubRelSrcSeq+i)
+			tok, ok := s.e.sess.beginSendLocked(s.e.c, pi, testSharedSrcDur, testSharedSrcSeq+i)
 			s.e.sess.mu.Unlock()
 			if !ok || !s.e.sess.acquirePublishAction(s.e.c, pi, &tok) {
 				t.Fatalf("acquiring the extra delivery %d failed", i)
@@ -662,7 +681,7 @@ func TestPubRelAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
 	}
 	forgetHolder()
 	ref, cur, _ := testRow2Ref(t, e, seed.subject)
-	if act, _ := e.sess.mqttAcquirePubRelAction(c3, ref, cur.Lin, 0); act != nil {
+	if act, _ := e.sess.mqttAcquirePubRelAction(c3, ref, cur.Lin); act != nil {
 		t.Fatal("a PUBREL acquisition took a slot whose token stands with no certificate")
 	}
 	if err := e.asm.jsa.publishDurableCloseCert(&mqttDurableCloseCert{ID: e.sess.id,
@@ -671,7 +690,7 @@ func TestPubRelAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
 	}
 	forgetHolder()
 	ref, cur, _ = testRow2Ref(t, e, seed.subject)
-	act, _ := e.sess.mqttAcquirePubRelAction(c3, ref, cur.Lin, 0)
+	act, _ := e.sess.mqttAcquirePubRelAction(c3, ref, cur.Lin)
 	if act == nil {
 		t.Fatal("the PUBREL acquisition did not clear the certified token and acquire")
 	}
@@ -686,7 +705,7 @@ func TestPubRelAcquisitionClearsACertifiedConnectionsToken(t *testing.T) {
 // or a replacement server — reuse it. A certificate persisted for an EARLIER connection that
 // happened to carry the same number must not end the token of a live connection carrying it now.
 func TestCertificateOfAnEqualNumberedConnectionLicensesNothing(t *testing.T) {
-	s := testRow2OpenSection(t, "cert-samecid", 2)
+	s := testRow2OpenSection(t, "cert-samecid", 1)
 	s.acquire(t)
 	pre, _, _ := s.e.asm.loadInflightRecord(s.subject)
 	if pre == nil || pre.ActionToken == _EMPTY_ {

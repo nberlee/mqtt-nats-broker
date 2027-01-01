@@ -47,7 +47,7 @@ var mqttCustodyReobserveBudget = 8
 //
 // Lock held on entry.
 func (sess *mqttSession) receiveMaxOccupancyLocked() int {
-	n := sess.custody.charges()
+	n := sess.custody.charges() + sess.windowUnitsLocked()
 	for pi, p := range sess.pendingPublish {
 		if !sess.ledgerOwnsEntryLocked(pi, p) {
 			n++
@@ -92,7 +92,7 @@ func (sess *mqttSession) capacityAvailableLocked() int {
 	if sess.custody.withholdsNew() {
 		return 0
 	}
-	avail := int(sess.maxp) - len(sess.pendingPublish)
+	avail := int(sess.maxp) - len(sess.pendingPublish) - sess.windowPublishingLocked()
 	if sess.rmax != 0 {
 		if r := int(sess.rmax) - sess.receiveMaxOccupancyLocked(); r < avail {
 			avail = r
@@ -124,7 +124,7 @@ func (sess *mqttSession) replayAllowanceLocked(replay map[uint16]*mqttPending) i
 			counted++ // counted by the ledger through the charged holder of its identifier
 		}
 	}
-	avail := int(sess.maxp) - (len(sess.pendingPublish) - len(replay))
+	avail := int(sess.maxp) - (len(sess.pendingPublish) - len(replay)) - sess.windowPublishingLocked()
 	if sess.rmax != 0 {
 		if r := int(sess.rmax) - (sess.receiveMaxOccupancyLocked() - counted); r < avail {
 			avail = r
@@ -134,6 +134,18 @@ func (sess *mqttSession) replayAllowanceLocked(replay map[uint16]*mqttPending) i
 		return 0
 	}
 	return avail
+}
+
+// resendRoomLocked is how many more PUBLISHes this connection may be sent again now: its Receive Maximum, and the
+// session's own scheduling budget, less what it was sent and has not answered (send_quota.go).
+//
+// Lock held on entry.
+func (sess *mqttSession) resendRoomLocked() int {
+	room := int(sess.maxp)
+	if sess.rmax != 0 {
+		room = min(room, int(sess.rmax))
+	}
+	return max(room-sess.sendQuotaLocked(sess.c).used(), 0)
 }
 
 // resumeDeferredAllowanceLocked is how many deferred (withheld) deliveries the resume pacing
@@ -275,7 +287,7 @@ func (sess *mqttSession) settleCustodyAttemptAdmitting(gen, nonce string, a mqtt
 }
 
 // finishAdmissionCustody ends an admission's ladder: its reservation goes once nothing it
-// submitted is unsettled. Deferred on every return of admitInflightPublish.
+// submitted is unsettled. Deferred on every return of the admission.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) finishAdmissionCustody(gen, nonce string) {

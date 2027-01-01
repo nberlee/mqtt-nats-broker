@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -278,6 +279,20 @@ func (rig *drainRig) publish(payload string) {
 	rig.t.Helper()
 	rig.pubPI++
 	testMQTTPublish(rig.t, rig.pub, rig.pubr, rig.qos, false, false, rig.topic, rig.pubPI, []byte(payload))
+}
+
+// prime completes one delivery, so that the binding's judgment of the source is over: until then an offer
+// is withheld, and its re-offer queues behind a callback a test holds.
+func (rig *drainRig) prime() {
+	rig.t.Helper()
+	rig.publish("primed")
+	drainExpectPayloads(rig.t, rig.readPayloads(rig.c, rig.r, 1), "primed")
+	checkFor(rig.t, testMQTTTimeout, 5*time.Millisecond, func() error {
+		if n := testWindowEntries(rig.sess); n != 0 {
+			return fmt.Errorf("the window still holds %d entries", n)
+		}
+		return nil
+	})
 }
 
 func (rig *drainRig) mine(sub *subscription) bool {
@@ -635,10 +650,10 @@ func TestTakeoverResendsThePredecessorsQueuedOffer(t *testing.T) {
 // behind them, are all resent when the subscriber detaches while the holding callback is
 // blocked.
 //
-// QoS 2: the held offers are register-backed deliveries, as this witness has always pinned them,
-// and an ordinary QoS 1 delivery has no register.
+// QoS 2: what the callback processes goes to the session's window, whose record it does not wait for.
 func TestHeldOffersOfADrainedSubscriptionAreResent(t *testing.T) {
 	rig := drainRigStartAt(t, "t3", 2)
+	rig.prime()
 	probe := newDrainProbe()
 	probe.install(t, rig.sess)
 	park := rig.parkNextDelivery()
@@ -683,67 +698,52 @@ func TestHeldOffersOfADrainedSubscriptionAreResent(t *testing.T) {
 	drainExpectPayloads(t, rig.readPayloads(c2, r2, 3), "m2", "m3", "m4")
 }
 
-// T6: an allocation its predecessor's callback collected, abandoned after the successor's
-// resume pass, is withheld as the ORIGIN's offer: with that origin's drain issued it is NAKed,
-// never recorded as the successor's own withholding.
+// T6: a QoS 2 delivery whose window record had not landed when its connection ended was never sent, and
+// its successor's window does not have it: the resume asks for its source, which would otherwise wait
+// for AckWait.
 //
-// QoS 2: the collector and its batched admission are the durable path's (a QoS 1 delivery takes the
-// fast path, which collects nothing).
-func TestAbandonedAllocationCarriesItsOrigin(t *testing.T) {
+// Mutation: installWindowLocked records nothing for the entries of the window it replaces.
+func TestAnUnlandedWindowDeliveryIsAskedForAtTheResume(t *testing.T) {
 	rig := drainRigStartAt(t, "t6", 2)
-	dur := rig.durable()
 	probe := newDrainProbe()
 	probe.install(t, rig.sess)
+	rig.prime()
 
-	flushing, releaseFlush := make(chan struct{}), make(chan struct{})
-	var flushOnce sync.Once
-	mqttTestDeliveryFlushHook.Set(func(s *mqttSession, _ int) {
-		if s != rig.sess {
-			return
-		}
+	writing, releaseWrite := make(chan struct{}), make(chan struct{})
+	var writeOnce sync.Once
+	rig.sess.mu.Lock()
+	idHash := rig.sess.idHash
+	rig.sess.mu.Unlock()
+	mqttTestQoS2WindowStoreHook.Set(func(subject string, _ []byte) error {
 		first := false
-		flushOnce.Do(func() { first = true; close(flushing) })
-		if first {
-			<-releaseFlush
+		if strings.Contains(subject, idHash) {
+			writeOnce.Do(func() { first = true; close(writing) })
 		}
+		if first {
+			<-releaseWrite
+		}
+		return nil
 	})
 	t.Cleanup(func() {
-		mqttTestDeliveryFlushHook.Set(nil)
+		mqttTestQoS2WindowStoreHook.Set(nil)
 		select {
-		case <-releaseFlush:
+		case <-releaseWrite:
 		default:
-			close(releaseFlush)
+			close(releaseWrite)
 		}
 	})
 
 	rig.publish("m1")
-	drainAwait(t, flushing, "the collector holding its allocation before admission")
-	var sseq uint64
-	rig.sess.mu.Lock()
-	for pi, ack := range rig.sess.pendingPublish {
-		if ack.jsDur == dur && ack.regPending {
-			sseq = ack.sseq
-			if ack.origin.cc == (weak.Pointer[client]{}) || ack.origin.sub == (weak.Pointer[subscription]{}) {
-				rig.sess.mu.Unlock()
-				t.Fatalf("allocation %d carries no origin", pi)
-			}
-		}
-	}
-	rig.sess.mu.Unlock()
-	if sseq == 0 {
-		t.Fatal("fixture: no pending allocation for the collected delivery")
+	drainAwait(t, writing, "the delivery's window write held before it is sent")
+	if n := testWindowEntries(rig.sess); n != 1 {
+		t.Fatalf("fixture: the window holds %d entries, want the one being written", n)
 	}
 
 	rig.disconnect()
-	drainAwait(t, probe.issuedCh, "the predecessor's drain being issued")
 	c2, r2 := rig.connect(true)
 	drainAwait(t, probe.cutoffCh, "the successor's resume pass reading the markers")
-	close(releaseFlush)
-
 	drainExpectPayloads(t, rig.readPayloads(c2, r2, 1), "m1")
-	if got := probe.decisionsFor(dur, sseq); len(got) == 0 || got[len(got)-1] != mqttWithheldNAKOwed {
-		t.Fatalf("the abandoned allocation's writer decisions = %v, want it NAK-owed", got)
-	}
+	close(releaseWrite)
 }
 
 // T7: a delivery withheld at the session's own in-flight cap is recorded and waits for a freed
@@ -950,7 +950,20 @@ func TestWithheldWriterRule(t *testing.T) {
 		{"positive control: foreign, after the cutoff, drain issued, referenced, unmapped",
 			func(u *testDrainUnitEnv) mqttOfferOrigin { return mqttOriginOf(u.predSub, u.pred) }, mqttWithheldNAKOwed},
 		{"mapped sequence", func(u *testDrainUnitEnv) mqttOfferOrigin {
-			u.track(t, u.dur, 7, 2)
+			u.sess.mu.Lock()
+			u.sess.fastSources = map[string]*mqttFastSourceVerdict{u.dur: {binding: weak.Make(u.sess.c), state: mqttFastSourceSafe}}
+			pi, _ := u.sess.trackFastPublish(u.dur, testInflightAckSubject(u.dur, 7, 1), mqttOfferOrigin{})
+			u.sess.mu.Unlock()
+			if pi == 0 {
+				t.Fatal("fixture: the sequence was not mapped")
+			}
+			return mqttOriginOf(u.predSub, u.pred)
+		}, mqttWithheldRefused},
+		{"source of a window exchange", func(u *testDrainUnitEnv) mqttOfferOrigin {
+			u.sess.mu.Lock()
+			u.sess.win = &mqttQoS2Win{t: mqttNewQoS2WinTable("tenure", u.sess.gen)}
+			u.sess.win.t.admit(1, mqttNewInflightNonce(), u.dur, 7, 7, testInflightAckSubject(u.dur, 7, 1), nil)
+			u.sess.mu.Unlock()
 			return mqttOriginOf(u.predSub, u.pred)
 		}, mqttWithheldRefused},
 		{"unreferenced durable", func(u *testDrainUnitEnv) mqttOfferOrigin {
@@ -1075,7 +1088,6 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 		sess.subs = map[string]byte{}
 		sess.cons = map[string]*ConsumerConfig{}
 		sess.drains, sess.drainByDur, sess.adoptedDrains, sess.sharedSubs = nil, nil, nil, nil
-		sess.pubRelConsumer = nil
 	}
 	shapes := []shape{
 		{"ordinary membership", func() {
@@ -1117,9 +1129,6 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 				"$share/g2/other": {QoS: 1, Main: mqttSharedAcquisition{Inc: 1}},
 			}
 		}, []string{sharedMain, sharedUp, sharedOther}, []string{sharedUpAtMainInc, sharedOtherInc, "dur-never"}},
-		{"PUBREL", func() {
-			sess.pubRelConsumer = &ConsumerConfig{Durable: "dur-pubrel"}
-		}, []string{"dur-pubrel"}, []string{"dur-never"}},
 	}
 	for _, sh := range shapes {
 		t.Run(sh.name, func(t *testing.T) {
@@ -1146,9 +1155,6 @@ func TestReferencedDurablesMatchTheRenderedRecord(t *testing.T) {
 				for _, n := range mqttSharedGroupNamesFor(key, m) {
 					rendered = append(rendered, n.durable)
 				}
-			}
-			if rec.PubRel != nil {
-				rendered = append(rendered, rec.PubRel.Durable)
 			}
 			sort.Strings(rendered)
 			if fmt.Sprint(fromSet) != fmt.Sprint(want) {
@@ -1266,7 +1272,7 @@ func testMarkerSkippedByEveryReader(t *testing.T, e *testInflightEnv, dur string
 	pruned("custody demand release")
 
 	rerecord()
-	e.sess.resendPendingRedelivery(e.c, nil, nil)
+	e.sess.resendPendingRedelivery(e.c, nil)
 	if got := testDrainNoNAKBefore(t, e.sess, acks, dur); len(got) != 0 {
 		t.Fatalf("the resume pass NAK'd %v for a durable the session no longer references", got)
 	}
@@ -1367,7 +1373,7 @@ func TestUnreferencedDurableMarkerIsSkippedByEveryReader(t *testing.T) {
 			e.sess.mu.Unlock()
 		})
 		defer restore()
-		e.sess.resendPendingRedelivery(e.c, nil, nil)
+		e.sess.resendPendingRedelivery(e.c, nil)
 		if !ended {
 			t.Fatal("fixture: the reap-scanned boundary was never reached")
 		}
@@ -1398,8 +1404,7 @@ func TestUnreferencedDurableMarkerIsSkippedByEveryReader(t *testing.T) {
 }
 
 // T16: a marker whose durable a LIVE ownership other than an ordinary membership references
-// still counts: a surviving UNSUBSCRIBE drain, an adopted drain, a shared level-up membership,
-// the PUBREL durable.
+// still counts: a surviving UNSUBSCRIBE drain, an adopted drain, a shared level-up membership.
 func TestMarkersOfLiveOwnershipStillCount(t *testing.T) {
 	cases := []struct {
 		name string
@@ -1421,10 +1426,6 @@ func TestMarkersOfLiveOwnershipStillCount(t *testing.T) {
 			sess.sharedSubs = map[string]mqttSharedMembership{key: m}
 			_, _, up := mqttSharedNames("lu", "live", 6)
 			return up
-		}},
-		{"PUBREL durable", func(sess *mqttSession) string {
-			sess.pubRelConsumer = &ConsumerConfig{Durable: "dur-pubrel-" + nuid.Next()}
-			return sess.pubRelConsumer.Durable
 		}},
 	}
 	for _, c := range cases {
@@ -1667,7 +1668,7 @@ func TestSettledUnreferencedMarkerIsPrunedAtTheNextReaderPass(t *testing.T) {
 		}},
 		{"resume pass", false, func(t *testing.T, u *testDrainUnitEnv) {
 			acks := testDrainAckSubjects(t, u.s.nrc, u.dur)
-			u.sess.resendPendingRedelivery(u.c, nil, nil)
+			u.sess.resendPendingRedelivery(u.c, nil)
 			if got := testDrainNoNAKBefore(t, u.sess, acks, u.dur); len(got) != 0 {
 				t.Fatalf("the resume pass NAK'd %v for an unreferenced durable", got)
 			}

@@ -65,10 +65,10 @@ func testStaleCloses(t *testing.T, f *testWithdrawFix, stale mqttDestroyLicence)
 		t.Fatal("fixture: the register must stand before the stale close")
 	}
 	if e.sess.voidRegistersOnStream(nil, []mqttVoidedReg{{seq: seq, nonce: f.nonce, pi: f.pi,
-		dur: testRealPubRelSrcDur, sseq: f.sseq}}, stale) {
+		dur: testSharedSrcDur, sseq: f.sseq}}, stale) {
 		t.Fatal("a stale close's void must not report the registers ended")
 	}
-	if out, _ := e.sess.markInflightRegisterCancelled(nil, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce, stale); out == mqttRegCancelStored {
+	if out, _ := e.sess.markInflightRegisterCancelled(nil, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce, stale); out == mqttRegCancelStored {
 		t.Fatal("a stale close's fallback tombstone must not land")
 	}
 	if r := e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, stale, nil); r == mqttWithdrawLanded {
@@ -102,7 +102,7 @@ func testSuccessorRestores(t *testing.T, f *testWithdrawFix, c2 *client) {
 	ack := e.sess.pendingPublish[f.pi]
 	var sendOK bool
 	if ack != nil {
-		_, sendOK = e.sess.beginSendLocked(c2, f.pi, testRealPubRelSrcDur, f.sseq)
+		_, sendOK = e.sess.beginSendLocked(c2, f.pi, testSharedSrcDur, f.sseq)
 	}
 	e.sess.mu.Unlock()
 	if ack == nil || ack.regNonce != f.nonce || !sendOK {
@@ -116,7 +116,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 	t.Parallel()
 	t.Run("close first", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-close-first", 2)
+		f := testWithdrawAdmitted(t, "stale-close-first", 1)
 		stale := mqttLicenceOf(f.e.c)
 		c2 := testSuccessor(t, f.e)
 		testStaleCloses(t, f, stale)
@@ -124,7 +124,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 	})
 	t.Run("resume first", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "stale-resume-first", 2)
+		f := testWithdrawAdmitted(t, "stale-resume-first", 1)
 		stale := mqttLicenceOf(f.e.c)
 		c2 := testSuccessor(t, f.e)
 		testRestart(f.e)
@@ -142,7 +142,7 @@ func TestStaleCloseDecidesNothingForTheSuccessor(t *testing.T) {
 // Mutation M11: the entitlement checked, then committed in a separate write.
 func TestStaleCloseLosesToATakeoverBetweenLoadAndCommit(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "stale-close-pause", 2)
+	f := testWithdrawAdmitted(t, "stale-close-pause", 1)
 	lic := mqttLicenceOf(f.e.c)
 	var took bool
 	r := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, lic, func() {
@@ -170,7 +170,7 @@ func TestStaleCloseLosesToATakeoverBetweenLoadAndCommit(t *testing.T) {
 // Mutation M13b: verdict staging without the binding check.
 func TestVerdictStagingNeedsTheBoundEntitlement(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "verdict-staging", 2)
+	f := testWithdrawAdmitted(t, "verdict-staging", 1)
 	e := f.e
 	stale := mqttLicenceOf(e.c)
 	before := mqttNewInflightNonce()
@@ -203,7 +203,7 @@ func TestDuplicateSourceAmbiguitySurvivesAStaleClose(t *testing.T) {
 	e := testNewInflightEnv(t, "stale-close-duplicate")
 	testReadyForRealPubRelDelivery(t, e)
 	for _, pi := range []uint16{3, 4} {
-		e.landAdmission(t, pi, 2, testRealPubRelSrcDur, testRealPubRelSrcSeq, mqttNewInflightNonce())
+		e.landAdmission(t, pi, 1, testSharedSrcDur, testSharedSrcSeq, mqttNewInflightNonce())
 	}
 	stale := mqttLicenceOf(e.c)
 	c2 := testSuccessor(t, e)
@@ -242,7 +242,7 @@ func TestDuplicateSourceAmbiguitySurvivesAStaleClose(t *testing.T) {
 // Mutation M-detach: boundEnt cleared on detach -> the detached close's verdict is refused.
 func TestDetachedCloseStagesItsVerdict(t *testing.T) {
 	// NOT parallel: installs a process-global delete hook.
-	f := testWithdrawAdmitted(t, "detached-close", 2)
+	f := testWithdrawAdmitted(t, "detached-close", 1)
 	e := f.e
 	lic := mqttLicenceOf(e.c)
 	_, seq := f.register(t)
@@ -269,7 +269,7 @@ func TestDetachedCloseStagesItsVerdict(t *testing.T) {
 		e.asm.mu.Unlock()
 	})
 	if !e.sess.voidRegistersOnStream(nil, []mqttVoidedReg{{seq: seq, nonce: f.nonce, pi: f.pi,
-		dur: testRealPubRelSrcDur, sseq: f.sseq}}, lic) {
+		dur: testSharedSrcDur, sseq: f.sseq}}, lic) {
 		t.Fatal("with every register rung unavailable the void must fall back to the verdict")
 	}
 	e.sess.mu.Lock()
@@ -291,7 +291,7 @@ func TestDetachedCloseStagesItsVerdict(t *testing.T) {
 // deleted.
 func TestStaleCloseDoesNotDestroyOverAnUnreadableExchange(t *testing.T) {
 	// NOT parallel: installs a process-global load hook.
-	f := testWithdrawAdmitted(t, "stale-close-unreadable", 2)
+	f := testWithdrawAdmitted(t, "stale-close-unreadable", 1)
 	e := f.e
 	stale := mqttLicenceOf(e.c)
 	testSuccessor(t, e)
@@ -305,7 +305,7 @@ func TestStaleCloseDoesNotDestroyOverAnUnreadableExchange(t *testing.T) {
 	t.Cleanup(restore)
 	_, seq := f.register(t)
 	e.sess.voidRegistersOnStream(nil, []mqttVoidedReg{{seq: seq, nonce: f.nonce, pi: f.pi,
-		dur: testRealPubRelSrcDur, sseq: f.sseq}}, stale)
+		dur: testSharedSrcDur, sseq: f.sseq}}, stale)
 	restore()
 	got, _ := f.register(t)
 	if got == nil || got.Cancelled || got.Nonce != f.nonce {
@@ -325,7 +325,7 @@ func TestStaleCloseDoesNotDestroyOverAnUnreadableExchange(t *testing.T) {
 // Mutation M-nomarker: the no-marker arm deletes directly again -> the register is gone.
 func TestNoMarkerWithdrawalNeverDestroysWithoutAFence(t *testing.T) {
 	// NOT parallel: installs a process-global load hook.
-	f := testWithdrawAdmitted(t, "stale-close-nomarker", 2)
+	f := testWithdrawAdmitted(t, "stale-close-nomarker", 1)
 	e := f.e
 	lic := mqttLicenceOf(e.c)
 	markerSubject := mqttInflightMarkerSubject(e.sess.idHash, f.gen, f.pi)
@@ -345,7 +345,7 @@ func TestNoMarkerWithdrawalNeverDestroysWithoutAFence(t *testing.T) {
 	t.Cleanup(restore)
 	_, seq := f.register(t)
 	e.sess.voidRegistersOnStream(nil, []mqttVoidedReg{{seq: seq, nonce: f.nonce, pi: f.pi,
-		dur: testRealPubRelSrcDur, sseq: f.sseq}}, lic)
+		dur: testSharedSrcDur, sseq: f.sseq}}, lic)
 	restore()
 	if reads.Load() < 2 {
 		t.Fatalf("fixture: the withdrawal's marker read was never reached (%d marker reads)", reads.Load())

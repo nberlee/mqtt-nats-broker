@@ -58,8 +58,9 @@ func testHasWithheldMarker(sess *mqttSession, dur string, sseq uint64) bool {
 // The gate's writer refuses a re-offer of a sequence that already has an exchange, and still
 // records one that has none.
 func TestWithheldMarkerIsNeverRecordedBesideAMappedExchange(t *testing.T) {
-	e, dur := testWithheldMarkerEnv(t)
-	e.track(t, dur, 5, 2)
+	e, _ := testWithheldMarkerEnv(t)
+	dur := e.sharedDur(t)
+	e.track(t, dur, 5, 1)
 	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 1, jsDur: dur}}
 
 	var decided []bool
@@ -112,8 +113,9 @@ func TestMappingASourceConsumesItsWithheldMarker(t *testing.T) {
 // not an exchange whose re-offer a gate happened to withhold. Before issue #162 the exchange's
 // marker (the lower sequence) took the slot and the withheld delivery waited out AckWait.
 func TestAFreedSlotNAKsTheWithheldNewDeliveryNotAStartedExchange(t *testing.T) {
-	e, dur := testWithheldMarkerEnv(t)
-	e.track(t, dur, 5, 2)
+	e, _ := testWithheldMarkerEnv(t)
+	dur := e.sharedDur(t)
+	e.track(t, dur, 5, 1)
 	sub := &subscription{client: e.c, mqtt: &mqttSub{qos: 1, jsDur: dur}}
 	held := testInflightAckSubject(dur, 6, 1)
 
@@ -271,7 +273,7 @@ func TestResumeNAKsOnlyTheWithheldSequencesStillUnmapped(t *testing.T) {
 	})
 	defer restore()
 
-	e.sess.resendPendingRedelivery(e.c, nil, nil)
+	e.sess.resendPendingRedelivery(e.c, nil)
 	if !staged {
 		t.Fatal("fixture: the reap-scanned boundary was never reached, so nothing was interleaved")
 	}

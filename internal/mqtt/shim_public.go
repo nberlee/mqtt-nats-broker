@@ -298,7 +298,6 @@ func (s *Server) runShutdown() {
 	// Terminal cleanups AFTER the drains: a live token blocks a terminal delete, and the
 	// drains are what clear them.
 	s.finishOwedTerminals()
-	s.finishOwedRetainedCleanups()
 	// Every closure certificate claimed so far is written before Phase 4 stops the request
 	// path under it; otherwise the tokens of a connection Phase 1 closed stand for the next
 	// start's resume exactly as after a crash. Last in 3b, so nothing above launches behind it.

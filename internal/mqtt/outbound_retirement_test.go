@@ -28,17 +28,18 @@ func testEdge(nonce string) mqttResourceEdge {
 	return mqttResourceEdge{Nonce: nonce, Role: mqttRoleSourceReplay}
 }
 
-// testEdgeFor is the edge an admission took on THIS resource, derived from its kind.
-//
-// A release must name the role it discharges, and naming the wrong one is refused — which is the
-// whole point of the change and is why a fixture cannot keep a single default. Deriving it from
-// the resource in hand keeps the call sites short without letting them guess.
+// testEdgeFor is the edge an admission took on THIS resource: the one the record lists for the
+// obligation, so a call site never guesses the role it discharges, and source-replay where the
+// record lists none.
 func testEdgeFor(r *mqttOutboundResource, nonce string) mqttResourceEdge {
-	role := mqttRoleSourceReplay
-	if r != nil && r.Kind == mqttResourcePubRelConsumer {
-		role = mqttRoleCanonicalPubRel
+	if r != nil {
+		for _, d := range r.Deps {
+			if d.Nonce == nonce {
+				return d
+			}
+		}
 	}
-	return mqttResourceEdge{Nonce: nonce, Role: role}
+	return testEdge(nonce)
 }
 
 // testResource builds a resource whose dependents are named by nonce alone, each in the
@@ -60,7 +61,7 @@ func testResource(state mqttResourceState, nonces []string) *mqttOutboundResourc
 func testResourceEdges(state mqttResourceState, deps []mqttResourceEdge) *mqttOutboundResource {
 	r := &mqttOutboundResource{
 		ID: testID, Epoch: testEpoch, Gen: testGen, Inc: "inc-1",
-		Kind: mqttResourcePubRelConsumer, Name: "$MQTT_pubrel_x", State: state,
+		Kind: mqttResourceSourceConsumer, Name: "$MQTT_src_x", State: state,
 		// SEALED, for the same reason the planting fixture is: these stand for resources that
 		// already exist, and deletion authorization requires the seal. A test about the window
 		// BEFORE the seal sets Prov itself.
@@ -77,10 +78,8 @@ func testResourceEdges(state mqttResourceState, deps []mqttResourceEdge) *mqttOu
 
 // TestOnlyAWonAuthorizationLicensesDeletion is the rule this unit exists for.
 //
-// The defect it closes: a teardown deletes the PUBREL consumer, $MQTT_out is
-// interest-retained, so the records that consumer carried — the only evidence the client
-// answered PUBREC — go with it, and an obligation admitted before that teardown is left with
-// no completion route.
+// The defect it closes: a teardown deletes a resource an obligation admitted before it still
+// depends on, and that obligation is left with no completion route.
 //
 // A live resource with zero dependencies is deliberately NOT deletable. Nothing has excluded
 // a dependency arriving between the reading and the acting, and that exclusion is the entire
@@ -143,12 +142,12 @@ func TestAuthorizationContendsWithDependencyAddition(t *testing.T) {
 
 	e.bootstrap(t, "txn-1")
 	// A SEALABLE kind: the generic contention between an authorization and a dependency addition.
-	// For a source or PUBREL consumer the same contention runs through its disposal decision
+	// For a source consumer the same contention runs through its disposal decision
 	// (TestDisposalRequestFencesAdmission).
 	res, resSeq := testPlantResource(t, e, "inc-1", mqttResourceRetainedPayload)
 
 	// An admission takes a dependency, at that sequence.
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-1")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-1")
 
 	// THE AUTHORIZATION COMPUTED AGAINST THE STALE READ must now lose, and must leave the
 	// resource live. If it won, a deletion would proceed over a dependency taken after the
@@ -173,7 +172,9 @@ func TestAuthorizationContendsWithDependencyAddition(t *testing.T) {
 
 	// Against the CURRENT sequence, with the obligation FINISHED and its edge released in
 	// the same act, it wins.
-	testFinishExchange(t, e, nonce)
+	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
+		t.Fatalf("ending the obligation was refused: %v", err)
+	}
 	got, gotSeq := testBoundaryLoadResource(t, e, "inc-1")
 	cleared, cerr := mqttResourceReleaseDependency(got, testEdgeFor(got, nonce))
 	if cerr != nil {
@@ -263,7 +264,7 @@ func TestCleanupSurvivesClosure(t *testing.T) {
 	// Plant a resource of that closed generation with no dependencies.
 	res := testResource(mqttResourceLive, []string{})
 	res.ID, res.Epoch = e.id, e.epoch
-	// A SEALABLE kind: this is the generic resource state machine, and a source or PUBREL
+	// A SEALABLE kind: this is the generic resource state machine, and a source
 	// consumer is retired only on a route's disposal decision with its name in the same batch
 	// (issue #107 7c-lc), which TestDisposalPairIsEnforced and the disposal tests cover.
 	res.Kind, res.Name, res.ProvTenure = mqttResourceRetainedPayload, testPayload, _EMPTY_
@@ -377,7 +378,7 @@ func TestCleanupOfAnOldGenerationWhileANewOneServes(t *testing.T) {
 	auth, seq := e.bootstrap(t, "txn-1")
 	res := testResource(mqttResourceLive, []string{})
 	res.ID, res.Epoch = e.id, e.epoch
-	// A SEALABLE kind: this is the generic resource state machine, and a source or PUBREL
+	// A SEALABLE kind: this is the generic resource state machine, and a source
 	// consumer is retired only on a route's disposal decision with its name in the same batch
 	// (issue #107 7c-lc), which TestDisposalPairIsEnforced and the disposal tests cover.
 	res.Kind, res.Name, res.ProvTenure = mqttResourceRetainedPayload, testPayload, _EMPTY_
@@ -434,7 +435,7 @@ func TestCleanupOfAnOldGenerationWhileANewOneServes(t *testing.T) {
 	// tested is the DEPENDENCY reaching across generations, not the exchange doing so.
 	adm.Exchange.Gen, adm.Exchange.Tenure = testGen2, al.rec.Tenure
 	adm.Register = freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	adm.RegSubj = mqttInflightSubject(getHash(e.id), testGen2, 7)
@@ -491,8 +492,8 @@ func TestResourceDependentListIsNeverNull(t *testing.T) {
 //
 // A PURE-FUNCTION PROPERTY of mqttResourceTakeDependency, mqttResourceReleaseDependency and
 // mqttResourceEdgeChanges (the write boundary's edge diff), which key on (nonce, role) and do not consult the resource's kind.
-// Production pairs each live role with one kind (source consumer / source-replay, PUBREL
-// consumer / canonical-pubrel, retained payload / retained-material), so the two-role record
+// Production pairs each live role with one kind (source consumer / source-replay, retained
+// payload / retained-material), so the two-role record
 // below is not a reachable state; what it pins is that the key is the pair and not the nonce.
 //
 // So the property is: two needs, two edges, two discharges, and releasing one leaves the other
@@ -555,9 +556,9 @@ func TestOneResourceHeldInTwoRolesReleasesThemSeparately(t *testing.T) {
 // identity is (nonce, role) and a Ref is refused: a reader must never have to wonder whether a
 // reference describes a partial discharge the role cannot express.
 //
-// THE FOUR FORMER ROLES are written as the exact strings a persisted edge would carry, through
+// THE FORMER ROLES are written as the exact strings a persisted edge would carry, through
 // the JSON decoder, so the rows need no constant and also pin the "role" member's mapping. No
-// supported route ever wrote one; the compatibility boundary refuses them as unsupported rather
+// supported route writes one; the compatibility boundary refuses them as unsupported rather
 // than reinterpreting them. Each former-role row carries NO Ref, so the Ref refusal cannot mask
 // the role validator, and each asserts the "unsupported role" message for the same reason.
 func TestResourceEdgeShapesAreRefused(t *testing.T) {
@@ -570,7 +571,6 @@ func TestResourceEdgeShapesAreRefused(t *testing.T) {
 		// The positive controls, one per live role, without which a validator that refused
 		// everything would satisfy every row below.
 		"source-replay":     {`{"nonce":"xch-a","role":"source-replay"}`, true, ""},
-		"canonical-pubrel":  {`{"nonce":"xch-a","role":"canonical-pubrel"}`, true, ""},
 		"retained-material": {`{"nonce":"xch-a","role":"retained-material"}`, true, ""},
 
 		// The former roles, one row each, otherwise-valid edges WITHOUT a Ref.
@@ -578,12 +578,13 @@ func TestResourceEdgeShapesAreRefused(t *testing.T) {
 		"the former ack-handler role":       {`{"nonce":"xch-a","role":"ack-handler"}`, false, unsupportedRole},
 		"the former source-settlement role": {`{"nonce":"xch-a","role":"source-settlement"}`, false, unsupportedRole},
 		"the former shared-affine role":     {`{"nonce":"xch-a","role":"shared-affine"}`, false, unsupportedRole},
+		"the former canonical-pubrel role":  {`{"nonce":"xch-a","role":"canonical-pubrel"}`, false, unsupportedRole},
 		// A former role in its former constituent-carrying shape is still the unsupported role.
 		"the former output-action role with its constituent": {
 			`{"nonce":"xch-a","role":"output-action","ref":"acq-1"}`, false, unsupportedRole},
 
 		"a live role carrying a constituent": {
-			`{"nonce":"xch-a","role":"canonical-pubrel","ref":"acq-1"}`, false, "carries a constituent"},
+			`{"nonce":"xch-a","role":"retained-material","ref":"acq-1"}`, false, "carries a constituent"},
 		"no role at all":                   {`{"nonce":"xch-a"}`, false, unsupportedRole},
 		"a role this broker does not know": {`{"nonce":"xch-a","role":"whatever"}`, false, unsupportedRole},
 		"a malformed obligation":           {`{"nonce":"not a token","role":"source-replay"}`, false, "malformed dependent obligation"},
@@ -622,7 +623,7 @@ func TestDeletionRequiresSealedProvisioning(t *testing.T) {
 
 	// A RETAINED-PAYLOAD resource, a kind the broker can SEAL. This test governs the seal gate,
 	// which under the cutover applies to the kinds whose materialization the broker controls;
-	// source and PUBREL consumers are exempt (their create is unfenceable) and are arbitrated by
+	// a source consumer is exempt (its create is unfenceable) and is arbitrated by
 	// the logical-use fence instead — see TestLogicalUseKindAbandonsWithoutASeal.
 	res, seq := testPlantUnsealedResource(t, e, "inc-1", mqttResourceRetainedPayload)
 	if len(res.Deps) != 0 {
@@ -764,12 +765,14 @@ func TestProvisioningSealIsForwardOnlyAndAlone(t *testing.T) {
 	e2, done2 := testNewEnv(t, "f105-seal-alone")
 	defer done2()
 	e2.bootstrap(t, "txn-1")
-	// A SEALABLE kind, deliberately: a source or PUBREL consumer is never sealed, and its hold is
+	// A SEALABLE kind, deliberately: a source consumer is never sealed, and its hold is
 	// released by its obligation's ending rather than by a later act (issue #107 7c-lc), so it could not
 	// offer the edge this rule needs to see beside a seal.
 	testPlantUnsealedResource(t, e2, "inc-2", mqttResourceRetainedPayload)
-	nonce := testAdmitOn(t, e2, "txn-adm", 7, "inc-2")
-	testFinishExchange(t, e2, nonce)
+	nonce, _, _, _ := testAdmitQoS(t, e2, "txn-adm", 7, 1, "inc-2")
+	if _, err := testAdvanceLive(t, &e2.asm.jsa, e2.id, e2.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
+		t.Fatalf("ending the obligation was refused: %v", err)
+	}
 	cur, curSeq, lerr := e2.asm.jsa.loadOutboundResource(e2.id, e2.epoch, testGen, "inc-2")
 	if lerr != nil {
 		t.Fatalf("reading the unsealed resource: %v", lerr)
@@ -820,8 +823,9 @@ func TestProvisioningSealIsForwardOnlyAndAlone(t *testing.T) {
 //
 // Round I-2's finding was that four roles (output-action, ack-handler, source-settlement,
 // shared-affine) had discharge evidence this broker could not produce, so their edges were held
-// unreleasable. No supported route ever wrote one, so the roles are gone and a persisted record
-// carrying one is an UNSUPPORTED SHAPE: refused, never migrated or reinterpreted.
+// unreleasable; canonical-pubrel named the PUBREL consumer, which this format has none of. The
+// roles are gone and a persisted record carrying one is an UNSUPPORTED SHAPE: refused, never
+// migrated or reinterpreted.
 //
 // REFUSAL NEVER LICENSES DROPPING THE EDGE OR DELETING THE RESOURCE. A record this broker cannot
 // read may be the one naming an obligation that still needs the resource, so it must surface as
@@ -839,7 +843,7 @@ func TestFormerRoleRecordIsRefusedAndStands(t *testing.T) {
 	}
 
 	idHash := getHash(e.id)
-	formerRoles := []string{"output-action", "ack-handler", "source-settlement", "shared-affine"}
+	formerRoles := []string{"output-action", "ack-handler", "source-settlement", "shared-affine", "canonical-pubrel"}
 	type planted struct {
 		inc  string
 		seq  uint64
@@ -849,7 +853,7 @@ func TestFormerRoleRecordIsRefusedAndStands(t *testing.T) {
 	var all []planted
 	for i, role := range formerRoles {
 		inc := fmt.Sprintf("inc-former-%d", i)
-		pre, preSeq := testPlantResource(t, e, inc, mqttResourcePubRelConsumer)
+		pre, preSeq := testPlantResource(t, e, inc, mqttResourceSourceConsumer)
 		clean, merr := json.Marshal(pre)
 		if merr != nil {
 			t.Fatalf("marshalling: %v", merr)

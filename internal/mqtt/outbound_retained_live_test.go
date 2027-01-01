@@ -518,22 +518,21 @@ func TestRetainedPreClassificationFailureRefusesTheResume(t *testing.T) {
 			ci := &mqttV5ConnInfo{clientID: "ret-precls", cleanStart: true, props: mqttV5ConnPropsSessionExpiry(60)}
 			c, r := testMQTTConnectV5(t, ci, o.MQTT.Host, o.MQTT.Port)
 			testMQTTReadConnAckV5(t, r)
-			// The control's ordinary delivery is QoS 2, the route that keeps a register for the walk to
-			// load (an ordinary QoS 1 delivery takes the fast path, which keeps none); a retained
-			// QoS 1 delivery keeps its register at either grant.
-			grant := byte(1)
+			// The control's delivery is a shared group's, the source-backed one that keeps a register for
+			// the walk to load (an ordinary QoS 1 delivery keeps none, a QoS 2 one is in the window).
+			filter := "pc/t"
 			if !retained {
-				grant = 2
+				filter = "$share/pc/pc/t"
 			}
-			testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "pc/t", opts: grant}})
+			testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: filter, opts: 1}})
 			var pi uint16
 			if retained {
 				_, pi = testMQTTReadPublishV5(t, r, "pc/t", []byte("owed"))
 			} else {
-				// The control's walk must reach the same exit: an ORDINARY delivery in flight.
+				// The control's walk must reach the same exit: a delivery with a source in flight.
 				cp, rp := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: "ret-precls-pub", cleanStart: true}, o.MQTT.Host, o.MQTT.Port)
 				testMQTTReadConnAckV5(t, rp)
-				testMQTTPubV5Props(t, cp, rp, 2, false, 1, "pc/t", []byte("live"), nil)
+				testMQTTPubV5Props(t, cp, rp, 1, false, 1, "pc/t", []byte("live"), nil)
 				cp.Close()
 				_, pi = testMQTTReadPublishV5(t, r, "pc/t", []byte("live"))
 			}
@@ -727,11 +726,11 @@ func TestRetainedQuarantineMatrix(t *testing.T) {
 		{"canonical-absent", 2, "its canonical PUBREL is absent", func(t *testing.T, r *testRetainedRig, pi uint16, reg *mqttInflightRecord) {
 			remove(t, r, reg.RelSubj)
 		}},
-		// The register's own shape refused (a retained register at pubrel_intended): the walk's
+		// The register's own shape refused (a QoS 1 stored register at pubrel_ready): the walk's
 		// unreadable-register reservation holds it before classification — the exception's second
 		// form; no retained quarantine reason is recorded, the oracle checks the reservation.
 		{"register-shape-refused", 1, _EMPTY_, func(t *testing.T, r *testRetainedRig, pi uint16, reg *mqttInflightRecord) {
-			rewrite(t, r, mqttInflightSubject(r.idHash, r.gen, pi), "state", string(mqttInflightPubRelIntended))
+			rewrite(t, r, mqttInflightSubject(r.idHash, r.gen, pi), "state", string(mqttInflightPubRelReady))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -927,7 +926,7 @@ func TestRetainedSameObjectRefusedShapeDemotesTheResident(t *testing.T) {
 	if err := json.Unmarshal(raw.Data, &m); err != nil {
 		t.Fatalf("decoding the register: %v", err)
 	}
-	m["state"] = string(mqttInflightPubRelIntended) // a retained register at pubrel_intended: refused
+	delete(m, "rel_subj") // pubrel_ready without its canonical PUBREL's subject: refused
 	body, _ := json.Marshal(m)
 	if _, err := rig.asm.jsa.storeMsg(subject, -1, body); err != nil {
 		t.Fatalf("rewriting the register: %v", err)
@@ -1032,9 +1031,9 @@ func TestRetainedReclaimWakeDuringAWithheldStepIsKept(t *testing.T) {
 }
 
 // TestRetainedQoS2HandshakeThroughTheCanonical: a retained QoS 2 delivery's PUBREC creates its
-// canonical PUBREL in the $MQTT.inflight. space in the advance and the PUBREL is emitted directly — no
-// $MQTT_out record exists for it; PUBCOMP then terminalizes the exchange and the cleanup removes
-// the canonical, the register and the copy.
+// canonical PUBREL in the $MQTT.inflight. space in the advance and the PUBREL is emitted directly;
+// PUBCOMP then terminalizes the exchange and the cleanup removes the canonical, the register and the
+// copy.
 func TestRetainedQoS2HandshakeThroughTheCanonical(t *testing.T) {
 	r := testRetainedRigUp(t, "ret-qos2", "rt/b", 2, []byte("retained-b"))
 	defer r.done()
@@ -1061,10 +1060,6 @@ func TestRetainedQoS2HandshakeThroughTheCanonical(t *testing.T) {
 	if _, err := r.asm.jsa.loadLastMsgFor(mqttSessStreamName, after.RelSubj); err != nil {
 		t.Fatalf("the canonical PUBREL is not in the $MQTT.inflight. space: %v", err)
 	}
-	if _, err := r.asm.jsa.loadLastMsgFor(mqttOutStreamName, r.sess.pubRelSubject); err == nil {
-		t.Fatalf("a retained PUBREC stored a PUBREL on $MQTT_out")
-	}
-
 	testMQTTSendPIPacket(mqttPacketPubComp, t, sub, pi)
 	deadline := time.Now().Add(10 * time.Second)
 	for {

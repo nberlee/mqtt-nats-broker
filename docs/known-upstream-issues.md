@@ -35,14 +35,15 @@ The witness of issue #112 stops reproducing from v2.15.3 without an upstream cor
 2026-12-22, on the pin and on both projects' `main` (its section). Upstream reports filed
 independently by third parties and found on 2026-12-22 are linked from the sections they
 extend: nats-server issue #9072 (issue #112) and issue #9062 (issue #110).
-ACKSYNC-BEFORE-STATE-WRITE was found on 2026-12-31, on the pin.
+ACKSYNC-BEFORE-STATE-WRITE was found on 2026-12-31 and EVICTION-BEFORE-SYNC on 2027-01-01,
+both on the pin.
 
 ## Index
 
 | ID | One line | Upstream | Blocks | Status |
 |---|---|---|---|---|
-| MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every admitted QoS 1/2 register in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.4 |
-| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632); adjacent: issue [#9062](https://github.com/nats-io/nats-server/issues/9062) (third party, open) | supported suffix enumerations (`scanPubRelRecords`, the account sweeps) | Filed; reproduces on v2.15.4 |
+| MAXMSGSPER-REVIVAL | A `MaxMsgsPer:1` limit-evicted record revives after raw-block recovery when its successor was explicitly deleted | PR [#8506](https://github.com/nats-io/nats-server/pull/8506) (closed unmerged) | every register of a shared or retained QoS 1/2 delivery in the `$MQTT.inflight.` space of `$MQTT_sess` at crash or raw-block recovery; since [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) the stream is non-empty for every account from its first accepted CONNECT; since [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133) also the session record and every rewritten record a retirement purges | Known upstream, not fixed; not (re)filed; reproduces on v2.15.4 |
+| [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110) | A failed store read and an empty suffix are the same response, so every enumeration reads a read failure as its own end | Issue [#8632](https://github.com/nats-io/nats-server/issues/8632); adjacent: issue [#9062](https://github.com/nats-io/nats-server/issues/9062) (third party, open) | supported suffix enumerations (the account sweeps) | Filed; reproduces on v2.15.4 |
 | [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) | Point-read store failures are classified as absence, invalidating release and ownership decisions | Same root as #8632 (broker-side face) | supported release/ownership point reads | Tracked, not separately filed; reproduces on v2.15.4 |
 | [issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) | A conditional creation is admitted over a record the server could not read, so a create-only CAS does not prove the subject was empty | Issue [#9072](https://github.com/nats-io/nats-server/issues/9072) (filed by a third party), closed by PR [#9073](https://github.com/nats-io/nats-server/pull/9073), merged to `main` on 2026-12-22, not in a release | [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) substrate premise (create-only CAS as an absence proof) | Our witness stops reproducing from v2.15.3 (a damaged occupant still in per-subject state is refused); a per-subject lookup that fails still reads as an empty subject, which #9072 witnesses on v2.15.4; the correction is on nats-server `main`, unreleased and not witness-tested here |
 | INPROCESS-REFUSAL ([issue #201](https://github.com/nberlee/mqtt-nats-broker/issues/201)) | A connect the server refuses over an in-process connection waits out the server's write deadline and reports a closed pipe instead of the refusal | nats-server: issue [#9045](https://github.com/nats-io/nats-server/issues/9045) (filed by a third party, open) with fix PR [#9046](https://github.com/nats-io/nats-server/pull/9046) (open); nats.go: PR [#2336](https://github.com/nats-io/nats.go/pull/2336) (the owner's, open) | embedded MQTT CONNECT latency when NATS rejects an auth-passthrough dial, and startup latency when NATS rejects the service credential (a stated residual, not a blocker) | Reproduces on v2.15.4 with nats.go v1.56.0 and on both projects' `main` (2026-12-22); neither fix PR is witness-tested here |
@@ -51,6 +52,7 @@ ACKSYNC-BEFORE-STATE-WRITE was found on 2026-12-31, on the pin.
 | BATCH-SYNC-UNDER-STREAM-LOCK ([issue #183](https://github.com/nberlee/mqtt-nats-broker/issues/183)) | An R1 atomic batch commit syncs its staging store while holding the stream's locks, so every writer of the stream waits for it | PR [#9095](https://github.com/nats-io/nats-server/pull/9095) (the owner's, open): syncs only with `sync_interval: always` | CONNECT latency on an R1 file-backed `$MQTT_sess` (the Paho suite's 0.3 s CONNACK read until CI widened it to 5 s), and QoS 2 and shared-subscription QoS 1 delivery rates there, a stated residual, not a blocker | Reproduced on v2.15.2 with an embedded-server witness; same ordering in v2.15.4 and on `main` (2026-12-23); with #9095's commit on v2.15.4, CONNECT p50 with 8 clients falls from 90.8 to 11.6 ms |
 | STREAMINFO-NOTFOUND-AFTER-CREATE ([issue #184](https://github.com/nberlee/mqtt-nats-broker/issues/184)) | STREAM.INFO right after an acknowledged clustered create can answer "stream not found" (10059) | To be reported by the owner | startup of a clustered broker that creates its streams (a stated residual, not a blocker) | Reproduced on v2.15.2 and v2.15.4 with an embedded-cluster witness (6 of 2700 reads on v2.15.4); handler unchanged on `main` |
 | ACKSYNC-BEFORE-STATE-WRITE ([issue #335](https://github.com/nberlee/mqtt-nats-broker/issues/335)) | On one replica, an acknowledgement is confirmed before the consumer's state is written, so a killed server offers the confirmed message again | Issue [#8821](https://github.com/nats-io/nats-server/issues/8821) (filed by a third party, open) with fix PR [#8947](https://github.com/nats-io/nats-server/pull/8947) (a contributor's, open) | a finished QoS 2 delivery after a kill of a single nats-server (a stated residual, not a blocker) | The older state reproduces the second delivery on v2.15.4 (3 of 3 restarts); the kill is reproduced in #8821, not here; same code on `main` (2026-12-31); the fix PR is not witness-tested here |
+| EVICTION-BEFORE-SYNC ([issue #339](https://github.com/nberlee/mqtt-nats-broker/issues/339)) | On one replica, the removal of an evicted `MaxMsgsPer:1` record reaches the disk before the record that evicted it, so a power loss can take every version of it | To be reported by the owner; adjacent: issue [#7564](https://github.com/nats-io/nats-server/issues/7564) (third party, open) | every rewritten record of a single server after a power loss without `sync_interval: always` (a stated residual, not a blocker) | Reproduced on v2.15.4 by power cuts (16 of 20 at the default interval); same order on `main` (2027-01-01) |
 
 ## MAXMSGSPER-REVIVAL: a limit-evicted record revives on raw-block recovery
 
@@ -64,13 +66,13 @@ the older evicted copies in place; the tombstone loop then removes the survivor
 and an intermediate evicted copy is left revived.
 
 **Why it matters here.** The `$MQTT.inflight.` space of `$MQTT_sess` uses a
-`MaxMsgsPer:1` subject as a single-slot in-flight register. A QoS 1 register is rewritten
-via `Nats-Expected-Last-Subject-Sequence` CAS (each landing limit-evicts the prior
-copy) and deleted at its exact sequence on ack. On a crash or stale-index
-recovery an evicted intermediate copy revives and recovery restores it as a
-phantom pending message, which exhausts the `MaxAckPending` window.
-`ARCHITECTURE.md` states the broker depends on "a new record evicts the old one";
-the revival violates that across a raw-block recovery.
+`MaxMsgsPer:1` subject as a single-slot in-flight register, for shared-group deliveries
+and retained replays. A register is rewritten via `Nats-Expected-Last-Subject-Sequence`
+CAS (each landing limit-evicts the prior copy) and deleted at its exact sequence on ack.
+On a crash or stale-index recovery an evicted intermediate copy revives and recovery
+restores it as a phantom pending message, which exhausts the `MaxAckPending` window.
+`ARCHITECTURE.md` states the broker depends on "a new record evicts the old one"; the
+revival violates that across a raw-block recovery.
 
 **Precondition.** Recovery from raw blocks - a crash, an unclean shutdown, or a
 stale or missing `index.db`. The second witness below also reproduces the revival after
@@ -90,8 +92,8 @@ every restart, and not claimed universal (below).
 merge widen the potential exposure.** Shared-group records live in the `$MQTT.shared.`
 space of `$MQTT_sess` since 2026-11-09, a stream that deletes, giving up the no-tombstone
 immunity of their former `DenyDelete` stream
-([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)). A group record
-is CAS-rewritten under `MaxMsgsPer:1` but never deleted, so the witnessed
+([issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)). A group record is
+CAS-rewritten under `MaxMsgsPer:1` but never deleted, so the witnessed
 rewritten-then-explicitly-deleted shape does not apply to it (a shared ledger is purged
 with its generation, below); as a permanent neighbour of records that are, its presence
 can keep a block holding an eligible deleted register from collapsing. No group-record
@@ -104,22 +106,22 @@ and that election expects the copy's own sequence, which no floor stops
 ([issue #314](https://github.com/nberlee/mqtt-nats-broker/issues/314)). It takes a member
 that was paused since that copy stood, or a message that the group is offered again after
 it was settled. The message then has a second owner, also where the first one received it
-at QoS 2. A later pass of the group sweep removes the copy with its window. A QoS 2 or
-QoS 0 ownership is never rewritten to anything else, so a revived one elects nobody. The
+at QoS 2. A later pass of the group sweep removes the copy with its window. A QoS 2 or QoS
+0 ownership is never rewritten to anything else, so a revived one elects nobody. The
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) cutover keeps
 long-lived records in the `$MQTT.inflight.` space too: every accepted CONNECT CASes the
 per-client authority and leaves lifecycle-scoped transition outcomes that live until the
 client's lifecycle retires, the lifecycle registry shards and name-ownership records are
-kept for the recovery epoch, and every admitted QoS 1/2 register is written in one batch
-with its exchange, outcome and dependency records, kept until their generation retires,
-then CAS-rewritten by its acknowledgement advance and exact-deleted at terminal cleanup.
-So the stream stops being collapsible from an account's first accepted CONNECT,
-single-session accounts included; a register is revival-eligible
-only once an obligation was admitted and the defect's own conditions hold. The
-neighbours remove whole-stream emptiness as an escape but establish no shared-block
-placement, so the widening is of the POTENTIAL exposure, not a claim that every
-restart revives. The disposition and the per-defect exposure are in
-`docs/CONFORMANCE.md`, "The storage this design keeps in `$MQTT.inflight.`".
+kept for the recovery epoch, and every admitted register is written in one batch with its
+exchange, outcome and dependency records, kept until their generation retires, then
+CAS-rewritten by its acknowledgement advance and exact-deleted at terminal cleanup. So the
+stream stops being collapsible from an account's first accepted CONNECT, single-session
+accounts included; a register is revival-eligible only once an obligation was admitted and
+the defect's own conditions hold. The neighbours remove whole-stream emptiness as an
+escape but establish no shared-block placement, so the widening is of the POTENTIAL
+exposure, not a claim that every restart revives. The disposition and the per-defect
+exposure are in `docs/CONFORMANCE.md`, "The storage this design keeps in
+`$MQTT.inflight.`".
 
 **The reclamation of [issue #133](https://github.com/nberlee/mqtt-nats-broker/issues/133)
 widens it to the session record and to purged records.** A teardown deletes the session
@@ -192,6 +194,20 @@ harness witness at `1b2a49a`, with only the pin moved, revives in both modes on 
 v2.15.4 recovery changes (empty blocks kept for their tombstones) leave limit removals
 writing no tombstone.
 
+**A third witness, by a power cut (2026-12-31).** nats-server v2.15.4 alone, one
+replica, `sync_interval: always`, in a virtual machine whose power is cut: 100 records
+written, each rewritten once and then deleted at its exact sequence, every delete
+confirmed before the cut. After the restart the first version of all 100 was back, in 24
+of 24 cuts. Without the rewrite, 0 of 24 brought one back. So `always` does not protect
+a rewritten and deleted record from a power loss.
+
+**What it cannot reach.** The QoS 1 checkpoint and the QoS 2 window
+([issue #332](https://github.com/nberlee/mqtt-nats-broker/issues/332)), which carry every
+ordinary delivery, are rewritten but never deleted while their generation lives, so a
+recovery from blocks that are whole finds their last stored version (after a power loss
+they need not be: EVICTION-BEFORE-SYNC); the generation's purge removes them, and nothing
+reads a revived one.
+
 **Unblock.** An upstream correction plus a reviewed pin bump closes this defect and
 the register path is no longer exposed. Neither
 [issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) unit waits on it:
@@ -202,19 +218,18 @@ disposition, not a repair this repository owes.
 
 Tracked in [issue #110](https://github.com/nberlee/mqtt-nats-broker/issues/110).
 
-Every error from `LoadMsg`, `LoadNextMsg` and `LoadLastMsg` in the message-GET
-handler becomes `NewJSNoMessageFoundError()`, so an enumeration reads a read
-failure as its own end. The supported suffix enumerations it reaches (with
-`scanPubRelRecords` among them) are listed by file and line in
-`docs/CONFORMANCE.md`, "The storage this design keeps in `$MQTT.inflight.`", beside
-the [issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) and
-[issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) exposure.
-Receiver is `msgBlock`: `firstMatching` returns early only
-on `errPartialCache`/`errNoCache`, and `firstMatchingMulti` (rewritten in v2.15.3 around
-one lookup site) skips a record whose lookup fails and goes on. Filed as
-[nats-server#8632](https://github.com/nats-io/nats-server/issues/8632). Reproduced
-against `v2.15.0`; byte-identical on `main` as of the filing date. Unblock: an
-upstream correction plus a reviewed pin bump.
+Every error from `LoadMsg`, `LoadNextMsg` and `LoadLastMsg` in the message-GET handler
+becomes `NewJSNoMessageFoundError()`, so an enumeration reads a read failure as its own
+end. The supported suffix enumerations it reaches are listed by file and line in
+`docs/CONFORMANCE.md`, "The storage this design keeps in `$MQTT.inflight.`", beside the
+[issue #111](https://github.com/nberlee/mqtt-nats-broker/issues/111) and
+[issue #112](https://github.com/nberlee/mqtt-nats-broker/issues/112) exposure. Receiver is
+`msgBlock`: `firstMatching` returns early only on `errPartialCache`/`errNoCache`, and
+`firstMatchingMulti` (rewritten in v2.15.3 around one lookup site) skips a record whose
+lookup fails and goes on. Filed as
+[nats-server#8632](https://github.com/nats-io/nats-server/issues/8632). Reproduced against
+`v2.15.0`; byte-identical on `main` as of the filing date. Unblock: an upstream correction
+plus a reviewed pin bump.
 
 **Re-run on v2.15.1 (2026-10-11): reproduces.** Both enumeration witnesses deliver only
 the later record and never the damaged one, with no error and no gap; the undamaged
@@ -610,16 +625,19 @@ load. A server killed in between comes back with the older state and offers the
 confirmed message again. On a replicated consumer the confirmation waits until the
 acknowledgement is committed.
 
-**Why it matters here.** The broker deletes a finished QoS 2 exchange's records on the
-acknowledgement floor it observed. When the message is still stored for another session
-and the broker restarted too, the new offer looks like a message the client never had
-(`docs/CONFORMANCE.md`, "A killed nats-server can offer a finished QoS 2 delivery
-again").
+**Why it matters here.** The broker drops a finished QoS 2 exchange from its records on
+the acknowledgement floor it observed. When the message is still stored for another
+session and the broker restarted too, the new offer looks like a message the client
+never had (`docs/CONFORMANCE.md`, "A killed nats-server can offer a finished QoS 2
+delivery again").
 
 **Witness.** A server and a broker restarted from a copy of the store in which the
 consumer's state file has its content from before the acknowledgement: the finished
-message was delivered twice in 3 of 3 runs on v2.15.4. The kill itself was not tried
-here; #8821 has a reproduction of it.
+message was delivered twice in 3 of 3 runs on v2.15.4. A power cut shows it too: 68 cuts
+of a virtual machine that runs the server at `sync_interval: always` and a broker under
+QoS 2 load repeated 2,862 finished messages in 13 of them (2027-01-01), and each time the
+restarted consumer's floor was behind an acknowledgement it had confirmed. #8821 has a
+reproduction of the kill.
 
 **Upstream.** Issue [#8821](https://github.com/nats-io/nats-server/issues/8821), filed
 by a third party on 2026-11-01, is open and has no answer from a maintainer. PR
@@ -630,3 +648,44 @@ release with a correction is adopted under the ordinary reviewed-bump procedure.
 
 **Here.** A stated residual. The broker keeps no record of its own against it ("Boundary
 ruling").
+
+## EVICTION-BEFORE-SYNC: an evicted record leaves the disk before its replacement is on it
+
+[issue #339](https://github.com/nberlee/mqtt-nats-broker/issues/339).
+
+**What.** In a `MaxMsgsPer:1` stream a new message evicts the previous one. Once that one
+lies in an older block, nats-server rewrites the block without it when more than half of
+the block is evicted (`removeMsgFromBlock`, `shouldCompactInline`, `compact`,
+`server/filestore.go`), or removes the file when nothing in it is left (`removeMsgBlock`).
+Both happen at the write. The block that holds the new message is synced at the next
+`sync_interval`. A power loss in between can keep the removal and lose the replacement: the
+subject has no message, although an older version had been on the disk.
+
+**Why it matters here.** The broker's records are `MaxMsgsPer:1` subjects that are
+rewritten: a session's ownership record, its QoS 1 checkpoint, its QoS 2 window, a retained
+message. A session whose record is absent is refused, since going on could hand out
+identifiers that the client still holds (`docs/CONFORMANCE.md`, "The QoS 2 window: what an
+ordinary QoS 2 delivery promises" and "A power loss can leave an R1 batch partially
+applied"). Before, a power loss was thought to take only the end of what was written.
+
+**Witness.** nats-server v2.15.4 alone in a virtual machine on ext4 whose power is cut: one
+subject written and synced, then rewritten with 20 KB, each write confirmed before the
+next, until the cut 2 to 12 seconds later.
+
+| `sync_interval` | Cuts | The subject has no message |
+|---|---|---|
+| Default (2 minutes) | 20 | 16 |
+| `1s` | 8 | 0 |
+| `always` | 20 | 0 |
+
+20 subjects that were written once were complete each time. With a broker under QoS 2 load
+at `1s`, 2 of 204 cuts left a session without its window.
+
+**Upstream.** Not reported as far as a search shows (2027-01-01); the owner reports it.
+Issue [#7564](https://github.com/nats-io/nats-server/issues/7564) is about acknowledged
+writes lost before their sync, not about older, synced ones. The order is the same on
+`main` at `1644187440`. It closes when a release in which the removal waits for the
+replacement's sync is adopted under the ordinary reviewed-bump procedure.
+
+**Here.** A stated residual ("Boundary ruling"). `sync_interval: always` prevents it, and
+`1s` makes it rare (`docs/INSTALLATION.md`, "Prerequisites").

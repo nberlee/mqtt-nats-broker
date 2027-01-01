@@ -899,7 +899,7 @@ func TestCreationsOweTheirInventoryCoverage(t *testing.T) {
 	// exchange is admitted only with its register, is what each case reaches.
 	xchMember := func(txn string) mqttTransitionMember {
 		x := &mqttOutboundExchange{
-			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 2,
+			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 			Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
 		}
 		xbody, err := json.Marshal(x)
@@ -912,7 +912,7 @@ func TestCreationsOweTheirInventoryCoverage(t *testing.T) {
 	}
 	withSlots := func(txn string, ms ...mqttTransitionMember) []mqttTransitionMember {
 		x := &mqttOutboundExchange{
-			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 2,
+			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 			Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
 		}
 		return append(ms, testSlotMembersFor(t, &e.asm.jsa, al.rec, al.seq, x)...)
@@ -1019,10 +1019,10 @@ func TestADutyEndingMustBeEarned(t *testing.T) {
 	e, done := testNewEnv(t, "f105-duty-earned")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
 
-	d, dseq := testLoadDuty(t, e, 1)
+	ord := testDutyNaming(t, e, nonce).Ord // the copy's own duties precede it
+	d, dseq := testLoadDuty(t, e, ord)
 	if d.Ref != nonce {
 		t.Fatalf("the admission's duty names %q, not its obligation %q", d.Ref, nonce)
 	}
@@ -1049,7 +1049,7 @@ func TestADutyEndingMustBeEarned(t *testing.T) {
 			t.Fatalf("advancing the obligation to phase %d: %v", int(step), aerr)
 		}
 	}
-	d, dseq = testLoadDuty(t, e, 1)
+	d, dseq = testLoadDuty(t, e, ord)
 	ended = *d
 	ended.State, ended.Outcome = mqttDutyTerminal, "completed"
 	if err := testSubmitInventory(t, e, "txn-drain",
@@ -1064,7 +1064,7 @@ func TestADutyEndingMustBeEarned(t *testing.T) {
 		t.Fatalf("ending the obligation: %v", aerr)
 	}
 	testReleaseOwed(t, e, nonce)
-	d, dseq = testLoadDuty(t, e, 1)
+	d, dseq = testLoadDuty(t, e, ord)
 	ended = *d
 	ended.State, ended.Outcome = mqttDutyTerminal, "completed"
 	if err := testSubmitInventory(t, e, "txn-done",
@@ -1114,7 +1114,7 @@ func TestCoverageMustNameTheGenerationItCovers(t *testing.T) {
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	nonce := mqttNewInflightNonce()
 	x := &mqttOutboundExchange{
-		ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 2,
+		ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 		Phase: mqttExchangePublish, AdmitTxn: "txn-elsewhere", Tenure: al.rec.Tenure,
 	}
 	xbody, err := json.Marshal(x)

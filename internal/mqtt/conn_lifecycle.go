@@ -730,7 +730,7 @@ func (s *Server) mqttHandleClosedClient(c *client) {
 	asm.mu.Lock()
 	// Clear the client from the session, but session may stay.
 	sess.mu.Lock()
-	sess.c = nil
+	sess.dropConnLocked()
 	// The Session Expiry Interval (set at CONNECT, possibly updated by a v5
 	// DISCONNECT) is authoritative here: 0 means the session ends at connection
 	// close. For 3.1.1 this is 0 iff the session is clean, so behavior is unchanged.

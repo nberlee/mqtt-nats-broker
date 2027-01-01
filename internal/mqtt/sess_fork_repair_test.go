@@ -101,7 +101,7 @@ func testStageForkedGrant(t *testing.T, clientID string, base, ours func(sess *m
 // snapshot reads, so a survivor built this way really is grant-equal to src.
 func testCopyGrantInto(ps, src *mqttPersistedSession) {
 	ps.Subs, ps.NoLocal, ps.RetainAsPublished, ps.SubIDs = src.Subs, src.NoLocal, src.RetainAsPublished, src.SubIDs
-	ps.Cons, ps.Drains, ps.PubRel = src.Cons, src.Drains, src.PubRel
+	ps.Cons, ps.Drains = src.Cons, src.Drains
 	ps.VoidedRegs, ps.SharedSubs = src.VoidedRegs, src.SharedSubs
 }
 
@@ -1401,63 +1401,6 @@ func TestForkRepairVoidedRegVerdictsMergeByUnion(t *testing.T) {
 	}
 }
 
-// TestForkRepairCarriesPubRelConsumer is test 9a (M9i-1).
-//
-// A QoS 2 SUBSCRIBE creates the PUBREL consumer and the record persists it, so a repaired
-// QoS 2 membership without it produces a record carrying QoS 2 membership and no PUBREL
-// infrastructure — a session that can never complete a QoS 2 exchange.
-func TestForkRepairCarriesPubRelConsumer(t *testing.T) {
-	t.Parallel()
-	e := testStageForkedGrant(t, "pubrel-carry", nil,
-		func(s *mqttSession) {
-			s.subs = map[string]byte{"q2/a": 2}
-			s.pubRelConsumer = testConsumerConfig("pubrel-ours")
-		},
-		func(ps, parent *mqttPersistedSession) {
-			ps.PubRel = nil // the survivor's branch never provisioned one
-		})
-
-	sess := e.reconnect(t)
-	sess.mu.Lock()
-	ps := sess.buildPersistedSessionLocked()
-	sess.mu.Unlock()
-	if ps.Subs["q2/a"] != 2 {
-		t.Fatalf("the QoS 2 membership must be re-asserted, got %v", ps.Subs)
-	}
-	if ps.PubRel == nil || ps.PubRel.Durable != "pubrel-ours" {
-		t.Fatalf("the record must carry QoS 2 membership AND its PUBREL consumer, got %+v", ps.PubRel)
-	}
-}
-
-// TestForkRepairNeverOverwritesSurvivorPubRel is test 9b (M9i-2).
-//
-// Survivor-wins-if-present is a rule about PRESENCE only, and it is never a comparison: the
-// durable name is deterministic per generation but the config around it is not — AckWait,
-// MaxAckPending, storage and inactivity come independently from server options — so two
-// branches of one generation can hold different configs for one durable. The two fixtures
-// here are therefore DISTINGUISHABLE, or equality would mask the overwrite.
-func TestForkRepairNeverOverwritesSurvivorPubRel(t *testing.T) {
-	t.Parallel()
-	survivorPubRel := testConsumerConfig("pubrel-shared-name")
-	survivorPubRel.MaxAckPending = 7
-	e := testStageForkedGrant(t, "pubrel-keep", nil,
-		func(s *mqttSession) {
-			s.subs = map[string]byte{"q2/b": 2}
-			ours := testConsumerConfig("pubrel-shared-name")
-			ours.MaxAckPending = 4242
-			s.pubRelConsumer = ours
-		},
-		func(ps, parent *mqttPersistedSession) { ps.PubRel = survivorPubRel })
-
-	sess := e.reconnect(t)
-	sess.mu.Lock()
-	got := sess.pubRelConsumer
-	sess.mu.Unlock()
-	if got == nil || got.MaxAckPending != 7 {
-		t.Fatalf("the survivor's own PUBREL consumer must survive verbatim, got %+v", got)
-	}
-}
-
 // TestForkRepairMergesUnderTheRecordFence is test 9c (M9j).
 //
 // The merge mutates subs, the options, cons, the drains and the nonce set, so it must run
@@ -2363,6 +2306,57 @@ func TestForkRepairKeepsTheRouteTheCheckpointNeeds(t *testing.T) {
 	if !routed {
 		t.Fatalf("the accept's record stops routing ck-a-dur, whose delivery the checkpoint owes: cons %v drains %v",
 			ps.Cons, ps.Drains)
+	}
+}
+
+// TestForkRepairKeepsTheRouteTheWindowNeeds: the same, for a QoS 2 delivery the client may still answer
+// and whose message only the consumer can bring again. One past its PUBREC needs no route.
+func TestForkRepairKeepsTheRouteTheWindowNeeds(t *testing.T) {
+	for _, tc := range []struct {
+		phase  string
+		routed bool
+	}{{mqttQoS2WinPublish, true}, {mqttQoS2WinReleased, false}} {
+		t.Run(tc.phase, func(t *testing.T) {
+			e := testStageForkedGrant(t, "fork-win-route-"+tc.phase,
+				func(s *mqttSession) {
+					s.subs = map[string]byte{"win/a": 2}
+					s.cons = map[string]*ConsumerConfig{"win/a": testConsumerConfig("win-a-dur")}
+				},
+				func(s *mqttSession) {
+					s.subs = nil
+					delete(s.cons, "win/a")
+				}, nil)
+			e.sess.mu.Lock()
+			gen := e.sess.gen
+			e.sess.mu.Unlock()
+			rec := mqttNewQoS2Window("tenure")
+			entry := mqttQoS2WindowEntry{S: tc.phase, P: 5, N: mqttNewInflightNonce(), U: "win-a-dur", Q: 7, D: 7}
+			if tc.phase == mqttQoS2WinReleased {
+				entry.O = 1
+			}
+			rec.E = append(rec.E, entry)
+			body, err := mqttEncodeQoS2Window(rec)
+			if err != nil {
+				t.Fatalf("fixture: encoding the window: %v", err)
+			}
+			if _, err := e.sess.jsa.storeMsg(mqttQoS2WindowSubject(e.idHash, gen), -1, body); err != nil {
+				t.Fatalf("fixture: storing the window: %v", err)
+			}
+			sess := e.reconnect(t)
+			sess.mu.Lock()
+			ps := sess.buildPersistedSessionLocked()
+			sess.mu.Unlock()
+			routed := false
+			for _, cc := range ps.Cons {
+				routed = routed || (cc != nil && cc.Durable == "win-a-dur")
+			}
+			for _, d := range ps.Drains {
+				routed = routed || (d != nil && d.Cons != nil && d.Cons.Durable == "win-a-dur")
+			}
+			if routed != tc.routed {
+				t.Fatalf("the accept's record routes win-a-dur: %v, want %v: cons %v drains %v", routed, tc.routed, ps.Cons, ps.Drains)
+			}
+		})
 	}
 }
 

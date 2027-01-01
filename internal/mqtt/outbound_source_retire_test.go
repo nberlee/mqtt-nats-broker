@@ -16,7 +16,6 @@
 package mqtt
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -300,47 +299,6 @@ func TestClaimLandsAfterTimeout(t *testing.T) {
 	}
 }
 
-// T13: readiness refuses a consumer whose EFFECTIVE configuration carries an inactivity threshold.
-func TestReadinessRefusesEffectiveThreshold(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "ready-thr")
-	cl := testClaimedSourceConsumer(t, e, "ready.thr")
-	if _, ok := e.sess.readyDependencyInc(e.c, mqttOwnedStreamMsgs, mqttStreamName, cl.name, e.asm.sessStreamEpoch, cl.gen); !ok {
-		t.Fatal("fixture: a safely configured consumer must be ready")
-	}
-	ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, cl.name)
-	if err != nil || ci == nil {
-		t.Fatal(err)
-	}
-	cfg := *ci.Config
-	cfg.InactiveThreshold = time.Hour
-	if _, err := e.asm.jsa.createDurableConsumer(&CreateConsumerRequest{Stream: mqttStreamName, Config: cfg}); err != nil {
-		t.Fatalf("imposing a threshold out of band: %v", err)
-	}
-	if _, ok := e.sess.readyDependencyInc(e.c, mqttOwnedStreamMsgs, mqttStreamName, cl.name, e.asm.sessStreamEpoch, cl.gen); ok {
-		t.Fatal("a consumer carrying an effective inactivity threshold was admitted against")
-	}
-}
-
-// T14: the PUBREL ensure refuses when the session's generation and the serving authority's differ.
-func TestPubRelGenerationMismatchRefused(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "pubrel-gen")
-	e.c.mqtt = &mqtt{asm: e.asm, sess: e.sess}
-	testConnIdentity(t, e, e.c)
-	// Accepted under the serving authority, so the claim reaches the generation rule rather than
-	// refusing a connection with no entitlement at all.
-	testStampAcceptedConnection(t, e)
-	e.sess.mu.Lock()
-	e.sess.c = e.c
-	e.sess.gen = mqttNewSessGen()
-	e.sess.mu.Unlock()
-	err := e.sess.ensurePubRelConsumerSubscription(e.c)
-	if err == nil || !strings.Contains(err.Error(), "belongs to generation") {
-		t.Fatalf("a PUBREL ensure across generations was not refused: %v", err)
-	}
-}
-
 // T6 / T7, end to end: an UNSUBSCRIBE and a QoS 0 downgrade with nothing outstanding retire the
 // consumer through the owner — the route was reached, and the whole retirement lands.
 func TestRoutesRetireTheSource(t *testing.T) {
@@ -439,41 +397,6 @@ func TestFailedProvisioningIsDisposed(t *testing.T) {
 		}
 		return nil
 	})
-}
-
-// testPlantPubRelOwnership plants a PUBREL name's ownership record in the given state.
-func testPlantPubRelOwnership(t *testing.T, e *testOrphanEnv, name, gen string, state mqttNameOwnState) {
-	t.Helper()
-	o := &mqttNameOwnership{ID: "t12-owner", Epoch: e.asm.sessStreamEpoch, Stream: mqttOwnedStreamOut,
-		Name: name, State: state, OwnerGen: gen, OwnerInc: "inc-" + gen}
-	b, _ := json.Marshal(o)
-	msg, hdr := mqttFrameBatchWrite(0, b, _EMPTY_, 0, false)
-	if _, err := e.asm.jsa.storeMsg(mqttNameOwnershipSubject(mqttOwnedStreamOut, name), hdr, msg); err != nil {
-		t.Fatalf("planting the ownership of %q: %v", name, err)
-	}
-}
-
-// T12 (consult 14 finding 2): a RETIRED PUBREL name is reclaimed with NO retirement watermark — the
-// single-slot proof a later generation overwrites, and a restart forgets — while a LIVE one is kept.
-func TestRetiredPubRelSweptWithoutTheWatermark(t *testing.T) {
-	e := testNewOrphanEnv(t, "t12-pubrel")
-	e.setGraces(t, 0, 0)
-	idHash := getHash("t12-pubrel-client")
-	g1, g2 := mqttNewSessGen(), mqttNewSessGen()
-	retired := testCreatePubRelConsumer(t, e, idHash, g1) // G1's, resurrected after its retirement
-	live := testCreatePubRelConsumer(t, e, idHash, g2)
-	testPlantPubRelOwnership(t, e, retired, g1, mqttNameOwnRetired)
-	testPlantPubRelOwnership(t, e, live, g2, mqttNameOwnLive)
-	// No watermark names G1 (nothing was ever written): the restarted broker's state.
-	for i := 0; i < 3; i++ {
-		e.sweepPubRelConsumers(t)
-	}
-	if ci, _ := e.asm.jsa.lookupConsumer(mqttOutStreamName, retired); ci != nil {
-		t.Fatalf("the RETIRED PUBREL name %q was not reclaimed without its watermark", retired)
-	}
-	if ci, _ := e.asm.jsa.lookupConsumer(mqttOutStreamName, live); ci == nil {
-		t.Fatalf("the LIVE PUBREL name %q was deleted", live)
-	}
 }
 
 // T2b: an acknowledgement ending whose response is lost leaves the exchange ended and its hold

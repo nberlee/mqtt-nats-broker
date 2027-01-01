@@ -34,9 +34,8 @@ func TestAnOutstandingObligationOwesTheRightThing(t *testing.T) {
 	e, done := testNewEnv(t, "f105-continuation-xch")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
-	d, _ := testLoadDuty(t, e, 1)
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
+	d, _ := testLoadDuty(t, e, testDutyNaming(t, e, nonce).Ord)
 
 	// At its publish, before anything is advanced.
 	if v := e.asm.jsa.classifyOutstandingDuty(e.id, e.epoch, testGen, d); v.Disposition !=

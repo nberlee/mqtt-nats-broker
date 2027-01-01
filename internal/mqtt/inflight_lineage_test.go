@@ -29,9 +29,9 @@ import (
 func TestMQTTFreshAllocationStartsItsOwnLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-fresh-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
-	pi := e.track(t, dur, 100, 2)
+	pi := e.track(t, dur, 100, 1)
 
 	rec, smsg := e.loadRegister(t, pi)
 	if rec == nil || smsg == nil {
@@ -56,7 +56,7 @@ func TestMQTTFreshAllocationStartsItsOwnLineage(t *testing.T) {
 func TestMQTTInheritingReplacementCarriesTheLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-inherit-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sseq = uint64(7)
 
 	// OUR allocation first, so the store below meets the occupant on OUR subject. Seeding
@@ -78,7 +78,7 @@ func TestMQTTInheritingReplacementCarriesTheLineage(t *testing.T) {
 	predecessorNonce := mqttNewInflightNonce()
 	predecessorLin := mqttNewInflightNonce() // not equal to its nonce: an heir of an heir
 	if _, err := e.asm.jsa.storeInflightCAS(subject, 0, &mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 1,
 		SourceAckReply: testInflightAckSubject(dur, sseq, 1),
 		Nonce:          predecessorNonce, Lin: predecessorLin, Claim: mqttNewInflightNonce(),
 	}); err != nil {
@@ -89,7 +89,7 @@ func TestMQTTInheritingReplacementCarriesTheLineage(t *testing.T) {
 	}
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, ourNonce) {
+	if !e.sess.testStoreRegister(e.c, pi, 1, dur, sseq, ourNonce) {
 		t.Fatal("the replacement store refused")
 	}
 
@@ -118,7 +118,7 @@ func TestMQTTInheritingReplacementCarriesTheLineage(t *testing.T) {
 func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-unsent-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sseq = uint64(11)
 
 	e.sess.mu.Lock()
@@ -134,7 +134,7 @@ func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 	predecessorNonce := mqttNewInflightNonce()
 	predecessorLin := mqttNewInflightNonce()
 	if _, err := e.asm.jsa.testStoreInflightPair(subject, 0, 0, &mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 1,
 		SourceAckReply: testInflightAckSubject(dur, sseq, 1),
 		Nonce:          predecessorNonce, Lin: predecessorLin, Claim: mqttNewInflightNonce(),
 	}); err != nil {
@@ -149,7 +149,7 @@ func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 	}
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.testStoreRegister(e.c, pi, 2, dur, sseq, ourNonce) {
+	if !e.sess.testStoreRegister(e.c, pi, 1, dur, sseq, ourNonce) {
 		t.Fatal("the replacement store refused")
 	}
 
@@ -179,7 +179,7 @@ func TestMQTTProvenUnsentReplacementStartsAFreshLineage(t *testing.T) {
 func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-fallback-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sseq = uint64(21)
 
 	e.sess.mu.Lock()
@@ -196,7 +196,7 @@ func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 	predecessorNonce := mqttNewInflightNonce()
 	predecessorLin := mqttNewInflightNonce()
 	occSeq, err := e.asm.jsa.storeInflightCAS(subject, 0, &mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: sseq, QoS: 1,
 		SourceAckReply: testInflightAckSubject(dur, sseq, 1),
 		Nonce:          predecessorNonce, Lin: predecessorLin, Claim: mqttNewInflightNonce(),
 	})
@@ -238,7 +238,7 @@ func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 	e.asm.mu.Unlock()
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.testStoreRegisterWith(e.c, pi, 2, dur, sseq, ourNonce, pair) {
+	if !e.sess.testStoreRegisterWith(e.c, pi, 1, dur, sseq, ourNonce, pair) {
 		t.Fatal("the store refused after its fallback")
 	}
 	if !replacementSeen || !inheritedProposed {
@@ -269,9 +269,9 @@ func TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage(t *testing.T) {
 func TestMQTTCustodyRewritePreservesTheLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-custody-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
-	pi := e.track(t, dur, 42, 2)
+	pi := e.track(t, dur, 42, 1)
 	before, smsg := e.loadRegister(t, pi)
 	if before == nil || smsg == nil {
 		t.Fatal("the register was not stored")
@@ -335,7 +335,7 @@ func TestMQTTCancellationTombstoneStartsItsOwnLineage(t *testing.T) {
 func TestMQTTCancellationTombstoneRebuildPreservesALandedLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-tombstone-rebuild")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const pi = uint16(4)
 	nonce := mqttNewInflightNonce()
 	inherited := mqttNewInflightNonce()
@@ -344,7 +344,7 @@ func TestMQTTCancellationTombstoneRebuildPreservesALandedLineage(t *testing.T) {
 	// leaves behind. The create-only tombstone will conflict with it and rebuild.
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	landed := &mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 5, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 5, QoS: 1,
 		SourceAckReply: testInflightAckSubject(dur, 5, 1),
 		Nonce:          nonce, Lin: inherited, Claim: mqttNewInflightNonce(),
 	}
@@ -381,7 +381,7 @@ func TestMQTTCancellationTombstoneRebuildPreservesALandedLineage(t *testing.T) {
 func TestMQTTAmbiguousLandedRegisterInstallsThePersistedLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-ambiguous-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const sseq = uint64(3)
 
 	e.sess.mu.Lock()
@@ -421,7 +421,7 @@ func TestMQTTAmbiguousLandedRegisterInstallsThePersistedLineage(t *testing.T) {
 	}
 
 	testOpenStoreCustody(t, e.sess, pi)
-	if !e.sess.testStoreRegisterWith(e.c, pi, 2, dur, sseq, ourNonce, pair) {
+	if !e.sess.testStoreRegisterWith(e.c, pi, 1, dur, sseq, ourNonce, pair) {
 		t.Fatal("the ambiguous store did not settle")
 	}
 	if !landed {
@@ -466,7 +466,7 @@ func TestMQTTAmbiguousLandedRegisterInstallsThePersistedLineage(t *testing.T) {
 func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-lineage-refusal")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	nonce := mqttNewInflightNonce()
 
 	// A STORAGE OBSERVER, BELOW BOTH VALIDATORS. Reading an empty subject afterwards shows
@@ -515,7 +515,7 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 				subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 				before := onStream()
 				_, err := boundary.store(subject, &mqttInflightRecord{
-					State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 1, QoS: 2,
+					State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 1, QoS: 1,
 					SourceAckReply: testInflightAckSubject(dur, 1, 1),
 					Nonce:          nonce, Lin: tc.lin,
 				})
@@ -551,10 +551,10 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 			// here: without them the decode would be refused for the wrong reason and
 			// the lineage assertion below would never be reached.
 			const rest = `"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"$JS.ACK.$MQTT_msgs.d.1.41.41.0.0","acq":0}`
-			body := `{"pi":7,"dur":"d","seq":41,"qos":2,"state":"publish",` +
+			body := `{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
 				`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"` + tc.lin + `",` + rest
 			if tc.lin == _EMPTY_ {
-				body = `{"pi":7,"dur":"d","seq":41,"qos":2,"state":"publish",` +
+				body = `{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
 					`"nonce":"xxxxxxxxxxxxxxxxxxxxxx",` + rest
 			}
 			if r, derr := mqttDecodeInflightRecord([]byte(body)); derr == nil {
@@ -571,7 +571,7 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 	pi := uint16(699)
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	good := &mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 1, QoS: 2,
+		State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 1, QoS: 1,
 		SourceAckReply: testInflightAckSubject(dur, 1, 1),
 		Nonce:          nonce, Lin: nonce, Claim: e.sess.regClaim,
 	}
@@ -595,7 +595,7 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 	if afterCAS := onStream(); afterCAS <= beforeCAS {
 		t.Fatalf("the storage observer did not move on a successful CAS write (%d -> %d)", beforeCAS, afterCAS)
 	}
-	if r, derr := mqttDecodeInflightRecord([]byte(`{"pi":7,"dur":"d","seq":41,"qos":2,"state":"publish",` +
+	if r, derr := mqttDecodeInflightRecord([]byte(`{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
 		`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
 		`"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"$JS.ACK.$MQTT_msgs.d.1.41.41.0.0","acq":0}`)); derr != nil || r == nil {
 		t.Fatalf("the control body must decode, got %v", derr)
@@ -678,17 +678,10 @@ var mqttLineageSiteCounts = map[mqttLineageSite]int{
 	{fn: "commitSharedLifecycleBatch", sink: "newAtomicBatchRequest"}: 1,
 
 	// Whole-record rebuilds.
-	{fn: "casInflightSlotIn", sink: "storeInflightCAS"}:            1,
-	{fn: "casInflightSlot", sink: "casInflightSlotIn"}:             1,
-	{fn: "markInflightRegisterRetired", sink: "casInflightSlot"}:   1,
-	{fn: "startActionDrain", sink: "casInflightSlot"}:              1,
-	{fn: "drainPublishAction", sink: "casInflightSlot"}:            1,
-	{fn: "advanceFinishedSlotToTerminal", sink: "casInflightSlot"}: 1,
-	{fn: "phaseSlotToPubRelReady", sink: "casInflightSlotIn"}:      1,
-	// The canonical rebind from pubrel_intended after recordRecoveredPubRec has recorded the
-	// PUBREC through the one arrow (issue #107 PUBCOMP arm, consult 25). It carries the loaded
-	// record forward through casInflightSlot, so it preserves its lineage.
-	{fn: "phaseRecoveredPublishSlotToReady", sink: "casInflightSlot"}: 1,
+	{fn: "casInflightSlotIn", sink: "storeInflightCAS"}: 1,
+	{fn: "casInflightSlot", sink: "casInflightSlotIn"}:  1,
+	{fn: "startActionDrain", sink: "casInflightSlot"}:   1,
+	{fn: "drainPublishAction", sink: "casInflightSlot"}: 1,
 	// issue #107 8c's certified clearance: ONE exact-sequence CAS of the register as read with its
 	// live custody fields cleared (mqttCertifiedClearanceOf), deliberately NOT through
 	// casInflightSlot, whose reload loop would rebase the licence onto a later state. The
@@ -743,16 +736,12 @@ var mqttLineageWriterManifest = map[string]string{
 	// Every row below was DISCOVERED by this scan rather than recalled. The first draft of
 	// this manifest listed five writers from memory and the census named seven more, which
 	// is the entire reason it is a scan and not a list.
-	"casInflightSlot":                  "preserves: casInflightSlotIn over the store",
-	"casInflightSlotIn":                "preserves: copies the loaded record before mutating selected fields",
-	"advanceFinishedSlotToTerminal":    "preserves: terminal transition through casInflightSlot",
-	"phaseSlotToPubRelReady":           "preserves: phase CAS through casInflightSlotIn",
-	"phaseRecoveredPublishSlotToReady": "preserves: canonical rebind through casInflightSlot",
-	"markInflightRegisterRetired":      "preserves: whole-record rebuild, sets only Retired",
-	"startActionDrain":                 "preserves: action drain through casInflightSlot",
-	"drainPublishAction":               "preserves: PUBLISH action drain through casInflightSlot",
-	"clearCertifiedActionToken":        "preserves: the loaded record copied forward with only its live custody fields cleared, one exact-sequence CAS",
-	"clearConsumedHolderToken":         "preserves: the loaded record copied forward with only its live custody fields cleared, exact-sequence CAS on the same allocation, lineage, counter and token",
+	"casInflightSlot":           "preserves: casInflightSlotIn over the store",
+	"casInflightSlotIn":         "preserves: copies the loaded record before mutating selected fields",
+	"startActionDrain":          "preserves: action drain through casInflightSlot",
+	"drainPublishAction":        "preserves: PUBLISH action drain through casInflightSlot",
+	"clearCertifiedActionToken": "preserves: the loaded record copied forward with only its live custody fields cleared, one exact-sequence CAS",
+	"clearConsumedHolderToken":  "preserves: the loaded record copied forward with only its live custody fields cleared, exact-sequence CAS on the same allocation, lineage, counter and token",
 
 	// THE WRITE BOUNDARIES themselves. They decide no lineage -- they VALIDATE the body
 	// handed to them, which is where an absent or malformed lineage is refused rather than

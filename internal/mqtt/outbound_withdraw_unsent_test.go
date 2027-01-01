@@ -50,13 +50,13 @@ func testWithdrawAdmitted(t *testing.T, clientID string, qos byte) *testWithdraw
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	return testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, qos)
+	return testWithdrawAdmitMore(t, e, testSharedSrcSeq, qos)
 }
 
 // testWithdrawAdmitMore admits a further obligation in the same env.
 func testWithdrawAdmitMore(t *testing.T, e *testInflightEnv, sseq uint64, qos byte) *testWithdrawFix {
 	t.Helper()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, sseq, qos)
+	pi := e.track(t, testSharedSrcDur, sseq, qos)
 	e.sess.mu.Lock()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	gen := e.sess.gen
@@ -172,7 +172,7 @@ func testRewriteAuthority(t *testing.T, e *testInflightEnv, mutate func(a *mqttO
 func TestWithdrawProvenUnsentDisposalEndsTheObligation(t *testing.T) {
 	t.Parallel()
 	// An ordinary obligation is QoS 2 (an ordinary QoS 1 delivery takes no register).
-	f := testWithdrawAdmitted(t, "withdraw-drop-q2", 2)
+	f := testWithdrawAdmitted(t, "withdraw-drop-q2", 1)
 	if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil).removed == nil {
 		t.Fatal("the disposal found no entry to remove")
 	}
@@ -183,7 +183,7 @@ func TestWithdrawProvenUnsentDisposalEndsTheObligation(t *testing.T) {
 // so the withdrawal meets no token; a withdrawal attempted under the live token is refused.
 func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "withdraw-oversize", 2)
+	s := testRow2OpenSection(t, "withdraw-oversize", 1)
 	f := &testWithdrawFix{e: s.e, pi: s.pi, subject: s.subject}
 	cur, _ := f.register(t)
 	f.gen, f.lin, f.nonce = s.tok.slot.name.gen, cur.Lin, cur.Nonce
@@ -208,14 +208,14 @@ func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 func TestWithdrawAtBothDoorEntrances(t *testing.T) {
 	t.Parallel()
 	t.Run("gated", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-door-gated", 2)
+		f := testWithdrawAdmitted(t, "withdraw-door-gated", 1)
 		if !f.e.sess.reapRegisterWithVerdictGated(f.ref(t).seq, true, f.ref(t), mqttSlotDeleteNeverTransmitted, mqttTestLicence(f.e.sess, nil)) {
 			t.Fatal("the gated door refused a proven-unsent destruction")
 		}
 		f.requireWithdrawnAndGone(t)
 	})
 	t.Run("loaded", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-door-loaded", 2)
+		f := testWithdrawAdmitted(t, "withdraw-door-loaded", 1)
 		cur, seq := f.register(t)
 		if !f.e.sess.reapObservedRegister(f.e.c, f.subject, seq, cur, mqttSlotDeleteNeverTransmitted) {
 			t.Fatal("the loaded door refused a proven-unsent destruction")
@@ -228,9 +228,9 @@ func TestWithdrawAtBothDoorEntrances(t *testing.T) {
 // evidence standing, is the withdrawal's: the exchange ends in the same batch.
 func TestWithdrawCancellationTombstoneEndsTheObligation(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-cancel-tomb", 2)
+	f := testWithdrawAdmitted(t, "withdraw-cancel-tomb", 1)
 	_, seq := f.register(t)
-	out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce, mqttTestLicence(f.e.sess, nil))
+	out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce, mqttTestLicence(f.e.sess, nil))
 	if err != nil || out != mqttRegCancelStored {
 		t.Fatalf("the cancellation did not store: %v (%v)", out, err)
 	}
@@ -247,13 +247,13 @@ func TestWithdrawCancellationTombstoneEndsTheObligation(t *testing.T) {
 // placeholder rig's "a landed CAS is STORED" arm.
 func TestCancellationWithoutEvidenceStoresTheStandaloneTombstone(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-cancel-noev", 2)
+	f := testWithdrawAdmitted(t, "withdraw-cancel-noev", 1)
 	ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 	if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 		t.Fatalf("deleting the marker: %v", err)
 	}
 	_, seq := f.register(t)
-	out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq, seq, f.nonce, mqttTestLicence(f.e.sess, nil))
+	out, err := f.e.sess.markInflightRegisterCancelled(f.e.c, f.pi, testSharedSrcDur, f.sseq, seq, f.nonce, mqttTestLicence(f.e.sess, nil))
 	if err != nil || out != mqttRegCancelStored {
 		t.Fatalf("the cancellation did not store: %v (%v)", out, err)
 	}
@@ -270,7 +270,7 @@ func TestCancellationWithoutEvidenceStoresTheStandaloneTombstone(t *testing.T) {
 // M4 removes both (a double mutation).
 func TestWithdrawBoundaryRefusesALiveToken(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-bnd-token", 2)
+	f := testWithdrawAdmitted(t, "withdraw-bnd-token", 1)
 	cur, seq := f.register(t)
 	tok := *cur
 	tok.ActionToken, tok.ActionClaim, tok.ActionClaimSeq = mqttNewInflightNonce(), cur.Claim, cur.ClaimSeq
@@ -290,7 +290,7 @@ func TestWithdrawBoundaryRefusesALiveToken(t *testing.T) {
 func TestWithdrawBoundaryValidatesTheMarkerItself(t *testing.T) {
 	t.Parallel()
 	t.Run("absent", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-absent", 2)
+		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-absent", 1)
 		ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 		if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 			t.Fatalf("deleting the marker: %v", err)
@@ -298,12 +298,12 @@ func TestWithdrawBoundaryValidatesTheMarkerItself(t *testing.T) {
 		testRequireRefusal(t, f.commitWithdrawal(t, nil), "no unsent marker naming")
 	})
 	t.Run("other-allocation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-other", 2)
+		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-other", 1)
 		testRewriteMarker(t, f, mqttNewInflightNonce())
 		testRequireRefusal(t, f.commitWithdrawal(t, nil), "no unsent marker naming")
 	})
 	t.Run("unreadable", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-bad", 2)
+		f := testWithdrawAdmitted(t, "withdraw-bnd-mk-bad", 1)
 		testRewriteMarkerRaw(t, f, []byte("{not a marker"))
 		testRequireRefusal(t, f.commitWithdrawal(t, nil), "no unsent marker naming")
 	})
@@ -332,7 +332,7 @@ func testRewriteMarkerRaw(t *testing.T, f *testWithdrawFix, body []byte) {
 // deleting a register that now carries a live holder.
 func TestWithdrawAcquisitionInTheReadToCommitWindowWins(t *testing.T) {
 	t.Parallel()
-	s := testRow2OpenSection(t, "withdraw-window", 2)
+	s := testRow2OpenSection(t, "withdraw-window", 1)
 	f := &testWithdrawFix{e: s.e, pi: s.pi, subject: s.subject, gen: s.tok.slot.name.gen}
 	cur, seq := f.register(t)
 	f.lin, f.nonce = cur.Lin, cur.Nonce
@@ -364,7 +364,7 @@ func TestWithdrawAcquisitionInTheReadToCommitWindowWins(t *testing.T) {
 // Mutation M7: mqttMarkerNamesAllocation accepts any nonce -> lands.
 func TestWithdrawRequiresTheMarkerOfThisAllocation(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-nonce", 2)
+	f := testWithdrawAdmitted(t, "withdraw-nonce", 1)
 	testRewriteMarker(t, f, mqttNewInflightNonce())
 	if got := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, mqttTestLicence(f.e.sess, nil), nil); got != mqttWithdrawNoMarker {
 		t.Fatalf("the op answered %v for another allocation's marker, want no marker", got)
@@ -469,7 +469,7 @@ func testProductionCallers(t *testing.T, callees map[string]bool) map[string][]s
 // Mutation M10: the door refuses an already-ended exchange -> the tombstone is left.
 func TestWithdrawLandedBeforeACrashIsFinishedByTheNextPass(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-crash", 2)
+	f := testWithdrawAdmitted(t, "withdraw-crash", 1)
 	if got := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, mqttTestLicence(f.e.sess, nil), nil); got != mqttWithdrawLanded {
 		t.Fatalf("the withdrawal reported %v", got)
 	}
@@ -489,7 +489,7 @@ func TestWithdrawLandedBeforeACrashIsFinishedByTheNextPass(t *testing.T) {
 // Mutation M11a: UNRESOLVED treated as proceed -> the register is destroyed with its ending unknown.
 func TestWithdrawUnresolvedRefusesTheDestruction(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-unresolved", 2)
+	f := testWithdrawAdmitted(t, "withdraw-unresolved", 1)
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(req *mqttWithdrawUnsentRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		// A handle whose outcome can never be read: the resolver answers UNRESOLVED, and the abort
@@ -514,7 +514,7 @@ func TestWithdrawUnresolvedRefusesTheDestruction(t *testing.T) {
 // Mutation M11b: no retry -> the door refuses a still-eligible obligation.
 func TestWithdrawNeverLandedIsReattempted(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-never", 2)
+	f := testWithdrawAdmitted(t, "withdraw-never", 1)
 	var calls atomic.Int32
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(req *mqttWithdrawUnsentRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
@@ -557,8 +557,8 @@ func TestWithdrawSupersededIsReobservedByIdentity(t *testing.T) {
 	t.Parallel()
 	successorNonce := mqttNewInflightNonce()
 	run := func(t *testing.T, clientID string, successor bool) (*testWithdrawFix, bool) {
-		f := testWithdrawAdmitted(t, clientID, 2)
-		other := testWithdrawAdmitMore(t, f.e, testRealPubRelSrcSeq+7, 2)
+		f := testWithdrawAdmitted(t, clientID, 1)
+		other := testWithdrawAdmitMore(t, f.e, testSharedSrcSeq+7, 1)
 		f.e.asm.mu.Lock()
 		f.e.asm.testWithdrawUnsent = func(req *mqttWithdrawUnsentRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 			if req.Subject != f.subject {
@@ -612,7 +612,7 @@ func TestWithdrawSupersededIsReobservedByIdentity(t *testing.T) {
 // Mutation M12e: the body rule dropped -> lands.
 func TestWithdrawBoundaryKeepsTheOccupantWhole(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-bnd-body", 2)
+	f := testWithdrawAdmitted(t, "withdraw-bnd-body", 1)
 	err := f.commitWithdrawal(t, func(tr *mqttAuthorityTransition) {
 		for i, m := range tr.Extra {
 			if _, perr := mqttParseInflightSubject(m.subj); perr != nil {
@@ -629,7 +629,7 @@ func TestWithdrawBoundaryKeepsTheOccupantWhole(t *testing.T) {
 	})
 	testRequireRefusal(t, err, "changes more than its cancellation")
 	t.Run("regression-only", func(t *testing.T) {
-		g := testWithdrawAdmitted(t, "withdraw-bnd-noreg", 2)
+		g := testWithdrawAdmitted(t, "withdraw-bnd-noreg", 1)
 		testRequireRefusal(t, g.commitWithdrawal(t, func(tr *mqttAuthorityTransition) { tr.Extra = tr.Extra[1:] }),
 			"register(s) and")
 	})
@@ -651,7 +651,7 @@ func TestWithdrawnObligationAdmitsNoAcquisition(t *testing.T) {
 // Mutation M14: a tombstone predecessor refused by the withdrawal -> the exchange stays Publish.
 func TestWithdrawAPreexistingCancellationTombstone(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-pre-tomb", 2)
+	f := testWithdrawAdmitted(t, "withdraw-pre-tomb", 1)
 	cur, seq := f.register(t)
 	tomb := *cur
 	tomb.Cancelled, tomb.CancelOrigin = true, mqttCancelOriginOccupant // issue #90: an occupant CAS
@@ -672,13 +672,13 @@ func TestWithdrawAPreexistingCancellationTombstone(t *testing.T) {
 // successor's tenure.
 func TestAdmissionIsPinnedToTheConnectionsEntitlement(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "admit-pin", 2)
+	f := testWithdrawAdmitted(t, "admit-pin", 1)
 	testRewriteAuthority(t, f.e, func(a *mqttOutboundAuthority) {
 		a.Tenure, a.OwnerTxn = mqttNewInflightNonce(), a.Txn
 	})
 	e := f.e
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, f.sseq+11, 1), mqttOfferOrigin{})
+	pi, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, f.sseq+11, 1), mqttOfferOrigin{})
 	e.sess.mu.Unlock()
 	if pi == 0 || !isNew {
 		t.Fatalf("trackPublish: pi=%d new=%v", pi, isNew)
@@ -703,7 +703,7 @@ func TestAdmissionIsPinnedToTheConnectionsEntitlement(t *testing.T) {
 		e.asm.testAdmitWrite = nil
 		e.asm.mu.Unlock()
 	})
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, f.sseq+11, e.nonceOf(pi), nil) {
+	if e.admitTracked(t, pi, testSharedSrcDur, f.sseq+11, e.nonceOf(pi), nil) {
 		t.Fatal("the displaced connection admitted a delivery under its successor's tenure")
 	}
 	mu.Lock()
@@ -729,7 +729,7 @@ func TestAdmissionIsPinnedToTheConnectionsEntitlement(t *testing.T) {
 // exchange is withdrawn without evidence.
 func TestWithdrawNeverManufacturedWithoutEvidence(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-no-evidence", 2)
+	f := testWithdrawAdmitted(t, "withdraw-no-evidence", 1)
 	ml := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 	if err := f.e.asm.deleteInflightMarker(mqttMarkerCallerSender, f.subject, ml.seq, true); err != nil {
 		t.Fatalf("deleting the marker: %v", err)
@@ -760,13 +760,13 @@ func TestWithdrawNeverManufacturedWithoutEvidence(t *testing.T) {
 	auth, _, _ := f.e.asm.jsa.requireAuthority(f.e.sess.id, f.e.asm.sessStreamEpoch)
 	competitor := mqttNewInflightNonce()
 	rec := &mqttInflightRecord{
-		Dur: testRealPubRelSrcDur, Seq: f.sseq + 99, PI: f.pi, QoS: 2, State: mqttInflightPublish,
+		Dur: testSharedSrcDur, Seq: f.sseq + 99, PI: f.pi, QoS: 1, State: mqttInflightPublish,
 		Nonce: competitor, Lin: competitor, Claim: tomb.Claim, ClaimSeq: tomb.ClaimSeq,
-		SourceAckReply: testInflightAckSubject(testRealPubRelSrcDur, f.sseq+99, 1),
+		SourceAckReply: testInflightAckSubject(testSharedSrcDur, f.sseq+99, 1),
 	}
 	if _, aerr := f.e.asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 		ID: f.e.sess.id, Epoch: f.e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-admit-publish",
-		Gen: auth.Gen, Tenure: auth.Tenure, Register: rec,
+		Gen: auth.Gen, Tenure: auth.Tenure, Register: rec, Shared: f.e.sharedDependency(t, testSharedSrcDur),
 	}); aerr == nil || !strings.Contains(aerr.Error(), "still holds") {
 		t.Fatalf("a competing admission was not refused by the identifier the Publish exchange still holds: %v", aerr)
 	}
@@ -803,10 +803,10 @@ func testOwnWriteEnded(t *testing.T, clientID string, lost bool) {
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
 	// A first admission provisions the source and the authority the second one needs.
-	testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, 2)
-	sseq := testRealPubRelSrcSeq + 3
+	testWithdrawAdmitMore(t, e, testSharedSrcSeq, 1)
+	sseq := testSharedSrcSeq + 3
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, sseq, 1), mqttOfferOrigin{})
+	pi, isNew := e.sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, sseq, 1), mqttOfferOrigin{})
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	gen := e.sess.gen
 	e.sess.mu.Unlock()
@@ -834,7 +834,7 @@ func testOwnWriteEnded(t *testing.T, clientID string, lost bool) {
 	}
 	e.asm.jsa.testTransitionCommit.Store(&hook)
 	t.Cleanup(func() { e.asm.jsa.testTransitionCommit.Store(nil) })
-	if e.sess.admitInflightPublish(e.c, pi, 2, testRealPubRelSrcDur, sseq, admNonce, nil) {
+	if e.admitTracked(t, pi, testSharedSrcDur, sseq, admNonce, nil) {
 		t.Fatal("the ladder adopted a landed write whose obligation had since been ended")
 	}
 	if !withdrew.Load() {
@@ -842,7 +842,7 @@ func testOwnWriteEnded(t *testing.T, clientID string, lost bool) {
 	}
 	e.sess.mu.Lock()
 	ack := e.sess.pendingPublish[pi]
-	_, deferred := e.sess.deferred[mqttDeferredKey{testRealPubRelSrcDur, sseq}]
+	_, deferred := e.sess.deferred[mqttDeferredKey{testSharedSrcDur, sseq}]
 	e.sess.mu.Unlock()
 	if ack != nil {
 		t.Fatalf("an entry stands for the ended obligation: %+v", ack)
@@ -862,7 +862,7 @@ func testOwnWriteEnded(t *testing.T, clientID string, lost bool) {
 // Mutation M20: the op's allocation binding removed -> the standing obligation is withdrawn.
 func TestWithdrawEndsOnlyTheValidatedAllocation(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-stale-caller", 2)
+	f := testWithdrawAdmitted(t, "withdraw-stale-caller", 1)
 	stale := mqttNewInflightNonce()
 	for _, v := range []struct{ nonce, lin string }{{stale, f.lin}, {f.nonce, stale}, {stale, stale}} {
 		if got := f.e.sess.withdrawUnsent(f.gen, f.subject, v.nonce, v.lin, mqttTestLicence(f.e.sess, nil), nil); got != mqttWithdrawNoEvidence {
@@ -880,7 +880,7 @@ func TestWithdrawEndsOnlyTheValidatedAllocation(t *testing.T) {
 // T19 (regression-only). Under the acquire-action kind a tombstone register member is refused.
 func TestWithdrawTombstoneIsTheWithdrawalKindsOnly(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "withdraw-kind", 2)
+	f := testWithdrawAdmitted(t, "withdraw-kind", 1)
 	err := f.commitWithdrawal(t, func(tr *mqttAuthorityTransition) {
 		tr.Attempt.Kind = mqttTransitionAcquireAction
 		tr.Extra = tr.Extra[:1]
@@ -917,7 +917,7 @@ func testRequireRefusal(t *testing.T, err error, reasons ...string) {
 func TestWithdrawUnderTheStandingAuthority(t *testing.T) {
 	t.Parallel()
 	t.Run("closed", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-closed", 2)
+		f := testWithdrawAdmitted(t, "withdraw-closed", 1)
 		testRewriteAuthority(t, f.e, func(a *mqttOutboundAuthority) { a.State = mqttAuthorityClosed })
 		if got := f.e.sess.withdrawUnsent(f.gen, f.subject, f.nonce, f.lin, mqttTestLicence(f.e.sess, nil), nil); got != mqttWithdrawUnlicensed {
 			t.Fatalf("a withdrawal under a closed authority must be refused as unlicensed, reported %v", got)
@@ -931,7 +931,7 @@ func TestWithdrawUnderTheStandingAuthority(t *testing.T) {
 		}
 	})
 	t.Run("displaced-generation", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-g1", 2)
+		f := testWithdrawAdmitted(t, "withdraw-g1", 1)
 		stale := mqttTestLicence(f.e.sess, nil)
 		var g2, tenure string
 		testRewriteAuthority(t, f.e, func(a *mqttOutboundAuthority) {
@@ -957,7 +957,7 @@ func TestWithdrawUnderTheStandingAuthority(t *testing.T) {
 		}
 	})
 	t.Run("state-changing-body", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "withdraw-closing-body", 2)
+		f := testWithdrawAdmitted(t, "withdraw-closing-body", 1)
 		err := f.commitWithdrawal(t, func(tr *mqttAuthorityTransition) {
 			tr.Auth.State = mqttAuthorityClosed
 		})

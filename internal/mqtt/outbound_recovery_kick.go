@@ -22,7 +22,7 @@ import (
 
 // The prompt drive of a discarded generation's recovery (issue #107 7d).
 //
-// A teardown hands its source, drain and PUBREL consumers to the generation's recovery root
+// A teardown hands its source and drain consumers to the generation's recovery root
 // instead of deleting them. The periodic recovery pass would retire them — eventually, at its own
 // cadence — and until then each one keeps its stream's interest-retained traffic. So the teardown
 // KICKS the root: this worker visits it with the pass's own visitRecoveryRoot, the same executor,

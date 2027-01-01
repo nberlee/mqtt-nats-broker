@@ -97,8 +97,7 @@ type mqttTeardownTarget struct {
 	// this walk, and a wide one only competes with every other CONNECT's requests.
 	holdWalkWidth int
 	durs          []string // plain (and drain) durables on $MQTT_msgs
-	pubRelDur     string
-	// transferLogical transfers this generation's SOURCE, drain and PUBREL consumers, and its
+	// transferLogical transfers this generation's SOURCE and drain consumers, and its
 	// retained registers, to the recovery executor (issue #107 7d). Set ONLY by the teardown's own
 	// classification, and only where that generation's committed closure DISCARDS: from then the
 	// consumers are retired through their resources — disposal, the name's retirement, a
@@ -419,17 +418,6 @@ func (sess *mqttSession) deleteTeardownTargets(t *mqttTeardownTarget, noWait boo
 			return fmt.Errorf("unable to delete consumer %q for session %q: %v", dur, t.id, err)
 		}
 	}
-	if t.pubRelDur != _EMPTY_ {
-		// TRANSFERRED in a discarding generation (issue #107 7d): the recovery executor retires it
-		// through its resource.
-		if !t.transferLogical {
-			_, err := sess.jsa.deleteConsumer(mqttOutStreamName, t.pubRelDur, noWait, mqttDeleteForeground)
-			if isErrorOtherThan(err, JSConsumerNotFoundErr) {
-				return fmt.Errorf("unable to delete consumer %q for session %q: %v", t.pubRelDur, t.id, err)
-			}
-		}
-	}
-
 	// Destroy this incarnation's inbound QoS2 records ($MQTT_qos2in, subject
 	// "$MQTT.qos2.in.<idHash>.<gen>.<PI>"; see mqttQoS2HoldSubject). Both record
 	// states are covered — held PUBLISHes and terminal tombstones — which is what the
@@ -757,7 +745,7 @@ func (as *mqttAccountSessionManager) finishAdoptedTeardown(ps *mqttPersistedSess
 	// longer has it in front of it.
 	//
 	// WHAT THIS TEARDOWN NO LONGER WAITS FOR is the physical cleanup (issue #107 7d). In a discarding
-	// generation the source, drain and PUBREL consumers were TRANSFERRED to the recovery
+	// generation the source and drain consumers were TRANSFERRED to the recovery
 	// executor above, so the gate asks only whether that owner is durable — a reachable root
 	// under the discarding closure, or a certificate — never whether the deletes happened. The
 	// shared group durables were released by the shared closing above, which is its own gate.
@@ -815,9 +803,6 @@ func mqttTeardownTargetFromRecord(ps *mqttPersistedSession, idHash string) *mqtt
 		if pd != nil && pd.Cons != nil {
 			t.durs = append(t.durs, pd.Cons.Durable)
 		}
-	}
-	if ps.PubRel != nil {
-		t.pubRelDur = ps.PubRel.Durable
 	}
 	return t
 }

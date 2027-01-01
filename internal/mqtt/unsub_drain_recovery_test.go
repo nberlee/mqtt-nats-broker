@@ -1,7 +1,6 @@
 package mqtt
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -124,7 +123,7 @@ func TestDrainRecoveryKeepsIntentBearingClaim(t *testing.T) {
 		9: {claimed: true},
 	})
 
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 
 	if !drainRegistered(sess, "dur-owing") {
 		t.Fatal("a drain owing a PUBREL must survive its consumer's disappearance: the client is owed the second phase, not the payload")
@@ -137,27 +136,6 @@ func TestDrainRecoveryKeepsIntentBearingClaim(t *testing.T) {
 	}
 	if st := drainSeqState(sess, plain, 9); st.claimed {
 		t.Fatal("a PUBLISH-phase claim whose consumer is gone is lost, and must not stay claimed")
-	}
-}
-
-// TestDrainRecoverySkipsUnresolvedDurables pins that reconciliation stays away
-// from a drain the past-PUBREC barrier could not resolve. Its PUBREL state is
-// unknown, so nothing about it may be pruned — the next resume retries.
-func TestDrainRecoverySkipsUnresolvedDurables(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-skip")
-
-	d := addTestDrain(sess, "sid", "dur-unresolved", "foo", 2, map[uint64]*drainSeq{
-		3: {claimed: true},
-	})
-
-	sess.recoverDrains(c, map[string]bool{"dur-unresolved": true})
-
-	if !drainRegistered(sess, "dur-unresolved") {
-		t.Fatal("a barrier-unresolved drain must not be dropped by reconciliation")
-	}
-	if st := drainSeqState(sess, d, 3); !st.claimed {
-		t.Fatal("a barrier-unresolved drain's claims must be left alone")
 	}
 }
 
@@ -175,7 +153,7 @@ func TestDrainRecoveryUndoesAFailedSave(t *testing.T) {
 	})
 
 	restore := setMQTTTestSessSaveHook(func(*mqttSession) error { return errDrainTestSaveFailed })
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 	restore()
 
 	if !drainRegistered(sess, "dur-gone") {
@@ -186,7 +164,7 @@ func TestDrainRecoveryUndoesAFailedSave(t *testing.T) {
 	}
 
 	// And with the save working, the same reconciliation applies.
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 	if drainRegistered(sess, "dur-gone") {
 		t.Fatal("expected the drain to be dropped once the reconciliation persists")
 	}
@@ -211,7 +189,7 @@ func TestDrainRecoveryOpensTheFenceBeforeMutating(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sess.recoverDrains(c, nil)
+		sess.recoverDrains(c)
 	}()
 
 	// While the fence is held, the reconciliation must be invisible. It may take
@@ -237,70 +215,6 @@ func TestDrainRecoveryOpensTheFenceBeforeMutating(t *testing.T) {
 	}
 	if drainRegistered(sess, "dur-gone") {
 		t.Fatal("expected the reconciliation to apply once it could open a transaction")
-	}
-}
-
-// TestDrainPubRelIntentOpensTheFenceBeforeMutating pins the same rule for the
-// intent write, which is the linearization point of the QoS 2 second phase — the
-// one mutation whose premature visibility would let another writer persist an
-// intent this connection may still roll back.
-//
-// It also pins the BLOCKING fence form: the intent is written from the read loop,
-// where refusing on contention would turn a busy fence into a dropped connection.
-func TestDrainPubRelIntentOpensTheFenceBeforeMutating(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-intent-fence")
-
-	d := addTestDrain(sess, "sid", "dur-intent", "foo", 2, map[uint64]*drainSeq{
-		11: {claimed: true, pi: 5},
-	})
-
-	held := sess.beginRecordTx()
-
-	var (
-		mu       sync.Mutex
-		definite bool
-		err      error
-	)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_, dfn, e := sess.recordPubRelIntent(c, "dur-intent", 11, 5, "xxxxxxxxxxxxxxxxxxxxxx")
-		mu.Lock()
-		definite, err = dfn, e
-		mu.Unlock()
-	}()
-
-	deadline := time.Now().Add(300 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if st := drainSeqState(sess, d, 11); st.intent {
-			t.Fatal("the intent became visible while another transaction held the fence")
-		}
-		select {
-		case <-done:
-			t.Fatal("recordPubRelIntent returned while the fence was held: it must wait, not refuse (a refusal drops the connection)")
-		default:
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	if terr := sess.endRecordTx(held); terr != nil {
-		t.Fatalf("endRecordTx: %v", terr)
-	}
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("recordPubRelIntent did not complete after the fence was released")
-	}
-
-	mu.Lock()
-	gotDefinite, gotErr := definite, err
-	mu.Unlock()
-	if gotErr != nil || gotDefinite {
-		t.Fatalf("the intent write should have succeeded once the fence was free, got definite=%v err=%v", gotDefinite, gotErr)
-	}
-	if st := drainSeqState(sess, d, 11); !st.intent || st.pi != 5 || st.phase != drainPubRelUncertain {
-		t.Fatalf("expected a recorded intent in the uncertain phase, got %+v", st)
 	}
 }
 
@@ -375,7 +289,7 @@ func TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq(t *testing.T) {
 		seqs[1]: {claimed: true},
 	})
 
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 
 	if st := drainSeqState(sess, d, seqs[0]); !st.claimed {
 		t.Fatal("a claim whose message is still in the stream must be kept")
@@ -396,46 +310,6 @@ func TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq(t *testing.T) {
 // TestMQTTDrainSurvivesConsumerInactivityThreshold (safe-from-birth). The stream-forced
 // limit, which no consumer config can escape, is still refused at runtime
 // (drainingVerdictOf).
-
-// TestSessionNeedsPubRelDeliveryForAStoredPubRel pins that the PUBREL delivery
-// path is re-established on resume for a session that carries stored PUBRELs even
-// when it holds no drain at all.
-//
-// pendingPubRel is memory-only, so after a restart the resume path's
-// hasPendingPubRel guard is false and nothing else drives
-// ensurePubRelConsumerSubscription. Gating it on "has a drain" left such a session
-// unable to deliver a PUBREL it had already stored — the client waits on a PUBCOMP
-// exchange that nothing will ever advance.
-func TestSessionNeedsPubRelDeliveryForAStoredPubRel(t *testing.T) {
-	t.Parallel()
-	_, _, sess, _ := drainTestSession(t, "pubrel-only")
-
-	if sess.needsPubRelDelivery() {
-		t.Fatal("a session with neither a PUBREL consumer nor a QoS 2 drain needs nothing")
-	}
-
-	sess.mu.Lock()
-	sess.pubRelConsumer = &ConsumerConfig{Durable: "pubrel-dur"}
-	sess.mu.Unlock()
-	if !sess.needsPubRelDelivery() {
-		t.Fatal("a persisted PUBREL consumer must drive PUBREL delivery on resume, drain or no drain")
-	}
-
-	sess.mu.Lock()
-	sess.pubRelConsumer = nil
-	sess.mu.Unlock()
-	addTestDrain(sess, "sid1", "dur-q1", "foo", 1, nil)
-	if sess.needsPubRelDelivery() {
-		t.Fatal("a QoS 1 drain owes no PUBREL")
-	}
-	addTestDrain(sess, "sid2", "dur-q2", "bar", 2, nil)
-	if !sess.needsPubRelDelivery() {
-		t.Fatal("a QoS 2 drain may have to have its PUBREL recreated, so the delivery path must be ready first")
-	}
-	if durs := sess.qos2DrainDurables(); len(durs) != 1 || durs[0] != "dur-q2" {
-		t.Fatalf("the withheld set must be exactly the QoS 2 drains, got %v", durs)
-	}
-}
 
 // TestDrainAmbiguousSaveKeepsTheAttemptedState pins the rule that separates a
 // definite failure from an ambiguous one.
@@ -458,7 +332,7 @@ func TestDrainAmbiguousSaveKeepsTheAttemptedState(t *testing.T) {
 
 	// A DEFINITE failure: nothing was stored, so the reconciliation is undone.
 	restore := setMQTTTestSessSaveHook(func(*mqttSession) error { return errDrainTestSaveFailed })
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 	restore()
 	if !drainRegistered(sess, "dur-gone") || !drainSeqState(sess, d, 5).claimed {
 		t.Fatal("a definite failure must be rolled back")
@@ -481,7 +355,7 @@ func TestDrainAmbiguousSaveKeepsTheAttemptedState(t *testing.T) {
 		}
 		return nil
 	})
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 	restoreRead()
 	restoreAmb()
 
@@ -724,9 +598,8 @@ func TestSharedSubRollbackClassifiesItsOwnSave(t *testing.T) {
 // This is the case that makes "keep the mutation when it may have landed"
 // insufficient on its own. The claim is released in memory while the record may
 // still hold it, and nothing else writes while the session is unresolved — so
-// everything IRREVERSIBLE waits for proof: a redelivery must not be acked away and a
-// correlated PUBREL must not be forwarded, or the client can PUBCOMP an exchange the
-// record still says is owed (I1, I10). What supplies that proof is the re-attempt,
+// what is IRREVERSIBLE waits for proof: a redelivery must not be acked away (I1). What
+// supplies that proof is the re-attempt,
 // not a read: a record found at the base sequence is silent about a proposal that may
 // still commit, and undoing there is what let a late landing be read as foreign.
 func TestDrainAmbiguousCompletionIsSettledForward(t *testing.T) {
@@ -763,7 +636,7 @@ func TestDrainAmbiguousCompletionIsSettledForward(t *testing.T) {
 		t.Fatal("an ambiguous completion keeps the removal: the record may already carry it")
 	}
 	if !st.unclaimUnconfirmed {
-		t.Fatal("an unconfirmed removal must be marked as such, or an ack/forward will treat it as durable")
+		t.Fatal("an unconfirmed removal must be marked as such, or an ack will treat it as durable")
 	}
 
 	// While unconfirmed, a redelivery must NOT be acked: the removal may not exist
@@ -771,11 +644,6 @@ func TestDrainAmbiguousCompletionIsSettledForward(t *testing.T) {
 	sess.finalizeDrainDelivery(c, "dur-notland", 5, "$JS.ACK.fake2")
 	if drainSeqState(sess, d, 5).claimed {
 		t.Fatal("the redelivery must not have re-claimed the sequence")
-	}
-	// A correlated PUBREL must not be forwarded either.
-	if _, ok := sess.confirmDrainPubRel("dur-notland", 5); !ok {
-		t.Fatal("an unconfirmed removal must read as still-owed to the PUBREL callback, " +
-			"or the client can PUBCOMP an exchange the record still claims")
 	}
 
 	// Readback available again: the record is still at the base sequence, which
@@ -1008,84 +876,6 @@ func TestDrainAmbiguousLandedCompletionDischargesTheAck(t *testing.T) {
 	}
 	if drainRegistered(sess, "dur-landed") {
 		t.Fatal("the drain claimed nothing once the removal was confirmed, so it must have been torn down")
-	}
-}
-
-// TestDrainAmbiguousIntentIsSettledForward covers the PUBREL intent, which is the
-// linearization point of the whole QoS 2 second phase.
-//
-// An intent kept in memory that no record authorizes is worse than a lost one: it
-// suppresses the payload the record still says is owed, and makes recovery recreate
-// a PUBREL for an exchange the client never durably PUBREC'd (I11). The intent is
-// kept anyway — resending the payload would be wrong if the write landed — and what
-// makes memory and record agree is the resolver RE-ATTEMPTING those bytes, so the
-// record ends up authorizing exactly the intent memory holds. Reading the base
-// sequence as "it died" and rolling the intent back is what could leave a late
-// landing describing an exchange this broker had already forgotten.
-func TestDrainAmbiguousIntentIsSettledForward(t *testing.T) {
-	_, c, sess, _ := drainTestSession(t, "amb-intent-notland")
-
-	d := addTestDrain(sess, "sid", "dur-intent", "foo", 2, map[uint64]*drainSeq{
-		4: {claimed: true},
-	})
-	if err := testSessSave(t, sess); err != nil {
-		t.Fatalf("persisting the drain: %v", err)
-	}
-
-	var suppressing atomicOnceBool
-	restoreRead := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if testSessionFamily(stream, subject) && suppressing.get() {
-			return errors.New("test: readback unavailable")
-		}
-		return nil
-	})
-	suppressing.set(true)
-	mqttTestSessStoreSuppressV.Store(true)
-	_, definite, err := sess.recordPubRelIntent(c, "dur-intent", 4, 77, "xxxxxxxxxxxxxxxxxxxxxx")
-	mqttTestSessStoreSuppressV.Store(false)
-	if err == nil {
-		t.Fatal("this test needs the intent write to fail")
-	}
-	if definite {
-		t.Fatal("a suppressed store is ambiguous, not definite")
-	}
-
-	// Kept while unresolved: resending the payload would be wrong if it landed.
-	if st := drainSeqState(sess, d, 4); !st.intent || st.pi != 77 {
-		t.Fatalf("an ambiguous intent must be kept while unresolved, got %+v", st)
-	}
-
-	suppressing.set(false)
-	restoreRead()
-	if _, err := sess.resolveUncertainWrite(); err != nil {
-		t.Fatalf("resolveUncertainWrite: %v", err)
-	}
-
-	st := drainSeqState(sess, d, 4)
-	if !st.intent || st.pi != 77 || st.phase != drainPubRelUncertain {
-		t.Fatalf("the intent must stand once the resolver settles the write, got %+v", st)
-	}
-	if !st.claimed {
-		t.Fatal("the source claim must still be held: the exchange is past PUBREC, not complete")
-	}
-	// And the record now AUTHORIZES it, which is the whole point of the intent: it is
-	// a positive durable fact, never an inference from memory.
-	ps := testLoadDrainRecord(t, sess)
-	pd := ps.Drains["sid"]
-	if pd == nil {
-		t.Fatalf("the settled record must still carry the drain, got %+v", ps.Drains)
-	}
-	var found bool
-	for _, ds := range pd.Started {
-		if ds.Seq == 4 {
-			found = true
-			if !ds.PubRel || ds.PI != 77 {
-				t.Fatalf("the settled record must carry the intent under its identifier, got %+v", ds)
-			}
-		}
-	}
-	if !found {
-		t.Fatalf("the settled record must still claim sequence 4, got %+v", pd.Started)
 	}
 }
 
@@ -1885,249 +1675,6 @@ func TestStaleDispositionSparesAReplacementExpiryTimer(t *testing.T) {
 	}
 }
 
-// TestDrainRecoveryRefusesAPubRelForAnotherIdentifier is round 13's HIGH finding, and the
-// mechanism is worth stating precisely because the record involved looks almost right.
-//
-// The drain intent persists the packet identifier the client is waiting on. Recovery
-// indexed the stored PUBRELs by SOURCE and confirmed the intent on source plus exchange
-// owner — the identifier was parsed by the scan and then discarded. So a record naming the
-// right source and the right exchange under a DIFFERENT identifier confirmed the intent as
-// durable proof, after which the claim was finalized and the source could be acknowledged
-// while the client's original exchange had no PUBREL at all and no evidence left to
-// recreate one from. A zero identifier is the same defect with a worse ending: nothing can
-// be transmitted under it.
-//
-// The refusal is "treat it as NO record", which is what makes it safe rather than merely
-// strict: the exchange recreates its own PUBREL under its own identifier and identity, and
-// the stray record is left for the operator or generation cleanup.
-func TestDrainRecoveryRefusesAPubRelForAnotherIdentifier(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name     string
-		recordPI uint16
-	}{
-		{"another exchange's identifier", 9},
-		{"no identifier at all", 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			_, c, sess, _ := drainTestSession(t, "drain-pi-"+tc.name)
-			const (
-				dur        = "dur-pi"
-				sseq       = uint64(11)
-				intentPI   = uint16(5)
-				ownerNonce = "xxxxxxxxxxxxxxxxxxxxxx"
-			)
-			d := addTestDrain(sess, "sid", dur, "foo", 2, map[uint64]*drainSeq{
-				sseq: {claimed: true, intent: true, pi: intentPI, ownerNonce: ownerNonce},
-			})
-			// $MQTT_out is interest-retained, so a store with no consumer keeps nothing
-			// and every assertion below would pass vacuously against an empty stream.
-			if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-				t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
-			}
-
-			// A record for the right source and the right EXCHANGE — the owner nonce is the
-			// intent's own — but under a different identifier. Every other precondition
-			// recovery checks is satisfied, so only the identifier can refuse it.
-			msgId := mqttPubRelMsgId(sess.idHash, dur, sseq, 0)
-			msg, hdrLen := mqttNewCorrelatedPubRel(tc.recordPI, ownerNonce, dur, sseq, msgId)
-			if tc.recordPI == 0 {
-				// The builder refuses a zero identifier, which is itself the right
-				// behaviour; the record has to be planted to test the READER.
-				msg, hdrLen = mqttNewCorrelatedPubRel(1, ownerNonce, dur, sseq, msgId)
-				msg = bytes.Replace(msg, []byte(mqttNatsPubRelHeader+":1\r\n"),
-					[]byte(mqttNatsPubRelHeader+":0\r\n"), 1)
-			}
-			if msg == nil {
-				t.Fatal("the correlated PUBREL builder refused a record this test needs")
-			}
-			if _, err := sess.jsa.storeMsg(sess.pubRelSubject, hdrLen, msg); err != nil {
-				t.Fatalf("plant the stray PUBREL: %v", err)
-			}
-
-			// The premise: the scan DOES see it, so the refusal below is a decision about
-			// the record and not an artefact of it being invisible.
-			records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject)
-			if !ok {
-				t.Fatal("the scan must succeed")
-			}
-			if len(records) != 1 {
-				t.Fatalf("the scan must RETURN the planted record either way, got %+v", records)
-			}
-			if tc.recordPI == 0 {
-				// Returned, but carrying its refusal: the scan reports what is there and
-				// each caller decides. A reader that would act on it skips it.
-				if refused != 1 || records[0].shapeErr == nil {
-					t.Fatalf("a record with no identifier must carry a decode refusal, refused=%d rec=%+v",
-						refused, records[0])
-				}
-			} else {
-				if refused != 0 || records[0].shapeErr != nil || records[0].pi != tc.recordPI {
-					t.Fatalf("a legal record under a foreign identifier must decode CLEANLY — the "+
-						"refusal below is about the identifier not matching the intent, not about "+
-						"the shape — refused=%d rec=%+v", refused, records[0])
-				}
-			}
-
-			skip := sess.recoverDrainPubRels(c)
-			if skip[dur] {
-				t.Fatalf("the drain must not be skipped: the scan succeeded")
-			}
-
-			// The intent stands under its ORIGINAL identifier. The claim is released here
-			// and that is correct rather than a gap: it is released only BECAUSE the
-			// refusal recreated this exchange's own record below, which is the positive
-			// durable fact the release rests on. Under the defect there was no such
-			// record and the claim was released anyway.
-			st := drainSeqState(sess, d, sseq)
-			if !st.intent || st.pi != intentPI {
-				t.Fatalf("the intent must stand under its ORIGINAL identifier, got %+v", st)
-			}
-			if st.phase != drainPubRelConfirmed {
-				t.Fatalf("the exchange's own record exists, so its phase must be confirmed, got %+v", st)
-			}
-
-			// THE assertion: the exchange owns a PUBREL under ITS identifier. The refusal
-			// recreates rather than merely declining, and this is what fails when the
-			// identifier comparison is removed — the stray record confirms the intent and
-			// nothing is ever written for the identifier the client is waiting on.
-			after, _, ok := sess.scanPubRelRecords(sess.pubRelSubject)
-			if !ok {
-				t.Fatal("the second scan must succeed")
-			}
-			var mine int
-			for _, r := range after {
-				if r.shapeErr == nil && r.pi == intentPI && r.srcDur == dur && r.srcSeq == sseq &&
-					r.owner.valid() && r.owner.Nonce == ownerNonce {
-					mine++
-				}
-			}
-			if mine != 1 {
-				t.Fatalf("the exchange must own exactly one PUBREL under identifier %d, got %d of %+v",
-					intentPI, mine, after)
-			}
-		})
-	}
-}
-
-// TestPubRelScanReturnsEveryRecordWithItsVerdict pins the disposition split: the scan returns
-// EVERY stored record with the decoder's verdict attached, and each caller applies its own
-// disposition. Dropping an unsupported record inside the scan would leave a caller that must
-// account for the whole subject reading it as empty. The records are ones the builder refuses to
-// write: no exchange owner, and two source durables.
-func TestPubRelScanReturnsEveryRecordWithItsVerdict(t *testing.T) {
-	t.Parallel()
-	const owner = "xxxxxxxxxxxxxxxxxxxxxx"
-	for _, tc := range []struct {
-		name  string
-		alter func(t *testing.T, msg []byte, hdrLen int) ([]byte, int)
-	}{
-		{"no exchange owner", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
-			ownerHdr := []byte(mqttPubRelOwnerHeader + ":" + owner + _CRLF_)
-			if !bytes.Contains(msg, ownerHdr) {
-				t.Fatal("the built record does not carry the owner header this test removes")
-			}
-			return bytes.Replace(msg, ownerHdr, nil, 1), hdrLen - len(ownerHdr)
-		}},
-		{"a second source durable", func(t *testing.T, msg []byte, hdrLen int) ([]byte, int) {
-			return testAddRecordHeader(t, msg, hdrLen, mqttPubRelSrcDurHeader, "another")
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			_, c, sess, _ := drainTestSession(t, "drain-scan-all-"+nuid.Next())
-			if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-				t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
-			}
-			msg, hdrLen := mqttNewCorrelatedPubRel(4, owner, "dur-scan", 7, _EMPTY_)
-			if msg == nil {
-				t.Fatal("the builder refused a record this test needs")
-			}
-			msg, hdrLen = tc.alter(t, msg, hdrLen)
-			if _, err := sess.jsa.storeMsg(sess.pubRelSubject, hdrLen, msg); err != nil {
-				t.Fatalf("plant the PUBREL: %v", err)
-			}
-			records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject)
-			if !ok {
-				t.Fatal("the scan must succeed")
-			}
-			if len(records) != 1 {
-				t.Fatalf("the scan must RETURN the record: its caller decides its fate, not the decoder, got %+v", records)
-			}
-			if refused != 1 || records[0].shapeErr == nil {
-				t.Fatalf("the record must carry its refusal so an ACTING caller skips it, refused=%d rec=%+v",
-					refused, records[0])
-			}
-		})
-	}
-}
-
-// TestStoredPubRelHeadersAreExactAndSingular is round 17's second HIGH finding, and both
-// halves of it were reproduced before being fixed.
-//
-// The underlying header parsers are deliberately lenient for their own callers, and this
-// boundary was trusting them. mqttParsePubRelNATSHeader discards strconv's error, so
-// `Nmqtt-PubRel:65536` came back as 65535 — a plausible identifier that is NOT the one the
-// record names, under which the PUBREL would then be transmitted. And every one of these
-// headers takes the first occurrence with no count, so a record carrying two identifiers or
-// two source-correlation pairs was accepted with the reader silently picking one.
-//
-// Both are shapes this broker never writes, so both are refused rather than resolved by an
-// arbitrary rule — the same answer a duplicate JSON member gets on the register.
-func TestStoredPubRelHeadersAreExactAndSingular(t *testing.T) {
-	t.Parallel()
-	const owner = "xxxxxxxxxxxxxxxxxxxxxx"
-	base := "NATS/1.0" + _CRLF_ + mqttPubRelOwnerHeader + ":" + owner + _CRLF_
-	pi := func(v string) string { return mqttNatsPubRelHeader + ":" + v + _CRLF_ }
-	src := func(dur, seq string) string {
-		return mqttPubRelSrcDurHeader + ":" + dur + _CRLF_ + mqttPubRelSrcSeqHeader + ":" + seq + _CRLF_
-	}
-
-	// The controls FIRST, so no refusal below can be vacuous.
-	for _, tc := range []struct {
-		name    string
-		hdr     string
-		wantPI  uint16
-		wantDur string
-		wantSeq uint64
-	}{
-		{"an uncorrelated record", base + pi("7") + _CRLF_, 7, _EMPTY_, 0},
-		{"a correlated record", base + pi("7") + src("durA", "11") + _CRLF_, 7, "durA", 11},
-		{"the largest identifier", base + pi("65535") + _CRLF_, 65535, _EMPTY_, 0},
-	} {
-		got, err := mqttDecodeStoredPubRel([]byte(tc.hdr))
-		if err != nil {
-			t.Errorf("%s must decode: %v", tc.name, err)
-			continue
-		}
-		if got.pi != tc.wantPI || got.srcDur != tc.wantDur || got.srcSeq != tc.wantSeq {
-			t.Errorf("%s decoded to pi=%d src=%q/%d", tc.name, got.pi, got.srcDur, got.srcSeq)
-		}
-	}
-
-	for _, tc := range []struct{ name, hdr string }{
-		// 65536 is the case that matters most: it SATURATES to 65535 rather than failing,
-		// so a permissive decode yields a clean, ordinary-looking identifier.
-		{"an identifier one past the 16-bit range", base + pi("65536") + _CRLF_},
-		{"an identifier far out of range", base + pi("999999") + _CRLF_},
-		{"an identifier that is not a number", base + pi("abc") + _CRLF_},
-		{"an identifier with a sign", base + pi("-1") + _CRLF_},
-		{"an identifier with trailing space", base + pi("7 ") + _CRLF_},
-		{"two identifier headers", base + pi("9") + pi("7") + _CRLF_},
-		{"two identifier headers agreeing", base + pi("7") + pi("7") + _CRLF_},
-		{"two source-correlation pairs", base + pi("7") + src("durA", "11") + src("durB", "22") + _CRLF_},
-		{"two source durables", base + pi("7") + mqttPubRelSrcDurHeader + ":durA" + _CRLF_ +
-			mqttPubRelSrcDurHeader + ":durB" + _CRLF_ + mqttPubRelSrcSeqHeader + ":11" + _CRLF_ + _CRLF_},
-		{"two source sequences", base + pi("7") + mqttPubRelSrcDurHeader + ":durA" + _CRLF_ +
-			mqttPubRelSrcSeqHeader + ":11" + _CRLF_ + mqttPubRelSrcSeqHeader + ":22" + _CRLF_ + _CRLF_},
-	} {
-		if got, err := mqttDecodeStoredPubRel([]byte(tc.hdr)); err == nil {
-			t.Errorf("%s must be refused, decoded to %+v", tc.name, got)
-		}
-	}
-}
-
 // TestDrainIntentPastPubRecWithNoIdentifierIsQuarantined is round 17's first HIGH finding.
 //
 // `owesPubRel` was `PubRel && PI != 0`, which folded "past PUBREC with no identifier" into
@@ -2193,58 +1740,5 @@ func TestDrainIntentPastPubRecWithNoIdentifierIsQuarantined(t *testing.T) {
 					"thing about why it cannot", hold)
 			}
 		})
-	}
-}
-
-// TestUnattributableDrainIntentSkipsSourceInterest is the other half of that finding: the
-// quarantine has to reach the SKIP SET, or recoverDrains restores source interest for the
-// drain and JetStream re-offers the payload.
-//
-// recoverDrainPubRels builds its claims from intents it can act on, and an unattributable
-// one has neither an identifier to compare a record against nor an identity to recreate one
-// under — so it cannot be a claim. Being absent from the claims is not enough: absent means
-// "nothing to skip", which is exactly the reading that restores interest.
-func TestUnattributableDrainIntentSkipsSourceInterest(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-skip-unattributable")
-	const dur = "dur-unattributable"
-	// The owner nonce is deliberately VALID and only the identifier is missing. With an
-	// unusable nonce as well, a recreate attempt would fail on the nonce and set the skip
-	// flag anyway — so the test would pass with the branch removed, which is exactly what a
-	// mutation showed. This fixture leaves the recreate no reason to fail except the branch.
-	d := addTestDrain(sess, "sid", dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: true, intent: true, pi: 0, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx",
-			ownerUnusable: true, regAmbiguous: true},
-	})
-	if d == nil {
-		t.Fatal("the fixture must install a drain")
-	}
-	// $MQTT_out is interest-retained, so a store lands only with a consumer — and this
-	// test's second assertion is that NOTHING is stored, which would hold vacuously
-	// without one.
-	if err := sess.ensurePubRelConsumerSubscription(c); err != nil {
-		t.Fatalf("ensurePubRelConsumerSubscription: %v", err)
-	}
-
-	skip := sess.recoverDrainPubRels(c)
-	if !skip[dur] {
-		t.Fatalf("the drain's durable must be SKIPPED: without it recoverDrains restores source "+
-			"interest and the payload of an exchange already past PUBREC is re-offered, got %v", skip)
-	}
-	// And NOTHING was written for it. This is the assertion that separates "skipped
-	// deliberately" from "skipped because a recreate attempt failed": an intent nobody can
-	// attribute must not reach a store at all, because the record it would write names an
-	// identifier the client is not waiting on.
-	if records, refused, ok := sess.scanPubRelRecords(sess.pubRelSubject); !ok {
-		t.Fatal("the scan must succeed")
-	} else if len(records) != 0 || refused != 0 {
-		t.Fatalf("an unattributable intent must not be recreated: %d record(s), %d refused",
-			len(records), refused)
-	}
-	// The claim and the intent are untouched: nothing was finalized, and nothing was
-	// acknowledged.
-	st := drainSeqState(sess, d, 41)
-	if !st.claimed || !st.intent || !st.ownerUnusable {
-		t.Fatalf("the quarantined intent must be left exactly as it was, got %+v", st)
 	}
 }

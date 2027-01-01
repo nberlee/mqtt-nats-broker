@@ -19,8 +19,8 @@ import (
 	"fmt"
 )
 
-// The clean start's displaced-record proof (issue #107 8b): the PUBREL consumer the predecessor
-// generation's teardown target names, read from the record the acceptance batch displaces. The
+// The clean start's displaced-record proof (issue #107 8b), read from the record the
+// acceptance batch displaces. The
 // acceptance itself is one batch (accept_shapes.go, accept_drive.go, issue #133).
 
 // errMQTTDisplacedRecordUnproven refuses a clean start, before anything is detached, whose
@@ -29,10 +29,10 @@ import (
 // WIN at that sequence and retire what the object's memory names.
 var errMQTTDisplacedRecordUnproven = errors.New("the session record a clean start would displace could not be proven")
 
-// displacedRetireTargets is the clean start's ONE retirement disposition (issue #107 8b, P2;
+// displacedRecordHandsOff is the clean start's ONE retirement disposition (issue #107 8b, P2;
 // consult 123), run as the retirement's pre-detach proof from the discard boundary's CARRIED
-// load. A clean start that hands off from a SERVING predecessor must name the targets of the
-// record its accepted batch DISPLACES, never the object's memory; and a clean start must never
+// load. A clean start that hands off from a SERVING predecessor must prove the
+// record its accepted batch DISPLACES, never trust the object's memory; and a clean start must never
 // take the discard arm where its memory-built marker could claim a generation that may still
 // serve. So, defaulting to REFUSE:
 //
@@ -45,58 +45,57 @@ var errMQTTDisplacedRecordUnproven = errors.New("the session record a clean star
 //	  unreadable; undecodable or another identity AT seq  -> refuse
 //	  gone, or moved past seq                             -> the discard arm (its claim is
 //	                                                         superseded; the re-drive runs)
-//	  this object's record at seq                         -> hand off, naming ITS targets
+//	  this object's record at seq                         -> hand off
 //
 // handoff reports one; an error refuses the CONNECT with the incumbent intact (the proof's
 // unwind). The batch's CAS at the proven sequence is what makes the record read the displaced
 // one. Other discards — disconnect, expiry, gone-retirement — mark from the owning
 // incarnation's own state, which is theirs to snapshot; this disposition is the CONNECT's.
-func (sess *mqttSession) displacedRetireTargets(p *mqttPreparedClear) (pubRelDur string, handoff bool, err error) {
+func (sess *mqttSession) displacedRecordHandsOff(p *mqttPreparedClear) (handoff bool, err error) {
 	sess.mu.Lock()
 	wid, seq, gen, domainTk, idHash := sess.wid, sess.seq, sess.gen, sess.domainTk, sess.idHash
 	sess.mu.Unlock()
 	if seq == 0 {
-		return _EMPTY_, false, nil
+		return false, nil
 	}
 	al := p.auth
 	switch {
 	case !p.authRead:
-		return _EMPTY_, false, fmt.Errorf("%w: the discard boundary read no authority", errMQTTDisplacedRecordUnproven)
+		return false, fmt.Errorf("%w: the discard boundary read no authority", errMQTTDisplacedRecordUnproven)
 	case al.status == mqttOutboundAbsent:
-		return _EMPTY_, false, nil
+		return false, nil
 	case al.status != mqttOutboundValid || al.rec == nil:
-		return _EMPTY_, false, fmt.Errorf("%w: the authority reads %v", errMQTTDisplacedRecordUnproven, al.status)
+		return false, fmt.Errorf("%w: the authority reads %v", errMQTTDisplacedRecordUnproven, al.status)
 	}
 	switch al.rec.State {
 	case mqttAuthorityClosed:
-		return _EMPTY_, false, nil
+		return false, nil
 	case mqttAuthorityServing:
 		if al.rec.Gen != gen {
-			return _EMPTY_, false, nil
+			return false, nil
 		}
 	default:
-		return _EMPTY_, false, fmt.Errorf("%w: the authority is in state %d", errMQTTDisplacedRecordUnproven, al.rec.State)
+		return false, fmt.Errorf("%w: the authority is in state %d", errMQTTDisplacedRecordUnproven, al.rec.State)
 	}
 	if wid == _EMPTY_ {
-		return _EMPTY_, false, fmt.Errorf("%w: the record at %d carries no write identity", errMQTTDisplacedRecordUnproven, seq)
+		return false, fmt.Errorf("%w: the record at %d carries no write identity", errMQTTDisplacedRecordUnproven, seq)
 	}
 	smsg, lerr := sess.jsa.loadSessionMsg(domainTk, idHash)
 	switch {
 	case lerr != nil && isErrorOtherThan(lerr, JSNoMessageFoundErr):
-		return _EMPTY_, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, lerr)
+		return false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, lerr)
 	case lerr != nil || smsg == nil || smsg.Sequence != seq:
-		return _EMPTY_, false, nil
+		return false, nil
 	}
 	ps := &mqttPersistedSession{}
 	if uerr := json.Unmarshal(smsg.Data, ps); uerr != nil {
-		return _EMPTY_, false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, uerr)
+		return false, fmt.Errorf("%w: %v", errMQTTDisplacedRecordUnproven, uerr)
 	}
 	if ps.WID != wid || ps.Gen != gen || ps.Teardown != nil {
-		return _EMPTY_, false, fmt.Errorf("%w: at sequence %d it names write identity %q generation %q, not %q %q",
+		return false, fmt.Errorf("%w: at sequence %d it names write identity %q generation %q, not %q %q",
 			errMQTTDisplacedRecordUnproven, seq, ps.WID, ps.Gen, wid, gen)
 	}
-	t := mqttTeardownTargetFromRecord(ps, idHash)
-	return t.pubRelDur, true, nil
+	return true, nil
 }
 
 // mqttIsMetadataContention reports whether an ownership metadata-commit error is a same-subject

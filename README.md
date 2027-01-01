@@ -46,8 +46,8 @@ flowchart LR
     end
     subgraph js["NATS JetStream cluster (R3)"]
         s1[("sessions and ownership<br/>$MQTT_sess")]
-        s2[("messages and deliveries<br/>$MQTT_msgs, $MQTT_out")]
-        s3[("retained, Wills, QoS 2<br/>$MQTT_rmsgs and three more")]
+        s2[("messages and deliveries<br/>$MQTT_msgs")]
+        s3[("retained, Wills, QoS 2<br/>$MQTT_rmsgs and two more")]
     end
     natsapps["core NATS applications"]
     c1 & c2 & c3 --> lb
@@ -56,7 +56,7 @@ flowchart LR
     natsapps <-->|"MQTT topic a/b = NATS subject a.b"| js
 ```
 
-The brokers hold no durable state of their own. Six broker-owned streams carry it,
+The brokers hold no durable state of their own. Five broker-owned streams carry it,
 replicated by JetStream (`-stream-replicas`, normally 3), and MQTT topics map onto
 NATS subjects so core NATS applications can publish to and subscribe from MQTT clients
 directly. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the mechanism in full.

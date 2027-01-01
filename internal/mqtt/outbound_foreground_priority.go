@@ -82,11 +82,10 @@ import (
 // an occupied identifier are not covered (docs/CONFORMANCE.md). Foreground too: a delivery's
 // send-section acquisition (acquirePublishAction), unless the section is the retained driver's own;
 // and, with the same budget and the contention wait after an attempt whose batch reached its commit
-// (a handle): the acknowledgement's terminal release, the PUBCOMP terminalization, the recovered
-// PUBREC, the cancellation's withdrawal or tombstone (markInflightRegisterCancelled) and the PUBREL
+// (a handle): the acknowledgement's terminal release, the PUBCOMP terminalization, the
+// cancellation's withdrawal or tombstone (markInflightRegisterCancelled) and the PUBREL
 // acquisition, the last two only when their caller passes no admission — an admitting caller is
-// background and would wait on its own announcement. The PUBREL callback's redispatch
-// (admitStoredPubRel) is announced across its whole loop, not only inside each write it reaches.
+// background and would wait on its own announcement.
 // The bound counts attempts lost to the pre-admitted actors only; attempts a loop spends on its own
 // classification or cleanup are not covered by it.
 //

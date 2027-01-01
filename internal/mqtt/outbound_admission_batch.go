@@ -35,8 +35,7 @@ type mqttBatchAdmission struct {
 	sseq  uint64
 	nonce string
 	// shared is a shared-group delivery's exact acquisition, captured once under the allocating lock
-	// (publish_deliver.go) and carried unchanged through the batch, the single route and every
-	// retry; nil for an ordinary delivery.
+	// (publish_deliver.go) and carried unchanged through the batch, the single route and every retry.
 	shared *mqttAdmitShared
 
 	// rec is the register this admission writes, built by the ladder's preamble; nil until then.
@@ -64,14 +63,14 @@ var mqttTestAdmissionBatchSingleHook = new(mqttKnob[func(sess *mqttSession, nonc
 // re-read. Nil in production.
 var mqttTestAdmissionBatchReReadHook = new(mqttKnob[func(sess *mqttSession, nonce string)])
 
-// admitInflightPublishBatch admits fresh deliveries of one subscription (ordinary, or shared-group QoS 1
-// carrying its exact acquisition; never drain-claimed), in their order, and reports for each whether
+// admitInflightPublishBatch admits fresh deliveries of one shared-group QoS 1 subscription, each
+// carrying its exact acquisition, in their order, and reports for each whether
 // it may be sent.
 //
-// It is admitThroughAuthority for several creates at once, and every rule of that route holds for
+// It is admitSharedInflightPublish for several creates at once, and every rule of that route holds for
 // each delivery: the custody reservation is opened for every delivery in one critical section and
 // held until the delivery's admission concludes; the entitlement is the connection's own, captured
-// once; the dependencies are readiness-gated once per QoS for the whole batch; and each attempt is
+// once; and each attempt is
 // ONE atomic batch (opAdmitPublishes) whose outcome is settled ONCE and applied to every participant
 // before anything is retried, split or abandoned.
 //
@@ -95,11 +94,7 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 		// ONE DELIVERY IS THE SINGLE ROUTE, unchanged: a batch of one would only gate its
 		// dependencies twice (here and again in the ladder it would hand the delivery to).
 		it := items[0]
-		if mqttIsSharedDurable(it.jsDur) {
-			it.stored = sess.admitSharedInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
-		} else {
-			it.stored = sess.admitInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, life)
-		}
+		it.stored = sess.admitSharedInflightPublish(c, it.pi, it.qos, it.jsDur, it.sseq, it.nonce, it.shared, life)
 		it.done = true
 		return
 	}
@@ -155,37 +150,11 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	if sess.asm != nil {
 		epoch = sess.asm.sessStreamEpoch
 	}
-	// THE DEPENDENCIES, readiness-gated once: every ordinary delivery of one subscription is QoS 2
-	// and depends on the same source consumer and the generation's PUBREL consumer.
-	var deps []mqttAdmitDependency
-	depsRead := false
+	// A delivery's dependency is its exact acquisition, checked inside each attempt
+	// (opAdmitPublishes). Without one it is refused, as the single route refuses it.
 	var ready []*mqttBatchAdmission
 	for _, it := range open {
-		if mqttIsSharedDurable(it.jsDur) {
-			// A SHARED delivery takes no resource edge: its dependency is its exact acquisition,
-			// checked inside each attempt (opAdmitPublishes). Without one it is refused, as the
-			// single shared route refuses it.
-			if it.shared == nil || it.qos != 1 {
-				abandon([]*mqttBatchAdmission{it})
-				continue
-			}
-			ready = append(ready, it)
-			continue
-		}
-		if it.qos != 2 {
-			// An ordinary register-backed delivery is QoS 2; an ordinary QoS 1 one is the fast
-			// path's (admitInflightPublish refuses the same).
-			abandon([]*mqttBatchAdmission{it})
-			continue
-		}
-		if !depsRead {
-			depsRead = true
-			var dok bool
-			if deps, dok = sess.assembleAdmitDeps(c, it.jsDur, epoch, auth.Gen); !dok {
-				deps = nil
-			}
-		}
-		if deps == nil {
+		if it.shared == nil || it.qos != 1 || !mqttIsSharedDurable(it.jsDur) {
 			abandon([]*mqttBatchAdmission{it})
 			continue
 		}
@@ -195,7 +164,7 @@ func (sess *mqttSession) admitInflightPublishBatch(c *client, items []*mqttBatch
 	if len(ready) == 0 {
 		return
 	}
-	_ = sess.runAdmissionBatch(c, gen, epoch, auth, deps, ready, abandon, life, fg)
+	_ = sess.runAdmissionBatch(c, gen, epoch, auth, ready, abandon, life, fg)
 }
 
 // admissionBatchPreamble is runInflightAdmission's preamble for each delivery: the allocation must
@@ -265,7 +234,7 @@ func (sess *mqttSession) admissionBatchPreamble(c *client, items []*mqttBatchAdm
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
-	deps []mqttAdmitDependency, items []*mqttBatchAdmission, abandon func([]*mqttBatchAdmission),
+	items []*mqttBatchAdmission, abandon func([]*mqttBatchAdmission),
 	life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (blocked bool) {
 
 	for len(items) > 0 {
@@ -276,7 +245,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 		if len(items) == 1 {
 			return !sess.admitBatchDeliverySingly(c, gen, items[0], life)
 		}
-		rest, single, blocked := sess.attemptAdmissionBatch(c, gen, epoch, auth, deps, items, abandon, life, fg)
+		rest, single, blocked := sess.attemptAdmissionBatch(c, gen, epoch, auth, items, abandon, life, fg)
 		if single != nil {
 			if life.over() {
 				abandon(append([]*mqttBatchAdmission{single}, rest...))
@@ -290,7 +259,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 		if blocked {
 			// Nothing behind the undecided delivery is in rest: the attempt abandoned it.
 			if len(rest) > 0 {
-				_ = sess.runAdmissionBatch(c, gen, epoch, auth, deps, rest, abandon, life, fg)
+				_ = sess.runAdmissionBatch(c, gen, epoch, auth, rest, abandon, life, fg)
 			}
 			return true
 		}
@@ -305,7 +274,7 @@ func (sess *mqttSession) runAdmissionBatch(c *client, gen, epoch string, auth mq
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, auth mqttOutboundEntitlement,
-	deps []mqttAdmitDependency, items []*mqttBatchAdmission,
+	items []*mqttBatchAdmission,
 	abandon func([]*mqttBatchAdmission), life *mqttDeliveryLifecycle, fg mqttForegroundHandle) (rest []*mqttBatchAdmission, single *mqttBatchAdmission, blocked bool) {
 
 	ext := newDeliveryContentionExtension(sess, c, life)
@@ -331,7 +300,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 			if mqttIsSharedDurable(it.jsDur) {
 				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Shared: it.shared}
 			} else {
-				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Deps: deps}
+				entries[i] = mqttAdmitPublishesEntry{Register: it.rec}
 			}
 		}
 		out, err := sess.admitWrite(false, func() (mqttOpOutcome, error) {
@@ -410,7 +379,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 				return items[1:], items[0], blocked
 			}
 			// The deliveries before k are admitted first, as a batch of their own; k follows singly.
-			if sess.runAdmissionBatch(c, gen, epoch, auth, deps, items[:k], abandon, life, fg) {
+			if sess.runAdmissionBatch(c, gen, epoch, auth, items[:k], abandon, life, fg) {
 				abandon(items[k:])
 				return nil, nil, true
 			}

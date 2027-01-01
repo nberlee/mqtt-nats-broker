@@ -29,7 +29,7 @@ import (
 //	exchange, holds not released      -> discard-exchange: Discarded, holds released in the batch
 //	exchange, rel, body or register   -> delete them, the rel FIRST (the register carries the rel's
 //	                                     identity proof), confirmed, at exact sequences
-//	source / PUBREL consumer, no decision -> the generation-discarded disposal (closure-licensed)
+//	source consumer, no decision -> the generation-discarded disposal (closure-licensed)
 //	disposed, still held              -> waits: its holders are ended through their own duties
 //	disposed, nothing holds it        -> authorize deletion, which retires the name
 //	deletion authorized               -> delete, classify, record the outcome and end the duty
@@ -191,16 +191,6 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 		if rerr != nil || r == nil {
 			return
 		}
-		if r.Kind == mqttResourcePubRelConsumer {
-			// ITS RECORDS GO WITH IT ($MQTT_out is interest-retained), so it is disposed of only while
-			// every resource record of the generation is one this broker can read: an unreadable one
-			// may name this consumer.
-			if _, unreadable, err := as.enumerateGenerationResources(root.ID, root.Epoch, root.Gen); err != nil || unreadable > 0 {
-				s.Debugf("MQTT recovery pass: the PUBREL consumer of %q/%q is withheld: the generation's resources "+
-					"could not be read whole (%v, %d unreadable)", root.ID, root.Gen, err, unreadable)
-				return
-			}
-		}
 		txn := mqttNewInflightNonce()
 		if _, err := jsa.opDisposeDiscarded(root.ID, root.Epoch, txn, root.Gen, r.Inc); err != nil {
 			s.Debugf("MQTT recovery pass: recording the discard of %q/%q/%q: %v", root.ID, root.Gen, r.Inc, err)
@@ -297,8 +287,6 @@ func mqttResourceConsumerStream(k mqttResourceKind) (string, bool) {
 	switch k {
 	case mqttResourceSourceConsumer:
 		return mqttStreamName, true
-	case mqttResourcePubRelConsumer:
-		return mqttOutStreamName, true
 	}
 	return _EMPTY_, false
 }

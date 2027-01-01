@@ -87,8 +87,7 @@ type mqttPending struct {
 	// the $MQTT.inflight. space, and regNonce the register's immutable identity. Every delete targets
 	// regSeq exactly, because the register's subject is reused by later exchanges on the
 	// same identifier (R4). Zero until a register lands: a retained allocation carries only
-	// its nonce until its admission is promoted. A slot-backed exchange recovered from a
-	// PUBREL record carries the whole-life owner slot's sequence here.
+	// its nonce until its admission is promoted.
 	//
 	// regNonce is minted with the ALLOCATION, one step ahead of the store that writes
 	// it, so an allocation cancelled while its store is in flight can be named durably
@@ -131,8 +130,6 @@ type mqttPending struct {
 	// own only occupancy; demoted entries retain their resident identity.
 	regRecoveryOpaque  bool
 	regRecoveryDemoted bool
-	// A known recovered PUBREL has an owner nonce but no delivered slot reference.
-	regRecoveryPlaceholder bool
 
 	// transmitted is THE source of the outgoing DUP flag: a send of this entry carries DUP
 	// exactly when it is set ([MQTT-3.3.1-1]). It is set under sess.mu by the section whose
@@ -173,15 +170,6 @@ type mqttPending struct {
 	// ambiguity resolves it at recovery from whatever the marker walk finds, and both
 	// answers are correct (present: proven-unsent, DUP=0; absent: possibly-attempted, DUP=1).
 	intentUnresolved bool
-
-	// pubCompAnswered marks a TERMINAL RESERVATION: the Hold this broker installs once it has
-	// decided the exchange complete and owns its advance to pubrel_terminal. Set only by
-	// mqttNewTerminalReservation, whose every installer follows the exchange's PUBCOMP — the
-	// handler's conversion, an owed or recorded completion, a drain or recovery that observed
-	// the terminal slot or the exchange's recorded Terminal phase. No PUBREL is owed for such an
-	// exchange, so a stored PUBREL of it is withheld before admission (answeredByPubComp). See
-	// docs/ARCHITECTURE.md, "A PUBREL exchange decided complete is not admitted again".
-	pubCompAnswered bool
 
 	// (see the session's piSpaceIncomplete for the other half of R3)
 	//
@@ -323,17 +311,6 @@ type mqttSendHold struct {
 	// again or perform a new handoff — the predicate is POSSESSION OF THIS CONTINUATION,
 	// not current custody.
 	action *mqttSendAction
-	// answerOwed says the client sent a successful PUBREC again on the owner connection after a
-	// PUBREL may already have reached it, so one more PUBREL is owed as the ANSWER ([MQTT-4.3.3]).
-	// A stored PUBREL re-offered while pubCompOwed stands on the owner connection is otherwise a
-	// resend the client never asked for, and [MQTT-4.4.0-1] forbids it (pubRelHeldOnLocked). Not a
-	// counter: several duplicates before one answer are answered by that one.
-	//
-	// Consumed by EMISSION, not by admission: the section the answer admits moves it to answering,
-	// and its end restores it when the frame provably never left. A hold that a reconnect replaces
-	// starts without it, and the PUBCOMP that ends the debt clears it.
-	answerOwed bool
-	answering  bool
 	// pubIdent names the PUBLISH transmission whose write has not returned, and it
 	// survives the PUBREC map handoff.
 	//

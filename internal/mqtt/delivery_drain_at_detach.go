@@ -249,9 +249,8 @@ func (s mqttDurableSet) has(durable string) bool {
 }
 
 // recordReferencedDurablesLocked is every durable the session's record references: the
-// selected consumers and drains (recordSelectionLocked), every shared membership's group
-// durables — main and level-up, each at its group incarnation (mqttSharedGroupNamesFor) — and
-// the PUBREL durable.
+// selected consumers and drains (recordSelectionLocked) and every shared membership's group
+// durables, main and level-up, each at its group incarnation (mqttSharedGroupNamesFor).
 //
 // THE OWNERSHIP PROPERTY OF A WITHHELD MARKER (issue #170): a marker is acted on only while
 // its durable is referenced here. A predecessor's offer can be decided after whatever ended the
@@ -281,9 +280,6 @@ func (sess *mqttSession) recordReferencedDurablesLocked() mqttDurableSet {
 			set[t.durable] = struct{}{}
 		}
 	}
-	if sess.pubRelConsumer != nil && sess.pubRelConsumer.Durable != _EMPTY_ {
-		set[sess.pubRelConsumer.Durable] = struct{}{}
-	}
 	return set
 }
 
@@ -296,9 +292,6 @@ func (sess *mqttSession) recordReferencedDurablesLocked() mqttDurableSet {
 //
 // Lock held on entry.
 func (sess *mqttSession) recordReferencesDurableLocked(durable string) bool {
-	if sess.pubRelConsumer != nil && sess.pubRelConsumer.Durable != _EMPTY_ && sess.pubRelConsumer.Durable == durable {
-		return true
-	}
 	if durable == _EMPTY_ {
 		return false
 	}

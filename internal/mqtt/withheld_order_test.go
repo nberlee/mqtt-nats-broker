@@ -21,6 +21,7 @@ import (
 	"cmp"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -38,9 +39,9 @@ type testOrderRig struct {
 	naks *nats.Subscription
 }
 
-func newTestOrderRig(t *testing.T, dur string, capacity uint16) *testOrderRig {
+func newTestOrderRig(t *testing.T, dur string, capacity uint16, with ...func(*Options)) *testOrderRig {
 	t.Helper()
-	e := testNewInflightEnv(t, "client-order-"+nuid.Next())
+	e := testNewInflightEnv(t, "client-order-"+nuid.Next(), with...)
 	if dur == _EMPTY_ {
 		dur = e.sess.idHash + "_" + nuid.Next()
 	}
@@ -65,7 +66,11 @@ func (r *testOrderRig) offer(sseq uint64, deliveries int, route mqttAllocationRo
 	r.t.Helper()
 	r.sess.mu.Lock()
 	defer r.sess.mu.Unlock()
-	pi, isNew := r.sess.trackPublishAs(r.dur, testInflightAckSubject(r.dur, sseq, deliveries), mqttOfferOrigin{}, route)
+	reply := testInflightAckSubject(r.dur, sseq, deliveries)
+	pi, isNew := r.sess.trackPublishAs(r.dur, reply, mqttOfferOrigin{}, route)
+	if pi != 0 && isNew && route == mqttRouteWindow {
+		r.sess.admitToWindowLocked(r.sess.win, pi, r.dur, reply, &mqttQoS2WinFrame{})
+	}
 	return pi != 0 && isNew
 }
 
@@ -296,6 +301,153 @@ func TestAnOfferWaitsBehindOneTheCheckpointWithheld(t *testing.T) {
 	r.wantSources("NAKed by source 2's return", r.sent(), 3)
 }
 
+// A full QoS 2 window withholds what comes. A release pass then asks for as many as fit and leaves the
+// rest: an offer that returned to a window without room would be withheld and asked for at every landing.
+func TestAFullWindowAsksOnlyForTheOffersItHasRoomFor(t *testing.T) {
+	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	entry := mqttQoS2WindowEntryWorstCase(len(r.dur))
+	r.sess.mu.Lock()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
+	w.t.bytes = mqttQoS2WindowMaxBytes
+	r.sess.win = w
+	r.sess.mu.Unlock()
+	for sseq := uint64(1); sseq <= 4; sseq++ {
+		if r.offer(sseq, 1, mqttRouteWindow) {
+			t.Fatalf("source %d entered a full window", sseq)
+		}
+	}
+	r.wantSources("NAKed while the window is full", r.free(0))
+	r.sess.mu.Lock()
+	w.t.bytes -= 2 * entry
+	r.sess.mu.Unlock()
+	r.wantSources("NAKed with room for two", r.free(0), 1, 2)
+	if !r.offer(1, 2, mqttRouteWindow) || !r.offer(2, 2, mqttRouteWindow) {
+		t.Fatal("an offer was asked for and refused by a window that has room for it")
+	}
+}
+
+// A resumed session sends what its window restored before any later message of the subscription. One given
+// up, and one whose message is gone, will never be sent, so nothing waits for them.
+func TestAnOfferWaitsBehindARestoredWindowDeliveryThatIsStillOwed(t *testing.T) {
+	for name, route := range map[string]mqttAllocationRoute{"QoS 2": mqttRouteWindow, "QoS 1": mqttRouteFast} {
+		t.Run(name, func(t *testing.T) { testWaitsBehindARestoredWindowDelivery(t, route) })
+	}
+}
+
+func testWaitsBehindARestoredWindowDelivery(t *testing.T, route mqttAllocationRoute) {
+	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
+	e := w.t.restore(mqttQoS2WindowEntry{S: mqttQoS2WinPublish, P: 7, N: mqttNewInflightNonce(), U: r.dur, Q: 1, D: 1}, "reply", false)
+	r.sess.mu.Lock()
+	r.sess.win = w
+	r.sess.mu.Unlock()
+	if r.offer(2, 1, route) {
+		t.Fatal("source 2 overtook the restored delivery of source 1")
+	}
+	r.wantSources("NAKed while source 1 is owed", r.free(0))
+	for name, ends := range map[string]func(){
+		"sent":     func() { e.sentOn = &mqttConnBinding{}; w.t.changed(e) },
+		"gone":     func() { e.gone = true; w.t.changed(e) },
+		"given up": func() { e.rec.S = mqttQoS2WinGivenUp; w.t.changed(e) },
+	} {
+		r.sess.mu.Lock()
+		was := *e
+		ends()
+		holds := w.t.holdsLater(r.dur, 2)
+		counted := e.kinds
+		*e = was
+		e.kinds = counted // as the tally has it, so that it follows the entry back
+		w.t.changed(e)
+		r.sess.mu.Unlock()
+		if holds {
+			t.Errorf("%s: the restored delivery still holds source 2 back", name)
+		}
+	}
+	r.sess.mu.Lock()
+	e.sentOn = &mqttConnBinding{}
+	w.t.changed(e)
+	r.sess.mu.Unlock()
+	r.wantSources("NAKed once source 1 was sent", r.free(0), 2)
+	if !r.offer(2, 2, route) {
+		t.Fatal("source 2 was not taken after source 1")
+	}
+}
+
+// A QoS 2 PUBLISH whose record has not landed is not written. A QoS 1 offer of a later message that stopped
+// waiting for it is withheld, with capacity free, and asked for again without another packet's help.
+func TestAQoS1OfferWaitsBehindAnUnwrittenWindowDelivery(t *testing.T) {
+	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
+	r.sess.mu.Lock()
+	r.sess.win = w
+	r.sess.mu.Unlock()
+	if !r.offer(1, 1, mqttRouteWindow) {
+		t.Fatal("source 1 was not taken by an empty window")
+	}
+	for deliveries := 1; deliveries <= 2; deliveries++ {
+		if r.offer(2, deliveries, mqttRouteFast) {
+			t.Fatal("source 2 overtook source 1, whose PUBLISH is not written")
+		}
+		m, err := r.naks.NextMsg(5 * time.Second)
+		if err != nil {
+			t.Fatalf("nothing asks for source 2 again: %v", err)
+		}
+		r.wantSources("NAKed by the retry", testNakedSources(t, []string{m.Subject}), 2)
+	}
+	r.sess.mu.Lock()
+	for _, e := range w.t.byPI {
+		e.frame = nil // written
+		w.t.changed(e)
+	}
+	r.sess.mu.Unlock()
+	if !r.offer(2, 3, mqttRouteFast) {
+		t.Fatal("source 2 was not taken after source 1 was written")
+	}
+}
+
+// The offer does not reach that refusal while the write before it is only a moment away: its callback waits
+// until the PUBLISH is written. Withheld instead, it would cost a mixed backlog a round trip to JetStream
+// for nearly every QoS 1 message, and each one behind it another.
+func TestAQoS1OfferWaitsForTheWriteOfTheDeliveryBeforeIt(t *testing.T) {
+	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
+	r.sess.mu.Lock()
+	r.sess.win = w
+	r.sess.mu.Unlock()
+	if !r.offer(1, 1, mqttRouteWindow) {
+		t.Fatal("source 1 was not taken by an empty window")
+	}
+	sub := &subscription{client: r.c, mqtt: &mqttSub{qos: 2, jsDur: r.dur}}
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		r.sess.awaitWindowPublishes(r.c, sub, 1, testInflightAckSubject(r.dur, 2, 1), newDeliveryLifecycle(r.sess, r.c))
+	}()
+	select {
+	case <-waited:
+		t.Fatal("source 2 did not wait for the PUBLISH of source 1")
+	case <-time.After(200 * time.Millisecond):
+	}
+	r.sess.mu.Lock()
+	for _, e := range w.t.byPI {
+		e.frame = nil // written
+		w.t.changed(e)
+	}
+	r.sess.mu.Unlock()
+	select {
+	case <-waited:
+	case <-time.After(mqttPhaseGateWaitFor(r.c) / 2):
+		t.Fatal("source 2 still waits after the PUBLISH of source 1 was written")
+	}
+	if !r.offer(2, 1, mqttRouteFast) {
+		t.Fatal("source 2 was not taken after source 1 was written")
+	}
+}
+
 // JetStream refusing every admission of two durables is asked again once per retry delay. The end of a
 // refused admission's custody is a release pass, and so is an offer's return: neither asks for what a
 // refusal just withheld, on this durable or on the other, nor for what waits behind it.
@@ -424,7 +576,7 @@ func TestARefusedAdmissionIsLeftAloneForTheRetryDelay(t *testing.T) {
 	t.Run("on another connection", func(t *testing.T) {
 		r := newTestOrderRig(t, _EMPTY_, 10)
 		refuse(t, r, 2, 0)
-		r.sess.resendPendingRedelivery(r.c, nil, nil)
+		r.sess.resendPendingRedelivery(r.c, nil)
 		r.wantSources("NAKed by the resume", r.sent(), 2)
 	})
 	t.Run("of a shared group", func(t *testing.T) {
@@ -604,7 +756,7 @@ func TestTheReleaseTimerStopsWithTheConnectionAndResumesWithIt(t *testing.T) {
 	if armed {
 		t.Fatal("the timer was armed again with no client bound")
 	}
-	r.sess.resendPendingRedelivery(r.c, nil, nil) // takes nothing under the pressure
+	r.sess.resendPendingRedelivery(r.c, nil) // takes nothing under the pressure
 	m, err := r.naks.NextMsg(5 * time.Second)
 	if err != nil {
 		t.Fatalf("source 2 was not asked for within 5 s of the resume: %v", err)
@@ -695,7 +847,7 @@ func TestAResumeAsksForAWithheldOfferOnce(t *testing.T) {
 	r.sess.recordWithheldAttemptLocked(r.dur, 3, testInflightAckSubject(r.dur, 3, 1), mqttOfferOrigin{})
 	r.sess.recordWithheldAttemptLocked(r.dur, 4, testInflightAckSubject(r.dur, 4, 1), mqttOfferOrigin{})
 	r.sess.mu.Unlock()
-	r.sess.resendPendingRedelivery(r.c, nil, nil)
+	r.sess.resendPendingRedelivery(r.c, nil)
 	r.wantSources("NAKed by a resume with one unit", r.sent(), 2, 3)
 	r.wantSources("NAKed by the next freed slot", r.free(1), 4)
 }
@@ -773,18 +925,27 @@ func TestADiscardedFastAllocationReleasesWhatWaitedForItsSlot(t *testing.T) {
 	r.wantSources("NAKed by the discard", r.sent(), 2)
 }
 
-// A withheld source can already be past its first transmission (a gate withheld the re-offer of one
-// past PUBREC): its re-offer goes to its exchange's owner, and nothing later waits for it any more.
+// A withheld source can already be past its first transmission (its re-offer was withheld before the
+// resume restored the window that has it past PUBREC): its next offer goes to its exchange's owner, and
+// nothing later waits for it any more.
 func TestAWithheldSourcePastPubRecEndsItsPlaceWhenItReturns(t *testing.T) {
 	r := newTestOrderRig(t, _EMPTY_, 10)
 	reply := testInflightAckSubject(r.dur, 2, 1)
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
 	r.sess.mu.Lock()
 	r.sess.recordWithheldAttemptLocked(r.dur, 2, reply, mqttOfferOrigin{})
-	r.sess.pendingPubRel = map[uint16]*mqttPending{77: mqttNewPubRelPlaceholder(r.dur, 2, nuid.Next())}
+	w.t.restore(mqttQoS2WindowEntry{S: mqttQoS2WinReleased, P: 77, N: nuid.Next(), U: r.dur, Q: 2, D: 1, O: 1}, reply, false)
+	r.sess.win = w
 	r.sess.mu.Unlock()
 	r.wantSources("NAKed by a release pass", r.free(0), 2)
-	if r.offer(3, 1, mqttRouteRegister) || r.offer(2, 2, mqttRouteRegister) {
-		t.Fatal("fixture: want source 3 held behind source 2, and source 2 left to its PUBREL-phase owner")
+	if r.offer(3, 1, mqttRouteRegister) {
+		t.Fatal("fixture: want source 3 held behind source 2")
+	}
+	r.sess.mu.Lock()
+	owned, _ := r.sess.offerToWindowLocked(r.dur, 2, testInflightAckSubject(r.dur, 2, 2), nil)
+	r.sess.mu.Unlock()
+	if !owned {
+		t.Fatal("fixture: want source 2 left to its PUBREL-phase owner")
 	}
 	r.wantSources("NAKed by source 2's return", r.sent(), 3)
 	if !r.offer(3, 2, mqttRouteRegister) {
@@ -807,7 +968,7 @@ func TestAResumeLeavesAMarkerRecordedAfterItsCutoff(t *testing.T) {
 		r.sess.recordWithheldAttemptLocked(r.dur, 3, testInflightAckSubject(r.dur, 3, 1), mqttOfferOrigin{})
 	}})
 	defer r.sess.testDrainAtDetach.Store(nil)
-	r.sess.resendPendingRedelivery(r.c, nil, nil)
+	r.sess.resendPendingRedelivery(r.c, nil)
 	r.sess.mu.Lock()
 	r.sess.stopWithheldWakeLocked()
 	_, late := r.sess.deferredLate[r.key(2)]
@@ -857,21 +1018,18 @@ func TestAReplacedReleaseTimerRunsNoPass(t *testing.T) {
 }
 
 // A callback that holds a later offer and the NAKed one it would wait for takes the NAKed one first, so
-// both join one admission batch. Every other offer stays as it arrived: a re-offer of a source that was
-// not withheld, and a shared group's.
+// both are delivered by it, in their order: the later one is not withheld behind an offer that is here.
+// Every other offer stays as it arrived: a re-offer of a source that was not withheld, and a shared
+// group's.
 func TestOneCallbackTakesAReturnedOfferAheadOfLaterOnes(t *testing.T) {
 	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	w := &mqttQoS2Win{t: mqttNewQoS2WinTable("ten", "gen"), cc: r.c, open: true, writing: true, reading: true} // no writer or reader runs
 	r.sess.mu.Lock()
+	r.sess.win = w
 	r.sess.recordWithheldAttemptLocked(r.dur, 2, testInflightAckSubject(r.dur, 2, 1), mqttOfferOrigin{})
 	r.sess.mu.Unlock()
 	r.wantSources("fixture: NAKed", r.free(0), 2)
-	var batches []int
-	mqttTestDeliveryFlushHook.Set(func(sess *mqttSession, n int) {
-		if sess == r.sess {
-			batches = append(batches, n)
-		}
-	})
-	t.Cleanup(func() { mqttTestDeliveryFlushHook.Set(nil) })
 	hdr := []byte("NATS/1.0\r\n" + mqttNatsHeader + ":2\r\n\r\n")
 	msg := append(slices.Clone(hdr), "m"...)
 	sub := &subscription{client: r.c, mqtt: &mqttSub{qos: 2, jsDur: r.dur}, held: []mqttHeldOffer{
@@ -879,8 +1037,15 @@ func TestOneCallbackTakesAReturnedOfferAheadOfLaterOnes(t *testing.T) {
 	pc := &client{kind: JETSTREAM}
 	pc.pa.hdr = len(hdr)
 	mqttDeliverMsgCbQoS12(sub, pc, nil, mqttStreamSubjectPrefix+"foo", testInflightAckSubject(r.dur, 2, 2), msg)
-	if !slices.Equal(batches, []int{2}) {
-		t.Fatalf("sources 3 and 2, in one callback, made batches of %v, want one of 2", batches)
+	r.sess.mu.Lock()
+	taken := slices.SortedFunc(maps.Values(w.t.byPI), func(a, b *mqttQoS2WinEntry) int { return cmp.Compare(a.admitted, b.admitted) })
+	var entered []uint64
+	for _, e := range taken {
+		entered = append(entered, e.rec.Q)
+	}
+	r.sess.mu.Unlock()
+	if !slices.Equal(entered, []uint64{2, 3}) {
+		t.Fatalf("sources 3 and 2, in one callback, entered the window as %v, want 2 and then 3", entered)
 	}
 
 	shared := mqttSharedConsumerDurablePrefix + nuid.Next()
@@ -940,7 +1105,7 @@ func TestAnUnprocessedOfferHoldsNothingBackPastItsExpiry(t *testing.T) {
 			if !withheld {
 				t.Fatal("fixture: the unprocessed offer left no marker")
 			}
-			r.sess.resendPendingRedelivery(r.c, nil, nil)
+			r.sess.resendPendingRedelivery(r.c, nil)
 			r.wantSources("NAKed by the resume", r.sent(), 2)
 			if r.offer(3, 1, mqttRouteRegister) {
 				t.Fatal("source 3 was allocated ahead of source 2, which is on its way back")
@@ -969,7 +1134,7 @@ func TestALateNAKedOfferKeepsItsPlace(t *testing.T) {
 	r := newTestOrderRig(t, _EMPTY_, 10)
 	pred := &client{}
 	sub := &subscription{client: pred, mqtt: &mqttSub{qos: 1, jsDur: r.dur, drain: &mqttDetachDrain{claimed: true, issued: true}}}
-	r.sess.resendPendingRedelivery(r.c, nil, nil)
+	r.sess.resendPendingRedelivery(r.c, nil)
 	r.sess.mu.Lock()
 	out := r.sess.recordWithheldAttemptLocked(r.dur, 2, testInflightAckSubject(r.dur, 2, 1), mqttOriginOf(sub, pred))
 	r.sess.mu.Unlock()
@@ -1078,7 +1243,7 @@ func TestARepeatedLateDecisionLeavesTheNAKOutstanding(t *testing.T) {
 	r := newTestOrderRig(t, _EMPTY_, 10)
 	pred := &client{}
 	sub := &subscription{client: pred, mqtt: &mqttSub{qos: 1, jsDur: r.dur, drain: &mqttDetachDrain{claimed: true, issued: true}}}
-	r.sess.resendPendingRedelivery(r.c, nil, nil)
+	r.sess.resendPendingRedelivery(r.c, nil)
 	late := func(deliveries int) mqttWithheldOutcome {
 		r.sess.mu.Lock()
 		defer r.sess.mu.Unlock()

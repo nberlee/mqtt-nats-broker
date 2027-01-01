@@ -33,7 +33,7 @@ import (
 //     PUBREC evidence.
 //
 // All of it commits or none of it does. The failure this closes is not hypothetical: today
-// the register lands on its own, so a source consumer or the PUBREL consumer can be deleted
+// the register lands on its own, so a source consumer can be deleted
 // by a teardown that never knew an obligation depended on it, and the register survives to
 // prove nothing.
 //

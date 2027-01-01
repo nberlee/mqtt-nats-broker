@@ -122,7 +122,7 @@ func testStrandedBatchIsDelivered(t *testing.T, p *testBatchPeers, n int) {
 	mqttTestMarkerSendWindowHookV.Store(&window)
 	t.Cleanup(func() { mqttTestMarkerSendWindowHookV.Store(nil) })
 
-	cA, rA := testMQTTConnect(t, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
+	cA, rA := testMQTTConnectFor(t, testPeersFilter, &mqttConnInfo{clientID: p.cid, cleanSess: false}, p.oA.MQTT.Host, p.oA.MQTT.Port)
 	t.Cleanup(func() { cA.Close() })
 	testMQTTCheckConnAck(t, rA, mqttConnAckRCConnectionAccepted, true)
 	select {
@@ -167,7 +167,7 @@ func testStrandedBatchIsDelivered(t *testing.T, p *testBatchPeers, n int) {
 // A holder whose output is still open does not write a delivery whose marker somebody else
 // consumed: its intent is Taken. The delivery is resent later, with DUP, under its identifier.
 func TestHolderWritesNothingOnAMarkerSomebodyElseConsumed(t *testing.T) {
-	rig := newTestBatchRig(t, "mpc-e2e-taken", 2, func(o *Options) { o.MQTT.AckWait = time.Second })
+	rig := newTestBatchRig(t, "mpc-e2e-taken", 1, func(o *Options) { o.MQTT.AckWait = time.Second })
 	sess := rig.sess()
 	rec := testRecordAcquisitions(t, sess)
 	var taken atomic.Pointer[[]uint16]

@@ -13,10 +13,8 @@ func TestConsult75UnconfirmedMarkerTerminalHandoff(t *testing.T) {
 		name string
 		qos  byte
 	}{
-		// The "landed-qos1" row is gone with the QoS 1 fast path: an ordinary QoS 1 delivery takes no
-		// register, and the admission refuses one before any write, so no QoS 1 register lands for
-		// the marker read to fail over.
-		{"landed-qos2", 2},
+		// A shared delivery is the one whose register names a source, at QoS 1.
+		{"landed-qos1", 1},
 		// The "occupant-qos2" row is gone with issue #107 7b: its occupant was a register with no
 		// exchange and no duty, which production no longer writes, and a resume now REFUSES its
 		// continuation (the unpaired-register refusal), so the handoff it asserted cannot occur.
@@ -24,7 +22,7 @@ func TestConsult75UnconfirmedMarkerTerminalHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "c75-marker-terminal")
 			e.s.closeWillDispatch()
-			dur := e.sess.idHash + "_ordinary"
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
 			e.bind()
 			// Admitted as production admits it (issue #107 7b): the register, its exchange and its duty
@@ -42,7 +40,7 @@ func TestConsult75UnconfirmedMarkerTerminalHandoff(t *testing.T) {
 			if pi == 0 || !isNew {
 				t.Fatalf("allocate: pi=%d isNew=%v", pi, isNew)
 			}
-			if e.sess.admitInflightPublish(e.c, pi, tc.qos, dur, sseq,
+			if e.admitTracked(t, pi, dur, sseq,
 				e.nonceOf(pi), nil) {
 				t.Fatal("unreadable marker permitted sending")
 			}
@@ -67,14 +65,11 @@ func TestConsult75UnconfirmedMarkerTerminalHandoff(t *testing.T) {
 			// Durable progress by another writer leaves this same session object resident.
 			r, _ := e.loadRegister(t, pi)
 			r.State = mqttInflightPublishTerminal
-			x := &mqttOutboundExchange{
-				ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Gen: e.sess.gen,
-				Nonce: r.Lin, PI: pi, QoS: r.QoS, Phase: mqttExchangeTerminal,
-				AdmitTxn: mqttNewInflightNonce(), Tenure: mqttNewInflightNonce(),
+			x, _, err := e.asm.jsa.loadOutboundExchange(e.sess.id, e.asm.sessStreamEpoch, e.sess.gen, r.Lin)
+			if err != nil || x == nil || x.Phase != mqttExchangePublish {
+				t.Fatalf("fixture error: the admission left exchange %+v (%v)", x, err)
 			}
-			if r.QoS == 2 {
-				x.Phase = mqttExchangeRejected
-			}
+			x.Phase = mqttExchangeTerminal
 			if err := mqttValidateInflightShape(r); err != nil {
 				t.Fatal(err)
 			}

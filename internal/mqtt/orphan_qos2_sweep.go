@@ -1,22 +1,21 @@
 // Reaping orphaned QoS 2 state, and finishing the teardowns that strand it.
 //
-// Three durable structures outlive the session that created them when a broker
+// Two durable structures outlive the session that created them when a broker
 // dies in the wrong window, and nothing else ever revisits them:
 //
 //   - an inbound QoS 2 hold record on $MQTT_qos2in whose session record is gone,
-//     together with the sibling release claim that arbitrates it;
-//   - an outbound in-flight register whose session incarnation is gone; and
-//   - an orphaned $MQTT_PUBREL_* consumer on $MQTT_out.
+//     together with the sibling release claim that arbitrates it; and
+//   - an outbound in-flight register whose session incarnation is gone.
 //
-// None of them loses a message BY ACCUMULATING. A stale `discarded` marker among them
+// Neither loses a message BY ACCUMULATING. A stale `discarded` marker among them
 // no longer fences a LATER exchange's
 // hold either: the marker records the fence its writer was entitled to destroy, so a
 // PUBREL whose hold sits above it reaps the marker and proceeds (issue #66). This file's own
 // retirement of a marker (hold first, then the marker) is likewise bounded to the exact
 // record it observed. What follows converges the accumulation; the one direction it still
 // does not cover is a live remote generation whose record this pass never sees (issue #40).
-// All three accumulate. This file converges them, and it converges the fourth
-// thing that would otherwise pin the other three in place: a teardown marker whose
+// Both accumulate. This file converges them, and it converges the third
+// thing that would otherwise pin the other two in place: a teardown marker whose
 // broker died after claiming the record. sess_teardown.go promises such a marker is
 // finished by the next CONNECT that can interpret the record or by the orphan sweep —
 // and for a reserved-namespace record, which every CONNECT refuses, this pass is the
@@ -57,12 +56,6 @@
 // listed BEFORE that walk, so a resource created between the two is never
 // classified from a snapshot that predates it, and local in-memory sessions count
 // as references so the create-before-save window is covered on this broker.
-//
-// The PUBREL consumer class is the exception, and it is licensed by a positive fact
-// instead: its name's RETIRED ownership record, written only in the batch that
-// authorizes its deletion and never reversed. That record is also how the class is
-// discovered, so it takes no reference walk, no grace and no $MQTT_out listing. See
-// deleteOrphanPubRelConsumers.
 //
 // # Nothing here subtracts two timestamps
 //
@@ -164,16 +157,6 @@ var (
 	// tick deletes. It bounds MUTATIONS only: the session-reference scan that authorizes a
 	// deletion is never capped (invariant 13).
 	mqttInflightSweepMutationBudget = 256
-
-	// mqttPubRelSweepAllowance bounds how many RETIRED PUBREL names ONE pass hands to the
-	// PUBREL arm. Each costs a session-record read and a consumer lookup (and a delete when
-	// the consumer is there) whatever the outcome — a long-retired name's lookup is
-	// NotFound, and those names are permanent — so the allowance is the arm's per-pass
-	// bound on round trips. The in-flight walk STOPS at it rather than discarding the
-	// overflow, so its sequence cursor resumes at the first name not yet handed on and the
-	// bound is a rotation, not a truncation: every RETIRED name is revisited once per
-	// rotation of that walk.
-	mqttPubRelSweepAllowance = 128
 )
 
 // sweepOrphanedQoS2State reconciles abandoned teardowns and the durable QoS 2 state
@@ -203,7 +186,7 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 	// not reference was already unreferenced when it was listed; the reverse order
 	// would classify a resource created after the walk.
 	inbound, ierr := as.collectInboundQoS2Candidates(s)
-	inflight, markers, pubRels, flerr := as.collectInflightCandidates(s)
+	inflight, markers, flerr := as.collectInflightCandidates(s)
 
 	// (3) One authoritative, COMPLETE reference set. Anything indeterminate here
 	// aborts every destructive phase below, because all of them act on absence.
@@ -248,16 +231,6 @@ func (as *mqttAccountSessionManager) sweepOrphanedQoS2State(s *Server) {
 			"other session's state is unaffected and keeps being reclaimed", refused)
 	}
 
-	// PUBREL durables under a RETIRED name, discovered by the in-flight walk above from
-	// the name's ownership record — never from a $MQTT_out listing, whose cost grew with
-	// every consumer on the stream. A delayed CREATE can resurrect a consumer under a spent
-	// name, and nothing else revisits one; it holds its interest-retained PUBRELs forever.
-	//
-	// It does not read the reference set: the RETIRED record is its licence. It runs after the
-	// reference walk only because a failed walk ends the pass, which is the conservative direction.
-	if flerr == nil {
-		as.deleteOrphanPubRelConsumers(s, pubRels)
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -291,15 +264,6 @@ func (as *mqttAccountSessionManager) qos2SweepByteLimit() int64 {
 		return *as.testQoS2SweepByteLimit
 	}
 	return mqttQoS2SweepByteBudget
-}
-
-func (as *mqttAccountSessionManager) pubRelAllowance() int {
-	as.mu.RLock()
-	defer as.mu.RUnlock()
-	if as.testPubRelAllowance != nil {
-		return *as.testPubRelAllowance
-	}
-	return mqttPubRelSweepAllowance
 }
 
 func (as *mqttAccountSessionManager) qos2SweepRecordLimit() int {
@@ -489,10 +453,9 @@ func (as *mqttAccountSessionManager) adoptAbandonedTeardowns(s *Server) {
 		}
 		// Every deletion target is validated for the SAME reason the generation is, and it is
 		// easy to miss because the generation check looks like it covers the record.
-		// mqttTeardownTargetFromRecord copies ps.PubRel.Durable VERBATIM and the adoption
-		// deletes that consumer — so a record naming a durable that is not this
-		// session's would delete another session's $MQTT_out consumer, taking its
-		// interest-retained copies with it. A record is not a trusted input here any
+		// mqttTeardownTargetFromRecord copies the consumer names VERBATIM and the adoption
+		// deletes those consumers, so a record naming a durable that is not this session's
+		// would delete another session's consumer, taking its interest with it. A record is not a trusted input here any
 		// more than it is in buildSessionRefs, which applies exactly these checks.
 		if verr := mqttValidateTeardownTargets(ps, idHash); verr != nil {
 			s.Warnf("MQTT teardown adoption: refusing to adopt the teardown on %q: %v", smsg.Subject, verr)
@@ -682,13 +645,13 @@ func mqttValidateSessionRecord(ps *mqttPersistedSession, idHash string) error {
 // mqttValidateTeardownTargets checks that every durable a teardown adoption would
 // DELETE actually belongs to the session whose record names it.
 //
-// mqttTeardownTargetFromRecord copies `Cons`, `Drains` and `PubRel` durable names
+// mqttTeardownTargetFromRecord copies `Cons` and `Drains` durable names
 // verbatim, and deleteTeardownTargets deletes all of them. A record naming another live session's
 // durable — malformed, tampered, or written by a future broker — would therefore have that consumer
 // deleted, and on the interest-retained streams its undelivered messages go with it.
 //
 // Every name here is bound to its session: a plain session durable is
-// "<idHash>_<nuid>", and the PUBREL durable is fully derived from (idHash, generation).
+// "<idHash>_<nuid>".
 // The shared group durables are NOT checked here and do
 // not need to be — a teardown deletes none of them by name: the generation's ACQUISITIONS
 // are released from its sealed acquisition ledger, and the group record's arbitrated
@@ -712,11 +675,6 @@ func mqttValidateTeardownTargets(ps *mqttPersistedSession, idHash string) error 
 		}
 		if !strings.HasPrefix(pd.Cons.Durable, durPrefix) {
 			return fmt.Errorf("record names drain consumer %q for subscription %q, which is not this session's", pd.Cons.Durable, sid)
-		}
-	}
-	if ps.PubRel != nil {
-		if _, _, want := mqttPubRelNames(idHash, ps.Gen); ps.PubRel.Durable != want {
-			return fmt.Errorf("record names PUBREL consumer %q (want %q)", ps.PubRel.Durable, want)
 		}
 	}
 	return nil
@@ -1240,38 +1198,29 @@ type mqttInflightMarkerCandidate struct {
 }
 
 // collectInflightCandidates walks $MQTT.inflight.> once and returns every register it
-// could attribute to an (idHash, generation) pair, every unsent marker, and every PUBREL
-// consumer name whose ownership record is RETIRED.
+// could attribute to an (idHash, generation) pair, and every unsent marker.
 //
 // Bounded by the same per-tick record budget as the inbound walk, and with the same
 // wrapping cursor, for the same reason: an account with a large leaked history must
 // not move it all in one pass. There is no byte budget because a register is a small
 // fixed-shape record — unlike a hold, which carries a PUBLISH payload.
-//
-// It also stops once it has admitted the pass's PUBREL allowance. Each admitted name
-// costs the PUBREL arm a round trip whatever its outcome, so the allowance is that arm's
-// per-pass bound; and the cursor must never pass a RETIRED name the arm was not handed,
-// or a static run of them longer than the allowance would have its tail skipped on every
-// rotation.
-func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mqttInflightCandidate, []*mqttInflightMarkerCandidate, []*mqttPubRelCandidate, error) {
+func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mqttInflightCandidate, []*mqttInflightMarkerCandidate, error) {
 	si, err := as.jsa.lookupStream(mqttSessStreamName)
 	if err != nil {
 		if isErrorOtherThan(err, JSStreamNotFoundErr) {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	if si == nil || si.State.Msgs == 0 || si.State.LastSeq < si.State.FirstSeq {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	start := as.inflightSweepStart(si.State.FirstSeq, si.State.LastSeq)
 	recordLimit := as.qos2SweepRecordLimit()
-	pubRelLimit := as.pubRelAllowance()
 
 	filter := mqttInflightStreamSubjectPrefix + ">"
 	out := make([]*mqttInflightCandidate, 0, 16)
 	var markers []*mqttInflightMarkerCandidate
-	var pubRels []*mqttPubRelCandidate
 	records := 0
 	// Unattributable registers are counted and reported once per pass, with the first one
 	// as a sample: a store holding a retired subject shape would otherwise write one line
@@ -1297,7 +1246,7 @@ func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mq
 			smsg, err := as.jsa.loadNextMsgFromSeq(mqttSessStreamName, filter, seq)
 			if err != nil {
 				if isErrorOtherThan(err, JSNoMessageFoundErr) {
-					return nil, nil, nil, err
+					return nil, nil, err
 				}
 				break
 			}
@@ -1326,13 +1275,7 @@ func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mq
 				// outcomes an unbounded one. The cost is that a client with many outcomes
 				// reaches its registers over more passes, which is the bounded behaviour
 				// the sweep is built on.
-				//
-				// One class among them IS read for this sweep: a PUBREL name's RETIRED
-				// ownership, which is the PUBREL arm's whole licence and so its discovery.
-				if cand := as.pubRelCandidateFromOwnership(s, smsg); cand != nil {
-					pubRels = append(pubRels, cand)
-				}
-				if records >= recordLimit || len(pubRels) >= pubRelLimit {
+				if records >= recordLimit {
 					exhausted = true
 					break
 				}
@@ -1387,9 +1330,9 @@ func (as *mqttAccountSessionManager) collectInflightCandidates(s *Server) ([]*mq
 		s.Warnf("MQTT orphaned QoS 2 sweep: retaining %d unattributable in-flight register(s) this pass, the first on %q at sequence %d: %v",
 			unattributable, firstUnattributable, firstUnattributableSeq, firstUnattributableErr)
 	}
-	s.Debugf("MQTT orphaned QoS 2 sweep: in-flight register scan visited %d record(s), %d candidate(s), %d unsent marker(s), %d retired PUBREL name(s)",
-		records, len(out), len(markers), len(pubRels))
-	return out, markers, pubRels, nil
+	s.Debugf("MQTT orphaned QoS 2 sweep: in-flight register scan visited %d record(s), %d candidate(s), %d unsent marker(s)",
+		records, len(out), len(markers))
+	return out, markers, nil
 }
 
 // reconcileOrphanMarkers is the sweep's arm of operation "reap" for unsent markers
@@ -1605,148 +1548,4 @@ func (as *mqttAccountSessionManager) qos2ClaimUnchanged(claimSubject string, wan
 		return want == nil && cur == nil
 	}
 	return cur.State == want.State && cur.Gen == want.Gen
-}
-
-// ---------------------------------------------------------------------------
-// PUBREL durables
-// ---------------------------------------------------------------------------
-
-// mqttPubRelCandidate is one PUBREL consumer name whose ownership record the in-flight
-// walk read as RETIRED: the name is spent, so a consumer standing under it is an orphan by
-// the ownership record's own contract, and the record is this arm's licence.
-type mqttPubRelCandidate struct {
-	durable string
-	idHash  string
-	gen     string
-	seq     uint64 // the ownership record's sequence, for diagnostics
-}
-
-// pubRelCandidateFromOwnership returns the PUBREL candidate an in-flight record names, or
-// nil. Only a RETIRED `own.out` record of this epoch, filed under exactly its own name's
-// subject and naming a PUBREL durable, is one. A body that fails any of those checks is
-// REFUSED and reported, never acted on and never migrated: it is a shape no supported
-// writer emits, so nothing about it can be a licence.
-func (as *mqttAccountSessionManager) pubRelCandidateFromOwnership(s *Server, smsg *StoredMsg) *mqttPubRelCandidate {
-	if !strings.HasPrefix(smsg.Subject, mqttOutboundRecordSubjectPrefix()+mqttNameOwnClassTk+"."+string(mqttOwnedStreamOut)+".") {
-		return nil // not a $MQTT_out name's ownership
-	}
-	// The manager's epoch, never the body's: a record of another epoch is not this one's
-	// licence.
-	o, derr := mqttDecodeNameOwnershipAnyClient(smsg.Data, as.sessStreamEpoch)
-	if derr != nil {
-		s.Warnf("MQTT orphaned QoS 2 sweep: refusing the name-ownership record on %q at sequence %d: %v",
-			smsg.Subject, smsg.Sequence, derr)
-		return nil
-	}
-	// The subject carries only a hash of the name, so a body is about the name it is filed
-	// under only if that name hashes back to exactly this subject. Anything else would let
-	// one name's RETIRED record license another's delete.
-	if o.Stream != mqttOwnedStreamOut || smsg.Subject != mqttNameOwnershipSubject(o.Stream, o.Name) {
-		s.Warnf("MQTT orphaned QoS 2 sweep: refusing the name-ownership record on %q at sequence %d: "+
-			"it names %q on %q, which is not filed there", smsg.Subject, smsg.Sequence, o.Name, o.Stream)
-		return nil
-	}
-	idHash, gen, perr := mqttParsePubRelDurable(o.Name)
-	if perr != nil {
-		s.Warnf("MQTT orphaned QoS 2 sweep: refusing the name-ownership record on %q at sequence %d: %q: %v",
-			smsg.Subject, smsg.Sequence, o.Name, perr)
-		return nil
-	}
-	if o.State != mqttNameOwnRetired {
-		return nil // LIVE: an obligation may still depend on the name
-	}
-	return &mqttPubRelCandidate{durable: o.Name, idHash: idHash, gen: gen, seq: smsg.Sequence}
-}
-
-// deleteOrphanPubRelConsumers deletes the consumers standing under RETIRED PUBREL names.
-//
-// THE RETIRED OWNERSHIP RECORD IS THE LICENCE, and it alone (issue #107 §5.1 point 5, Codex
-// consults 12 and 14 finding 2). RETIRED is reached SOLELY through opAuthorizeDeletion's
-// atomic batch, which in the same commit authorizes the resource's deletion, which requires
-// every hold released and a route's disposal decision; and it is irreversible for the
-// epoch, so the name is spent and never reused and a delete cannot reach a successor. The
-// record was read by the walk that discovered the name and is not re-read here: no
-// supported transition revokes it.
-//
-// That is also why this arm has no quarantine, no reference gate and no instance
-// fingerprint. Those protect a CONSTRUCTION window — a consumer provisioned before the
-// record that names it — and a spent name has none: it can never go LIVE again, admission
-// is refused against it, and nothing may adopt a consumer standing under it. A consumer a
-// delayed CREATE resurrects under it is therefore eligible for deletion the first time a pass
-// reaches the name, and a later one on a later rotation. The delete itself is paced (issue
-// #212): a pass that finds no slot leaves it standing for a later rotation.
-//
-// LIVE-owned and ownerless PUBREL consumers are never candidates: LIVE means an obligation
-// may still depend on the name (issue #40 lets a previous owner keep serving), and a MISSING
-// record is withheld, never read as permission.
-func (as *mqttAccountSessionManager) deleteOrphanPubRelConsumers(s *Server, candidates []*mqttPubRelCandidate) {
-	for _, cand := range candidates {
-		// (1) The session record, as a conservative VETO. RETIRED already rules out a
-		// legitimate use, but a record that still names this generation or this durable is
-		// one this pass declines to argue with; an unreadable or malformed one is not
-		// evidence that nothing names it.
-		ps, _, serr := as.loadFenceSession(cand.idHash)
-		if serr != nil {
-			continue
-		}
-		if ps != nil {
-			if verr := mqttValidateSessionRecord(ps, cand.idHash); verr != nil {
-				continue
-			}
-			if ps.Gen == cand.gen {
-				continue
-			}
-			if ps.PubRel != nil && ps.PubRel.Durable == cand.durable {
-				continue
-			}
-		}
-
-		// (2) Is a consumer standing under the name, and is it ours to judge? NotFound is the
-		// usual case for a long-retired name and means there is nothing to do; any other
-		// failure retries on the next rotation. A consumer whose config does not match its
-		// own name cannot be attributed to the delivery path the name describes.
-		ci, lerr := as.jsa.lookupConsumer(mqttOutStreamName, cand.durable)
-		if lerr != nil || ci == nil || ci.Config == nil {
-			continue
-		}
-		if verr := mqttValidatePubRelNames(ci.Config, cand.idHash, cand.gen); verr != nil {
-			s.Warnf("MQTT orphaned QoS 2 sweep: retaining PUBREL consumer %q: %v", cand.durable, verr)
-			continue
-		}
-
-		// (3) Only now.
-		// PACED (issue #212): a refused delete is skipped; the rotation revisits the candidate.
-		if _, derr := as.jsa.deleteConsumer(mqttOutStreamName, cand.durable, false, mqttDeletePaced); isDeletePaced(derr) {
-			s.Debugf("MQTT orphaned QoS 2 sweep: left PUBREL consumer %q for a later rotation: "+
-				"background consumer deletes are paced", cand.durable)
-			continue
-		} else if isErrorOtherThan(derr, JSConsumerNotFoundErr) {
-			s.Warnf("MQTT orphaned QoS 2 sweep: unable to delete orphaned PUBREL consumer %q: %v", cand.durable, derr)
-			continue
-		}
-		s.Debugf("MQTT orphaned QoS 2 sweep: deleted the PUBREL consumer standing under retired name %q", cand.durable)
-	}
-}
-
-// mqttParsePubRelDurable splits a PUBREL consumer durable back into the identity it
-// was built from ("$MQTT_PUBREL_<idHash>_<generation>"), requiring the exact shape
-// mqttPubRelNames produces. The separator is "_", which neither a hash nor a
-// generation can contain, so the split is unambiguous. Anything else is not ours
-// to judge.
-func mqttParsePubRelDurable(durable string) (idHash, gen string, err error) {
-	rest, ok := strings.CutPrefix(durable, mqttPubRelConsumerDurablePrefix)
-	if !ok {
-		return _EMPTY_, _EMPTY_, fmt.Errorf("durable does not carry the PUBREL consumer prefix")
-	}
-	if len(rest) != sysHashLen+1+mqttSessGenLen || rest[sysHashLen] != '_' {
-		return _EMPTY_, _EMPTY_, fmt.Errorf("durable does not have the PUBREL consumer shape")
-	}
-	idHash, gen = rest[:sysHashLen], rest[sysHashLen+1:]
-	if !mqttValidIDHashToken(idHash) {
-		return _EMPTY_, _EMPTY_, fmt.Errorf("durable carries a malformed client-ID hash token %q", idHash)
-	}
-	if !mqttValidSessGen(gen) {
-		return _EMPTY_, _EMPTY_, fmt.Errorf("durable carries a malformed incarnation generation token %q", gen)
-	}
-	return idHash, gen, nil
 }

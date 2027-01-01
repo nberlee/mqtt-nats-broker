@@ -1,6 +1,7 @@
 package wiki
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -339,7 +340,22 @@ func TestRepositoryDocsRenderAsWiki(t *testing.T) {
 	for _, page := range []string{"Architecture.md", "Conformance.md", "Authentication-and-authorization.md", "Provenance.md"} {
 		requirePage(t, out, page)
 	}
-	if _, ok := out["Conformance-Known-deviations.md"]; !ok {
-		t.Error("Conformance's Known deviations section is over budget today and was not split")
+	// The conformance document stays whole without a budget and splits its largest section off at one that it
+	// exceeds.
+	at := func(budget int) (conformance int, split bool) {
+		t.Helper()
+		out, err := Render(Config{Root: root, Repo: "nberlee/mqtt-nats-broker", SHA: testSHA, Budget: budget})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, split = out["Conformance-Known-deviations.md"]
+		return len(requirePage(t, out, "Conformance.md")), split
+	}
+	whole, split := at(math.MaxInt)
+	if split {
+		t.Error("Conformance's Known deviations section is split without a budget")
+	}
+	if _, split := at(whole - 1); !split {
+		t.Errorf("Conformance is over a budget of %d bytes and its Known deviations section was not split", whole-1)
 	}
 }

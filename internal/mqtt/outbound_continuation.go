@@ -132,7 +132,7 @@ const (
 	// mqttDutyWorkDiscardCleanup: an obligation that released its holds still has its canonical
 	// PUBREL (`rel`) or its own register standing; owed: delete them, the rel first.
 	mqttDutyWorkDiscardCleanup
-	// mqttDutyWorkDispose: a source or PUBREL consumer nothing decided about; owed: the
+	// mqttDutyWorkDispose: a source consumer nothing decided about; owed: the
 	// generation-discarded disposal decision.
 	mqttDutyWorkDispose
 )
@@ -274,7 +274,7 @@ func (jsa *mqttJSA) classifyResourceDuty(id, epoch, gen string, discarded bool, 
 			// resolvable once the resource exists, and nothing here reads the consumer.
 			return mqttDutyVerdict{
 				Disposition: mqttDutyMayResolve,
-				Why: "a source/PUBREL consumer is arbitrated by name ownership, not by a " +
+				Why: "a source consumer is arbitrated by name ownership, not by a " +
 					"materialization seal; the claim rode its provisioning batch and readiness " +
 					"for use is a live admission gate",
 			}
@@ -338,7 +338,7 @@ func (jsa *mqttJSA) classifyResourceDuty(id, epoch, gen string, discarded bool, 
 		// decision no route of it can take any more; recording it is owed.
 		return mqttDutyVerdict{
 			Disposition: mqttDutyOwesWork, Work: mqttDutyWorkDispose,
-			Why: "the source/PUBREL consumer's generation was discarded and nothing recorded its end",
+			Why: "the source consumer's generation was discarded and nothing recorded its end",
 		}
 	}
 	if mqttResourceLogicalUseKind(r.Kind) && r.Disposal == nil {
@@ -347,14 +347,14 @@ func (jsa *mqttJSA) classifyResourceDuty(id, epoch, gen string, discarded bool, 
 		// disposal decision is the route's, and until it stands the cleanup is not actionable.
 		return mqttDutyVerdict{
 			Disposition: mqttDutyWithheld,
-			Why: "nothing depends on the source/PUBREL consumer, but no route has disposed of it: " +
+			Why: "nothing depends on the source consumer, but no route has disposed of it: " +
 				"it is serving, and an idle consumer is not an ended one",
 		}
 	}
 	why := "nothing depends on the resource and its provisioning is sealed, so the " +
 		"authorizing CAS is owed"
 	if mqttResourceLogicalUseKind(r.Kind) {
-		why = "a route disposed of the source/PUBREL consumer and nothing depends on it, so " +
+		why = "a route disposed of the source consumer and nothing depends on it, so " +
 			"authorizing deletion — which RETIRES its physical name and makes any late create a " +
 			"harmless orphan — is owed"
 	}

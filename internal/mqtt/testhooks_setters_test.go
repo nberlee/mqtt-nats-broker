@@ -475,16 +475,6 @@ func setMQTTTestSessStoreResultHook(h func(sess *mqttSession, resp *JSPubAckResp
 	return mqttTestRestoreOnce(func() { mqttTestSessStoreResultHookV.Store(prev) })
 }
 
-func setMQTTTestPubRelWriteBlock(h func()) func() {
-	prev := mqttTestPubRelWriteBlockV.Load()
-	if h == nil {
-		mqttTestPubRelWriteBlockV.Store(nil)
-	} else {
-		mqttTestPubRelWriteBlockV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestPubRelWriteBlockV.Store(prev) })
-}
-
 func setMQTTTestRetainedFlushBlock(h func([]*subscription)) func() {
 	prev := mqttTestRetainedFlushBlockV.Load()
 	if h == nil {
@@ -503,16 +493,6 @@ func setMQTTTestLoadNextMsgHook(h func(stream, subject string, seq uint64) error
 		mqttTestLoadNextMsgHookV.Store(&h)
 	}
 	return mqttTestRestoreOnce(func() { mqttTestLoadNextMsgHookV.Store(prev) })
-}
-
-func setMQTTTestLoadMsgHook(h func(stream string, seq uint64) error) func() {
-	prev := mqttTestLoadMsgHookV.Load()
-	if h == nil {
-		mqttTestLoadMsgHookV.Store(nil)
-	} else {
-		mqttTestLoadMsgHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestLoadMsgHookV.Store(prev) })
 }
 
 func setMQTTTestDeleteMsgHook(h func(stream string, seq uint64) error) func() {

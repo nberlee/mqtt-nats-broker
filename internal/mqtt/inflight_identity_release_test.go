@@ -140,7 +140,7 @@ func TestInflightIdentityReleaseContract(t *testing.T) {
 		ourSeq  = uint64(41)
 	)
 	ours := func() *mqttInflightRecord {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 2, Nonce: mqttNewInflightNonce()})
+		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: mqttNewInflightNonce()})
 	}
 
 	for _, tc := range []struct {
@@ -182,7 +182,7 @@ func TestInflightIdentityReleaseContract(t *testing.T) {
 		{
 			name: "identity MISMATCH preserves the occupant",
 			occupants: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_other", Seq: 12345, QoS: 2, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_other", Seq: 12345, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 901,
 			}},
 			want: mqttInflightAlreadyGone,
@@ -193,7 +193,7 @@ func TestInflightIdentityReleaseContract(t *testing.T) {
 		{
 			name: "a LATER exchange on the same identifier is preserved too",
 			occupants: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq + 1, QoS: 2, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq + 1, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 902,
 			}},
 			want:    mqttInflightAlreadyGone,
@@ -268,7 +268,7 @@ func TestInflightIdentityReleaseSparesAReusedSequence(t *testing.T) {
 		// subject. Addressing by subject cannot reach it.
 		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
 			victimSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 9, Dur: "$MQTT_victim", Seq: 77,
-				QoS: 2, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
+				QoS: 1, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
 		}, nil)
 
 		if got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, ourSubject, ourDur, ourSeq); got != mqttInflightAlreadyGone {
@@ -284,7 +284,7 @@ func TestInflightIdentityReleaseSparesAReusedSequence(t *testing.T) {
 		as := &mqttAccountSessionManager{}
 		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
 			ourSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_victim", Seq: 77,
-				QoS: 2, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
+				QoS: 1, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
 		}, nil)
 
 		if got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, ourSubject, ourDur, ourSeq); got != mqttInflightAlreadyGone {
@@ -374,7 +374,7 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			subjects:  map[string]uint64{ourSubject: 1},
 			watermark: 100,
 			loaded: map[string]testInflightOccupant{ourSubject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 90,
 			}},
 		}
@@ -396,11 +396,11 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			watermark: 100,
 			loaded: map[string]testInflightOccupant{
 				ourSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41,
-					QoS: 2, Nonce: mqttNewInflightNonce()}), seq: 90},
+					QoS: 1, Nonce: mqttNewInflightNonce()}), seq: 90},
 				// Written after the enumeration took its watermark: enumerated, but not
 				// this pass's to destroy.
 				lateSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 8, Dur: "$MQTT_abc", Seq: 42,
-					QoS: 2, Nonce: mqttNewInflightNonce()}), seq: 900},
+					QoS: 1, Nonce: mqttNewInflightNonce()}), seq: 900},
 			},
 		}
 		env.install(t, as)
@@ -420,7 +420,7 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			subjects:  map[string]uint64{ourSubject: 1},
 			watermark: 0,
 			loaded: map[string]testInflightOccupant{ourSubject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 90,
 			}},
 		}
@@ -514,7 +514,7 @@ func TestInflightIdentityReleaseFollowsARewrite(t *testing.T) {
 	// own twins below.
 	nonce := mqttNewInflightNonce()
 	rec := func() *mqttInflightRecord {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 2, Nonce: nonce})
+		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: nonce})
 	}
 
 	as := &mqttAccountSessionManager{}
@@ -602,7 +602,7 @@ func TestInflightIdentityReleasePreservesASuccessor(t *testing.T) {
 		ourDur  = "$MQTT_abc"
 		ourSeq  = uint64(41)
 	)
-	ours := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 2, Nonce: mqttNewInflightNonce()})
+	ours := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: mqttNewInflightNonce()})
 	newAllocation := *ours
 	newAllocation.Nonce = mqttNewInflightNonce()
 	retransmitted := *ours
@@ -654,7 +654,7 @@ func TestInflightIdentityReleaseIsBoundToThePersistedRequest(t *testing.T) {
 		ourSeq  = uint64(41)
 	)
 	nonce := mqttNewInflightNonce()
-	atK := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 2, Nonce: nonce})
+	atK := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: nonce})
 	atK1 := *atK
 	atK1.Acq = atK.Acq + 1
 	relK := &mqttPersistedDrainRelease{Subject: subject, Nonce: nonce, Acq: atK.Acq}
@@ -782,7 +782,7 @@ func TestReapIncarnationRegistersResamplesAZeroWatermark(t *testing.T) {
 		env := &testReapEnv{
 			subjects: map[string]uint64{subject: 1},
 			loaded: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2,
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
 					Nonce: mqttNewInflightNonce()}), seq: 90,
 			}},
 		}
@@ -924,7 +924,7 @@ func TestReapIncarnationRegistersPipelinesUnderItsCap(t *testing.T) {
 		subject := mqttInflightSubject(idHash, gen, uint16(i))
 		env.subjects[subject] = 1
 		env.loaded[subject] = testInflightOccupant{
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 2,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: uint64(1000 + i),
 		}
@@ -1004,7 +1004,7 @@ func TestReapIncarnationRegistersAggregatesFailures(t *testing.T) {
 		subject := mqttInflightSubject(idHash, gen, uint16(i))
 		env.subjects[subject] = 1
 		env.loaded[subject] = testInflightOccupant{
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 2,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: uint64(1000 + i),
 		}
@@ -1080,7 +1080,7 @@ func TestFinalizeDrainDeliveryReleasesByIdentifierAndHoldsOnAmbiguity(t *testing
 				// happened by then, which is what the assertion checks.
 				return nil, nil, fmt.Errorf("test: indeterminate confirming read")
 			}
-			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 2,
+			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
 				Nonce: nonce}), &StoredMsg{Sequence: 90, Subject: subject}, nil
 		}
 		as.testInflightDelete = func(seq uint64) error {
@@ -1113,7 +1113,7 @@ func TestFinalizeDrainDeliveryReleasesByIdentifierAndHoldsOnAmbiguity(t *testing
 		as.mu.Lock()
 		as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
 			loads++
-			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 2,
+			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
 				Nonce: mqttNewInflightNonce()}), &StoredMsg{Sequence: 90, Subject: subject}, nil
 		}
 		as.testInflightDelete = func(seq uint64) error {
@@ -1169,7 +1169,7 @@ func TestReapIncarnationRegistersTargetsTheLoadedSequence(t *testing.T) {
 		subjects:  map[string]uint64{subject: 1},
 		watermark: 1_000_000,
 		loaded: map[string]testInflightOccupant{subject: {
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: 100, // S, what the load reports
 		}},
@@ -1181,7 +1181,7 @@ func TestReapIncarnationRegistersTargetsTheLoadedSequence(t *testing.T) {
 	// fixture discriminate rather than merely pass.
 	as.mu.Lock()
 	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2,
+		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
 			Nonce: mqttNewInflightNonce()}), &StoredMsg{Sequence: 200, Subject: subject}, nil
 	}
 	as.mu.Unlock()
@@ -1220,7 +1220,7 @@ func TestInflightDestructivePathsBindPIToSubject(t *testing.T) {
 	subject := mqttInflightSubject(idHash, gen, 7)
 	// Body says PI 9; the subject says 7. (Dur, Seq) match, so a check on those alone
 	// would delete it.
-	inconsistent := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 9, Dur: ourDur, Seq: ourSeq, QoS: 2,
+	inconsistent := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 9, Dur: ourDur, Seq: ourSeq, QoS: 1,
 		Nonce: mqttNewInflightNonce()})
 
 	t.Run("the release refuses it", func(t *testing.T) {
@@ -1317,7 +1317,7 @@ func TestStoreInflightRegisterRefusesAMismatchedOccupant(t *testing.T) {
 	e.sess.mu.Lock()
 	e.sess.last_pi = 41
 	e.sess.mu.Unlock()
-	mismatched := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 43, Dur: dur, Seq: 999, QoS: 2,
+	mismatched := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 43, Dur: dur, Seq: 999, QoS: 1,
 		// issue #90: a cancellation carries its written provenance; this one is an occupant CAS.
 		Nonce: mqttNewInflightNonce(), Cancelled: true, CancelOrigin: mqttCancelOriginOccupant})
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 42)
@@ -1332,7 +1332,7 @@ func TestStoreInflightRegisterRefusesAMismatchedOccupant(t *testing.T) {
 		t.Fatalf("expected the allocation to land on 42, got pi=%d isNew=%v", pi, isNew)
 	}
 
-	if e.sess.testStoreRegister(e.c, pi, 2, dur, 500, e.nonceOf(pi)) {
+	if e.sess.testStoreRegister(e.c, pi, 1, dur, 500, e.nonceOf(pi)) {
 		t.Fatal("an identifier occupied by a record whose body names a DIFFERENT identifier " +
 			"must be refused: the record is unreadable by recovery's own rule, and reaping it " +
 			"here would free this identifier on evidence about another one")
@@ -1400,7 +1400,7 @@ func TestInflightLiveOwnerContentionNeedsAnOwnershipPredicate(t *testing.T) {
 		t.Fatalf("the allocation must be new and carry a nonce: pi=%d isNew=%v nonce=%q", pi, isNew, nonce)
 	}
 	testOpenStoreCustody(t, sessA, pi)
-	if !sessA.testStoreRegister(a.asm.jsa.c, pi, 2, dur, 500, nonce) {
+	if !sessA.testStoreRegister(a.asm.jsa.c, pi, 1, dur, 500, nonce) {
 		t.Fatal("A's register must persist: without it there is no contended object")
 	}
 	subject := mqttInflightSubject(sessA.idHash, sessA.gen, pi)
@@ -1519,7 +1519,7 @@ func TestDrainAmbiguityStaysWhenTheSurvivorIsOnAnotherPI(t *testing.T) {
 	scanOn := func(pi uint16) map[string][]mqttRecoveredInflightReg {
 		return map[string][]mqttRecoveredInflightReg{
 			"single": {{
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 2,
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
 					Nonce: mqttNewInflightNonce()}),
 				seq: regSeq,
 			}},
@@ -1597,16 +1597,16 @@ func TestDrainAmbiguityStaysWhenTheSurvivorIsOnAnotherPI(t *testing.T) {
 
 // testPlantMismatchedRegister occupies pi's subject with a record that is valid in every
 // respect EXCEPT that its body names a different identifier, and returns the sequence it
-// landed on. terminal marks it Retired or Cancelled, which is what selects between a
-// reconciliation arm that overwrites and one that reads it as already resolved.
+// landed on. cancelled is what selects between a reconciliation arm that overwrites and one that
+// reads it as already resolved.
 func testPlantMismatchedRegister(t *testing.T, e *testInflightEnv, pi uint16, dur string,
-	sseq uint64, nonce string, retired, cancelled bool) (string, uint64) {
+	sseq uint64, nonce string, cancelled bool) (string, uint64) {
 
 	t.Helper()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	plant := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish,
-		PI: pi + 1, Dur: dur, Seq: sseq, QoS: 2, Nonce: nonce,
-		Claim: e.sess.regClaim, Retired: retired, Cancelled: cancelled,
+		PI: pi + 1, Dur: dur, Seq: sseq, QoS: 1, Nonce: nonce,
+		Claim: e.sess.regClaim, Cancelled: cancelled,
 	})
 	if cancelled {
 		plant.CancelOrigin = mqttCancelOriginOccupant // issue #90: a cancellation carries its provenance
@@ -1637,43 +1637,6 @@ func testRequireUntouchedPlant(t *testing.T, e *testInflightEnv, subject, nonce 
 	}
 }
 
-// TestMarkInflightRegisterRetiredRefusesAMismatchedOccupant covers site 1 of the family.
-//
-// A retirement says "this exchange is past PUBREC" about ONE identifier. Written over a
-// record whose body names another, it both destroys evidence the reader was preserving and
-// asserts the fact under the wrong identifier. Fail closed: the caller keeps the PUBREL, so
-// the exchange stays recoverable, which is the outcome a lost retirement is designed for.
-func TestMarkInflightRegisterRetiredRefusesAMismatchedOccupant(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		retired bool
-	}{
-		{"the arm that would OVERWRITE it", false},
-		{"the arm that would read it as ALREADY retired", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := testNewInflightEnv(t, "client-retire-"+strconv.FormatBool(tc.retired))
-			dur := e.sess.idHash + "_" + nuid.Next()
-			nonce := mqttNewInflightNonce()
-			subject, seq := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, tc.retired, false)
-
-			// A STALE expected sequence, so the first CAS is rejected and the
-			// reconciliation read runs. This is the real shape: regSeq is the sequence
-			// the register was stored at, and a peer's rewrite moves it.
-			got, ok := e.sess.markInflightRegisterRetired(e.c, 42, dur, 500, seq+7, nonce)
-			if ok {
-				t.Errorf("the retirement was reported durable at %d against a record naming a "+
-					"different identifier: the caller will now acknowledge its PUBREL away", got)
-			}
-			if got != 0 {
-				t.Errorf("a refused retirement returned sequence %d", got)
-			}
-			testRequireUntouchedPlant(t, e, subject, nonce, 43)
-		})
-	}
-}
-
 // TestMarkInflightRegisterCancelledRefusesAMismatchedOccupant covers site 2.
 //
 // A cancellation tombstone is one of two facts that let a resume FREE an identifier rather
@@ -1697,7 +1660,7 @@ func TestMarkInflightRegisterCancelledRefusesAMismatchedOccupant(t *testing.T) {
 			e := testNewInflightEnv(t, "client-cancel-"+strconv.FormatBool(tc.cancelled))
 			dur := e.sess.idHash + "_" + nuid.Next()
 			nonce := mqttNewInflightNonce()
-			subject, seq := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, false, tc.cancelled)
+			subject, seq := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, tc.cancelled)
 
 			if _, err := e.sess.markInflightRegisterCancelled(e.c, 42, dur, 500, seq+7, nonce, mqttTestLicence(e.sess, nil)); err == nil {
 				t.Error("the cancellation was reported durable against a record naming a different " +
@@ -1731,7 +1694,7 @@ func TestMarkInflightRegisterCancelledPendingRefusesAMismatchedOccupant(t *testi
 			e := testNewInflightEnv(t, "client-pending-"+strconv.FormatBool(tc.cancelled))
 			dur := e.sess.idHash + "_" + nuid.Next()
 			nonce := mqttNewInflightNonce()
-			subject, _ := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, false, tc.cancelled)
+			subject, _ := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, tc.cancelled)
 
 			rc := mqttRegCancellation{pi: 42, nonce: nonce, durable: dur, sseq: 500, reply: testInflightAckSubject(dur, 500, 1)}
 			if err := e.sess.markInflightRegisterCancelledPending(e.c, rc, mqttTestLicence(e.sess, nil)); err == nil {
@@ -1929,7 +1892,7 @@ func TestFinalizeDrainDeliveryRefusesAfterAClearRemintsTheGeneration(t *testing.
 			PI:    pi,
 			Dur:   jsDur,
 			Seq:   sourceSeq,
-			QoS:   2,
+			QoS:   1,
 			Nonce: "nnnnnnnnnnnnnnnnnnnnnn",
 		}), &StoredMsg{Subject: freshSubject, Sequence: freshSeq}, nil
 	}

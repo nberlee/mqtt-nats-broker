@@ -83,8 +83,8 @@ func (sess *mqttSession) admissionContinuityLocked(dur string, seq uint64) *mqtt
 }
 
 // installAdmissionContinuityLocked records the continuity of an abandoned admission whose attempt
-// the ledger reports landed or unsettled. The source-backed classes only (ordinary and shared): a retained copy
-// has no source delivery to refuse.
+// the ledger reports landed or unsettled. Shared deliveries that name a source only: a retained copy has no
+// source delivery to refuse.
 //
 // It takes the abandoned allocation's identity by value (its source delivery (dur, seq), nonce,
 // lineage and whether it is a retained copy), never the pending entry: the entry is untracked by
@@ -207,7 +207,7 @@ func (sess *mqttSession) runAdmissionContinuityUnit(gen string, c *mqttAdmission
 				}
 			}
 		case x != nil && x.Phase == mqttExchangePublish && rec != nil && rec.Nonce == c.nonce &&
-			rec.State == mqttInflightPublish && rec.ActionToken == _EMPTY_ && !rec.Retired:
+			rec.State == mqttInflightPublish && rec.ActionToken == _EMPTY_:
 			// The withdrawal is the NEXT unit's step (its own row's bound); the op re-reads and
 			// the write boundary re-checks everything, including the standing marker.
 			c.withdrawDue, again = true, true

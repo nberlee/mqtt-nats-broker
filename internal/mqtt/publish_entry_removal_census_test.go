@@ -63,13 +63,13 @@ var removalBacking = map[removalClass][]string{
 	removalCancelledPlaceholder: {"TestMQTTInflightConsumerPurgeSecuresCancellationsAuthority"},
 	removalProvenUnsent:         {"TestMarkerStandingRemovalInstallsNoBinding"},
 	removalAbandonmentHandBack:  {"TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier", "TestUnitCAbandonedAckHandler"},
-	removalRecoveryOwner:        {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLateRefusedPubRecAfterColdPeerResume"},
+	removalRecoveryOwner:        {"TestPendingFenceFromTheProducerIsDroppedOnColdResume", "TestPreservedRegisterLatePubAckAfterColdPeerResume"},
 	removalRecoveryReservation:  {"TestOpaqueAndRereadFailureStayConservative"},
 	removalAnsweredHandoff:      {"TestUnitCAbandonedAckDirectArrows"},
-	removalSink:                 {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
-	removalUntrackAnswered:      {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange"},
+	removalSink:                 {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange"},
+	removalUntrackAnswered:      {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange"},
 	removalUntrackEnded:         {"TestAckRouteEndsByLineage", "TestEndedLineageIsNotReboundOnIdentifierReuse"},
-	removalUntrackUnanswered:    {"TestUntrackedTransmittedDeliveryLateRefusedPubRecEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
+	removalUntrackUnanswered:    {"TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange", "TestMarkerStandingRemovalInstallsNoBinding"},
 	removalUntrackBySettle:      {"TestEveryEntryRemovalHasAReason"},
 }
 
@@ -92,11 +92,11 @@ var frozenRemovals = map[removalSite]struct {
 	{"abandonInflightRegister", "delete"}:              {1, removalCancelledPlaceholder},
 	{"purgeConsumerPendingModeLocked", "delete"}:       {1, removalProvenUnsent},
 	{"settleAbandonedDeliveryLocked", "delete"}:        {1, removalAbandonmentHandBack},
-	{"recoverInflightRegistersOnce", "delete"}:         {2, removalRecoveryOwner},
+	{"recoverInflightRegistersOnce", "delete"}:         {1, removalRecoveryOwner},
 	{"recoverExchangeRouteLocked", "delete"}:           {1, removalAnsweredHandoff},
-	{"handOffPublishEntryLocked", "delete"}:            {1, removalAnsweredHandoff},
 	{"commitRecoveryReleaseLocked", "delete"}:          {1, removalRecoveryReservation},
 	{"handOffRecoveryPublishLocked", "delete"}:         {1, removalRecoveryReservation},
+	{"endRecoveryPublishReservationLocked", "delete"}:  {1, removalRecoveryReservation},
 	{"untrackPublishEntry", "delete"}:                  {1, removalSink},
 	// The QoS 1 fast path (qos1_fast.go, qos1_restore.go): a purge's drop of a proven-unsent fast
 	// allocation, and a resume's replacement of the old binding's fast allocations (no PUBACK for them

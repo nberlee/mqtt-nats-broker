@@ -47,10 +47,8 @@ func testDrainClaimsLocked(sess *mqttSession) int {
 // TestMQTTQoS0ReSubscribeCompletesAQoS2ExchangePastPubRec is T2's discriminating half:
 // the QoS 2 handshake must still reach PUBCOMP after the downgrade.
 //
-// PUBREC is sent AFTER the downgrade deliberately. The other order is regression
-// coverage only: an ordinary PUBREC removes the PUBLISH tracking, stores the PUBREL and
-// keeps its owner slot, so it proves nothing about the conversion — and a drain intent is
-// recorded only where PUBREC finds an existing drain.
+// PUBREC is sent AFTER the downgrade deliberately: the exchange then stands at its PUBLISH when the
+// conversion takes its consumer, and the session window has to keep it.
 func TestMQTTQoS0ReSubscribeCompletesAQoS2ExchangePastPubRec(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = time.Second
@@ -78,9 +76,12 @@ func TestMQTTQoS0ReSubscribeCompletesAQoS2ExchangePastPubRec(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubComp, t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
 
-	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("PUBCOMP must complete the drained exchange, %d claims left", n)
+	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
+		if n := testWindowEntries(sess); n != 0 {
+			return fmt.Errorf("PUBCOMP must complete the drained exchange, the window still holds %d", n)
+		}
+		if n := testDrainCount(sess); n != 0 {
+			return fmt.Errorf("the completed exchange must end its drain, %d left", n)
 		}
 		return nil
 	})
@@ -108,9 +109,8 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/three"
-	// A register-backed exchange (QoS 2, never answered here): only a register is ever a drain
-	// CLAIM; an ordinary QoS 1 delivery is the QoS 1 checkpoint's and never claimed.
-	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg3", topic, 2)
+	// A QoS 2 exchange, never answered here: the session window holds it, and the drain claims nothing.
+	conn, sess, pi := testDrainSetup(t, s, o, "qos0dg3", topic, 2)
 	defer conn.c.Close()
 
 	testMQTTSub(t, 2, conn.c, conn.r, []*mqttFilter{{filter: topic, qos: 0}}, []byte{0})
@@ -127,7 +127,7 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	// send the same payload again, at QoS 1, with an identifier.
 	testMQTTExpectNothing(t, conn.r)
 
-	// The drain is still draining, and the fresh sequence was never claimed by it — which
+	// The drain is still draining, and the fresh sequence was taken by nobody — which
 	// is what "discarded" means here.
 	sess.mu.Lock()
 	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
@@ -135,8 +135,11 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	if drains != 1 {
 		t.Fatalf("the drain must still be draining while the raw QoS 0 subscription serves, got %d", drains)
 	}
-	if claims != 1 {
-		t.Fatalf("the drain must claim its started sequence and NOT the fresh one, got %d claims", claims)
+	if claims != 0 {
+		t.Fatalf("the drain must claim neither the window's started sequence nor the fresh one, got %d claims", claims)
+	}
+	if st, n := testWindowState(sess, pi), testWindowEntries(sess); st != "p" || n != 1 {
+		t.Fatalf("the window must hold the started exchange at p and NOT the fresh message: %q, %d entries", st, n)
 	}
 }
 
@@ -148,7 +151,7 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 // entry for the sid, because the drain owns it.
 //
 // T4b is the second half and it is what a missing assertion would hide: the record must
-// NOT name the transmitted register's nonce among VoidedRegs. A never-transmitted
+// NOT name the transmitted delivery's nonce among VoidedRegs. A never-transmitted
 // verdict on a delivery that is about to be drained is a lie, and any save in the packet
 // would make it durable.
 //
@@ -163,25 +166,21 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const topic = "qos0dg/record"
-	// A register-backed exchange (QoS 2, in its PUBLISH phase): only a register is ever a drain
-	// CLAIM; an ordinary QoS 1 delivery is the QoS 1 checkpoint's and never claimed.
-	conn, sess, _ := testDrainSetup(t, s, o, "qos0dg4", topic, 2)
+	// A QoS 2 exchange in its PUBLISH phase: the session window holds it, and the drain claims nothing.
+	conn, sess, pi := testDrainSetup(t, s, o, "qos0dg4", topic, 2)
 	defer conn.c.Close()
 
 	_, sid := testDowngradeDurable(t, sess, topic)
 
-	// The nonce of the register the started delivery is transmitted under. Read before
-	// the downgrade, because the conversion moves the entry into the drain.
-	var nonce string
+	// The nonce the started delivery is transmitted under.
+	nonce := _EMPTY_
 	sess.mu.Lock()
-	for _, pending := range sess.pendingPublish {
-		if pending != nil && pending.regNonce != _EMPTY_ {
-			nonce = pending.regNonce
-		}
+	if e := sess.win.t.byPI[pi]; e != nil {
+		nonce = e.rec.N
 	}
 	sess.mu.Unlock()
 	if nonce == _EMPTY_ {
-		t.Fatal("the fixture must leave a transmitted delivery holding an in-flight register")
+		t.Fatal("the fixture must leave a transmitted delivery in the session window")
 	}
 
 	w := &testSubRevokeWrittenRecords{}
@@ -212,8 +211,11 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	if !drained || pd == nil {
 		t.Fatalf("the record must name the drain for %q, or the durable is referenced nowhere (Drains=%v)", sid, ps.Drains)
 	}
-	if len(pd.Started) != 1 {
-		t.Fatalf("the persisted drain must claim the started sequence, got %+v", pd.Started)
+	if len(pd.Started) != 0 {
+		t.Fatalf("the persisted drain must claim nothing, the window owns the started sequence: %+v", pd.Started)
+	}
+	if e := testStoredWindow(t, sess).E; len(e) != 1 || e[0].N != nonce || e[0].S != mqttQoS2WinPublish {
+		t.Fatalf("the stored window must hold the started exchange at p: %+v", e)
 	}
 	if pd.QoS != 2 {
 		t.Fatalf("the drain must keep the PRE-downgrade delivery terms, got QoS %d: the "+
@@ -222,7 +224,7 @@ func TestMQTTQoS0ReSubscribeRecordNamesTheDrainNotTheConsumer(t *testing.T) {
 	}
 	// T4b.
 	if carriesNonce(ps, nonce) {
-		t.Fatalf("the record must not declare the TRANSMITTED register %q never transmitted: "+
+		t.Fatalf("the record must not declare the TRANSMITTED delivery %q never transmitted: "+
 			"its exchange is being drained, not destroyed (VoidedRegs=%v)", nonce, ps.VoidedRegs)
 	}
 }
@@ -489,22 +491,22 @@ func TestMQTTQoS0ThenPositiveInOnePacketConvertsNothing(t *testing.T) {
 }
 
 // testRollbackDowngradeFixture is T9's shared route: a persistent subscriber, a publish parked
-// just before its durable write, and ONE SUBSCRIBE packet carrying the same filter at QoS 1 and
+// just before its durable write, and ONE SUBSCRIBE packet carrying the same filter at QoS 2 and
 // then at QoS 0 whose final save fails definitely, so the packet rolls back. Occurrence 1 creates
 // the consumer; at its commit boundary the fixture captures that durable, releases the parked
-// store and calls atProvisioned, which decides how far the delivery gets before occurrence 2
+// store and calls atProvisioned, which waits for what the test needs of the offer before occurrence 2
 // downgrades. It returns once the failed save and the rollback's own have both run.
 //
 // A publisher that sampled the subscription barrier BEFORE this packet started is never blocked
 // by it — wait blocks only until every SUBSCRIBE in flight when it sampled finishes, and "SUBSCRIBEs
 // entering afterwards are deliberately not waited for" (mqttSubsBarrier.wait) — so its store can
-// land after the packet creates its DeliverNew consumer. That is the population: a delivery on a
+// land after the packet creates its DeliverNew consumer. That is the population: an offer on a
 // consumer the rolled-back packet itself created.
 //
 // Nothing in the hooks calls t.Fatal: they run on the subscriber's read loop, and a late failure
 // from a broker goroutine panics the whole binary. They report through hookErr.
 func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID, topic string,
-	atProvisioned func(sess *mqttSession, dur string) string, atConverted func()) (
+	atProvisioned func(sess *mqttSession, dur string) string) (
 	sess *mqttSession, cl net.Conn, sid, dur string) {
 
 	t.Helper()
@@ -543,8 +545,9 @@ func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID,
 	var pubErr atomic.Value
 	go func() {
 		pw := newMQTTWriter(0)
-		// QoS 2: what this fixture's tests decide is a durable exchange's hold on the consumer, and
-		// an ordinary QoS 1 delivery takes the fast path, which writes no exchange.
+		// QoS 2: what this fixture's test decides is what the session's window does with an offer on a
+		// consumer its packet may still roll back; the QoS 1 half is
+		// TestQoS1FastOfferOnATentativeConsumerWaitsForItsPacket.
 		pw.WriteByte(mqttPacketPub | 0x4)
 		pw.WriteVarInt(2 + len(topic) + 2 + 3)
 		pw.WriteBytes([]byte(topic))
@@ -572,13 +575,6 @@ func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID,
 	var createdDur, hookErr atomic.Value
 	var atFirst sync.Once
 	restorePause := setMQTTTestSubPause(func(at string) {
-		if at == "converted:"+sid {
-			// sess.mu is HELD here: signal only.
-			if atConverted != nil {
-				atConverted()
-			}
-			return
-		}
 		if at != "provisioned:"+sid {
 			return
 		}
@@ -639,47 +635,14 @@ func testRollbackDowngradeFixture(t *testing.T, s *Server, o *Options, clientID,
 	return sess, cl, sid, dur
 }
 
-// testRolledBackHold reads the created durable's name ownership and resource, and reports what
-// stands: the ownership state, the disposal reason, and whether exactly the exchange nonce holds
-// it for replay. It never fails the test, so a checkFor can poll it.
-func testRolledBackHold(s *Server, sess *mqttSession, dur, nonce string) (mqttNameOwnState, string, bool, error) {
-	asm := sess.asm
-	own, _, oerr := asm.jsa.loadNameOwnershipPhysical(asm.sessStreamEpoch, mqttOwnedStreamMsgs, dur)
-	if oerr != nil || own == nil {
-		return 0, "", false, fmt.Errorf("the ownership of %q could not be read: %v", dur, oerr)
-	}
-	res, _, rerr := asm.jsa.loadOutboundResource(sess.id, asm.sessStreamEpoch, own.OwnerGen, own.OwnerInc)
-	if rerr != nil || res == nil {
-		return own.State, "", false, fmt.Errorf("the resource of %q could not be read: %v", dur, rerr)
-	}
-	reason := ""
-	if res.Disposal != nil {
-		reason = res.Disposal.Reason
-	}
-	held := len(res.Deps) == 1 && res.Deps[0].Nonce == nonce && res.Deps[0].Role == mqttRoleSourceReplay
-	return own.State, reason, held, nil
-}
-
-// TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable is T9: the rollback of a packet that
-// created a consumer and then converted it into a drain must still RELEASE it, even when a delivery
-// on it is STARTED.
+// TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable is T9: a packet that rolls back releases
+// the consumer it created, with a message already offered on it, and starts no delivery from it.
 //
-// Without the un-convert that runs before rollbackSubscribePacket enumerates sess.cons, the
-// converted consumer has left that map and is neither restored nor released: its durable ends up
-// named nowhere in the rolled-back record and decided by nobody.
-//
-// The conversion happens only for a delivery that is STARTED at the boundary, so the fixture holds
-// the delivery's send section OPEN — at its reserved window, before intent — until the packet's
-// final-update boundary has converted the consumer, and then lets the section proceed. (A refusing
-// window hook is a staged crash meant to be followed by a restart, so it is not used to shape a
-// live process.)
-//
-// Release is not deletion. A release DECIDES the consumer (`rolled-back`) and hands it to the
-// retirement owner, which WITHHOLDS the delete while an obligation still holds the consumer
-// (issue #107 7c-lc): the started exchange is one. The test stops at that held state. What becomes of
-// the exchange afterwards is a stated residual in docs/CONFORMANCE.md (a possibly-attempted
-// PUBLISH on a consumer a failed SUBSCRIBE created is not retransmitted on resume), and no
-// assertion here makes it a contract.
+// A consumer a SUBSCRIBE packet is creating is tentative until the packet's membership commits: the
+// session's window withholds the offer, so no exchange can hold the consumer when the packet rolls back
+// and no source is acknowledged for one. The rollback then DECIDES the consumer (`rolled-back`), and the
+// retirement owner retires its name and deletes it. The client never got a SUBACK for the filter: it is
+// owed nothing, and receives nothing, before the rollback or by the next resume.
 func TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 30 * time.Second
@@ -687,216 +650,73 @@ func TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const clientID, topic = "qos0dgpc", "qos0dgpc/topic"
-	inSection := make(chan struct{})
-	converted := make(chan struct{})
-	var secOnce, convOnce sync.Once
-	var openAtConversion, sawConversion atomic.Bool
-	var nonce atomic.Value
-
-	// The delivery's section, held OPEN at its reserved window until the conversion.
-	restoreWin := setMQTTTestMarkerSendWindowHook(func(hs *mqttSession, pi uint16, window string) bool {
-		if hs.id != clientID || window != mqttMarkerSendReserved {
-			return true
+	var writes atomic.Int64
+	mqttTestQoS2WindowStoreHook.Set(func(_ string, body []byte) error {
+		if w, err := mqttDecodeQoS2Window(body); err == nil && len(w.E) != 0 {
+			writes.Add(1)
 		}
-		hs.mu.Lock()
-		if p := hs.pendingPublish[pi]; p != nil {
-			nonce.Store(p.regNonce)
-		}
-		hs.mu.Unlock()
-		secOnce.Do(func() { close(inSection) })
-		select {
-		case <-converted:
-		case <-time.After(5 * time.Second):
-		}
-		return true
+		return nil
 	})
-	defer restoreWin()
-
-	atProvisioned := func(_ *mqttSession, _ string) string {
-		select {
-		case <-inSection:
-			return ""
-		case <-time.After(5 * time.Second):
-			return "the delivery never opened its send section between the two occurrences"
-		}
-	}
-	atConverted := func() {
-		convOnce.Do(func() {
-			select {
-			case <-inSection:
-				openAtConversion.Store(true)
-			default:
+	defer mqttTestQoS2WindowStoreHook.Set(nil)
+	atProvisioned := func(sess *mqttSession, dur string) string {
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			sess.mu.Lock()
+			withheld := 0
+			for k := range sess.deferred {
+				if k.jsDur == dur {
+					withheld++
+				}
 			}
-			sawConversion.Store(true)
-			close(converted)
-		})
+			sess.mu.Unlock()
+			if withheld != 0 {
+				return ""
+			}
+		}
+		return "the message was never offered and withheld between the two occurrences"
 	}
-	sess, _, _, dur := testRollbackDowngradeFixture(t, s, o, clientID, topic, atProvisioned, atConverted)
-	if !sawConversion.Load() || !openAtConversion.Load() {
-		t.Fatalf("the fixture never reached the conversion the un-convert unwinds: converted %v, "+
-			"section open at it %v", sawConversion.Load(), openAtConversion.Load())
-	}
-	n, _ := nonce.Load().(string)
-	if n == "" {
-		t.Fatal("the fixture never captured the started exchange")
-	}
+	sess, cl, _, dur := testRollbackDowngradeFixture(t, s, o, clientID, topic, atProvisioned)
 
-	// RELEASED: the rolled-back record names the durable nowhere, and the durable is DECIDED
-	// rolled-back, held by exactly the started exchange.
+	asm := sess.asm
 	checkFor(t, 8*time.Second, 50*time.Millisecond, func() error {
 		if inCons, inDrains := testRecordNamesDurableNoFatal(sess, dur); inCons || inDrains {
 			return fmt.Errorf("the rolled-back record still names %q (cons %v, drains %v)", dur, inCons, inDrains)
 		}
-		_, reason, held, err := testRolledBackHold(s, sess, dur, n)
-		if err != nil {
-			return err
-		}
-		if reason != mqttDisposalRolledBack {
-			return fmt.Errorf("the rollback did not release %q: its disposal is %q, want %q", dur, reason, mqttDisposalRolledBack)
-		}
-		if !held {
-			return fmt.Errorf("%q is not held by the started exchange %q", dur, n)
-		}
-		return nil
-	})
-
-	// WITHHELD while held: the owner must not delete a consumer an obligation still replays from.
-	time.Sleep(time.Second)
-	state, _, held, err := testRolledBackHold(s, sess, dur, n)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !testDurableExists(t, s, dur) || state != mqttNameOwnLive || !held {
-		t.Fatalf("a decided consumer still held by its exchange must stay: exists %v, ownership %v, held %v",
-			testDurableExists(t, s, dur), state, held)
-	}
-}
-
-// TestMQTTQoS0DowngradeRollbackWithdrawsAnAdmittedUnsentDelivery is T9's other held arm: the
-// delivery's exchange is ADMITTED — locally confirmed and marker-backed — but its send section never
-// opens before the packet rolls back, so nothing was written. The rolled-back consumer is held by that
-// exchange exactly as a started one would hold it, and what ends the hold is WITHDRAWAL, not
-// retransmission: the next accepted resume finds the unsent marker standing and withdraws the
-// exchange (op-withdraw-unsent, Publish -> WithdrawnUnsent), after which the owner retires the name
-// and deletes the consumer. The client is owed nothing, and receives nothing, at any point.
-func TestMQTTQoS0DowngradeRollbackWithdrawsAnAdmittedUnsentDelivery(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 30 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	const clientID, topic = "qos0dgau", "qos0dgau/topic"
-	admitted := make(chan struct{})
-	var admOnce sync.Once
-	var createdDur, parkErr, nonce atomic.Value
-
-	// Between the confirmed admission and the send section, held until the rollback has DECIDED
-	// the created consumer — completion observed in the store, not inferred from a save count.
-	restoreAdm := func() func() {
-		h := func(hs *mqttSession, pi uint16) {
-			if hs.id != clientID {
-				return
-			}
-			hs.mu.Lock()
-			p := hs.pendingPublish[pi]
-			switch {
-			case p == nil:
-				parkErr.Store("no pending entry at the admitted window")
-			case p.markerSeq == 0 || p.regPending || p.transmitted || p.sendNonce != _EMPTY_:
-				parkErr.Store(fmt.Sprintf("the entry is not admitted, marker-backed and unopened: marker %d, "+
-					"pending %v, transmitted %v, section %q", p.markerSeq, p.regPending, p.transmitted, p.sendNonce))
-			default:
-				nonce.Store(p.regNonce)
-			}
-			hs.mu.Unlock()
-			admOnce.Do(func() { close(admitted) })
-			deadline := time.Now().Add(8 * time.Second)
-			for time.Now().Before(deadline) {
-				d, _ := createdDur.Load().(string)
-				if d == _EMPTY_ {
-					time.Sleep(10 * time.Millisecond)
-					continue
-				}
-				if _, reason, _, err := testRolledBackHold(s, hs, d, _EMPTY_); err == nil && reason == mqttDisposalRolledBack {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			parkErr.Store("the rollback never decided the created consumer while the delivery was held")
-		}
-		mqttTestDeliveryAdmittedPauseV.Store(&h)
-		return func() { mqttTestDeliveryAdmittedPauseV.Store(nil) }
-	}()
-	defer restoreAdm()
-
-	atProvisioned := func(_ *mqttSession, d string) string {
-		createdDur.Store(d)
-		select {
-		case <-admitted:
-			return ""
-		case <-time.After(5 * time.Second):
-			return "the delivery's admission never landed between the two occurrences"
-		}
-	}
-	sess, cl, _, dur := testRollbackDowngradeFixture(t, s, o, clientID, topic, atProvisioned, nil)
-	checkFor(t, 10*time.Second, 50*time.Millisecond, func() error {
-		if e, ok := parkErr.Load().(string); ok {
-			return errors.New(e)
-		}
-		if n, _ := nonce.Load().(string); n == "" {
-			return fmt.Errorf("the delivery has not reached its admitted window")
-		}
-		return nil
-	})
-	n := nonce.Load().(string)
-
-	// HELD by the admitted exchange, and nothing was written to the client.
-	checkFor(t, 8*time.Second, 50*time.Millisecond, func() error {
-		state, reason, held, err := testRolledBackHold(s, sess, dur, n)
-		if err != nil {
-			return err
-		}
-		if reason != mqttDisposalRolledBack || !held || state != mqttNameOwnLive {
-			return fmt.Errorf("%q: disposal %q, held %v, ownership %v; want rolled-back, held, LIVE", dur, reason, held, state)
-		}
-		return nil
-	})
-	if !testDurableExists(t, s, dur) {
-		t.Fatalf("the owner deleted %q while its admitted exchange still held it", dur)
-	}
-	if err := cl.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
-		t.Fatalf("arming the read deadline: %v", err)
-	}
-	if b, err := io.ReadAll(cl); len(b) != 0 {
-		t.Fatalf("the client received %d bytes (%x, %v) from a delivery that was never sent", len(b), b, err)
-	}
-	cl.Close()
-
-	// The next accepted resume withdraws the unsent exchange; the hold ends and the owner retires
-	// the name and deletes the consumer. Nothing is transmitted.
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: clientID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-	asm := sess.asm
-	checkFor(t, 8*time.Second, 50*time.Millisecond, func() error {
 		own, _, oerr := asm.jsa.loadNameOwnershipPhysical(asm.sessStreamEpoch, mqttOwnedStreamMsgs, dur)
 		if oerr != nil || own == nil {
 			return fmt.Errorf("the ownership of %q could not be read: %v", dur, oerr)
 		}
-		x, _, xerr := asm.jsa.loadOutboundExchange(sess.id, asm.sessStreamEpoch, own.OwnerGen, n)
-		if xerr != nil || x == nil || x.Phase != mqttExchangeWithdrawnUnsent {
-			return fmt.Errorf("the admitted exchange %q is not withdrawn: %+v, err %v", n, x, xerr)
+		res, _, rerr := asm.jsa.loadOutboundResource(sess.id, asm.sessStreamEpoch, own.OwnerGen, own.OwnerInc)
+		if rerr != nil || res == nil || res.Disposal == nil {
+			return fmt.Errorf("the disposal of %q could not be read: %+v, %v", dur, res, rerr)
+		}
+		if res.Disposal.Reason != mqttDisposalRolledBack {
+			return fmt.Errorf("the rollback did not release %q: its disposal is %q, want %q", dur, res.Disposal.Reason, mqttDisposalRolledBack)
 		}
 		if own.State != mqttNameOwnRetired {
 			return fmt.Errorf("the name %q is not retired: %v", dur, own.State)
 		}
 		if testDurableExists(t, s, dur) {
-			return fmt.Errorf("the withdrawn exchange's consumer %q still exists", dur)
+			return fmt.Errorf("the rolled-back consumer %q still exists", dur)
 		}
 		return nil
 	})
+	if n := testWindowEntries(sess); n != 0 || writes.Load() != 0 {
+		t.Fatalf("a delivery was started on a tentative consumer: %d in the window, %d window writes named one", n, writes.Load())
+	}
+	if err := cl.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatalf("arming the read deadline: %v", err)
+	}
+	if b, err := io.ReadAll(cl); len(b) != 0 {
+		t.Fatalf("the client received %d bytes (%x, %v) from a delivery that was never started", len(b), b, err)
+	}
+	cl.Close()
+
+	// Nor by the next accepted resume.
+	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: clientID, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	defer c2.Close()
+	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
 	if _, _, got := testMQTTReadPacketReady(r2, 500*time.Millisecond); got {
-		t.Fatal("the resume transmitted a delivery that was never sent")
+		t.Fatal("the resume transmitted a delivery that was never started")
 	}
 }
 
@@ -957,8 +777,8 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 	defer testMQTTShutdownServer(s)
 
 	const good, bad = "qos0dgsib/good", "qos0dgsib/bad"
-	// A register-backed exchange (QoS 2): only a register is ever a drain CLAIM; the fast-path
-	// twin is TestMQTTQoS0DowngradeOverAFastDeliverySucceedsBesideAFailedSiblingFilter.
+	// A QoS 2 exchange, which the session window holds; the QoS 1 twin is
+	// TestMQTTQoS0DowngradeOverAFastDeliverySucceedsBesideAFailedSiblingFilter.
 	conn, sess, pi := testDrainSetup(t, s, o, "qos0dgsib", good, 2)
 	defer conn.c.Close()
 
@@ -990,8 +810,8 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 		t.Fatal("the successful downgrade must stand: a stale per-filter error must not " +
 			"send a confirmed save into the rollback arm")
 	}
-	if drains != 1 || claims != 1 {
-		t.Fatalf("the conversion must survive its failed sibling (drains=%d claims=%d)", drains, claims)
+	if st := testWindowState(sess, pi); drains != 1 || claims != 0 || st != "p" {
+		t.Fatalf("the conversion must survive its failed sibling (drains=%d claims=%d window=%q)", drains, claims, st)
 	}
 	if !testDurableExists(t, s, dur) {
 		t.Fatalf("the drained durable %q must survive", dur)
@@ -1002,8 +822,8 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 	testMQTTSendPIPacket(mqttPacketPubComp, t, conn.c, pi)
 	testMQTTFlush(t, conn.c, nil, conn.r)
 	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("PUBCOMP must complete the drained exchange, %d claims left", n)
+		if n, d := testWindowEntries(sess), testDrainCount(sess); n != 0 || d != 0 {
+			return fmt.Errorf("PUBCOMP must complete the drained exchange: %d in the window, %d drains", n, d)
 		}
 		return nil
 	})
@@ -1203,13 +1023,11 @@ func TestMQTTQoS0DowngradeSavesWhenOnlyTheReleaseChanged(t *testing.T) {
 }
 
 // TestMQTTQoS0DowngradeRollbackReleasesADestroyedPacketCreatedDurable is the un-remove's
-// production oracle, and it is deliberately the DESTRUCTIVE twin of
-// TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable.
+// production oracle at the teardown seam; its twin TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable
+// has a message offered on the consumer and reads what the retirement leaves.
 //
-// That test parks a publish so the packet-created consumer holds a TRANSMITTED delivery,
-// which makes the second occurrence CONVERT — so the un-convert is what saves it and the
-// consumer release never runs. With nothing started the same packet takes the destructive
-// arm instead: the release takes the entry out of sess.cons at the final-update boundary,
+// Nothing is started on a consumer its packet is still creating, so the downgrade takes the destructive
+// arm: the release takes the entry out of sess.cons at the final-update boundary,
 // and rollbackSubscribePacket discovers this packet's own consumers by WALKING sess.cons.
 // Without the un-remove the durable this packet created is named nowhere in the rolled-back
 // record and released by nobody.

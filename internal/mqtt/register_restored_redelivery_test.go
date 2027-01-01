@@ -26,7 +26,7 @@ import (
 
 // TestARestoredQoS2DeliveryIsRedeliveredAtOnceOnATakeover: a QoS 2 delivery X the client left
 // unanswered before PUBREC on broker A is taken over by the same client ID on broker B, whose session
-// starts empty and rebuilds X from its in-flight register. B must redeliver X at once, under its
+// starts empty and rebuilds X from its QoS 2 window. B must redeliver X at once, under its
 // original identifier with DUP, not after the source consumer's AckWait.
 func TestARestoredQoS2DeliveryIsRedeliveredAtOnceOnATakeover(t *testing.T) {
 	br := testHintCluster(t, 2)
@@ -47,17 +47,41 @@ func TestARestoredQoS2DeliveryIsRedeliveredAtOnceOnATakeover(t *testing.T) {
 	testHintReadRedelivery(t, rb, topic, "X", p, time.Now())
 }
 
-// testRegisterRestoredDeliverUnanswered subscribes id at QoS 2 on a with Receive Maximum rm, publishes
-// payloads at QoS 2 and reads the first n of them on a without answering. It returns the connection
-// (still open) and the identifiers read, in order.
-func testRegisterRestoredDeliverUnanswered(t *testing.T, a *testClusterBroker, id, topic string, rm uint16, n int, payloads ...string) (net.Conn, []uint16) {
+// testRestoredPath is the record a takeover rebuilds an unanswered delivery from, and what asks for its
+// payload: the QoS 2 window for an ordinary QoS 2 delivery, and the in-flight register with its replay hint
+// for one of a shared group at QoS 1.
+type testRestoredPath struct {
+	name, filter string // what goes before the topic in the filter
+	qos          byte
+}
+
+var (
+	testRestoredFromWindow   = testRestoredPath{"QoS 2 window", "", 2}
+	testRestoredFromRegister = testRestoredPath{"shared QoS 1 register", "$share/rr/", 1}
+	testRestoredPaths        = []testRestoredPath{testRestoredFromWindow, testRestoredFromRegister}
+)
+
+// complete answers pi's exchange to its end on c.
+func (p testRestoredPath) complete(t *testing.T, c net.Conn, r *mqttReader, pi uint16) {
+	t.Helper()
+	if p.qos == 2 {
+		testRegisterRestoredComplete(t, c, r, pi)
+		return
+	}
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c, pi)
+}
+
+// testRegisterRestoredDeliverUnanswered subscribes id on a with Receive Maximum rm, publishes payloads
+// and reads the first n of them on a without answering, all on path. It returns the connection (still
+// open) and the identifiers read, in order.
+func testRegisterRestoredDeliverUnanswered(t *testing.T, a *testClusterBroker, path testRestoredPath, id, topic string, rm uint16, n int, payloads ...string) (net.Conn, []uint16) {
 	t.Helper()
 	ca, ra, _ := testHintConnect(t, a.opts, id, rm, 0)
-	testMQTTSubV5(t, ca, ra, 1, []mqttV5SubFilter{{topic: topic, opts: 2}})
+	testMQTTSubV5(t, ca, ra, 1, []mqttV5SubFilter{{topic: path.filter + topic, opts: path.qos}})
 	pc, pr := testHintPublisher(t, a.opts, id)
 	defer pc.Close()
 	for i, pl := range payloads {
-		testMQTTPubV5Props(t, pc, pr, 2, false, uint16(i+1), topic, []byte(pl), nil)
+		testMQTTPubV5Props(t, pc, pr, path.qos, false, uint16(i+1), topic, []byte(pl), nil)
 	}
 	var pis []uint16
 	for _, pl := range payloads[:n] {
@@ -82,7 +106,7 @@ func TestRestoredQoS2DeliveriesAtTheReceiveMaximumAreRedeliveredAtOnceOnATakeove
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
 	const id, topic = "rr-q2-saturated", "rr/q2/saturated"
-	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, id, topic, 4, 4, "X1", "X2", "X3", "X4", "X5", "X6")
+	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, testRestoredFromWindow, id, topic, 4, 4, "X1", "X2", "X3", "X4", "X5", "X6")
 	defer ca.Close()
 	cb, rb, present := testHintConnect(t, b.opts, id, 4, 0)
 	defer cb.Close()
@@ -141,36 +165,57 @@ func TestRestoredQoS2DeliveriesAtTheReceiveMaximumAreRedeliveredAtOnceOnATakeove
 // Two restored deliveries and a Receive Maximum of 1 on the taking-over binding: the first is
 // redelivered at once, the second is not sent while the first holds the only unit, and the first's
 // completion brings the second's re-offer at once, not at AckWait.
-func TestRestoredQoS2DeliveriesReplayWithinTheReceiveMaximum(t *testing.T) {
+func TestRestoredDeliveriesReplayWithinTheReceiveMaximum(t *testing.T) {
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
-	const id, topic = "rr-q2-rm1", "rr/q2/rm1"
-	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, id, topic, 10, 2, "X1", "X2")
-	defer ca.Close()
-	hints := testRecordRestoredHints(t)
-	cb, rb, present := testHintConnect(t, b.opts, id, 1, 0)
-	defer cb.Close()
-	if !present {
-		t.Fatal("fixture: no session on B")
+	for i, path := range testRestoredPaths {
+		t.Run(path.name, func(t *testing.T) {
+			id, topic := fmt.Sprintf("rr-rm1-%d", i), fmt.Sprintf("rr/rm1/%d", i)
+			ca, pis := testRegisterRestoredDeliverUnanswered(t, a, path, id, topic, 10, 2, "X1", "X2")
+			defer ca.Close()
+			hints := testRecordRestoredHints(t)
+			cb, rb, present := testHintConnect(t, b.opts, id, 1, 0)
+			defer cb.Close()
+			if !present {
+				t.Fatal("fixture: no session on B")
+			}
+			testHintReadRedelivery(t, rb, topic, "X1", pis[0], time.Now())
+			testMQTTExpectNothingFor(t, rb, 1500*time.Millisecond) // X2 never while X1 holds the only unit
+			asked := len(hints.all())
+			if path == testRestoredFromWindow {
+				asked = testWindowFetched(testMQTTResidentSession(t, b.s, id))
+			}
+			if asked != 1 {
+				t.Fatalf("%d deliveries were asked for while the only unit was held, want 1 (hints %v)", asked, hints.all())
+			}
+			path.complete(t, cb, rb, pis[0])
+			testHintReadRedelivery(t, rb, topic, "X2", pis[1], time.Now())
+			path.complete(t, cb, rb, pis[1])
+		})
 	}
-	testHintReadRedelivery(t, rb, topic, "X1", pis[0], time.Now())
-	testMQTTExpectNothingFor(t, rb, 1500*time.Millisecond) // X2 never while X1 holds the only unit
-	if n := len(hints.all()); n != 1 {
-		t.Fatalf("%d hints NAKed while the only unit was held, want 1: %v", n, hints.all())
+}
+
+// testWindowFetched is how many standing exchanges of the window this connection read the message of.
+func testWindowFetched(sess *mqttSession) (n int) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	for _, e := range sess.win.t.byPI {
+		if e.frame != nil || e.sentOn != nil {
+			n++
+		}
 	}
-	testRegisterRestoredComplete(t, cb, rb, pis[0])
-	testHintReadRedelivery(t, rb, topic, "X2", pis[1], time.Now())
-	testRegisterRestoredComplete(t, cb, rb, pis[1])
+	return n
 }
 
 // The reverse order under one allowance: a register hint X1 ahead of an entry X2 that holds a reply
 // of this process. At Receive Maximum 1 the initial replay takes X1 and cuts X2; X2's replay is owed
 // and goes when X1 completes, not at AckWait.
 func TestAReplayTheAllowanceCutsGoesWhenCapacityReturns(t *testing.T) {
+	path := testRestoredFromRegister
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
-	const id, topic = "rr-q2-cut", "rr/q2/cut"
-	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, id, topic, 10, 2, "X1", "X2")
+	const id, topic = "rr-cut", "rr/cut"
+	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, path, id, topic, 10, 2, "X1", "X2")
 	defer ca.Close()
 	// First binding on B: every hint held, so X1 is claimed and never re-offered; X2's register reply
 	// is NAKed by hand, standing in for its natural re-offer, so X2 holds a reply of B's process.
@@ -207,13 +252,13 @@ func TestAReplayTheAllowanceCutsGoesWhenCapacityReturns(t *testing.T) {
 	}
 	testHintReadRedelivery(t, rb2, topic, "X1", pis[0], time.Now())
 	testMQTTExpectNothingFor(t, rb2, 1500*time.Millisecond) // X2 never while X1 holds the only unit
-	testRegisterRestoredComplete(t, cb2, rb2, pis[0])
+	path.complete(t, cb2, rb2, pis[0])
 	testHintReadRedelivery(t, rb2, topic, "X2", pis[1], time.Now())
-	testRegisterRestoredComplete(t, cb2, rb2, pis[1])
+	path.complete(t, cb2, rb2, pis[1])
 }
 
 // A QoS 2 delivery left unanswered across a broker restart (the subscriber sends no DISCONNECT; the
-// shutdown cuts its connection) is rebuilt from its register by the cold resume after it, and
+// shutdown cuts its connection) is rebuilt from its window by the cold resume after it, and
 // redelivered at once under its identifier with DUP. An in-process test cannot kill the process; the
 // cold resume it reaches is the one a crash leaves.
 func TestARestoredQoS2DeliveryIsRedeliveredAtOnceAfterARestart(t *testing.T) {
@@ -242,10 +287,11 @@ func TestARestoredQoS2DeliveryIsRedeliveredAtOnceAfterARestart(t *testing.T) {
 // re-offer comes on that binding. The client reconnects to B at Receive Maximum 2: the new binding
 // hints both, and both are redelivered at once.
 func TestAnUnclaimedRestoredDeliveryIsHintedByTheNextBinding(t *testing.T) {
+	path := testRestoredFromRegister
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
-	const id, topic = "rr-q2-rebind", "rr/q2/rebind"
-	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, id, topic, 10, 2, "X1", "X2")
+	const id, topic = "rr-rebind", "rr/rebind"
+	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, path, id, topic, 10, 2, "X1", "X2")
 	defer ca.Close()
 	held := testRecordRestoredHintsHeld(t)
 	cb, rb, present := testHintConnect(t, b.opts, id, 1, 0)
@@ -269,34 +315,38 @@ func TestAnUnclaimedRestoredDeliveryIsHintedByTheNextBinding(t *testing.T) {
 	resumed := time.Now()
 	testHintReadRedelivery(t, rb2, topic, "X1", pis[0], resumed)
 	testHintReadRedelivery(t, rb2, topic, "X2", pis[1], resumed)
-	testRegisterRestoredComplete(t, cb2, rb2, pis[0])
-	testRegisterRestoredComplete(t, cb2, rb2, pis[1])
+	path.complete(t, cb2, rb2, pis[0])
+	path.complete(t, cb2, rb2, pis[1])
 }
 
-// The initial replay budgets a register-restored entry's hint together with the replay of an entry
+// The initial replay budgets what it asks for a restored entry together with the replay of an entry
 // that has a reply of this process: at Receive Maximum 1, with both charged, exactly the earlier one
 // is replayed, and the other follows its completion at once.
-func TestTheInitialReplayBudgetsRegisterHintsWithItsOwnReplays(t *testing.T) {
+func TestTheInitialReplayBudgetsRestoredDeliveriesWithItsOwnReplays(t *testing.T) {
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
-	const id, topic = "rr-q2-mixed", "rr/q2/mixed"
-	ca, pis := testRegisterRestoredDeliverUnanswered(t, a, id, topic, 10, 2, "X1", "X2")
-	defer ca.Close()
-	// First binding on B: X1's hint brings its re-offer, so X1 now holds a reply of B's process;
-	// X2, cut by the allowance, stays a register hint.
-	cb, rb, _ := testHintConnect(t, b.opts, id, 1, 0)
-	testHintReadRedelivery(t, rb, topic, "X1", pis[0], time.Now())
-	cb.Close()
-	cb2, rb2, present := testHintConnect(t, b.opts, id, 1, 0)
-	defer cb2.Close()
-	if !present {
-		t.Fatal("fixture: no session on B's second binding")
+	for i, path := range testRestoredPaths {
+		t.Run(path.name, func(t *testing.T) {
+			id, topic := fmt.Sprintf("rr-mixed-%d", i), fmt.Sprintf("rr/mixed/%d", i)
+			ca, pis := testRegisterRestoredDeliverUnanswered(t, a, path, id, topic, 10, 2, "X1", "X2")
+			defer ca.Close()
+			// First binding on B: X1's hint brings its re-offer, so X1 now holds a reply of B's process;
+			// X2, cut by the allowance, stays a register hint.
+			cb, rb, _ := testHintConnect(t, b.opts, id, 1, 0)
+			testHintReadRedelivery(t, rb, topic, "X1", pis[0], time.Now())
+			cb.Close()
+			cb2, rb2, present := testHintConnect(t, b.opts, id, 1, 0)
+			defer cb2.Close()
+			if !present {
+				t.Fatal("fixture: no session on B's second binding")
+			}
+			testHintReadRedelivery(t, rb2, topic, "X1", pis[0], time.Now())
+			testMQTTExpectNothingFor(t, rb2, 1500*time.Millisecond) // X2 never while X1 holds the only unit
+			path.complete(t, cb2, rb2, pis[0])
+			testHintReadRedelivery(t, rb2, topic, "X2", pis[1], time.Now())
+			path.complete(t, cb2, rb2, pis[1])
+		})
 	}
-	testHintReadRedelivery(t, rb2, topic, "X1", pis[0], time.Now())
-	testMQTTExpectNothingFor(t, rb2, 1500*time.Millisecond) // X2 never while X1 holds the only unit
-	testRegisterRestoredComplete(t, cb2, rb2, pis[0])
-	testHintReadRedelivery(t, rb2, topic, "X2", pis[1], time.Now())
-	testRegisterRestoredComplete(t, cb2, rb2, pis[1])
 }
 
 // A shared QoS 1 delivery (register-backed) left unanswered on A is rebuilt on B by the taking-over
@@ -403,13 +453,14 @@ func TestARestoredSharedQoS1DeliveryReachesACompetingGroupAtOnce(t *testing.T) {
 }
 
 // Eligibility is the install's fact and nobody else's: on B, after the takeover, the restored
-// PUBLISH-phase entry is eligible and indexed, a past-PUBREC entry (a placeholder the same
-// constructor builds) and a restored retained delivery are not; the claim records the binding, so a
+// PUBLISH-phase entry of a shared group at QoS 1 is eligible and indexed, a past-PUBREC entry (a
+// placeholder the same constructor builds; of a shared group at QoS 2) and a restored retained delivery
+// are not; the claim records the binding, so a
 // second pass on the same binding selects nothing, and the re-offer the claim brings ends eligibility.
 func TestOnlyAnInstalledActingRegisterEntryIsEligibleForAHint(t *testing.T) {
 	br := testHintCluster(t, 2)
 	a, b := br[0], br[1]
-	const id, topic, rtopic = "rr-elig", "rr/elig", "rr/elig/retained"
+	const id, topic, topic2, rtopic = "rr-elig", "rr/elig", "rr/elig/two", "rr/elig/retained"
 	pc, pr := testHintPublisher(t, a.opts, id)
 	defer pc.Close()
 	testMQTTPubV5Props(t, pc, pr, 1, true, 1, rtopic, []byte("R"), nil)
@@ -417,11 +468,11 @@ func TestOnlyAnInstalledActingRegisterEntryIsEligibleForAHint(t *testing.T) {
 	defer ca.Close()
 	testMQTTSubV5(t, ca, ra, 1, []mqttV5SubFilter{{topic: rtopic, opts: 1}})
 	rp := testHintReadFirst(t, ra, rtopic, "R")
-	testMQTTSubV5(t, ca, ra, 2, []mqttV5SubFilter{{topic: topic, opts: 2}})
-	testMQTTPubV5Props(t, pc, pr, 2, false, 2, topic, []byte("X1"), nil)
+	testMQTTSubV5(t, ca, ra, 2, []mqttV5SubFilter{{topic: "$share/rr/" + topic, opts: 1}, {topic: "$share/rr/" + topic2, opts: 2}})
+	testMQTTPubV5Props(t, pc, pr, 1, false, 2, topic, []byte("X1"), nil)
 	p1 := testHintReadFirst(t, ra, topic, "X1")
-	testMQTTPubV5Props(t, pc, pr, 2, false, 3, topic, []byte("X2"), nil)
-	p2 := testHintReadFirst(t, ra, topic, "X2")
+	testMQTTPubV5Props(t, pc, pr, 2, false, 3, topic2, []byte("X2"), nil)
+	p2 := testHintReadFirst(t, ra, topic2, "X2")
 	testMQTTSendPIPacket(mqttPacketPubRec, t, ca, p2)
 	ackLayoutReadPubRel(t, ra, testHintPrompt, p2)
 	held := testRecordRestoredHintsHeld(t)
@@ -459,13 +510,13 @@ func TestOnlyAnInstalledActingRegisterEntryIsEligibleForAHint(t *testing.T) {
 		t.Fatalf("a second pass on the same binding selected %v", again)
 	}
 	// The retained delivery needs no hint: its replay came on the takeover binding at once.
-	testHintReadRedeliveryAnyOrder(t, rb, map[string]uint16{rtopic: rp})
+	testHintReadRedeliveryAnyOrder(t, rb, p2, map[string]uint16{rtopic: rp})
 	// Let a NAK through on a new binding: the re-offer it brings ends eligibility for good.
 	mqttTestRestoredHintHook.Set(nil)
 	cb.Close()
 	cb2, rb2, _ := testHintConnect(t, b.opts, id, 10, 0)
 	defer cb2.Close()
-	testHintReadRedeliveryAnyOrder(t, rb2, map[string]uint16{topic: p1, rtopic: rp})
+	testHintReadRedeliveryAnyOrder(t, rb2, p2, map[string]uint16{topic: p1, rtopic: rp})
 	sb.mu.Lock()
 	ended := sb.pendingPublish[p1] != nil && !sb.pendingPublish[p1].replayHint.eligible
 	sb.mu.Unlock()
@@ -500,18 +551,33 @@ func testRecordRestoredHintsHeld(t *testing.T) *testRestoredHintsHeld {
 }
 
 // testHintReadRedeliveryAnyOrder reads one DUP redelivery per topic, each at its identifier, within
-// testHintPrompt, in whatever order they come.
-func testHintReadRedeliveryAnyOrder(t *testing.T, r *mqttReader, want map[string]uint16) {
+// testHintPrompt, in whatever order they come. The PUBREL of rel, an exchange past its PUBREC, may come
+// among them.
+func testHintReadRedeliveryAnyOrder(t *testing.T, r *mqttReader, rel uint16, want map[string]uint16) {
 	t.Helper()
 	since := time.Now()
 	for len(want) > 0 {
-		topic, _, _, pi, ok := testMQTTTryReadPublishV5(r, testHintPrompt)
+		b, pl, ok := testMQTTReadPacketReady(r, testHintPrompt)
 		if !ok || time.Since(since) > testHintPrompt {
 			t.Fatalf("redeliveries of %v missing after %v", want, time.Since(since))
 		}
-		if p, has := want[topic]; !has || p != pi {
-			t.Fatalf("unexpected PUBLISH on %q at %d", topic, pi)
+		end := r.pos + pl
+		if b&mqttPacketMask == mqttPacketPubRel {
+			if pi, err := r.readUint16("pi"); err != nil || pi != rel {
+				t.Fatalf("a PUBREL of %d (%v), want one of %d or none", pi, err, rel)
+			}
+			r.pos = end
+			continue
 		}
-		delete(want, topic)
+		topic, err := r.readBytes("topic", false)
+		if err != nil || b&mqttPacketMask != mqttPacketPub || b&mqttPubFlagDup == 0 {
+			t.Fatalf("packet %#x on %q (%v), want a PUBLISH with DUP", b, topic, err)
+		}
+		pi, err := r.readUint16("pi")
+		if p, has := want[string(topic)]; err != nil || !has || p != pi {
+			t.Fatalf("unexpected PUBLISH on %q at %d (%v)", topic, pi, err)
+		}
+		r.pos = end
+		delete(want, string(topic))
 	}
 }

@@ -627,9 +627,8 @@ func (sess *mqttSession) installAbandonedRetainedPubRel(c *client, pi uint16, ac
 }
 
 // emitRetainedPubRelOnce transmits a self-contained exchange's PUBREL DIRECTLY, after its PUBREC advance
-// created the canonical record in the $MQTT.inflight. space (issue #107 7c): there is no $MQTT_out
-// delivery to carry it, so this is the delivery callback's acquire, bind, enter and write, from the
-// register. Its callers keep the connection's PUBRELs in order (outbound_send_order.go); an ended
+// created the canonical record in the $MQTT.inflight. space (issue #107 7c): acquire, bind, enter and
+// write, from the register. Its callers keep the connection's PUBRELs in order (outbound_send_order.go); an ended
 // entitlement writes nothing, and the successor's resume replays the PUBREL from the canonical.
 //
 // It makes one emission and reports whether the PUBREL is SETTLED for this
@@ -667,7 +666,7 @@ func (sess *mqttSession) emitRetainedPubRelOnce(c *client, pi uint16, nonce stri
 	if ref == nil {
 		return false
 	}
-	act, ended := sess.mqttAcquirePubRelAction(c, *ref, cur.Lin, 0, admit)
+	act, ended := sess.mqttAcquirePubRelAction(c, *ref, cur.Lin, admit)
 	if act == nil {
 		return ended
 	}
@@ -680,8 +679,7 @@ func (sess *mqttSession) emitRetainedPubRelOnce(c *client, pi uint16, nonce stri
 		sess.mu.Unlock()
 		return false
 	}
-	// The attempt's PUBCOMP unit is given back unless its frame may have left (issue #118); see
-	// mqttDeliverPubRelCb, which states the property this follows.
+	// The attempt's PUBCOMP unit is given back unless its frame may have left (issue #118).
 	possiblyEmitted := false
 	defer func() { sess.endPubRelSend(c, pi, sendTok, possiblyEmitted) }()
 	if !sess.bindRetainedPubRelLocked(pi, act) || !sess.pubRelWriteKindLocked(pi, act) {
@@ -795,4 +793,23 @@ func (sess *mqttSession) wakeRetainedReclaimForPayloadOnce(gen, payload string) 
 	}
 	sess.wakeRetainedReclaim(gen, m.Inc)
 	return true
+}
+
+// mqttWriteAuthorizedPubRel writes one ordinary PUBREL as the execution of its acquisition, and
+// reports the writer's three-way result. A frame the client's Maximum Packet Size refuses is
+// never handed to the writer, so it is PREVENTED like any other frame no byte of which left —
+// which is what lets its caller give back the attempt's PUBCOMP unit (issue #118).
+func (c *client) mqttWriteAuthorizedPubRel(pi uint16, ticket *mqttWriteEntry, trace bool) mqttOutputResult {
+	buf := c.mqttPubResponseFrame(mqttPacketPubRel, pi, mqttReasonSuccess, _EMPTY_)
+	if !c.mqttFitsClientMax(len(buf)) {
+		c.Debugf("Suppressing MQTT packet of %d bytes exceeding client Maximum Packet Size %d", len(buf), c.mqtt.maxPacketSize)
+		return mqttOutputPrevented
+	}
+	res, _ := c.writeAuthorizedFrame(mqttFrameRequest{
+		Action: ticket.action, Binding: c.outBind, Holder: ticket, Parts: [][]byte{buf},
+	})
+	if res != mqttOutputPrevented {
+		c.mqttTracePubResponse(mqttPacketPubRel, pi, mqttReasonSuccess, trace)
+	}
+	return res
 }

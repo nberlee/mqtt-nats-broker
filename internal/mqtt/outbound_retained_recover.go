@@ -299,6 +299,9 @@ func (sess *mqttSession) installRecoveredRetainedLocked(census *mqttCustodyCensu
 			unowned = append(unowned, rr.subject)
 			continue
 		}
+		if which == mqttPendingPubRelMap {
+			sess.endRecoveryPublishReservationLocked(rr.rec)
+		}
 		sess.adoptIdentifierExclusionLocked(rr.rec.PI, rr.subject, rr.rec.Nonce)
 	}
 	return unowned
@@ -582,7 +585,7 @@ func (jsa *mqttJSA) retainedPairVerdict(id, epoch, gen string, reg *mqttInflight
 	case mqttInflightPublishTerminal, mqttInflightPubRelTerminal:
 		return true, 0, _EMPTY_, nil // ended; the cleanup that follows legitimately removes the canonical
 	case mqttInflightPublish:
-		if reg.Cancelled && !reg.Retired && mqttExchangePhaseEnded(x.Phase) {
+		if reg.Cancelled && mqttExchangePhaseEnded(x.Phase) {
 			return true, 0, _EMPTY_, nil // our withdrawal's tombstone over the ended exchange
 		}
 		if x.Abandoned != nil {

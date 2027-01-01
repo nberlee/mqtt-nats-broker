@@ -202,25 +202,43 @@ func (sess *mqttSession) submitSourceAck(reply string, confirm bool, owner mqttS
 		}
 		return r, nil
 	}
+	p, r, err := sess.beginSourceAck(reply, owner)
+	if p == nil {
+		return r, err
+	}
+	if hook := mqttTestSourceAckWaitHook.Get(); hook != nil {
+		hook(sess)
+	}
+	if err := p.wait(); err != nil {
+		return mqttSourceAckFailed, err
+	}
+	return mqttSourceAckConfirmed, nil
+}
+
+// beginSourceAck is the first half of a confirmed acknowledgement: submitted under the gate, its
+// confirmation still to be waited for. A nil result means nothing was submitted, and says why.
+//
+// Session lock NOT held on entry.
+func (sess *mqttSession) beginSourceAck(reply string, owner mqttSourceAckOwner) (*mqttPreparedAck, mqttSourceAckResult, error) {
 	if reply == _EMPTY_ {
-		return mqttSourceAckFailed, fmt.Errorf("no ack subject")
+		return nil, mqttSourceAckFailed, fmt.Errorf("no ack subject")
 	}
 	dur, seq, shared, malformed := mqttSourceAckScope(reply)
 	if malformed {
-		return mqttSourceAckFailed, fmt.Errorf("the acknowledgement subject %q could not be classified", reply)
+		return nil, mqttSourceAckFailed, fmt.Errorf("the acknowledgement subject %q could not be classified", reply)
 	}
 	p := sess.jsa.prepareAckConfirm(reply)
 	sess.mu.Lock()
 	if owner != nil && !owner() {
 		sess.mu.Unlock()
 		p.abandon()
-		return mqttSourceAckStale, nil
+		return nil, mqttSourceAckStale, nil
 	}
 	if shared && sess.sourceHandBackHeldLocked(dur, seq) {
 		r := sess.handBackLocked(reply)
 		sess.mu.Unlock()
 		p.abandon()
-		return r, errMQTTSourceHandedBack
+		return nil, r, errMQTTSourceHandedBack
 	}
 	mqttObserveSourceAck(reply, true)
 	// Recorded at the enqueue, and KEPT whatever the wait below reports: a failed confirmation
@@ -230,13 +248,7 @@ func (sess *mqttSession) submitSourceAck(reply string, confirm bool, owner mqttS
 		p.enqueue()
 	}
 	sess.mu.Unlock()
-	if hook := mqttTestSourceAckWaitHook.Get(); hook != nil {
-		hook(sess)
-	}
-	if err := p.wait(); err != nil {
-		return mqttSourceAckFailed, err
-	}
-	return mqttSourceAckConfirmed, nil
+	return p, mqttSourceAckSubmitted, nil
 }
 
 // mqttTestSourceAckDropHook, when it returns true for an acknowledgement's subject, drops the send
@@ -284,8 +296,11 @@ func (p *mqttPreparedAck) abandon() { p.jsa.replies.Delete(p.reply) }
 // wait blocks for JetStream's confirmation, with the request timeout every JS API call uses. A
 // reply that is a transport status (processJSAPIReplies delivers it as an error) is no
 // confirmation: the acknowledgement reached no consumer leader.
-func (p *mqttPreparedAck) wait() error {
-	t := time.NewTimer(p.jsa.timeout)
+func (p *mqttPreparedAck) wait() error { return p.waitFor(p.jsa.timeout) }
+
+// waitFor is wait with what is left of a deadline several acknowledgements share.
+func (p *mqttPreparedAck) waitFor(d time.Duration) error {
+	t := time.NewTimer(max(d, 0))
 	defer t.Stop()
 	select {
 	case r := <-p.ch:

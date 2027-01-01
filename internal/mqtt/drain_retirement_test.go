@@ -59,7 +59,7 @@ func realDrainConsumer(t *testing.T, sess *mqttSession, durable, filter string) 
 
 // testProvisionDrainSourceOwnership claims the issue #107 source name-ownership for a drain fixture's
 // durable, so that a delivery on it can be ADMITTED through the outbound obligation authority
-// (admitInflightPublish's readiness proves LIVE ownership before it admits). Best-effort: a
+// (admitInflightPublishBatch's readiness proves LIVE ownership before it admits). Best-effort: a
 // fixture with no serving authority does not exercise the converted admission path, and a name
 // already provisioned is left alone — so this is safe to call from the shared consumer helper
 // without perturbing the many drain tests that never reach admission.
@@ -255,7 +255,7 @@ func TestResumeSweepVisitsAnAlreadyEmptyDrain(t *testing.T) {
 			"post-save sweep instead of the one under test")
 	}
 
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 
 	sess.mu.Lock()
 	stillThere := sess.drains[sid]
@@ -306,7 +306,7 @@ func TestPostSaveSweepRetiresADrainReconciliationEmptied(t *testing.T) {
 		t.Fatalf("the fixture must be held by its intent, got %v", held)
 	}
 
-	sess.recoverDrains(c, nil)
+	sess.recoverDrains(c)
 
 	sess.mu.Lock()
 	stillThere, nowHeld := sess.drains[sid], sess.drainSidHoldLocked(sid)
@@ -317,30 +317,6 @@ func TestPostSaveSweepRetiresADrainReconciliationEmptied(t *testing.T) {
 	}
 	if nowHeld != mqttDrainNotHeld {
 		t.Fatalf("the sid must be free, got %v", nowHeld)
-	}
-}
-
-// TestSkippedDrainIsNeverRetired keeps the barrier exclusion on BOTH sweeps. A drain whose
-// PUBREL state the barrier could not resolve must not be pruned OR retired: its intent may
-// be the only evidence the exchange is past PUBREC.
-func TestSkippedDrainIsNeverRetired(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-sweep-skipped")
-
-	const dur, sid = "dur-sweep-skipped", "sid"
-	addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		// Durably empty, so nothing but the skip set stops a sweep retiring it.
-		41: {claimed: false, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
-
-	sess.recoverDrains(c, map[string]bool{dur: true})
-
-	sess.mu.Lock()
-	stillThere := sess.drains[sid]
-	sess.mu.Unlock()
-	if stillThere == nil {
-		t.Fatal("a barrier-unresolved drain must not be retired by either sweep: nothing " +
-			"about it may be acted on until a resume resolves its PUBREL state")
 	}
 }
 

@@ -5,6 +5,7 @@ package mqtt
 import (
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -22,8 +23,11 @@ import (
 //     source this session already completed: it is not admitted as a new exchange.
 //   - A PUBLISH-action drain that exhausts its attempts leaves no tracked exchange once its
 //     section closes, and is released by the reconcile with no further client packet.
-//   - A retransmission that reaches its write entry after the PUBREC was consumed writes nothing;
-//     one that entered before it may legally finish after it.
+//   - A retransmission that reaches its write entry after the client's answer was consumed writes
+//     nothing; one that entered before it may legally finish after it.
+//
+// The last two are a send section's, which a shared QoS 1 delivery has: its answer is a PUBACK, and the
+// section open under an identifier the client already holds is a resume's ([MQTT-4.4.0-1]).
 //
 // NOT parallel: the delivery and writer seams are process-global.
 
@@ -206,22 +210,64 @@ func TestAckWaitReofferCrossingTheFinalPubAckLeavesNoExchange(t *testing.T) {
 	}
 }
 
+// sharedReofferStart is reofferStart with its one delivery on a shared QoS 1 subscription, read and left
+// unanswered at pi, and then the session resumed on a second connection, whose retransmission of pi is
+// held at the last point before its write until release is closed.
+func sharedReofferStart(t *testing.T, id string) (rig *reofferRig, pi uint16, release chan struct{}) {
+	t.Helper()
+	rig, o := reofferStart(t, id, 1, func(o *Options) (net.Conn, *mqttReader) {
+		c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, cleanStart: true, props: mqttV5ConnPropsSessionExpiry(300)},
+			o.MQTT.Host, o.MQTT.Port)
+		testMQTTReadConnAckV5(t, r)
+		testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: "$share/g/" + reofferTopic, opts: 1}})
+		testMQTTFlush(t, c, nil, r)
+		return c, r
+	})
+	qos, pi := testMQTTReadPublishV5(t, rig.r, reofferTopic, []byte("payload"))
+	if qos != 1 {
+		t.Fatalf("fixture: expected a QoS 1 delivery, got %d", qos)
+	}
+
+	parked, release := make(chan struct{}), make(chan struct{})
+	hold := sync.OnceFunc(func() { close(parked); <-release })
+	restore := setMQTTTestMarkerSendWindowHook(func(sess *mqttSession, hpi uint16, window string) bool {
+		if sess.id == id && hpi == pi && window == mqttMarkerSendIntent {
+			hold()
+		}
+		return true
+	})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		restore()
+	})
+	rig.c.Close()
+	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{clientID: id, props: mqttV5ConnPropsSessionExpiry(300)}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { c.Close() })
+	if present, rc, _ := testMQTTReadConnAckV5(t, r); rc != mqttReasonSuccess || !present {
+		t.Fatalf("fixture: the reconnect must resume the session: reason %x present %v", rc, present)
+	}
+	rig.c, rig.r = c, r
+	rig.nakSource()
+	reofferAwait(t, parked, "the resumed retransmission section reaching its write")
+	rig.sess = testMQTTResidentSession(t, rig.s, id)
+	return rig, pi, release
+}
+
 // An owed drain ALONE leaves no tracked exchange: the identifier-freeing answer parked on an
 // open section is discharged by the section's end even though the drain exhausts its attempts,
 // and once storage is back the owed drain lands and the identifier is released with no further
 // client packet.
-//
-// The answer is a refused PUBREC on an MQTT 5.0 resume (reason 0x80): the only QoS 2 answer that
-// frees the identifier while the source is unacknowledged, which is what parks on the section as
-// a PUBACK did; the section is the resume's, the only one open under an identifier a 5.0 client
-// already holds (resumeHoldingSection).
 func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *testing.T) {
-	const id = "owed-drain-release"
-	rig, o := reofferStart(t, id, 2, subscriber5(t, id))
-	pi := rig.readQoS2V5()
-
-	release := rig.resumeHoldingSection(o, pi)
-	rig.refusePubRec(pi)
+	rig, pi, release := sharedReofferStart(t, "owed-drain-release")
+	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
+	rig.waitFor("the PUBACK parking its settlement", func(sess *mqttSession) bool {
+		ack := sess.pendingPublish[pi]
+		return ack != nil && ack.sendSettle.kind == mqttSendSettleAckComplete
+	})
 
 	// Storage fails every register read from here until restored: the section's drain exhausts
 	// its bounded attempts and enrols the reconcile.
@@ -309,14 +355,15 @@ func TestUnresolvedPublishDrainReleasesItsIdentifierWithoutAnotherPacket(t *test
 // entered before the answer may legally finish after it; one that enters after it may not exist. The seam reports,
 // for every admitted execution, what the holder's answered flag was before the entry was
 // decided, so an entry decision that ignored the acknowledgement is named at the execution
-// that slipped through, not inferred from a frame.
+// that slipped through, not inferred from a frame. The window's half is
+// TestSectionOpenAtPubRecDoesNotWrite.
 //
-// QoS 2: a retransmission on the connection that sent the PUBLISH is the durable path's (a QoS 1
-// delivery goes out once per connection), and the PUBREC answers the open section.
+// The section is held at its last point before the writer (the intent window). It cannot sit closer to
+// write entry: the writer holds the connection's lock from before its pre-lock seam, and every read-loop
+// parse takes that lock before parsing, so a PUBACK read after the hold would not be processed until the
+// write.
 func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
-	const id = "answered-entry-seam"
-	rig, _ := reofferStart(t, id, 2, subscriber311(t, id, 2))
-	pi := testMQTTCheckPubMsgNoAck(t, rig.c, rig.r, reofferTopic, mqttPubQoS2, []byte("payload"))
+	rig, pi, release := sharedReofferStart(t, "answered-entry-seam")
 
 	var mu sync.Mutex
 	var enteredAfterAnswer []uint16
@@ -330,32 +377,6 @@ func TestNoRetransmissionIsAdmittedAfterItsExchangeWasAnswered(t *testing.T) {
 	rig.sess.testPublishWriteEntered.Store(&entered)
 	defer rig.sess.testPublishWriteEntered.Store(nil)
 
-	testRetransmissionHeldAcrossTheAnswer(t, rig, pi)
-	mu.Lock()
-	violations := append([]uint16(nil), enteredAfterAnswer...)
-	mu.Unlock()
-	if len(violations) != 0 {
-		t.Fatalf("PUBLISH executions of identifiers %v were admitted to their write after their exchange was answered", violations)
-	}
-	testMQTTReadPIPacket(mqttPacketPubRel, t, rig.r, pi)
-	testMQTTSendPIPacket(mqttPacketPubComp, t, rig.c, pi)
-	testMQTTExpectNothing(t, rig.r)
-}
-
-// testRetransmissionHeldAcrossTheAnswer forces a retransmission of pi to reach its write entry
-// only after the client's PUBREC was consumed, and returns once that section has ended.
-//
-// The retransmission section is held at its last point before the writer (the intent window).
-// It cannot sit closer to write entry: the writer holds the connection's lock from before its
-// pre-lock seam, and every read-loop parse takes that lock before parsing, so a PUBREC read
-// after the hold would not be processed until the write. The PUBREC's answered transition is
-// then positively observed on the section's own output, and only then is the section released
-// into its write.
-func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uint16) {
-	t.Helper()
-	parked, release := rig.holdNextSection(pi)
-	rig.nakSource()
-	reofferAwait(t, parked, "the retransmission section reaching its write")
 	rig.sess.mu.Lock()
 	var out *mqttPublishOutput
 	if h := rig.sess.sendsInFlight[pi]; h != nil {
@@ -365,18 +386,21 @@ func testRetransmissionHeldAcrossTheAnswer(t *testing.T, rig *reofferRig, pi uin
 	if out == nil {
 		t.Fatalf("fixture: no open retransmission section for identifier %d", pi)
 	}
-
-	testMQTTSendPIPacket(mqttPacketPubRec, t, rig.c, pi)
-	deadline := time.Now().Add(10 * time.Second)
-	for !out.answered.Load() {
-		if time.Now().After(deadline) {
-			t.Fatal("fixture: the answer never marked the open section answered")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
+	// The answered transition is observed on the section's own output, and only then is the section
+	// released into its write.
+	testMQTTSendPIPacket(mqttPacketPubAck, t, rig.c, pi)
+	rig.waitFor("the answer marking the open section answered", func(*mqttSession) bool { return out.answered.Load() })
 	close(release)
 	rig.waitFor("the retransmission section ending", func(sess *mqttSession) bool {
 		h := sess.sendsInFlight[pi]
 		return sess.pendingPublish[pi] == nil && (h == nil || h.token == _EMPTY_)
 	})
+
+	mu.Lock()
+	violations := append([]uint16(nil), enteredAfterAnswer...)
+	mu.Unlock()
+	if len(violations) != 0 {
+		t.Fatalf("PUBLISH executions of identifiers %v were admitted to their write after their exchange was answered", violations)
+	}
+	testMQTTExpectNothing(t, rig.r)
 }

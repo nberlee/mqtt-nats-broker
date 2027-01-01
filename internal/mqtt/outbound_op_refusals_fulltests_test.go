@@ -8,15 +8,15 @@ import (
 	"testing"
 )
 
-// testOpRefusalEnv is an issue #107 world with a serving authority and the two consumer resources a QoS 2
-// obligation depends on.
+// testOpRefusalEnv is a world with a serving authority and two consumer resources an obligation may
+// hold.
 func testOpRefusalEnv(t *testing.T, name string) (*testOutboundEnv, *mqttOutboundAuthority, *testJSAObserver) {
 	t.Helper()
 	e, done := testNewEnv(t, name)
 	t.Cleanup(done)
 	auth, _ := e.bootstrap(t, "txn-boot")
 	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
+	testPlantResource(t, e, "inc-src2", mqttResourceSourceConsumer)
 	return e, auth, testObserveJSA(t, &e.asm.jsa)
 }
 
@@ -75,7 +75,7 @@ func TestOpRefusalCosts(t *testing.T) {
 	e, auth, o := testOpRefusalEnv(t, "op-refusal-costs")
 	idHash := getHash(e.id)
 	moved := mqttGenSessEpoch()
-	r := testOpAdmitRequest(t, e, auth, 7, 2, moved, "inc-src", "inc-rel")
+	r := testOpAdmitRequest(t, e, auth, 7, 1, moved, "inc-src", "inc-src2")
 	recordPrefix := testSubjectHasPrefix(mqttOutboundRecordSubjectPrefix())
 	m := o.mark()
 	if _, err := e.asm.jsa.opAdmitPublish(r); err == nil {
@@ -85,10 +85,10 @@ func TestOpRefusalCosts(t *testing.T) {
 		t.Fatalf("the refused admission made %d issue #107 reads, want only the authority: %v", n, o.sentSubjects(m, recordPrefix))
 	}
 
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 9, 2, "inc-src", "inc-rel")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 9, 1, "inc-src", "inc-src2")
 	x, _ := testLoadExchange(t, e, auth.Gen, nonce)
 	if len(x.Holds) != 2 {
-		t.Fatalf("fixture: a QoS 2 exchange holds %d resources, want 2", len(x.Holds))
+		t.Fatalf("fixture: the exchange holds %d resources, want 2", len(x.Holds))
 	}
 	first := mqttResourceSubject(idHash, auth.Gen, x.Holds[0].Inc)
 	second := mqttResourceSubject(idHash, auth.Gen, x.Holds[1].Inc)
@@ -102,7 +102,7 @@ func TestOpRefusalCosts(t *testing.T) {
 	m2 := o.mark()
 	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-ack", Op: "op-ack",
-		Gen: auth.Gen, Nonce: nonce, To: mqttExchangeRejected, Acq: reg.Acq,
+		Gen: auth.Gen, Nonce: nonce, To: mqttExchangeTerminal, Acq: reg.Acq,
 		Register: reg, RegisterSeq: seq,
 	}); err != nil {
 		t.Fatalf("an acknowledgement ending was refused over a resource it does not write: %v", err)

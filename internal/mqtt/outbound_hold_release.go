@@ -20,8 +20,7 @@ import (
 
 // An ending other than an acknowledgement's releases its holds in its own batch (issue #107 7c-lc).
 //
-// An admitted obligation takes an edge on its source consumer (and, at QoS 2, on the canonical
-// PUBREL consumer), and that edge is what keeps the consumer from being retired while the
+// An obligation that holds an edge on its source consumer keeps it, and that edge is what keeps the consumer from being retired while the
 // obligation may still need it. The edge is discharged by the obligation's ENDING — superseded
 // unsent, withdrawn unsent, discarded, and a completion of an abandoned delivery — and the release
 // rides the batch that writes the ending. Committed apart, a crash between the two would leave an

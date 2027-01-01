@@ -115,24 +115,24 @@ func testPauseRestoreAt(t *testing.T, at string, body func()) *atomic.Int32 {
 // T1-T3: a failed exit refuses the CONNECT, and a retry restores completely
 // ---------------------------------------------------------------------------
 
-// The exits a saved filter with an outbound consumer reaches, each proved to refuse: the PUBREL
-// consumer's through a plain QoS 2 filter, the source consumer's through a shared one. The
+// The exit a saved filter with an outbound consumer reaches, proved to refuse through a plain QoS 2
+// filter and through a shared one. The
 // assertion set is the same for both because the disposition is: the reason
 // is told to the client, the record still names the membership, and a retry with
 // the injection cleared both restores and DELIVERS — which is the property the old
 // behavior violated while reporting Session Present = 1.
 func TestRestoreRefusesConnectWhenAnExitFails(t *testing.T) {
 	for _, tc := range []struct {
-		exit   string
+		name   string
 		shared bool
 	}{
-		{"pubrel", false},
-		{"consumer", true},
+		{"plain", false},
+		{"shared", true},
 	} {
-		exit := tc.exit
-		t.Run(exit, func(t *testing.T) {
-			b := testSharedSetup(t, "f050"+exit)
-			id := "f050-" + exit
+		const exit = "consumer"
+		t.Run(tc.name, func(t *testing.T) {
+			b := testSharedSetup(t, "f050"+tc.name)
+			id := "f050-" + tc.name
 
 			// Establish the saved subscription on a first, healthy connection.
 			var c net.Conn
@@ -472,17 +472,12 @@ func TestSharedResumeStillDeliversAfterTheReorder(t *testing.T) {
 // T9: no stored PUBREL precedes the CONNACK
 // ---------------------------------------------------------------------------
 
-// The PUBREL callback honoured nothing before this change — not `closed`, not any
-// gate — and it writes a PUBREL directly. It is also the callback whose
-// subscription is installed by a bare c.processSub, whose NATS handler goes live
-// BEFORE processSub returns, so a stored PUBREL can enter it with no
-// per-subscription metadata at all. That pair is why the verdict is
-// connection-scoped and armed before the first subscribe, and this is the fixture
-// that holds it.
+// The session's window is restored before the CONNACK with its PUBREL owed, and sends nothing until the
+// CONNACK is out.
 //
 // The exchange is deliberately left half-finished: the client PUBRECs and
-// disconnects without answering the PUBREL, so the PUBREL is stored and redelivered
-// on the resume — into the pre-CONNACK window.
+// disconnects without answering the PUBREL, so the PUBREL is owed on
+// the resume — in the pre-CONNACK window.
 func TestNoStoredPubRelPrecedesTheConnAck(t *testing.T) {
 	b := testSharedSetup(t, "f050rel")
 	id := "f050-pubrel"
@@ -501,22 +496,26 @@ func TestNoStoredPubRelPrecedesTheConnAck(t *testing.T) {
 
 	b.publish(t, 1, "half-finished")
 	pi := testRestoreAwaitPublish(t, r, "half-finished")
-	// PUBREC only: the broker stores the PUBREL, and this client goes away without
-	// completing the handshake.
+	// PUBREC only: the broker records it, and this client goes away without completing the handshake.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	// No flush: the broker answers a PUBREC with the PUBREL immediately, so a
-	// PINGREQ round trip would meet that PUBREL instead of a PINGRESP. Closing here
-	// leaves the exchange unfinished, which is the point — the stored PUBREL is
-	// redelivered on the resume.
+	testAwaitWindowState(t, testMQTTResidentSession(t, b.s, id), pi, mqttQoS2WinReleased)
 	c.Close()
 
-	ctr := testWatchRestoreGateBlocks(t)
+	var frames atomic.Int64
+	var owed atomic.Bool
+	prev := mqttTestWindowFrameHook.Get()
+	t.Cleanup(func() { mqttTestWindowFrameHook.Set(prev) })
 	fired := testPauseRestoreAt(t, "before-connack", func() {
-		// The stored PUBREL is redelivered on this resume. Wait for its callback to
-		// be refused by the verdict; nothing may be on the wire yet.
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) && ctr.count("pubrel") == 0 {
-			time.Sleep(10 * time.Millisecond)
+		mqttTestWindowFrameHook.Set(func(sess *mqttSession, _ byte, _ uint16) {
+			if sess.id == id {
+				frames.Add(1)
+			}
+		})
+		// The PUBREL is owed by the restored window already; nothing may be on the wire yet.
+		owed.Store(testWindowState(testMQTTResidentSession(t, b.s, id), pi) == mqttQoS2WinReleased)
+		time.Sleep(500 * time.Millisecond)
+		if n := frames.Load(); n != 0 {
+			t.Errorf("the restored window came to write %d packet(s) before the CONNACK", n)
 		}
 	})
 
@@ -535,11 +534,10 @@ func TestNoStoredPubRelPrecedesTheConnAck(t *testing.T) {
 	if fired.Load() == 0 {
 		t.Fatal("the restore never paused before the CONNACK, so nothing downstream was exercised")
 	}
-	if got := ctr.count("pubrel"); got == 0 {
-		t.Fatal("no PUBREL delivery was blocked by the verdict; this fixture never reached the PUBREL gate")
+	if !owed.Load() {
+		t.Fatal("the restored window did not owe the PUBREL before the CONNACK, so this fixture proves nothing")
 	}
-	// And after the CONNACK it does arrive, so the verdict withheld it rather than
-	// losing it.
+	// And after the CONNACK it does arrive, so it was withheld rather than lost.
 	testRestoreAwaitPubRel(t, r2, pi)
 }
 
@@ -1363,106 +1361,6 @@ func TestGateTimeoutOnASucceedingResumeDoesNotStall(t *testing.T) {
 // restoration past the cap but well below AckWait. A packet that arrives promptly
 // after the CONNACK can only have been re-driven by the NAK, because a redelivery
 // would not be due for another 90 seconds.
-
-func TestGateTimeoutNaksAStoredPubRel(t *testing.T) {
-	o := testMQTTDefaultOptionsV5()
-	o.MQTT.AckWait = 90 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-	b := &testSharedBroker{s: s, o: o, topic: "f050relto/topic", group: "f050reltogrp"}
-
-	prevMax := mqttPhaseGateWaitMax.Get()
-	mqttPhaseGateWaitMax.Set(300 * time.Millisecond)
-	defer func() { mqttPhaseGateWaitMax.Set(prevMax) }()
-
-	id := "f050-relto"
-	c, r := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id,
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTReadConnAckV5(t, r)
-	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: b.topic, opts: 2}}); len(codes) != 1 || codes[0] != 2 {
-		t.Fatalf("SUBACK = %v, want [2]", codes)
-	}
-	testMQTTFlush(t, c, nil, r)
-	b.bind(t, id)
-
-	// The PUBREL has to be STORED but never DELIVERED, or it is pending-unacked and
-	// JetStream will not re-push it until AckWait — which is 90s here, so it would
-	// never reach the pre-CONNACK window and this fixture would prove nothing (its
-	// first version did exactly that). Stalling delivery is what leaves it
-	// undelivered, so the resume's fresh subscription is pushed it immediately.
-	stalled := make(chan struct{})
-	var stallOnce sync.Once
-	restoreDelay := setMQTTTestPubRelDeliveryDelay(func() {
-		stallOnce.Do(func() { close(stalled) })
-		time.Sleep(2 * time.Second)
-	})
-
-	b.publish(t, 1, "relto")
-	pi := testRestoreAwaitPublish(t, r, "relto")
-	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-	select {
-	case <-stalled:
-	case <-time.After(10 * time.Second):
-		restoreDelay()
-		t.Fatal("the PUBREL delivery was never reached, so it cannot be left undelivered")
-	}
-	c.Close()
-	restoreDelay()
-
-	ctr := testWatchRestoreGateBlocks(t)
-	fired := testPauseRestoreAt(t, "before-connack", func() {
-		deadline := time.Now().Add(8 * time.Second)
-		for time.Now().Before(deadline) && ctr.count("pubrel") == 0 {
-			time.Sleep(10 * time.Millisecond)
-		}
-		// Past the cap, so the wait provably expires while restoration is held.
-		time.Sleep(500 * time.Millisecond)
-	})
-
-	c2, r2 := testMQTTConnectV5(t, &mqttV5ConnInfo{
-		clientID:   id,
-		cleanStart: false,
-		props:      mqttV5ConnPropsSessionExpiry(300),
-	}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	if _, reason, _ := testMQTTReadConnAckV5(t, r2); reason != 0 {
-		t.Fatalf("resume CONNACK reason = 0x%x, want 0", reason)
-	}
-	if fired.Load() == 0 {
-		t.Fatal("the restore never paused, so the wait never had a chance to expire")
-	}
-	if got := ctr.count("pubrel"); got == 0 {
-		t.Fatal("no PUBREL delivery met the verdict; this fixture never reached the PUBREL timeout arm")
-	}
-
-	// Promptly, i.e. long before the 90s AckWait that is the only other thing that
-	// could re-drive it.
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		pb, pl, ready := testMQTTReadPacketReady(r2, time.Second)
-		if !ready {
-			continue
-		}
-		start := r2.pos
-		if pb&mqttPacketMask != mqttPacketPubRel {
-			r2.pos = start + pl
-			continue
-		}
-		got, err := r2.readUint16("pi")
-		if err != nil {
-			t.Fatalf("reading the PUBREL packet identifier: %v", err)
-		}
-		r2.pos = start + pl
-		if got == pi {
-			testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi)
-			return
-		}
-	}
-	t.Fatal("the stored PUBREL was not re-driven after the gate timed out; it is waiting out AckWait")
-}
 
 // ---------------------------------------------------------------------------
 // A withheld re-offer of a started exchange

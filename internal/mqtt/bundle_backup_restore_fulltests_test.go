@@ -4,7 +4,6 @@ package mqtt
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,8 +18,8 @@ import (
 )
 
 // The supported backup and restore of the broker-owned bundle (docs/OPERATIONS.md,
-// "Backup and restore"): every broker stopped, all six streams backed up with their
-// consumers, and a restore of all six from one set before any broker starts. These
+// "Backup and restore"): every broker stopped, all five streams backed up with their
+// consumers, and a restore of all five from one set before any broker starts. These
 // tests drive the procedure against real nats-servers whose lifetime they own, so a
 // broker can be stopped while its server keeps serving the backup.
 
@@ -219,7 +218,7 @@ type testBackupState struct {
 
 // testBackupRetransmitWithin bounds the wait for a restored session's retransmissions.
 // After a restart the broker has no live acknowledgement subject to NAK for a delivery it
-// rebuilt from its register, so the redelivery waits for the consumer's AckWait
+// rebuilt from its record, so the redelivery waits for the consumer's AckWait
 // (resendPendingRedelivery); a restore that kept the consumer's pending state, a cold copy,
 // retransmits up to one AckWait after the original delivery.
 const testBackupRetransmitWithin = mqttDefaultAckWait + 10*time.Second
@@ -261,8 +260,8 @@ func testBackupBuildState(t *testing.T, b testBroker) testBackupState {
 	testMQTTSendPIPacket(mqttPacketPubRec, t, cs, st.q2Rel)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, rs, st.q2Rel)
 
-	// QoS 2: the identifier rule below is the in-flight register's (a possibly transmitted
-	// PUBLISH over a source nothing can re-offer); a fast-path QoS 1 allocation is released by
+	// QoS 2: the identifier rule below is the session window's (a possibly transmitted
+	// PUBLISH whose message is gone); a fast-path QoS 1 allocation is released by
 	// its consumer's floor instead ("The QoS 1 fast path"), which q1-unacked covers.
 	testMQTTPublishV5Props(t, cp, 2, 4, "bk/exp", testV5PropsMessageExpiry(testBackupExpiry), []byte("exp"))
 	testMQTTReadPIPacket(mqttPacketPubRec, t, rp, 4)
@@ -325,7 +324,7 @@ func testBackupWillPending(t *testing.T, js nats.JetStreamContext) {
 	})
 }
 
-// testBackupConsumers lists every consumer of the six streams: durable names with
+// testBackupConsumers lists every consumer of the five streams: durable names with
 // their creation time, and the names and inactivity thresholds of the ephemerals.
 type testBackupConsumers struct {
 	durables   map[string]time.Time
@@ -359,21 +358,24 @@ func testBackupStoreDir(t *testing.T) string {
 	return d
 }
 
-// testBackupInflightRegister reads the in-flight register S's session holds for pi.
-func testBackupInflightRegister(t *testing.T, js nats.JetStreamContext, pi uint16) (dur string, seq uint64) {
+// testBackupWindowSource reads the source of the delivery S's window holds under pi, awaiting its PUBREC.
+func testBackupWindowSource(t *testing.T, js nats.JetStreamContext, pi uint16) (seq uint64) {
 	t.Helper()
-	m, err := js.GetLastMsg(mqttSessStreamName, mqttInflightStreamSubjectPrefix+getHash("bk-s")+".*."+strconv.Itoa(int(pi)))
+	m, err := js.GetLastMsg(mqttSessStreamName, mqttQoS2WindowSubject(getHash("bk-s"), "*"))
 	if err != nil {
-		t.Fatalf("no in-flight register for identifier %d: %v", pi, err)
+		t.Fatalf("no QoS 2 window for S: %v", err)
 	}
-	var rec struct {
-		Dur string `json:"dur"`
-		Seq uint64 `json:"seq"`
+	rec, err := mqttDecodeQoS2Window(m.Data)
+	if err != nil {
+		t.Fatalf("QoS 2 window %s: %q (%v)", m.Subject, m.Data, err)
 	}
-	if err := json.Unmarshal(m.Data, &rec); err != nil || rec.Seq == 0 {
-		t.Fatalf("in-flight register %s: %q (%v)", m.Subject, m.Data, err)
+	for _, e := range rec.E {
+		if e.P == pi && e.S == mqttQoS2WinPublish && e.Q != 0 {
+			return e.Q
+		}
 	}
-	return rec.Dur, rec.Seq
+	t.Fatalf("the window names no delivery awaiting its PUBREC under identifier %d: %+v", pi, rec.E)
+	return 0
 }
 
 func testBackupSourcePresent(js nats.JetStreamContext, seq uint64) bool {
@@ -384,10 +386,10 @@ func testBackupSourcePresent(js nats.JetStreamContext, seq uint64) bool {
 // A backup taken with every broker stopped, restored before any broker starts, serves
 // every state it captured: the procedure in docs/OPERATIONS.md, "Backup and restore",
 // once into a fresh server (disaster recovery) and once into the same account after
-// the six were deleted (a rollback).
+// the five were deleted (a rollback).
 func TestBackupRestoreServesTheBundleItCaptured(t *testing.T) {
 	t.Parallel()
-	for _, into := range []string{"a fresh server", "the same account after deleting the six"} {
+	for _, into := range []string{"a fresh server", "the same account after deleting the five"} {
 		t.Run("into "+into, func(t *testing.T) {
 			t.Parallel()
 			ns1, nc1, _ := testBackupNATS(t, testBackupStoreDir(t))
@@ -401,10 +403,10 @@ func TestBackupRestoreServesTheBundleItCaptured(t *testing.T) {
 			a.stop()
 			testBackupWillPending(t, js1)
 
-			// The expiry boundary: the register is captured with $MQTT_sess while
+			// The expiry boundary: the window is captured with $MQTT_sess while
 			// its source still exists, and the source is gone before $MQTT_msgs is
 			// captured — an outage's progression between two members' snapshots.
-			if _, seq := testBackupInflightRegister(t, js1, st.expPI); !testBackupSourcePresent(js1, seq) {
+			if seq := testBackupWindowSource(t, js1, st.expPI); !testBackupSourcePresent(js1, seq) {
 				t.Fatalf("the expiring source %d was gone before the first snapshot: raise testBackupExpiry", seq)
 			} else {
 				st.expSeq = seq
@@ -505,13 +507,13 @@ func testBackupServesTheCapturedState(t *testing.T, b testBroker, st testBackupS
 	}
 
 	// The identifier of the delivery whose source expired between the snapshots is
-	// reserved until S acknowledges it (inflight_register.go, a possibly transmitted
-	// PUBLISH over a source nothing can re-offer).
+	// reserved until S acknowledges it: a possibly transmitted PUBLISH whose message is gone
+	// is given up, and its identifier is not (qos2_window_record.go).
 	held := func() bool {
 		sess := testMQTTGetClient(t, b.s, "bk-s").mqtt.sess
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
-		return sess.pendingPublish[st.expPI] != nil || sess.custody.holdsPI(st.expPI) || sess.sendReservedLocked(st.expPI)
+		return sess.windowHoldsPILocked(st.expPI) || sess.pendingPublish[st.expPI] != nil || sess.custody.holdsPI(st.expPI) || sess.sendReservedLocked(st.expPI)
 	}
 	if !held() {
 		t.Fatalf("identifier %d may be held by S; the restored session must keep it reserved", st.expPI)
@@ -579,8 +581,8 @@ func testBackupServesTheCapturedState(t *testing.T, b testBroker, st testBackupS
 	}
 }
 
-// A restore of five of the six is refused at broker start, and the missing member is
-// not created: the procedure's "all six" is enforced, not advised.
+// A restore of four of the five is refused at broker start, and the missing member is
+// not created: the procedure's "all five" is enforced, not advised.
 func TestRestoreRefusesAPartialBundle(t *testing.T) {
 	t.Parallel()
 	ns, nc, _ := testBackupNATS(t, testBackupStoreDir(t))
@@ -593,19 +595,19 @@ func TestRestoreRefusesAPartialBundle(t *testing.T) {
 
 	set := testSnapshotBundle(t, nc)
 	testDeleteBundle(t, nc)
-	var five []string
+	var four []string
 	for _, name := range mqttTestBrokerStreamNames {
 		if name != mqttWillQStreamName {
-			five = append(five, name)
+			four = append(four, name)
 		}
 	}
-	testRestoreBundle(t, nc, set, five...)
+	testRestoreBundle(t, nc, set, four...)
 
 	_, err := testBackupBrokerStart(t, ns, "part-b", 0)
 	if err == nil {
-		t.Fatal("a broker started on five of the six restored streams; the bundle must be refused")
+		t.Fatal("a broker started on four of the five restored streams; the bundle must be refused")
 	}
-	if !strings.Contains(err.Error(), "of the 6 broker-owned streams") {
+	if !strings.Contains(err.Error(), "of the 5 broker-owned streams") {
 		t.Fatalf("refused for another reason: %v", err)
 	}
 	js, _ := nc.JetStream()
@@ -805,7 +807,7 @@ func TestColdStoreCopyServesTheBundle(t *testing.T) {
 	// it runs again. The captured state is "its payload is gone", so the broker starts after that.
 	ns2, nc2, _ := testBackupNATS(t, copyDir)
 	js2, _ := nc2.JetStream()
-	_, expSeq := testBackupInflightRegister(t, js2, st.expPI)
+	expSeq := testBackupWindowSource(t, js2, st.expPI)
 	checkFor(t, 3*testBackupExpiry*time.Second, 100*time.Millisecond, func() error {
 		if testBackupSourcePresent(js2, expSeq) {
 			return fmt.Errorf("source %d not removed yet", expSeq)

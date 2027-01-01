@@ -126,13 +126,26 @@ func testForkWithConsumer(t *testing.T, s *Server, o *Options, ci *mqttConnInfo,
 	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: 1}}, []byte{1})
 	testMQTTFlush(t, c, nil, r)
 
-	asm := testMQTTGetGlobalASM(t, s)
 	sess := testMQTTGetClient(t, s, ci.clientID).mqtt.sess
 	ours := testConsumerOf(sess, key)
 	if ours == _EMPTY_ {
 		t.Fatal("fixture: the subscription must have a consumer")
 	}
-	idHash := sess.idHash
+	// The survivor names neither the subscription nor its consumer: its own tenure's settlement may
+	// decide a consumer its record does not name.
+	testForkBehind(t, s, sess, func(sibling *mqttPersistedSession) {
+		sibling.Subs = map[string]byte{"forked/e2e/marker": 1}
+		delete(sibling.Cons, key)
+	})
+	testMQTTDisconnect(t, c, nil)
+	c.Close()
+	return sess, ours
+}
+
+// testForkBehind leaves sess unresolved behind a sibling of its acknowledged record, which grant edits.
+func testForkBehind(t *testing.T, s *Server, sess *mqttSession, grant func(*mqttPersistedSession)) {
+	t.Helper()
+	asm, idHash := testMQTTGetGlobalASM(t, s), sess.idHash
 	asm.mu.Lock()
 	asm.testSessPersistDrop = func(h string) bool { return h == idHash }
 	asm.mu.Unlock()
@@ -142,25 +155,13 @@ func testForkWithConsumer(t *testing.T, s *Server, o *Options, ci *mqttConnInfo,
 	if !sess.isSeqUncertain() {
 		t.Fatal("the suppressed save must leave the session unresolved")
 	}
-	testLandSiblingWithout(t, sess, key)
-	testMQTTDisconnect(t, c, nil)
-	c.Close()
-	return sess, ours
-}
-
-// testLandSiblingWithout lands a sibling of the session's acknowledged record that names neither
-// the subscription key nor its consumer: the survivor this population needs, whose own tenure's
-// settlement may decide a consumer its record does not name.
-func testLandSiblingWithout(t *testing.T, sess *mqttSession, key string) {
-	t.Helper()
 	sess.mu.Lock()
 	sibling := sess.buildPersistedSessionLocked()
 	sibling.Gen = sess.gen
 	sibling.PWID = sess.pwid
 	sibling.WID = mqttNewRecordWID()
-	sibling.Subs = map[string]byte{"forked/e2e/marker": 1}
-	delete(sibling.Cons, key)
-	domainTk, idHash, pwid := sess.domainTk, sess.idHash, sess.pwid
+	grant(&sibling)
+	domainTk, pwid := sess.domainTk, sess.pwid
 	sess.mu.Unlock()
 	if pwid == _EMPTY_ {
 		t.Fatal("fixture: the acknowledged record must have a parent")
@@ -301,4 +302,116 @@ func TestForkFenceRefusesADisposalAfterTheRead(t *testing.T) {
 	testRequireForkRepairedWithoutX(t, s, ci, c2, "settle.t16c", x)
 	testMQTTPublish(t, c2, r2, 1, false, false, "settle/t16c", 1, []byte("fresh"))
 	testMQTTCheckPubMsg(t, c2, r2, "settle/t16c", mqttPubQos1, []byte("fresh"))
+}
+
+// TestForkRepairStartsOverWhenAPinnedRecordMoves: our UNSUBSCRIBE is re-asserted over a survivor that
+// still routes the consumer, which neither the QoS 1 checkpoint nor the QoS 2 window names. A
+// predecessor's delivery of that consumer lands in one of them before the acceptance is composed. The
+// CONNECT repairs again from the record as it stands, and keeps the route that the client's answer and
+// the message's re-offer need.
+func TestForkRepairStartsOverWhenAPinnedRecordMoves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		move func(sess *mqttSession, gen, dur string) error
+	}{
+		{"checkpoint", func(sess *mqttSession, gen, dur string) error {
+			ck, err := sess.jsa.loadQoS1Checkpoint(sess.idHash, gen)
+			if err != nil {
+				return err
+			}
+			ck.Body.E = append(ck.Body.E, mqttQoS1CheckpointEntry{D: mqttQoS1CkOpen, P: 500, N: testQoS1CkNonce('p'), U: dur, Q: 7})
+			b, err := mqttEncodeQoS1Checkpoint(ck.Body)
+			if err == nil {
+				_, err = sess.jsa.storeQoS1CheckpointCAS(mqttQoS1CheckpointSubject(sess.idHash, gen), ck.Seq, b)
+			}
+			return err
+		}},
+		{"window", func(sess *mqttSession, gen, dur string) error {
+			w, err := sess.jsa.loadQoS2Window(sess.idHash, gen)
+			if err != nil {
+				return err
+			}
+			w.Body.E = append(w.Body.E, mqttQoS2WindowEntry{S: mqttQoS2WinPublish, P: 500, N: mqttNewInflightNonce(), U: dur, Q: 7, D: 7})
+			b, err := mqttEncodeQoS2Window(w.Body)
+			if err == nil {
+				_, err = sess.jsa.storeQoS2WindowCAS(mqttQoS2WindowSubject(sess.idHash, gen), w.Seq, b)
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSuppressSettlement(t)
+			o := testMQTTDefaultOptions()
+			s := testMQTTRunServer(t, o)
+			defer testMQTTShutdownServer(s)
+			const filter, key = "settle/pin", "settle.pin"
+			ci := &mqttConnInfo{clientID: "settle-pin-" + tc.name, cleanSess: false}
+			c, r := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+			testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+			testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: 2}}, []byte{2})
+			testMQTTFlush(t, c, nil, r)
+
+			// OUR record stops naming the subscription; the survivor's, a sibling of it, does not.
+			sess := testMQTTGetClient(t, s, ci.clientID).mqtt.sess
+			sess.mu.Lock()
+			gen, cc, qos := sess.gen, sess.cons[key], sess.subs[key]
+			delete(sess.cons, key)
+			delete(sess.subs, key)
+			sess.mu.Unlock()
+			if cc == nil {
+				t.Fatal("fixture: the subscription must have a consumer")
+			}
+			if err := testSessSave(t, sess); err != nil {
+				t.Fatalf("fixture: saving our record: %v", err)
+			}
+			testForkBehind(t, s, sess, func(sibling *mqttPersistedSession) {
+				sibling.Subs, sibling.Cons = map[string]byte{key: qos}, map[string]*ConsumerConfig{key: cc}
+			})
+			testMQTTDisconnect(t, c, nil)
+			c.Close()
+
+			var repaired, moved atomic.Bool
+			var moveErr atomic.Value
+			mh := func(repairing *mqttSession) {
+				if repairing.id == ci.clientID {
+					repaired.Store(true)
+				}
+			}
+			mqttTestForkRepairMergeHookV.Store(&mh)
+			defer mqttTestForkRepairMergeHookV.Store(nil)
+			ah := func(id string) {
+				if id == ci.clientID && repaired.Load() && moved.CompareAndSwap(false, true) {
+					if err := tc.move(sess, gen, cc.Durable); err != nil {
+						moveErr.Store(err)
+					}
+				}
+			}
+			mqttTestAcceptAuthorityReadHookV.Store(&ah)
+			defer mqttTestAcceptAuthorityReadHookV.Store(nil)
+			var redrives atomic.Int32
+			rh := func(id string) {
+				if id == ci.clientID {
+					redrives.Add(1)
+				}
+			}
+			mqttTestForkFenceRedriveV.Store(&rh)
+			defer mqttTestForkFenceRedriveV.Store(nil)
+
+			c2, r2 := testMQTTConnect(t, ci, o.MQTT.Host, o.MQTT.Port)
+			defer c2.Close()
+			testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
+			if err := moveErr.Load(); err != nil {
+				t.Fatalf("fixture: moving the record: %v", err)
+			}
+			if !moved.Load() {
+				t.Fatal("fixture: the record must have moved between the repair and the acceptance")
+			}
+			if got := testConsumerOf(testMQTTGetClient(t, s, ci.clientID).mqtt.sess, key); got != cc.Durable {
+				t.Fatalf("the filter is served by %q, want %q: a delivery of it landed before the acceptance", got, cc.Durable)
+			}
+			if redrives.Load() != 1 {
+				t.Fatalf("the CONNECT started over %d times, want once", redrives.Load())
+			}
+		})
+	}
 }

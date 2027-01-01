@@ -115,9 +115,9 @@ func testDriverWithheld(t *testing.T, clientID string, qos byte) (*testWithdrawF
 	t.Helper()
 	f := testWithdrawAdmitted(t, clientID, qos)
 	testCustodyRM1(t, f.e.sess)
-	bReply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq+1, 1)
+	bReply := testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq+1, 1)
 	f.e.sess.mu.Lock()
-	bPI, _ := f.e.sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, _ := f.e.sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	f.e.sess.mu.Unlock()
 	if bPI != 0 {
 		t.Fatalf("fixture: B must be withheld while A holds the only slot, got identifier %d", bPI)
@@ -311,7 +311,7 @@ func (r *testDriverRec) testDriverDispatched(key string, since time.Time) (all, 
 // Mutations M11a/b (never armed / tick callback a no-op): the release waits for AckWait.
 func TestFailedObservationReleasesBeforeAckWait(t *testing.T) {
 	t.Parallel()
-	f, bReply := testDriverWithheld(t, "f097-t2", 2)
+	f, bReply := testDriverWithheld(t, "f097-t2", 1)
 	sess := f.e.sess
 	// AckWait is the default 30 s (mqttDefaultAckWait): the env sets none, so the dispatcher's cap
 	// is min(5 s, AckWait/4) = 5 s.
@@ -389,7 +389,7 @@ func TestFailedObservationReleasesBeforeAckWait(t *testing.T) {
 	}
 	// Positive control: B is admitted through the gate now.
 	sess.mu.Lock()
-	bPI, bNew := sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, bNew := sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	sess.mu.Unlock()
 	if bPI == 0 || !bNew {
 		t.Fatalf("B must be admitted once A's charge is released, got %d (new=%v)", bPI, bNew)
@@ -401,7 +401,7 @@ func TestFailedObservationReleasesBeforeAckWait(t *testing.T) {
 // the old generation is dispatched.
 func TestDriverTickRefusedAcrossClear(t *testing.T) {
 	t.Parallel()
-	f, _ := testDriverWithheld(t, "f097-t2b", 2)
+	f, _ := testDriverWithheld(t, "f097-t2b", 1)
 	sess := f.e.sess
 	rec := testDriverInstall(sess)
 	testDriverP1(t, sess)
@@ -459,7 +459,7 @@ func TestDriverTickRefusedAcrossClear(t *testing.T) {
 // completes only after the run released its lease.
 func TestDriverRunHoldsItsGenerationAcrossClear(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-t2b-run", 2)
+	f := testWithdrawAdmitted(t, "f097-t2b-run", 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -545,7 +545,7 @@ func TestDriverRunHoldsItsGenerationAcrossClear(t *testing.T) {
 // T2c. Cancelling the tick releases its timer token: shutdown's timer and worker joins complete.
 func TestDriverStopReleasesTheTimerToken(t *testing.T) {
 	t.Parallel()
-	f, _ := testDriverWithheld(t, "f097-t2c", 2)
+	f, _ := testDriverWithheld(t, "f097-t2c", 1)
 	sess := f.e.sess
 	testDriverP1(t, sess)
 	testDriverWait(t, "the tick is armed", 5*time.Second, func() bool { return testDriverTickArmed(sess, f.e.s) })
@@ -574,7 +574,7 @@ func TestDriverStopReleasesTheTimerToken(t *testing.T) {
 // tick had started, and raced the next test that wrote it.
 func TestDriverStopFireRace(t *testing.T) {
 	t.Parallel()
-	f, _ := testDriverWithheld(t, "f097-t2d", 2)
+	f, _ := testDriverWithheld(t, "f097-t2d", 1)
 	sess := f.e.sess
 	testDriverP1(t, sess)
 	sess.mu.Lock()
@@ -621,7 +621,7 @@ func TestDriverStopFireRace(t *testing.T) {
 // withheld delivery is then admitted.
 func TestDriverCloseThenReopen(t *testing.T) {
 	t.Parallel()
-	f, bReply := testDriverWithheld(t, "f097-t2e", 2)
+	f, bReply := testDriverWithheld(t, "f097-t2e", 1)
 	sess := f.e.sess
 	// Quiesce: let the gate kick's own run finish before the incarnation starts closing. The kick
 	// starts its run on a goroutine, so an unset flag alone may precede that run: its exit is
@@ -652,7 +652,7 @@ func TestDriverCloseThenReopen(t *testing.T) {
 		t.Fatal("the release must come from a dispatcher run started after the reopen")
 	}
 	sess.mu.Lock()
-	bPI, _ := sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, _ := sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	sess.mu.Unlock()
 	if bPI == 0 {
 		t.Fatal("the withheld delivery must be admitted after the reopen")
@@ -664,7 +664,7 @@ func TestDriverCloseThenReopen(t *testing.T) {
 // iterations of being registered.
 func TestDispatcherIsFairUnderContinuousHints(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-t2f", 2)
+	f := testWithdrawAdmitted(t, "f097-t2f", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
 	sess.maxp = 100
@@ -672,7 +672,7 @@ func TestDispatcherIsFairUnderContinuousHints(t *testing.T) {
 	// Hinted exchanges: several admitted, transmitted-or-not obligations the ledger holds.
 	var lins []string
 	for i := uint64(1); i <= 4; i++ {
-		g := testWithdrawAdmitMore(t, f.e, testRealPubRelSrcSeq+10+i, 2)
+		g := testWithdrawAdmitMore(t, f.e, testSharedSrcSeq+10+i, 1)
 		lins = append(lins, g.lin)
 	}
 	rec := testDriverInstall(sess)
@@ -779,7 +779,7 @@ func TestDispatcherIsFairUnderContinuousHints(t *testing.T) {
 // dispatched after the dispatch gate closed.
 func TestShutdownJoinsABlockedDispatcher(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-t2h", 2)
+	f := testWithdrawAdmitted(t, "f097-t2h", 1)
 	sess := f.e.sess
 	rec := testDriverInstall(sess)
 	blocked, release := make(chan struct{}), make(chan struct{})
@@ -829,7 +829,7 @@ func TestShutdownJoinsABlockedDispatcher(t *testing.T) {
 // the tick's own call.
 func TestEveryDispatcherStartIsAdmitted(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-t2i", 2)
+	f := testWithdrawAdmitted(t, "f097-t2i", 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -911,7 +911,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		sess.runCustodyUnit(gen, epoch, ledger, u)
 	}
 	t.Run("observation-row", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "f097-t2g-obs", 2)
+		f := testWithdrawAdmitted(t, "f097-t2g-obs", 1)
 		defer quiesce(t, f.e.sess)()
 		n := count(t, f, func() {
 			unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitTarget,
@@ -922,7 +922,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		}
 	})
 	t.Run("ordinary-withdrawal-row-h2", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "f097-t2g-wd", 2) // QoS 2: source + canonical PUBREL holds
+		f := testWithdrawAdmitted(t, "f097-t2g-wd", 1) // QoS 2: source + canonical PUBREL holds
 		defer quiesce(t, f.e.sess)()
 		w := testStandingWithdrawOwed(f, f.seqOf(t))
 		n := count(t, f, func() { unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitWithdraw, w: w}) })
@@ -935,7 +935,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		}
 	})
 	t.Run("eight-units-per-iteration", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "f097-t2g-eight", 2)
+		f := testWithdrawAdmitted(t, "f097-t2g-eight", 1)
 		sess := f.e.sess
 		sess.mu.Lock()
 		sess.maxp = 100
@@ -943,7 +943,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		release := quiesce(t, sess)
 		var fixes []*testWithdrawFix
 		for i := uint64(1); i <= 10; i++ {
-			fixes = append(fixes, testWithdrawAdmitMore(t, f.e, testRealPubRelSrcSeq+20+i, 2))
+			fixes = append(fixes, testWithdrawAdmitMore(t, f.e, testSharedSrcSeq+20+i, 1))
 		}
 		rec := testDriverInstall(sess)
 		max := 0
@@ -998,7 +998,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		t.Run("ordinary-replacement", func(t *testing.T) {
 			o := testOrdinaryCancelledOccupant(t, "f097-t2g-probe-ord", true)
 			e := o.e
-			if !e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
+			if !e.admitTracked(t, o.pi, o.dur, o.sseq, o.nonce, nil) {
 				t.Fatalf("fixture: the allocation over the refuted cancellation must be admitted (events %v)", o.log())
 			}
 			rec, _ := e.loadRegister(t, 11)
@@ -1031,7 +1031,7 @@ func TestDispatcherCostBound(t *testing.T) {
 				return e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subject)
 			}
 			e.asm.mu.Unlock()
-			if e.sess.admitInflightPublish(e.c, o.pi, 2, o.dur, o.sseq, o.nonce, nil) {
+			if e.admitTracked(t, o.pi, o.dur, o.sseq, o.nonce, nil) {
 				t.Fatal("fixture: the allocation over an undecided cancelled occupant must abandon")
 			}
 			if n := o.probes.Load(); n != 1 {
@@ -1114,7 +1114,7 @@ func TestDispatcherCostBound(t *testing.T) {
 	// dispatcher unit hands off at all: the unit bodies (observeCustodyTarget, settleCustodyAttempt,
 	// runWithdrawOwedUnit -> withdrawUnsent, runAdmissionContinuityUnit) reach none of the handoff
 	// entry points (scheduleTerminalRegisterRelease / armTerminalRetryLocked,
-	// scheduleIntentResolution, scheduleOwedMaterialization), whose callers are the ACK handler,
+	// scheduleIntentResolution), whose callers are the ACK handler,
 	// the delivery callbacks, recovery, the send sections and the intent worker (call-graph sweep,
 	// recorded in the lane). Witness, sampled: the two handoff registries a unit could grow - the
 	// session's terminal retries and the server's owed intents - do not grow across an
@@ -1162,7 +1162,7 @@ func TestDispatcherCostBound(t *testing.T) {
 			}
 		})
 		t.Run("units", func(t *testing.T) {
-			f := testWithdrawAdmitted(t, "f097-t2g-handoff", 2)
+			f := testWithdrawAdmitted(t, "f097-t2g-handoff", 1)
 			defer quiesce(t, f.e.sess)()
 			before := handoffs(f)
 			unit(f.e.sess, mqttCustodyUnit{kind: mqttCustodyUnitTarget,
@@ -1180,7 +1180,7 @@ func TestDispatcherCostBound(t *testing.T) {
 		})
 	})
 	t.Run("census-once-per-cap-interval", func(t *testing.T) {
-		f, _ := testDriverWithheld(t, "f097-t2g-census", 2)
+		f, _ := testDriverWithheld(t, "f097-t2g-census", 1)
 		sess := f.e.sess
 		// A STATE THAT WANTS A CENSUS ON EVERY PASS (M41's input): the reconstruction is
 		// incomplete and every census fails, so it stays incomplete and each requested pass asks
@@ -1192,10 +1192,14 @@ func TestDispatcherCostBound(t *testing.T) {
 			return errors.New("test: the inventory could not be read")
 		}
 		f.e.asm.mu.Unlock()
+		// The pass that the withheld delivery asked for ends first: a run keeps the seams it started
+		// with, and would take the one census of this interval without being recorded.
+		release := quiesce(t, sess)
+		rec := testDriverInstall(sess)
 		sess.mu.Lock()
 		sess.custody.beginReconstruction(sess.gen)
 		sess.mu.Unlock()
-		rec := testDriverInstall(sess)
+		release()
 		// Competing triggers within one cap interval (AckWait default -> cap 5 s): gate kicks,
 		// hints and the tick (the withheld delivery's latched demand).
 		for i := 0; i < 5; i++ {
@@ -1252,7 +1256,7 @@ func testDriverTimerRegistered(srv *Server, key string) bool {
 // nothing is armed for the retry - "not within ...: a fresh arm is registered".
 func TestDriverTickRearmsWhileItsCallbackRuns(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wtick", 2)
+	f := testWithdrawAdmitted(t, "f097-wtick", 1)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -1344,7 +1348,7 @@ func TestDriverTickRearmsWhileItsCallbackRuns(t *testing.T) {
 // idle with no tick armed".
 func TestDriverCensusEndedExchangeRetiresItsRetry(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-h3-retry", 2)
+	f := testWithdrawAdmitted(t, "f097-h3-retry", 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1423,7 +1427,7 @@ func TestDriverOwedWithdrawalOfAGoneRegisterRetires(t *testing.T) {
 
 func testOwedWithdrawalLandedUnresolved(t *testing.T, clientID string, deleteRegister bool) {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 2)
+	f := testWithdrawAdmitted(t, clientID, 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1509,7 +1513,7 @@ func testOwedWithdrawalLandedUnresolved(t *testing.T, clientID string, deleteReg
 // record of an abandoned delivery retires".
 func TestContinuityOfAnAbandonedDeliveryRetires(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-h4-cont", 2)
+	f := testWithdrawAdmitted(t, "f097-h4-cont", 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1522,15 +1526,15 @@ func TestContinuityOfAnAbandonedDeliveryRetires(t *testing.T) {
 	}
 	sess.mu.Unlock()
 	testDriverP1(t, sess)
-	reply := testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2)
-	if r := sess.releaseTransmittedIdentifier(f.e.c, testRealPubRelSrcDur, reply); r != mqttAbandonDone {
+	reply := testInflightAckSubject(testSharedSrcDur, f.sseq, 2)
+	if r := sess.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, reply); r != mqttAbandonDone {
 		t.Fatalf("fixture: the deny must abandon the restored delivery, got %v", r)
 	}
 	if x := f.exchange(t); x == nil || x.Phase != mqttExchangeDeliveryAbandoned {
 		t.Fatalf("fixture: the exchange must read DeliveryAbandoned, got %+v", x)
 	}
 	sess.mu.Lock()
-	installed := sess.installAdmissionContinuityLocked(f.pi, testRealPubRelSrcDur, f.sseq, f.nonce, f.lin, false,
+	installed := sess.installAdmissionContinuityLocked(f.pi, testSharedSrcDur, f.sseq, f.nonce, f.lin, false,
 		_EMPTY_, mqttTestLicenceLocked(sess, nil))
 	tracked := sess.pendingPublish[f.pi] != nil
 	sess.mu.Unlock()
@@ -1577,7 +1581,7 @@ func TestDriverOwedWithdrawalOfADiscardedExchangeRetires(t *testing.T) {
 
 func testOwedWithdrawalDutyEnded(t *testing.T, clientID string, discard bool) {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 2)
+	f := testWithdrawAdmitted(t, clientID, 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1607,8 +1611,8 @@ func testOwedWithdrawalDutyEnded(t *testing.T, clientID string, discard bool) {
 			t.Fatalf("fixture: discarding the obligation was refused: %v", err)
 		}
 	} else {
-		reply := testInflightAckSubject(testRealPubRelSrcDur, f.sseq, 2)
-		if r := sess.releaseTransmittedIdentifier(f.e.c, testRealPubRelSrcDur, reply); r != mqttAbandonDone {
+		reply := testInflightAckSubject(testSharedSrcDur, f.sseq, 2)
+		if r := sess.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, reply); r != mqttAbandonDone {
 			t.Fatalf("fixture: the deny must abandon the restored delivery, got %v", r)
 		}
 		sess.mu.Lock()
@@ -1724,7 +1728,7 @@ func testOwedWithdrawalDutyEnded(t *testing.T, clientID string, discard bool) {
 // Mutation (the discard cancels a key rebuilt without the arm): the stored key stays registered.
 func TestDriverGenerationDiscardCancelsTheArmedTick(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wtick-discard", 2)
+	f := testWithdrawAdmitted(t, "f097-wtick-discard", 1)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -1740,9 +1744,9 @@ func TestDriverGenerationDiscardCancelsTheArmedTick(t *testing.T) {
 	sess.mu.Unlock()
 	testDriverP1(t, sess)
 	testCustodyRM1(t, sess)
-	bReply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq+1, 1)
+	bReply := testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq+1, 1)
 	sess.mu.Lock()
-	bPI, _ := sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, _ := sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	sess.mu.Unlock()
 	if bPI != 0 {
 		t.Fatalf("fixture: B must be withheld while A holds the only slot, got identifier %d", bPI)
@@ -1776,7 +1780,7 @@ func TestDriverGenerationDiscardCancelsTheArmedTick(t *testing.T) {
 // the first hint run's exit moves it - "a hint run's exit moved the latched demand's deadline".
 func TestDriverDemandDeadlineSurvivesHintExits(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wdemand", 2)
+	f := testWithdrawAdmitted(t, "f097-wdemand", 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1796,9 +1800,9 @@ func TestDriverDemandDeadlineSurvivesHintExits(t *testing.T) {
 	sess.mu.Unlock()
 	testDriverP1(t, sess)
 	testCustodyRM1(t, sess)
-	bReply := testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq+1, 1)
+	bReply := testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq+1, 1)
 	sess.mu.Lock()
-	bPI, _ := sess.trackPublish(testRealPubRelSrcDur, bReply, mqttOfferOrigin{})
+	bPI, _ := sess.trackPublish(testSharedSrcDur, bReply, mqttOfferOrigin{})
 	sess.mu.Unlock()
 	if bPI != 0 {
 		t.Fatalf("fixture: B must be withheld while A holds the only slot, got identifier %d", bPI)
@@ -1875,7 +1879,7 @@ func TestDriverDemandDeadlineSurvivesHintExits(t *testing.T) {
 func testExitTakesItem(t *testing.T, clientID string, kind mqttCustodyUnitKind,
 	install func(f *testWithdrawFix, lic mqttDestroyLicence, seq uint64) bool, retired func(f *testWithdrawFix) bool) {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 2)
+	f := testWithdrawAdmitted(t, clientID, 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -1969,7 +1973,7 @@ func TestDriverExitTakesARecordedWithdrawal(t *testing.T) {
 // 5s: the exit armed a tick for the due withdrawal, and its run withdrew it".
 func TestDriverExitThatMayNotContinueArmsADueItem(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wexit-nocontinue", 2)
+	f := testWithdrawAdmitted(t, "f097-wexit-nocontinue", 1)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -2013,7 +2017,7 @@ func TestDriverExitTakesARecordedContinuity(t *testing.T) {
 		func(f *testWithdrawFix, lic mqttDestroyLicence, _ uint64) bool {
 			f.e.sess.mu.Lock()
 			defer f.e.sess.mu.Unlock()
-			return f.e.sess.installAdmissionContinuityLocked(f.pi, testRealPubRelSrcDur, f.sseq, f.nonce, f.lin,
+			return f.e.sess.installAdmissionContinuityLocked(f.pi, testSharedSrcDur, f.sseq, f.nonce, f.lin,
 				false, _EMPTY_, lic)
 		},
 		func(f *testWithdrawFix) bool {
@@ -2038,7 +2042,7 @@ type testDriverBusy struct {
 
 func testDriverBusyRun(t *testing.T, clientID string) *testDriverBusy {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 2)
+	f := testWithdrawAdmitted(t, clientID, 1)
 	sess := f.e.sess
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
@@ -2174,12 +2178,12 @@ func TestDriverCleanStartRetiresABusyRun(t *testing.T) {
 // incarnation is closing".
 func TestDriverAbortedRetirementRunsTheRequeuedUnit(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wrequeue", 2)
+	f := testWithdrawAdmitted(t, "f097-wrequeue", 1)
 	sess := f.e.sess
 	sess.mu.Lock()
 	sess.maxp = 100
 	sess.mu.Unlock()
-	g := testWithdrawAdmitMore(t, f.e, testRealPubRelSrcSeq+10, 2)
+	g := testWithdrawAdmitMore(t, f.e, testSharedSrcSeq+10, 1)
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
@@ -2262,7 +2266,7 @@ func TestDriverAbortedRetirementRunsTheRequeuedUnit(t *testing.T) {
 // involved, only the tick and the reopen.
 func TestDriverReopenRearmsAnOwedCensus(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wcensus", 2)
+	f := testWithdrawAdmitted(t, "f097-wcensus", 1)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -2333,7 +2337,7 @@ func TestDriverReopenRearmsAnOwedCensus(t *testing.T) {
 // reports the exit.
 func TestDriverExitThatMayNotContinueArmsAHint(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-wexit-hint", 2)
+	f := testWithdrawAdmitted(t, "f097-wexit-hint", 1)
 	sess := f.e.sess
 	srv := f.e.s
 	testDriverWait(t, "quiescent", 5*time.Second, func() bool {
@@ -2472,13 +2476,13 @@ func testDriverWithdrawA(t *testing.T, f *testWithdrawFix) {
 // retirement wait fails.
 func TestDriverDemandOfADrainedWaiterRetires(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-dem-drained", 2)
+	f := testWithdrawAdmitted(t, "f097-dem-drained", 1)
 	sess := f.e.sess
 	rec, dues := testDriverDemandSeams(t, sess)
 	testCustodyRM1(t, sess)
 	// B on its OWN consumer, so the teardown drops B's deferred entry and nothing of A's.
 	const bDur = "SRCB"
-	bSeq := uint64(testRealPubRelSrcSeq + 1)
+	bSeq := uint64(testSharedSrcSeq + 1)
 	sess.mu.Lock()
 	bPI, _ := sess.trackPublish(bDur, testInflightAckSubject(bDur, bSeq, 1), mqttOfferOrigin{})
 	_, deferred := sess.deferred[mqttDeferredKey{bDur, bSeq}]
@@ -2518,7 +2522,7 @@ func TestDriverDemandOfADrainedWaiterRetires(t *testing.T) {
 // Mutation M-dem-a: the latch serves forever.
 func TestDriverDemandOfARetainedDowngradeRetires(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-dem-retained", 2)
+	f := testWithdrawAdmitted(t, "f097-dem-retained", 1)
 	sess := f.e.sess
 	rec, dues := testDriverDemandSeams(t, sess)
 	testCustodyRM1(t, sess)
@@ -2547,7 +2551,7 @@ func TestDriverDemandOfARetainedDowngradeRetires(t *testing.T) {
 // exchange is still held, and the served-while-held control fails.
 func TestDriverDemandOfAnExhaustedAllocatorRetires(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f097-dem-exhausted", 2)
+	f := testWithdrawAdmitted(t, "f097-dem-exhausted", 1)
 	sess := f.e.sess
 	rec, dues := testDriverDemandSeams(t, sess)
 	filler := &mqttPending{}
@@ -2623,7 +2627,7 @@ func TestDriverDemandServedWhileAnAdmissionIsHeld(t *testing.T) {
 		return 0, false
 	}
 	e.asm.mu.Unlock()
-	f := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq, 2)
+	f := testWithdrawAdmitMore(t, e, testSharedSrcSeq, 1)
 	// The retained downgrade at capacity zero latches the demand and defers nothing.
 	sess.mu.Lock()
 	rpi := sess.trackPublishRetained(1)
@@ -2656,7 +2660,7 @@ func TestDriverDemandServedWhileAnAllocationMayWait(t *testing.T) {
 	t.Parallel()
 	t.Run("deferred-waiter", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f097-dem-ctl-deferred", 2)
+		f := testWithdrawAdmitted(t, "f097-dem-ctl-deferred", 1)
 		sess := f.e.sess
 		_, dues := testDriverDemandSeams(t, sess)
 		// A's custody is resolved FIRST, so no holder stands. Then the local scheduling budget (no
@@ -2671,8 +2675,8 @@ func TestDriverDemandServedWhileAnAllocationMayWait(t *testing.T) {
 		sess.maxp = uint16(len(sess.pendingPublish))
 		// B's durable is one the session's record references: only such a marker names a
 		// waiter (recordReferencedDurablesLocked).
-		testReferenceDurableLocked(sess, testRealPubRelSrcDur)
-		bPI, _ := sess.trackPublish(testRealPubRelSrcDur, testInflightAckSubject(testRealPubRelSrcDur, testRealPubRelSrcSeq+1, 1), mqttOfferOrigin{})
+		testReferenceDurableLocked(sess, testSharedSrcDur)
+		bPI, _ := sess.trackPublish(testSharedSrcDur, testInflightAckSubject(testSharedSrcDur, testSharedSrcSeq+1, 1), mqttOfferOrigin{})
 		latched := sess.custodyDemand
 		sess.mu.Unlock()
 		t.Cleanup(func() {
@@ -2696,7 +2700,7 @@ func TestDriverDemandServedWhileAnAllocationMayWait(t *testing.T) {
 	})
 	t.Run("unknown-identifier", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f097-dem-ctl-unknown", 2)
+		f := testWithdrawAdmitted(t, "f097-dem-ctl-unknown", 1)
 		sess := f.e.sess
 		_, dues := testDriverDemandSeams(t, sess)
 		xsubj := mqttExchangeSubject(sess.idHash, f.gen, f.lin)

@@ -60,7 +60,7 @@ func (sess *mqttSession) reactivateDemotedLocked(which mqttPendingMapID, pi uint
 }
 
 func mqttRecoveryReservation(p *mqttPending) bool {
-	return p != nil && (p.regRecoveryOpaque || p.regRecoveryDemoted || p.markerOpaque || p.regRecoveryPlaceholder)
+	return p != nil && (p.regRecoveryOpaque || p.regRecoveryDemoted || p.markerOpaque)
 }
 
 // Only a completed classifier may spend this replacement licence.
@@ -161,4 +161,16 @@ func (sess *mqttSession) handOffRecoveryPublishLocked(ref mqttInflightSlotRef) {
 	}
 	sess.cpending.deleteIf(p.jsDur, p.sseq, ref.name.pi)
 	delete(sess.pendingPublish, ref.name.pi)
+}
+
+// endRecoveryPublishReservationLocked ends the reservation an earlier pass put on the PUBLISH side of r's
+// identifier when it could not judge r, now that r's PUBREL has its owner: left there, it holds that
+// PUBREL back for as long as the session object lives.
+//
+// Lock held on entry.
+func (sess *mqttSession) endRecoveryPublishReservationLocked(r *mqttInflightRecord) {
+	if p := sess.pendingPublish[r.PI]; mqttRecoveryReservation(p) && !p.regPending && p.sendNonce == _EMPTY_ &&
+		(p.regNonce == _EMPTY_ || p.regNonce == r.Nonce) {
+		delete(sess.pendingPublish, r.PI)
+	}
 }

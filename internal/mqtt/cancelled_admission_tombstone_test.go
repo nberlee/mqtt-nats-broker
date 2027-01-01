@@ -48,7 +48,7 @@ type testTombstonedLateAdmission struct {
 	f         *testWithdrawFix
 	admitSeq  uint64 // the register sequence the admission read back, which its confirmation reaps
 	tombSeq   uint64 // the sequence the packet's tombstone replaced it at
-	confirmed bool   // admitInflightPublish's answer
+	confirmed bool   // the admission's answer
 }
 
 // testTombstoneLateAdmission drives that order with the production writers: the admission's own
@@ -61,7 +61,7 @@ func testTombstoneLateAdmission(t *testing.T, clientID string, window testTombst
 	t.Helper()
 	e := testNewInflightEnv(t, clientID)
 	testReadyForRealPubRelDelivery(t, e)
-	dur, sseq, qos := testRealPubRelSrcDur, testRealPubRelSrcSeq, byte(2)
+	dur, sseq, qos := testSharedSrcDur, testSharedSrcSeq, byte(1)
 	e.admissionPrerequisites(t, dur, qos)
 	e.sess.mu.Lock()
 	pi, isNew := e.sess.trackPublish(dur, testInflightAckSubject(dur, sseq, 1), mqttOfferOrigin{})
@@ -193,7 +193,7 @@ func testTombstoneLateAdmission(t *testing.T, clientID string, window testTombst
 		e.asm.mu.Unlock()
 	})
 
-	w.confirmed = e.sess.admitInflightPublish(e.c, pi, qos, dur, sseq, nonce, nil)
+	w.confirmed = e.admitTracked(t, pi, dur, sseq, nonce, nil)
 	mu.Lock()
 	defer mu.Unlock()
 	if fixtureErr != "" {

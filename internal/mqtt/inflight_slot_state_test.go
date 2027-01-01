@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -27,7 +28,7 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 	base := func() *mqttInflightRecord {
 		return &mqttInflightRecord{
 			SourceAckReply: testInflightAckSubject("$MQTT_msgs_x", 41, 1),
-			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 2,
+			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 1,
 			State: mqttInflightPublish, Nonce: nonce,
 			// A legal base carries a well-formed LINEAGE, so every row below still fails
 			// for the fault it was written to catch rather than for a missing lineage.
@@ -39,15 +40,36 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 			Claim: other,
 		}
 	}
+	// stored turns the base into a QoS 2 delivery of a stored copy, the only source a QoS 2
+	// register may have; past is the same exchange past PUBREC, naming its canonical PUBREL.
+	stored := func(r *mqttInflightRecord) {
+		r.Dur, r.Seq, r.SourceAckReply = _EMPTY_, 0, _EMPTY_
+		r.QoS, r.Payload, r.Digest = 2, nonce, "digest"
+	}
+	past := func(r *mqttInflightRecord, st mqttInflightState) {
+		stored(r)
+		r.State, r.RelSubj, r.RelID = st, mqttRetainedRelSubject("idhash", "gen", nonce), nonce
+	}
 	for _, tc := range []struct {
 		name  string
 		build func(*mqttInflightRecord)
 		legal bool
 	}{
+		// WHO MAY CARRY QoS 2: a non-shared QoS 2 delivery lives in its session's window and a
+		// shared one stores its message, so a register that names a source is QoS 1.
+		{"a source named at QoS 2", func(r *mqttInflightRecord) { r.QoS = 2 }, false},
+		{"a source beside a stored copy", func(r *mqttInflightRecord) {
+			r.Payload, r.Digest = nonce, "digest"
+		}, false},
+		{"a canonical PUBREL on a source-named register", func(r *mqttInflightRecord) {
+			r.RelSubj, r.RelID = mqttRetainedRelSubject("idhash", "gen", nonce), nonce
+		}, false},
 		{"QoS 2 publish, custody with a sequence", func(r *mqttInflightRecord) {
+			stored(r)
 			r.Claim, r.ClaimSeq = other, 9
 		}, true},
 		{"QoS 2 publish, custody with NO sequence", func(r *mqttInflightRecord) {
+			stored(r)
 			r.Claim = other
 		}, true},
 		// CUSTODY IS MANDATORY NOW, at every QoS and in every phase. The two rows that
@@ -55,10 +77,11 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		// than deleted: they are the exact population C-III's first clause closes, and a
 		// deleted row would leave nothing holding the new rule.
 		{"QoS 2 publish, NO custody", func(r *mqttInflightRecord) {
+			stored(r)
 			r.Claim, r.ClaimSeq = _EMPTY_, 0
 		}, false},
 		{"QoS 1 publish, NO custody", func(r *mqttInflightRecord) {
-			r.QoS, r.Claim, r.ClaimSeq = 1, _EMPTY_, 0
+			r.Claim, r.ClaimSeq = _EMPTY_, 0
 		}, false},
 		{"a sequence with NO claimant", func(r *mqttInflightRecord) {
 			r.Claim, r.ClaimSeq = _EMPTY_, 9
@@ -67,10 +90,12 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		{"unknown state", func(r *mqttInflightRecord) { r.State = "somewhere-else" }, false},
 		// Known PUBREL state names still need their own required field combinations.
 		{"a PUBREL state without its canonical tuple", func(r *mqttInflightRecord) {
-			r.State = "pubrel_ready"
+			stored(r)
+			r.State = mqttInflightPubRelReady
 		}, false},
 		{"a terminal state without its canonical tuple", func(r *mqttInflightRecord) {
-			r.State = "pubrel_terminal"
+			stored(r)
+			r.State = mqttInflightPubRelTerminal
 		}, false},
 		{"no packet identifier", func(r *mqttInflightRecord) { r.PI = 0 }, false},
 		{"no source durable", func(r *mqttInflightRecord) { r.Dur = _EMPTY_ }, false},
@@ -80,7 +105,6 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		}, false},
 		{"nonce of the wrong length", func(r *mqttInflightRecord) { r.Nonce = "short" }, false},
 		{"QoS neither 1 nor 2", func(r *mqttInflightRecord) { r.QoS = 3 }, false},
-		{"publish marked retired", func(r *mqttInflightRecord) { r.Retired = true }, true},
 		// issue #90 (consult C4): a cancellation is supported only WITH its written provenance;
 		// the provenance-less form is now an unsupported shape (refused, never migrated).
 		{"publish cancelled over an occupant", func(r *mqttInflightRecord) {
@@ -94,25 +118,35 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 			r.Cancelled, r.CancelOrigin = true, mqttCancelOrigin("migrated")
 		}, false},
 		{"a pending fence that is not the sparse QoS 1 form", func(r *mqttInflightRecord) {
+			stored(r)
 			r.Cancelled, r.CancelOrigin = true, mqttCancelOriginPendingCreate
 		}, false},
-		{"QoS 1 publish, with custody", func(r *mqttInflightRecord) { r.QoS = 1 }, true},
+		{"QoS 1 publish, with custody", func(*mqttInflightRecord) {}, true},
+		{"QoS 1 publish of a stored copy", func(r *mqttInflightRecord) { stored(r); r.QoS = 1 }, true},
 		{"QoS 1 publish_terminal", func(r *mqttInflightRecord) {
-			r.QoS, r.State = 1, mqttInflightPublishTerminal
+			r.State = mqttInflightPublishTerminal
 		}, true},
 		{"QoS 2 publish_terminal", func(r *mqttInflightRecord) {
+			stored(r)
 			r.State = mqttInflightPublishTerminal
 		}, true},
 		{"publish_terminal naming a canonical PUBREL record", func(r *mqttInflightRecord) {
-			r.State = mqttInflightPublishTerminal
-			r.PubRelDurable, r.PubRelStreamSeq = "PUBREL", 9
+			past(r, mqttInflightPublishTerminal)
 		}, false},
-		{"pubrel_intended with NO canonical tuple", func(r *mqttInflightRecord) {
-			// The one past-PUBREC phase that legally names none: the phase is written
-			// BEFORE the store, so a crash between them leaves a slot that says "past
-			// PUBREC, canonical record OWED" rather than a `publish` slot a peer reaps.
-			r.State = mqttInflightPubRelIntended
+		{"publish naming a canonical PUBREL record", func(r *mqttInflightRecord) {
+			past(r, mqttInflightPublish)
+		}, false},
+		{"pubrel_ready naming its canonical PUBREL record", func(r *mqttInflightRecord) {
+			past(r, mqttInflightPubRelReady)
 		}, true},
+		{"pubrel_ready naming a canonical subject without its identity", func(r *mqttInflightRecord) {
+			past(r, mqttInflightPubRelReady)
+			r.RelID = _EMPTY_
+		}, false},
+		{"pubrel_ready marked cancelled", func(r *mqttInflightRecord) {
+			past(r, mqttInflightPubRelReady)
+			r.Cancelled, r.CancelOrigin = true, mqttCancelOriginOccupant
+		}, false},
 		{"a PUBLISH-phase slot carrying an action", func(r *mqttInflightRecord) {
 			// LEGAL NOW, and that is C-I's representation change: a PUBLISH transmission
 			// holds a durable action exactly as a PUBREL transmission does.
@@ -121,23 +155,20 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		{"a pubrel_terminal slot carrying an action", func(r *mqttInflightRecord) {
 			// Also legal: the acknowledgement and the holder's drain are independent
 			// events and either may land first.
-			r.State = mqttInflightPubRelTerminal
-			r.PubRelDurable, r.PubRelStreamSeq = "PUBREL", 9
+			past(r, mqttInflightPubRelTerminal)
 			r.ActionToken, r.ActionClaim, r.ActionClaimSeq = nonce, r.Claim, r.ClaimSeq
 		}, true},
 		{"QoS 1 publish, shared custody with no sequence", func(r *mqttInflightRecord) {
-			r.QoS, r.Claim = 1, other
+			r.Claim = other
 		}, true},
 		{"QoS 1 in a PUBREL-ready shape", func(r *mqttInflightRecord) {
-			r.QoS, r.State, r.Claim = 1, mqttInflightPubRelReady, other
-			r.PubRelDurable, r.PubRelStreamSeq = "PUBREL_QOS1", 9
+			past(r, mqttInflightPubRelReady)
+			r.QoS = 1
 		}, false},
 		{"QoS 1 in a PUBREL phase", func(r *mqttInflightRecord) {
-			r.QoS, r.State, r.Claim = 1, mqttInflightPubRelReady, other
-			r.PubRelDurable, r.PubRelStreamSeq = "PUBREL_QOS1", 9
+			r.State = mqttInflightPubRelReady
 			r.ActionToken, r.ActionClaim = nonce, other
 		}, false},
-		{"QoS 1 marked retired", func(r *mqttInflightRecord) { r.QoS, r.Retired = 1, true }, false},
 		// The LINEAGE is mandatory and is never defaulted to the nonce: a record that
 		// predates it would silently acquire a FRESH exchange's value, so an inherited
 		// obligation would read as a new one.
@@ -185,7 +216,7 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 // typed test cannot express a field the struct does not have.
 func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	t.Parallel()
-	const legal = `{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":2,"state":"publish",` +
+	const legal = `{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":1,"state":"publish",` +
 		`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
 		`"claim":"yyyyyyyyyyyyyyyyyyyyyy","acq":0}`
 
@@ -195,7 +226,7 @@ func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("the legal body must decode, got %v", err)
 	}
-	if rec.PI != 7 || rec.Dur != "$MQTT_msgs_x" || rec.Seq != 41 || rec.QoS != 2 ||
+	if rec.PI != 7 || rec.Dur != "$MQTT_msgs_x" || rec.Seq != 41 || rec.QoS != 1 ||
 		rec.State != mqttInflightPublish || rec.Acq != 0 {
 		t.Fatalf("the legal body decoded to the wrong record: %+v", rec)
 	}
@@ -209,31 +240,32 @@ func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	//
 	// Paired with M11b. The control above is what makes this row discriminating: the two
 	// bodies differ in exactly this one member.
-	withoutAcq := `{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":2,"state":"publish",` +
+	withoutAcq := `{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":1,"state":"publish",` +
 		`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
 		`"claim":"yyyyyyyyyyyyyyyyyyyyyy"}`
 	if got, gerr := mqttDecodeInflightRecord([]byte(withoutAcq)); gerr == nil {
 		t.Fatalf("a register with no acq member must be refused, decoded to %+v", got)
 	}
 
-	// THE TWO DELETED COMPOSITE STATES are unsupported shapes now, and they are refused
-	// even carrying an otherwise valid action triple — the shape that would have made
-	// them look most legitimate. Paired with M11.
+	// THE DELETED STATES are unsupported shapes now, and they are refused even carrying an
+	// otherwise valid action triple and canonical PUBREL, the shape that would have made them
+	// look most legitimate. Paired with M11.
 	activeBody := func(state string) []byte {
-		return []byte(`{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":2,"state":"` + state + `",` +
+		return []byte(`{"pi":7,"dur":"","seq":0,"qos":2,"state":"` + state + `",` +
 			`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
 			`"claim":"yyyyyyyyyyyyyyyyyyyyyy","acq":3,` +
-			`"preldur":"PUBREL","prelseq":9,` +
+			`"payload":"xxxxxxxxxxxxxxxxxxxxxx","digest":"d",` +
+			`"rel_subj":"$MQTT.inflight.rel.x","rel_id":"xxxxxxxxxxxxxxxxxxxxxx",` +
 			`"action":"zzzzzzzzzzzzzzzzzzzzzz","actclaim":"yyyyyyyyyyyyyyyyyyyyyy"}`)
 	}
-	// THE CONTROL for the two rows below, and it is what makes them mean anything: the
-	// SAME body with a supported state decodes. Without it both refusals would pass
+	// THE CONTROL for the rows below, and it is what makes them mean anything: the
+	// SAME body with a supported state decodes. Without it every refusal would pass
 	// against a body that was malformed for some other reason — a mistyped member name,
 	// say — which is precisely how a row like this comes to prove nothing.
 	if got, gerr := mqttDecodeInflightRecord(activeBody("pubrel_ready")); gerr != nil || got == nil {
 		t.Fatalf("the control body must decode, got %v", gerr)
 	}
-	for _, deleted := range []string{"pubrel_sending", "pubrel_terminal_draining"} {
+	for _, deleted := range []string{"pubrel_sending", "pubrel_terminal_draining", "pubrel_intended"} {
 		if got, gerr := mqttDecodeInflightRecord(activeBody(deleted)); gerr == nil {
 			t.Fatalf("the removed state %q must be refused, decoded to %+v", deleted, got)
 		}
@@ -254,6 +286,11 @@ func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 		{"the action claim sequence's tag", `"action_claimseq":9`},
 		{"the canonical PUBREL durable's tag", `"pubrel_dur":"$MQTT_PUBREL_x"`},
 		{"the canonical PUBREL sequence's tag", `"pubrel_seq":3`},
+		// The members of an exchange whose PUBREL stood in a stream of its own, under the tags
+		// they were written with.
+		{"the removed PUBREL consumer member", `"preldur":"PUBREL"`},
+		{"the removed PUBREL stream sequence member", `"prelseq":9`},
+		{"the removed retirement mark", `"retired":true`},
 		// And the rows the five-field approach could never cover, which is the point.
 		{"a control field nobody predicted", `"admission_epoch":4`},
 		{"a plausible future phase field", `"phase":"pubrel_ready"`},
@@ -289,16 +326,13 @@ func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	// downstream can tell it apart from a legitimate one — so these two bodies are the ones
 	// that pass against the weaker boundary, and the rows above are not.
 	for _, tc := range []struct{ name, body string }{
-		// Both bodies carry a VALID lineage deliberately. Without one they would be refused
-		// for the missing lineage instead of for the defect they exist to catch, and would
-		// keep passing against a weakened key decoder — the assertion untouched, the test
-		// proving nothing.
+		// Both bodies are the LEGAL one with that single defect. A body with a second fault
+		// would be refused for it instead, and would keep passing against a weakened key
+		// decoder - the assertion untouched, the test proving nothing.
 		{"a duplicate whose SUPPORTED value comes last",
-			`{"pi":7,"dur":"d","seq":41,"qos":2,"state":"pubrel_ready","state":"publish",` +
-				`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx"}`},
+			strings.Replace(legal, `"state":`, `"state":"pubrel_ready","state":`, 1)},
 		{"a case variant whose SUPPORTED value comes last",
-			`{"pi":7,"dur":"d","seq":41,"qos":2,"STATE":"pubrel_ready","state":"publish",` +
-				`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx"}`},
+			strings.Replace(legal, `"state":`, `"STATE":"pubrel_ready","state":`, 1)},
 	} {
 		if r, derr := mqttDecodeInflightRecord([]byte(tc.body)); derr == nil {
 			t.Errorf("%s must be refused: it decodes to a record indistinguishable from a "+
@@ -337,17 +371,17 @@ func TestInflightRecordKeySetIsDerivedFromTheStruct(t *testing.T) {
 			t.Errorf("the key set omits %q, so a record this broker writes would be refused", want)
 		}
 	}
-	// The five action / canonical-record keys RETURNED with the admission half that
-	// produces them, so the key set must admit them — and must admit them under their
-	// real tag spellings, which is the half a hand-maintained list gets wrong.
-	for _, back := range []string{"action", "actclaim", "actclaimseq", "preldur", "prelseq"} {
+	// The action and canonical-PUBREL keys must be admitted under their real tag spellings,
+	// which is the half a hand-maintained list gets wrong.
+	for _, back := range []string{"action", "actclaim", "actclaimseq", "rel_subj", "rel_id"} {
 		if _, ok := keys[back]; !ok {
 			t.Errorf("the key set omits %q, so a record this broker now writes would be refused", back)
 		}
 	}
 	// And nothing else. A key the struct does not declare must never be admitted, which
 	// is the closed schema itself.
-	for _, never := range []string{"action_claim", "pubrel_dur", "pubrel_seq", "ACTION", "actiontoken", "q2aff", "q2affcopy"} {
+	for _, never := range []string{"action_claim", "pubrel_dur", "pubrel_seq", "ACTION", "actiontoken", "q2aff", "q2affcopy",
+		"preldur", "prelseq", "retired"} {
 		if _, ok := keys[never]; ok {
 			t.Errorf("the key set admits %q, which no struct tag declares", never)
 		}
@@ -355,12 +389,13 @@ func TestInflightRecordKeySetIsDerivedFromTheStruct(t *testing.T) {
 	// Round-trip: every key the record MARSHALS to must be one the walk accepts, or the
 	// broker would write records it cannot read back.
 	body, err := json.Marshal(freshRegisterLineage(&mqttInflightRecord{
-		PI: 7, Dur: "d", Seq: 41, QoS: 2, Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
+		PI: 7, Dur: "d", Seq: 41, QoS: 1, Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
 		State: mqttInflightPublish, Claim: "c", ClaimSeq: 3,
-		Retired: true, Cancelled: true,
+		Cancelled:    true,
 		CancelOrigin: mqttCancelOriginOccupant, // issue #90: the provenance member marshals too
 		ActionToken:  "t", ActionClaim: "c", ActionClaimSeq: 3,
-		PubRelDurable: "pd", PubRelStreamSeq: 9,
+		Payload: "p", Digest: "d", Body: "b", RelSubj: "rs", RelID: "ri",
+		AbandonReason: "r", AbandonTenure: "t",
 	}))
 	if err != nil {
 		t.Fatalf("marshal a fully populated record: %v", err)
@@ -393,7 +428,7 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 	// a single pair silently reading the wrong way, and a loop with an exception list
 	// hides exactly that.
 	type want struct {
-		publish, publishTerminal, intended, ready, terminal bool
+		publish, publishTerminal, ready, terminal bool
 	}
 	for _, tc := range []struct {
 		name string
@@ -423,16 +458,11 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 			w: want{terminal: true},
 		},
 		{
-			// The mark is about the SOURCE, not the phase.
-			name: "mark-retired", d: mqttSlotMarkRetired,
-			w: want{publish: true, publishTerminal: true, intended: true, ready: true, terminal: true},
-		},
-		{
 			// An action is legal in EVERY phase now that the token is its own field, so
 			// draining is a thing that may happen in any of them. What actually fences a
 			// drain is the EXACT token match at the CAS boundary, not this gate.
 			name: "drain-action", d: mqttSlotDrainAction,
-			w: want{publish: true, publishTerminal: true, intended: true, ready: true, terminal: true},
+			w: want{publish: true, publishTerminal: true, ready: true, terminal: true},
 		},
 		{
 			// A fresh allocation may replace only a PUBLISH occupant for the same source;
@@ -444,21 +474,13 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 			// Every supported state is a legal ORIGIN for some arrow; which arrow is
 			// legal is the CAS's business, since only it knows the target.
 			name: "advance-phase", d: mqttSlotAdvancePhase,
-			w: want{publish: true, publishTerminal: true, intended: true, ready: true, terminal: true},
+			w: want{publish: true, publishTerminal: true, ready: true, terminal: true},
 		},
 		{
 			// The PUBLISH branch of terminal, and ONLY that phase. It may not borrow the
-			// PUBREL branch's disposition, whose duplicate scan, canonical acknowledgement
-			// and disposal all presuppose a canonical record it never has.
+			// PUBREL branch's disposition, which presupposes a canonical record it never has.
 			name: "delete-publish-terminal", d: mqttSlotDeletePublishTerminal,
 			w: want{publishTerminal: true},
-		},
-		{
-			// Materialization installs the canonical tuple from the two owed phases and
-			// nowhere else. Whether an absence must be PROVED first is the caller's
-			// obligation, not this gate's.
-			name: "rebind-canonical", d: mqttSlotRebindCanonical,
-			w: want{intended: true, ready: true},
 		},
 	} {
 		for _, st := range []struct {
@@ -467,7 +489,6 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 		}{
 			{mqttInflightPublish, tc.w.publish},
 			{mqttInflightPublishTerminal, tc.w.publishTerminal},
-			{mqttInflightPubRelIntended, tc.w.intended},
 			{mqttInflightPubRelReady, tc.w.ready},
 			{mqttInflightPubRelTerminal, tc.w.terminal},
 		} {
@@ -487,42 +508,6 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 				t.Errorf("disposition %v must be refused on unsupported state %q", d, st)
 			}
 		}
-	}
-}
-
-// TestPubRelOwnerTriState asserts each parser state SEPARATELY, so a change that folds
-// absent into malformed (or either into valid) changes an observable value.
-func TestPubRelOwnerTriState(t *testing.T) {
-	t.Parallel()
-	const nonce = "xxxxxxxxxxxxxxxxxxxxxx"
-	for _, tc := range []struct {
-		name  string
-		hdr   string
-		state mqttPubRelOwnerState
-	}{
-		{"no headers at all", "NATS/1.0\r\n\r\n", mqttPubRelOwnerAbsent},
-		{"another header only", "NATS/1.0\r\nNmqtt-PubRel:7\r\n\r\n", mqttPubRelOwnerAbsent},
-		{"one valid identity", "NATS/1.0\r\n" + mqttPubRelOwnerHeader + ":" + nonce + "\r\n\r\n",
-			mqttPubRelOwnerValid},
-		{"empty value", "NATS/1.0\r\n" + mqttPubRelOwnerHeader + ":\r\n\r\n",
-			mqttPubRelOwnerMalformed},
-		{"wrong length", "NATS/1.0\r\n" + mqttPubRelOwnerHeader + ":short\r\n\r\n",
-			mqttPubRelOwnerMalformed},
-		{"foreign alphabet", "NATS/1.0\r\n" + mqttPubRelOwnerHeader + ":!!!!!!!!!!!!!!!!!!!!!!\r\n\r\n",
-			mqttPubRelOwnerMalformed},
-		{"two occurrences", "NATS/1.0\r\n" + mqttPubRelOwnerHeader + ":" + nonce + "\r\n" +
-			mqttPubRelOwnerHeader + ":" + nonce + "\r\n\r\n", mqttPubRelOwnerMalformed},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := mqttParsePubRelOwner([]byte(tc.hdr))
-			if got.State != tc.state {
-				t.Fatalf("state = %v, want %v (owner %+v)", got.State, tc.state, got)
-			}
-			if (got.State == mqttPubRelOwnerValid) != got.valid() {
-				t.Errorf("valid() disagrees with the state: %+v", got)
-			}
-		})
 	}
 }
 
@@ -549,8 +534,7 @@ func TestMarkerLessDrainIntentQuarantineSurvivesSubscribeCycles(t *testing.T) {
 		QoS:     2,
 		Started: []mqttPersistedDrainSeq{{
 			// Past PUBREC — PubRel with a packet identifier — and NO OwnerNonce, which is a
-			// shape this broker cannot write: recordPubRelIntent validates the identity
-			// before it saves.
+			// shape this broker does not write.
 			Seq: 41, PubRel: true, PI: 7,
 		}},
 	}
@@ -924,77 +908,6 @@ func testNamesInflightRecordType(e ast.Expr) bool {
 	}
 	id, _ := e.(*ast.Ident)
 	return id != nil && id.Name == "mqttInflightRecord"
-}
-
-// TestStoredPubRelConsumersAllConsultTheVerdict closes the class round 21 found, rather
-// than the instance.
-//
-// scanPubRelRecords deliberately RETURNS every record with its decode verdict attached,
-// because the callers' dispositions differ — a reader that would derive something skips an
-// unsupported record, while the terminal disposal must see what
-// it is about to destroy. That design has one failure mode: a caller that reads the
-// record's fields and never consults the verdict, and so derives
-// something from a record whose identifier, owner or source correlation is illegal.
-//
-// Four consumers is a small set today, which is precisely when a list becomes a guard: the
-// fifth is the one nobody remembers. So the rule is mechanical — a function that ranges over
-// this scan's results must mention shapeErr somewhere in its body.
-//
-// WHAT THIS GUARD DOES NOT CATCH, stated because a guard read as stronger than it is, is
-// worse than none: it detects an ABSENT check, not a DISABLED one. A mutation reducing a
-// consumer's check to `if false && r.shapeErr != nil` still mentions the field and passes
-// here. That mutation is caught by the behavioural tests instead, and deleting the check outright,
-// which is what a new consumer actually looks like, is caught here.
-func TestStoredPubRelConsumersAllConsultTheVerdict(t *testing.T) {
-	t.Parallel()
-	seen := 0
-	for _, file := range testMQTTProductionFiles(t) {
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, file, nil, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", file, err)
-		}
-		for _, decl := range f.Decls {
-			fn, _ := decl.(*ast.FuncDecl)
-			if fn == nil || fn.Body == nil {
-				continue
-			}
-			qualified := testQualifiedFuncName(fn)
-			if qualified == "mqttSession.scanPubRelRecords" {
-				continue // the producer itself
-			}
-			calls, consults := false, false
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				if sel, _ := n.(*ast.SelectorExpr); sel != nil {
-					switch sel.Sel.Name {
-					case "scanPubRelRecords":
-						calls = true
-					case "shapeErr":
-						consults = true
-					}
-				}
-				return true
-			})
-			if !calls {
-				continue
-			}
-			seen++
-			if !consults {
-				t.Errorf("%s: %s consumes scanPubRelRecords without consulting shapeErr; an "+
-					"unsupported record's fields may not authorize anything, and the scan returns "+
-					"such records deliberately so each caller can apply its OWN disposition",
-					fset.Position(fn.Pos()), qualified)
-			}
-		}
-	}
-	if seen == 0 {
-		t.Error("no consumer of scanPubRelRecords was found at all, so this guard checks nothing")
-	}
-	if seen < 4 {
-		t.Errorf("only %d consumer(s) found; the known set is four — register recovery, drain "+
-			"recovery, the terminal disposal and the stored-PUBREL lookup — so the matcher has "+
-			"stopped seeing some of them", seen)
-	}
 }
 
 // A MANDATORY REGISTER MEMBER MAY NOT BE NULL (issue #100 compatibility boundary, holistic review

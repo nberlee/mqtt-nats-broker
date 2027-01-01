@@ -25,27 +25,31 @@ import (
 // A read round (read_round.go): one step's reads requested together, each answered once through its
 // ordinary loader.
 
-// testRoundReads is one read of each kind over real records: a register subject, a PUBREL record by
+// testRoundReads is one read of each kind over real records: a register subject, another record by
 // sequence and by walk, and a consumer.
 type testRoundReads struct {
-	e                    testPubRelIndexEnv
+	e                    *testInflightEnv
 	jsa                  *mqttJSA
-	reg                  string
-	regSeq, rel          uint64
+	reg, walked          string
+	regSeq, rec          uint64
+	dur                  string
 	last, seq, next, con mqttReadKey
 }
 
 func testNewRoundReads(t *testing.T, id string) *testRoundReads {
 	t.Helper()
-	r := &testRoundReads{e: testNewPubRelIndexEnv(t, id)}
+	r := &testRoundReads{e: testNewInflightEnv(t, id)}
 	r.jsa = &r.e.asm.jsa
-	r.reg = mqttInflightSubject(r.e.sess.idHash, mqttNewSessGen(), 1)
+	r.dur = r.e.sharedDur(t)
+	r.e.admissionPrerequisites(t, r.dur, 1)
+	gen := mqttNewSessGen()
+	r.reg, r.walked = mqttInflightSubject(r.e.sess.idHash, gen, 1), mqttInflightSubject(r.e.sess.idHash, gen, 2)
 	r.regSeq = testPrefetchStore(t, r.jsa, r.reg, []byte(`"v1"`))
-	r.rel = r.e.store(t, r.e.terminal(7, 41), 41)
+	r.rec = testPrefetchStore(t, r.jsa, r.walked, []byte(`"w1"`))
 	r.last = mqttReadLast(mqttSessStreamName, r.reg)
-	r.seq = mqttReadSeq(mqttOutStreamName, r.rel)
-	r.next = mqttReadNext(mqttOutStreamName, r.e.subject, 1)
-	r.con = mqttReadConsumer(mqttStreamName, testRealPubRelSrcDur)
+	r.seq = mqttReadSeq(mqttSessStreamName, r.rec)
+	r.next = mqttReadNext(mqttSessStreamName, r.walked, 1)
+	r.con = mqttReadConsumer(mqttStreamName, r.dur)
 	return r
 }
 
@@ -53,17 +57,17 @@ func (r *testRoundReads) keys() []mqttReadKey { return []mqttReadKey{r.last, r.s
 
 // sent matches the requests of these reads and of no background work of the fixture.
 func (r *testRoundReads) sent(target string) bool {
-	return target == r.reg || target == fmt.Sprintf("seq:%d", r.rel) || target == testJSAWalkTarget+r.e.subject ||
-		target == fmt.Sprintf(JSApiConsumerInfoT, mqttStreamName, testRealPubRelSrcDur)
+	return target == r.reg || target == fmt.Sprintf("seq:%d", r.rec) || target == testJSAWalkTarget+r.walked ||
+		target == fmt.Sprintf(JSApiConsumerInfoT, mqttStreamName, r.dur)
 }
 
 // read performs each kind's read through view, as its callers do.
 func (r *testRoundReads) read(view *mqttJSA) map[mqttReadKey]error {
 	out := map[mqttReadKey]error{}
 	_, out[r.last] = view.loadLastMsgFor(mqttSessStreamName, r.reg)
-	_, out[r.seq] = view.loadMsg(mqttOutStreamName, r.rel)
-	_, out[r.next] = view.loadNextMsgFromSeq(mqttOutStreamName, r.e.subject, 1)
-	_, out[r.con] = view.lookupConsumer(mqttStreamName, testRealPubRelSrcDur)
+	_, out[r.seq] = view.loadMsg(mqttSessStreamName, r.rec)
+	_, out[r.next] = view.loadNextMsgFromSeq(mqttSessStreamName, r.walked, 1)
+	_, out[r.con] = view.lookupConsumer(mqttStreamName, r.dur)
 	return out
 }
 
@@ -81,13 +85,13 @@ func TestReadRoundAnswersEachReadOnce(t *testing.T) {
 	if err != nil || first.Sequence != r.regSeq {
 		t.Fatalf("the round's register read: %+v %v, want sequence %d", first, err, r.regSeq)
 	}
-	if rel, err := view.loadMsg(mqttOutStreamName, r.rel); err != nil || rel == nil || rel.Subject != r.e.subject {
-		t.Fatalf("the round's read by sequence: %+v %v", rel, err)
+	if rec, err := view.loadMsg(mqttSessStreamName, r.rec); err != nil || rec == nil || rec.Subject != r.walked {
+		t.Fatalf("the round's read by sequence: %+v %v", rec, err)
 	}
-	if rel, err := view.loadNextMsgFromSeq(mqttOutStreamName, r.e.subject, 1); err != nil || rel == nil || rel.Sequence != r.rel {
-		t.Fatalf("the round's walk read: %+v %v, want sequence %d", rel, err, r.rel)
+	if rec, err := view.loadNextMsgFromSeq(mqttSessStreamName, r.walked, 1); err != nil || rec == nil || rec.Sequence != r.rec {
+		t.Fatalf("the round's walk read: %+v %v, want sequence %d", rec, err, r.rec)
 	}
-	if ci, err := view.lookupConsumer(mqttStreamName, testRealPubRelSrcDur); err != nil || ci == nil || ci.Name != testRealPubRelSrcDur {
+	if ci, err := view.lookupConsumer(mqttStreamName, r.dur); err != nil || ci == nil || ci.Name != r.dur {
 		t.Fatalf("the round's consumer: %+v %v", ci, err)
 	}
 	for i := 0; i < 3; i++ {
@@ -107,7 +111,7 @@ func TestReadRoundAnswersEachReadOnce(t *testing.T) {
 		t.Fatalf("five reads past their one answer sent %d requests", n)
 	}
 	// A read of another cursor is another read.
-	if _, err := r.jsa.withReads([]mqttReadKey{r.next}).loadNextMsgFromSeq(mqttOutStreamName, r.e.subject, r.rel+1); !IsNatsErr(err, JSNoMessageFoundErr) {
+	if _, err := r.jsa.withReads([]mqttReadKey{r.next}).loadNextMsgFromSeq(mqttSessStreamName, r.walked, r.rec+1); !IsNatsErr(err, JSNoMessageFoundErr) {
 		t.Fatalf("a walk past the last record was answered %v from the round's earlier cursor", err)
 	}
 }
@@ -154,13 +158,13 @@ func TestReadRoundMeetsTheReadFaultSeams(t *testing.T) {
 		return nil
 	}
 	seq := func(stream string, s uint64) error {
-		if stream == mqttOutStreamName && s == r.rel {
+		if stream == mqttSessStreamName && s == r.rec {
 			return injected
 		}
 		return nil
 	}
 	next := func(_, subject string, _ uint64) error {
-		if subject == r.e.subject {
+		if subject == r.walked {
 			return injected
 		}
 		return nil
@@ -182,31 +186,13 @@ func TestReadRoundMeetsTheReadFaultSeams(t *testing.T) {
 	}
 }
 
-// The PUBREL walk uses a cleanup round's answer only at the cursor it was requested for. The round
-// reads "no message" at cursor N; another exchange's disposal then moves the cursor on, and a record
-// of THIS exchange lands behind it. The stale absence must not end the walk: the record would outlive
-// the slot that owns it.
-func TestCleanupRoundWalkAnswerIsBoundToItsCursor(t *testing.T) {
-	e := testNewPubRelIndexEnv(t, "round-cursor")
-	slot, other := e.terminal(3, 41), e.terminal(4, 42)
-	reads := e.sess.terminalCleanupReads(slot)
-	if reads == e.sess.jsa {
-		t.Fatal("fixture: the cleanup took no round")
+// sentSubjects lists, in send order, the subjects of the requests sent since a mark.
+func (o *testJSAObserver) sentSubjects(m int, match func(subject string) bool) []string {
+	var out []string
+	for _, ev := range o.since(m) {
+		if ev.Kind == mqttJSARequestSent && ev.Reply != _EMPTY_ && match(ev.Subject) {
+			out = append(out, ev.Subject)
+		}
 	}
-	otherSeq := e.store(t, other, 42)
-	if !e.dispose(other) || e.present(t, otherSeq) {
-		t.Fatal("fixture: the other exchange's disposal did not move the cursor past its record")
-	}
-	mine := e.store(t, slot, 41)
-	o := testObserveJSA(t, e.sess.jsa)
-	m := o.mark()
-	if !e.sess.disposeTerminalPubRelRecords(reads, slot) {
-		t.Fatal("the disposal did not complete")
-	}
-	if e.present(t, mine) {
-		t.Fatal("the walk ended on the round's stale absence: the exchange's record outlived its disposal")
-	}
-	if o.sends(m, testSubjectIs(testJSAWalkTarget+e.subject)) == 0 {
-		t.Fatal("the walk sent no request at the moved cursor")
-	}
+	return out
 }

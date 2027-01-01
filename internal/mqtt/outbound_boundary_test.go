@@ -35,8 +35,7 @@ import (
 //
 // A COUNT CAN BE DRAINED BY TRANSITIONS THAT ENDED NOTHING. "One fewer" is an assertion; a
 // caller stepping it down one at a time reaches zero with every obligation still outstanding,
-// and then authorizes deleting the PUBREL consumer whose interest-retained records are those
-// obligations' only PUBREC evidence. A NAMED edge can be removed only by proving THAT
+// and then authorizes deleting the consumer those obligations would be redelivered from. A NAMED edge can be removed only by proving THAT
 // obligation reached its end, and only once, because the second attempt names something the
 // list no longer holds.
 func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
@@ -44,18 +43,18 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	defer done()
 
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
+	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 
-	// TWO obligations depend on the PUBREL consumer.
-	a := testAdmitOn(t, e, "txn-adm-1", 7, "inc-rel")
-	b := testAdmitOn(t, e, "txn-adm-2", 8, "inc-rel")
-	held, heldSeq := testBoundaryLoadResource(t, e, "inc-rel")
+	// TWO obligations depend on the source consumer.
+	a := testAdmitOn(t, e, "txn-adm-1", 7, "inc-src")
+	b := testAdmitOn(t, e, "txn-adm-2", 8, "inc-src")
+	held, heldSeq := testBoundaryLoadResource(t, e, "inc-src")
 	if len(held.Deps) != 2 {
-		t.Fatalf("the PUBREL consumer is needed by %v, want both obligations", held.Deps)
+		t.Fatalf("the source consumer is needed by %v, want both obligations", held.Deps)
 	}
 
 	// (1) A PREMATURE RELEASE IS REFUSED. Neither exchange has ended.
-	if err := testReleaseDependency(t, e, "inc-rel", a, "txn-early"); err == nil {
+	if err := testReleaseDependency(t, e, "inc-src", a, "txn-early"); err == nil {
 		t.Fatalf("a dependency was released while its obligation was still outstanding")
 	}
 
@@ -83,7 +82,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 			Life: mqttLifeOf(al.rec),
 		},
 		Extra: []mqttTransitionMember{{
-			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-rel"),
+			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
 			expect: heldSeq, body: body,
 		}},
 	}
@@ -111,7 +110,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 			Life: mqttLifeOf(al.rec),
 		},
 		Extra: []mqttTransitionMember{{
-			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-rel"),
+			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
 			expect: heldSeq, body: ibody,
 		}},
 	}
@@ -123,12 +122,12 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	// a's hold release-owed, and a release-holds batch over a's stored ending releases it and
 	// nothing else.
 	testFinishExchange(t, e, a)
-	if err := testReleaseDependency(t, e, "inc-rel", b, "txn-wrong"); err == nil {
+	if err := testReleaseDependency(t, e, "inc-src", b, "txn-wrong"); err == nil {
 		t.Fatalf("finishing one obligation released another obligation's dependency")
 	}
 	// NO OTHER RELEASE DOOR. A standalone dependency release of a hold edge is refused whatever
 	// the stored phase says: only release-holds releases an acknowledgement ending's holds.
-	if err := testReleaseDependency(t, e, "inc-rel", a, "txn-rel-a2"); err == nil {
+	if err := testReleaseDependency(t, e, "inc-src", a, "txn-rel-a2"); err == nil {
 		t.Fatalf("a finished obligation's hold was released by a dependency release, after its ending")
 	}
 	if _, err := e.asm.jsa.opReleaseHolds(e.id, e.epoch, testGen, []string{a, b}, nil,
@@ -137,9 +136,9 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	}
 
 	// (5) The resource is still not authorizable: the second obligation stands.
-	cur, curSeq0 := testBoundaryLoadResource(t, e, "inc-rel")
+	cur, curSeq0 := testBoundaryLoadResource(t, e, "inc-src")
 	if len(cur.Deps) != 1 || cur.Deps[0].Nonce != b {
-		t.Fatalf("the PUBREL consumer is needed by %v, want only the outstanding obligation", cur.Deps)
+		t.Fatalf("the source consumer is needed by %v, want only the outstanding obligation", cur.Deps)
 	}
 	al = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if _, aerr := mqttAuthorizeDeletionTransition(al.rec, al.seq, "txn-auth-early", "op-auth",
@@ -151,24 +150,24 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	// releases it (issue #107 7c-lc), and only then does the authorization win.
 	testFinishExchange(t, e, b)
 	testReleaseOwed(t, e, b)
-	last, curSeq := testBoundaryLoadResource(t, e, "inc-rel")
+	last, curSeq := testBoundaryLoadResource(t, e, "inc-src")
 	if len(last.Deps) != 0 {
 		t.Fatalf("the second obligation's ending did not release the last edge: %v", last.Deps)
 	}
 	_ = curSeq
-	// A PUBREL consumer is retired on a route's disposal decision, and its authorization retires
+	// A source consumer is retired on a route's disposal decision, and its authorization retires
 	// its name in the same batch: through the paired production operation (issue #107 7c-lc).
 	al = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if _, derr := e.asm.jsa.opRequestDisposal(&mqttRequestDisposalRequest{
-		ID: e.id, Epoch: e.epoch, Txn: "txn-disp", Gen: testGen, Inc: "inc-rel",
+		ID: e.id, Epoch: e.epoch, Txn: "txn-disp", Gen: testGen, Inc: "inc-src",
 		Reason: mqttDisposalUnsubscribed, Entitlement: mqttOutboundEntitlement{Gen: al.rec.Gen, Tenure: al.rec.Tenure},
 	}); derr != nil {
 		t.Fatalf("disposing of the released consumer was refused: %v", derr)
 	}
-	if _, cerr := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-auth", testGen, "inc-rel"); cerr != nil {
+	if _, cerr := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-auth", testGen, "inc-src"); cerr != nil {
 		t.Fatalf("authorizing the disposed, released consumer was refused: %v", cerr)
 	}
-	done2, doneSeq := testBoundaryLoadResource(t, e, "inc-rel")
+	done2, doneSeq := testBoundaryLoadResource(t, e, "inc-src")
 	if !mqttResourceDeletable(done2) {
 		t.Fatalf("the resource is not deletable after a won authorization: state %d", done2.State)
 	}
@@ -207,7 +206,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 				Life: mqttLifeOf(al.rec),
 			},
 			Extra: []mqttTransitionMember{{
-				subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-rel"),
+				subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
 				expect: doneSeq, body: mbody,
 			}},
 		}
@@ -267,7 +266,7 @@ func TestAdmissionRequiresLiveOwnedName(t *testing.T) {
 	admit := func(t *testing.T, e *testOutboundEnv, inc string) error {
 		t.Helper()
 		reg := freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 2,
+			State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
 			Nonce: mqttNewInflightNonce(),
 		})
 		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)

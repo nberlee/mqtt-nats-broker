@@ -21,6 +21,7 @@ package mqtt
 // reachable. See https://github.com/nberlee/mqtt-nats-broker/issues/174.
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -195,6 +196,49 @@ func TestDisconnectedClientIsCollected(t *testing.T) {
 		pi := testMQTTCheckPubMsgNoAck(t, c, r, "a/b", mqttPubQoS2, []byte("held"))
 		testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
 		testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
+		c.Close()
+		awaitClientCollected(t, b.s, ref)
+		requireResidentSession(t, b.s, id)
+	})
+
+	t.Run("QoS 2 delivery awaiting PUBREC", func(t *testing.T) {
+		b := collectedPassthroughBroker(t, serviceReleaseNATS(t, disconnectedClientConf), "coll-q2p")
+		id := "coll-q2p"
+		c, r := b.connect(t, id, false)
+		testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+		subscribeQoS(t, c, r, 2, "a/b")
+		ref := clientRef(t, b.s, id)
+		publishFrom(t, b, id+"-pub", 2, false, "a/b", []byte("held"))
+		testMQTTCheckPubMsgNoAck(t, c, r, "a/b", mqttPubQoS2, []byte("held"))
+		c.Close()
+		awaitClientCollected(t, b.s, ref)
+		requireResidentSession(t, b.s, id)
+	})
+
+	// The delivery's frame waits for its window record, which the store refuses for as long as the test
+	// runs: the frame names the connection too.
+	t.Run("QoS 2 delivery awaiting its window record", func(t *testing.T) {
+		b := collectedPassthroughBroker(t, serviceReleaseNATS(t, disconnectedClientConf), "coll-q2w")
+		id := "coll-q2w"
+		c, r := b.connect(t, id, false)
+		testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
+		subscribeQoS(t, c, r, 2, "a/b")
+		ref := clientRef(t, b.s, id)
+		refused := make(chan struct{}, 1)
+		mqttTestQoS2WindowStoreHook.Set(func(string, []byte) error {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+			return errors.New("the store is refused by the test")
+		})
+		defer mqttTestQoS2WindowStoreHook.Set(nil)
+		publishFrom(t, b, id+"-pub", 2, false, "a/b", []byte("held"))
+		select {
+		case <-refused:
+		case <-time.After(10 * time.Second):
+			t.Fatal("no window write was attempted: the witness proves nothing")
+		}
 		c.Close()
 		awaitClientCollected(t, b.s, ref)
 		requireResidentSession(t, b.s, id)

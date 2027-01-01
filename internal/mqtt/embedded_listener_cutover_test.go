@@ -16,11 +16,11 @@ import (
 )
 
 // embeddedListenerStreams are the streams nats-server's own MQTT listener creates in an
-// account the first time a server initializes MQTT for it. Each name is also a member
-// of this broker's bundle, which is why the two cannot share an account's state.
+// account the first time a server initializes MQTT for it. Four are also members of this broker's
+// bundle, and the fifth is a leftover it refuses, which is why the two cannot share an account's state.
 var embeddedListenerStreams = []string{
 	mqttSessStreamName, mqttStreamName, mqttRetainedMsgsStreamName,
-	mqttQoS2IncomingMsgsStreamName, mqttOutStreamName,
+	mqttQoS2IncomingMsgsStreamName, mqttRetiredOutStreamName,
 }
 
 // TestEmbeddedListenerCutover is the witness behind docs/MIGRATION.md: what this broker
@@ -51,12 +51,12 @@ func TestEmbeddedListenerCutover(t *testing.T) {
 		t.Fatalf("the embedded listener created %v, want exactly %v", got, sortedCopy(embeddedListenerStreams))
 	}
 
-	// 2. This broker refuses the account by its bundle preflight: none of the five names
-	//    present carries this broker's persisted-format stamp, so the scan refuses them as
-	//    written by something else before the count rule judges the vector. The refusal
-	//    must be the preflight's, naming all five — the provisioning loop's own format
-	//    check would stop at the first member, and a per-stream validator would refuse
-	//    the listener's shapes for another reason.
+	// 2. This broker refuses the account by its bundle preflight: none of the four bundle
+	//    names present carries this broker's persisted-format stamp, so the scan refuses them
+	//    as written by something else before the count rule judges the vector. The refusal
+	//    must be the preflight's, naming all four as unstamped and $MQTT_out as a stream to
+	//    delete — the provisioning loop's own format check would stop at the first member, and
+	//    a per-stream validator would refuse the listener's shapes for another reason.
 	b, bc, _ := newBringUpServerOn(t, nc, "cutover-refused")
 	_, err := b.getOrCreateMQTTAccountSessionManager(bc)
 	if err == nil {
@@ -65,12 +65,18 @@ func TestEmbeddedListenerCutover(t *testing.T) {
 	if !strings.Contains(err.Error(), mqttStoreFormatMetaKey) {
 		t.Fatalf("the refusal is not the persisted-format refusal: %v", err)
 	}
+	if !strings.Contains(err.Error(), mqttRetiredOutStreamName) {
+		t.Fatalf("the refusal does not name the listener's %s as a stream to delete: %v", mqttRetiredOutStreamName, err)
+	}
 	for _, name := range embeddedListenerStreams {
+		if name == mqttRetiredOutStreamName {
+			continue
+		}
 		if !strings.Contains(err.Error(), fmt.Sprintf("%s=%q", name, "")) {
 			t.Fatalf("the refusal does not name the listener's %s as unstamped: %v", name, err)
 		}
 	}
-	if strings.Contains(err.Error(), "of the 6 broker-owned streams") {
+	if strings.Contains(err.Error(), "of the 5 broker-owned streams") {
 		t.Fatalf("the refusal came from the count rule, not the format check: %v", err)
 	}
 	testStopBringUpServer(t, b)
@@ -86,7 +92,7 @@ func TestEmbeddedListenerCutover(t *testing.T) {
 		t.Fatalf("after the restart without mqtt {} the account holds %v, want the listener's five", got)
 	}
 
-	// 4. Delete the five and start the broker: it provisions its own eight, and the
+	// 4. Delete the five and start the broker: it provisions its own five, and the
 	//    client that had a session on the embedded listener has none here.
 	js, err := nc.JetStream()
 	if err != nil {

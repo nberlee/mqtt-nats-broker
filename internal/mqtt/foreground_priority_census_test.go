@@ -564,7 +564,6 @@ var fgCensusAuthorityWriters = map[string]string{
 	"outbound_ops.go:(mqttJSA).opProvisionResource":                           "FOREGROUND: the announced SUBSCRIBE and resume name claims",
 	"outbound_ack_advance.go:(mqttJSA).opAdvanceExchangeAck":                  "FOREGROUND: the announced PUBACK, PUBREC and PUBCOMP advances",
 	"outbound_ack_advance.go:(mqttJSA).opCompleteExchangeDrain":               "FOREGROUND: the PUBREL holder's drain completion; the retained action drain is the stated exclusion",
-	"outbound_pubrel_rematerialize.go:(mqttJSA).opRebindCanonical":            "FOREGROUND: the PUBREL rematerialization on its connection's path",
 	"outbound_abandon_delivery.go:(mqttJSA).opAbandonDeniedDelivery":          "EXCLUDED: the denied delivery's disposal timer step (fgCensusExclusions)",
 	"outbound_transition.go:(mqttJSA).abortFencedOnce":                        "ADMITTED: one attempt of abortTransition, whose admit is asked before it (consult 12): the receipt driver hands it the driver's admission; every other caller is a session worker or a foreground holder, passing its own admission or nil",
 	"receipt_drive.go:(mqttJSA).driveReceipt":                                 "ADMITTED: the receipt driver's progress write, asked of its admit immediately before it (receipt_drive.go); shutdown passes nil, after every client connection closed (Phase 1)",

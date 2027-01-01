@@ -224,8 +224,10 @@ type mqttFrameRequest struct {
 	// Cap is an optional absolute write deadline, for the shutdown drain.
 	Cap time.Time
 	// Fast is the licence of a QoS 1 fast-path frame (qos1_fast.go) in place of an acquired action:
-	// exactly one of Action and Fast is set.
+	// exactly one of Action, Fast and Window is set.
 	Fast *mqttFastLicence
+	// Window is the licence of a frame of the QoS 2 window (qos2_window.go).
+	Window *mqttWindowLicence
 }
 
 // writeAuthorizedFrame executes one acquired action's frame.
@@ -235,6 +237,9 @@ type mqttFrameRequest struct {
 // so a duplicate attempt and the closure barrier are both serialized against this execution.
 // Testing either outside that lock would establish neither.
 func (c *client) writeAuthorizedFrame(r mqttFrameRequest) (mqttOutputResult, error) {
+	if r.Window != nil {
+		return c.writeWindowFrame(r)
+	}
 	if r.Fast != nil {
 		return c.writeFastFrame(r)
 	}

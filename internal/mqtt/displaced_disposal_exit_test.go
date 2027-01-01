@@ -30,7 +30,7 @@ import (
 // names a tenure other than the serving one (or the serving one, when displaced is false).
 func displacedDisposalRig(t *testing.T, clientID string, displaced bool) (*testAbandonFix, *mqttDisposal) {
 	t.Helper()
-	f := testAbandonAdmitted(t, clientID, 2)
+	f := testAbandonAdmitted(t, clientID, 1)
 	e := f.e
 	ev := testAbandonEvidence(t, e, f.pi, f.subject)
 	e.sess.mu.Lock()
@@ -61,21 +61,25 @@ func disposalIndexed(sess *mqttSession, w *mqttDisposal) bool {
 func settleRealSource(t *testing.T, e *testInflightEnv, seq uint64) {
 	t.Helper()
 	nc := e.s.nrc
-	sub, err := nc.SubscribeSync("f105.real.source.delivery")
+	src, err := e.asm.jsa.lookupConsumer(mqttStreamName, testSharedSrcDur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := nc.QueueSubscribeSync(src.Config.DeliverSubject, src.Config.DeliverGroup)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testRealPubRelSrcDur)
+		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testSharedSrcDur)
 		if err == nil && ci != nil && ci.AckFloor.Stream >= seq {
 			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("could not settle the source: %+v %v", ci, err)
 		}
-		if err := nc.Publish(mqttStreamSubjectPrefix+"f092.source", []byte("settle")); err != nil {
+		if err := nc.Publish(src.Config.FilterSubject, []byte("settle")); err != nil {
 			t.Fatal(err)
 		}
 		for {
@@ -104,7 +108,7 @@ func TestDisplacedDisposalEndsOnlyOnBothFacts(t *testing.T) {
 		t.Parallel()
 		f, w := displacedDisposalRig(t, "displaced-exit-settle", true)
 		e := f.e
-		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testRealPubRelSrcDur)
+		ci, err := e.asm.jsa.lookupConsumer(mqttStreamName, testSharedSrcDur)
 		if err != nil || ci == nil || ci.AckFloor.Stream >= w.key.seq {
 			t.Fatalf("fixture: the source must be unsettled: %+v %v", ci, err)
 		}
@@ -172,7 +176,7 @@ func TestDisplacedDisposalEndsOnlyOnBothFacts(t *testing.T) {
 		t.Parallel()
 		f, w := displacedDisposalRig(t, "displaced-exit-absent", true)
 		e := f.e
-		if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false, mqttDeleteForeground); err != nil {
+		if _, err := e.asm.jsa.deleteConsumer(mqttStreamName, testSharedSrcDur, false, mqttDeleteForeground); err != nil {
 			t.Fatal(err)
 		}
 		if w.endIfDisplacedAndSourceSettled() || !disposalIndexed(e.sess, w) {

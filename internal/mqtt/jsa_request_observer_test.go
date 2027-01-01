@@ -108,17 +108,6 @@ func (o *testJSAObserver) sends(m int, match func(subject string) bool) int {
 	return n
 }
 
-// sentSubjects lists, in send order, the subjects of the requests sent since a mark.
-func (o *testJSAObserver) sentSubjects(m int, match func(subject string) bool) []string {
-	var out []string
-	for _, ev := range o.since(m) {
-		if ev.Kind == mqttJSARequestSent && ev.Reply != _EMPTY_ && match(ev.Subject) {
-			out = append(out, ev.Subject)
-		}
-	}
-	return out
-}
-
 // delivered counts the replies delivered since a mark whose answered subject satisfies match.
 func (o *testJSAObserver) delivered(m int, match func(subject string) bool) int {
 	n := 0
@@ -189,7 +178,7 @@ func TestJSARequestObserverDepthControls(t *testing.T) {
 	jsa := &e.asm.jsa
 	o := testObserveJSA(t, jsa)
 
-	streams := []string{mqttSessStreamName, mqttWillQStreamName, mqttOutStreamName}
+	streams := []string{mqttSessStreamName, mqttWillQStreamName, mqttRetainedMsgsStreamName}
 	durs := []string{"observer-control-a", "observer-control-b", "observer-control-c"}
 	isStreamInfo := func(s string) bool {
 		for _, st := range streams {

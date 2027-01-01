@@ -288,22 +288,17 @@ func testRead(t *testing.T, r *mqttReader, wait time.Duration) (p testPacket, ok
 	return p, true, false
 }
 
-// testUnsub sends UNSUBSCRIBE foo and reads until its UNSUBACK, recording every packet that
+// testUnsub sends UNSUBSCRIBE $share/g/foo and reads until its UNSUBACK, recording every packet that
 // arrives first.
 func testUnsub(t *testing.T, c net.Conn, r *mqttReader, upi uint16, trace *[]testPacket) {
 	t.Helper()
-	_, v5 := testV5Readers.Load(r)
+	const filter = "$share/g/foo"
 	w := newMQTTWriter(0)
 	w.WriteByte(mqttPacketUnsub | mqttUnsubscribeFlags)
-	if v5 {
-		w.WriteVarInt(2 + 1 + 2 + len("foo"))
-		w.WriteUint16(upi)
-		w.WriteVarInt(0) // no properties
-	} else {
-		w.WriteVarInt(2 + 2 + len("foo"))
-		w.WriteUint16(upi)
-	}
-	w.WriteBytes([]byte("foo"))
+	w.WriteVarInt(2 + 1 + 2 + len(filter))
+	w.WriteUint16(upi)
+	w.WriteVarInt(0) // no properties
+	w.WriteBytes([]byte(filter))
 	if _, err := testMQTTWrite(c, w.Bytes()); err != nil {
 		t.Fatalf("writing UNSUBSCRIBE: %v", err)
 	}
@@ -325,16 +320,10 @@ func testUnsub(t *testing.T, c net.Conn, r *mqttReader, upi uint16, trace *[]tes
 }
 
 // testXWorld is one client whose message 1 is parked in broker A's open send section while
-// the client resumes on broker B under a new tenure.
+// the client resumes on broker B under a new tenure. Its subscription is the only member of a shared
+// one at QoS 1, over MQTT 5: only such a delivery has a register that names its source, with the
+// marker and the send section these witnesses are about.
 type testXWorld struct {
-	// sharedQoS1 runs the world over a single-member MQTT 5 shared subscription at QoS 1, for the
-	// witnesses whose assertion is what a durable PUBACK does: an ordinary QoS 1 delivery takes the
-	// fast path, and a PUBREC takes the PUBREL-intent arm instead.
-	sharedQoS1 bool
-	// v5 runs the (non-shared, QoS 2) world over MQTT 5, for a witness answering with a reason code.
-	v5 bool
-	// rejected: the client answers message 1 with a failed PUBREC, so its exchange ends Rejected.
-	rejected   bool
 	oA, oB     *Options
 	sA, sB     *Server
 	asmA, asmB *mqttAccountSessionManager
@@ -359,8 +348,6 @@ type testXWorld struct {
 	regSubj, markSubj string
 	srcDur            string
 	srcSeq            uint64
-	pi2               uint16 // message 2's identifier, allocated on B
-	lin2              string
 	t0                time.Time // message 1's section opened on A
 	writerReached     atomic.Bool
 	pkts              []testPacket // every packet the client read on B
@@ -463,9 +450,8 @@ func (o testAObservation) wireReceipt(pi uint16) bool {
 	return o.oldPkt != nil && o.oldPkt.typ == mqttPacketPub && o.oldPkt.pi == pi
 }
 
-// testXHarness runs steps 1-6b of the plan: message 1 parked in A's section with the token
-// acquired and the marker standing, the client resumed on B under a new tenure, and message 2
-// started and unacknowledged on B so a real UNSUBSCRIBE drain is staged.
+// testXHarness runs the plan up to the client's resume: message 1 parked in A's section with the token
+// acquired and the marker standing, and the client resumed on B under a new tenure.
 //
 // order selects the ordering (testOrder). For either B-first ordering the REACH of the premise is
 // that B's entry acts, names A's allocation, has slot.actionLive over A's own token still on the
@@ -482,29 +468,11 @@ func testXHarness(t *testing.T, cid string, order testOrder) *testXWorld {
 // (a verdict made durable on A's session record) for B's recovery to meet.
 func testXHarnessWith(t *testing.T, cid string, order testOrder, beforeResume func(w *testXWorld)) *testXWorld {
 	t.Helper()
-	return testXHarnessOver(t, &testXWorld{cid: cid, order: order}, beforeResume)
-}
-
-// testXHarnessShared is testXHarness over a single-member shared subscription at QoS 1.
-func testXHarnessShared(t *testing.T, cid string, order testOrder) *testXWorld {
-	t.Helper()
-	return testXHarnessOver(t, &testXWorld{cid: cid, order: order, sharedQoS1: true, v5: true}, nil)
-}
-
-// testXHarnessV5 is testXHarness over MQTT 5, at QoS 2 on the ordinary filter.
-func testXHarnessV5(t *testing.T, cid string, order testOrder) *testXWorld {
-	t.Helper()
-	return testXHarnessOver(t, &testXWorld{cid: cid, order: order, v5: true}, nil)
-}
-
-func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWorld)) *testXWorld {
-	t.Helper()
+	w := &testXWorld{cid: cid, order: order}
 	// Every schedule here orders B's re-offer of message 1 by hand: B's recovered entry must stay
 	// without a reply of B's process until the schedule brings it, so its replay hint, which would
 	// bring the re-offer at once (replay_hint.go), is held.
 	testHoldRestoredHints(t)
-	cid := w.cid
-	order := w.order
 	w.idHash = getHash(cid)
 	w.oA = testMQTTDefaultOptions()
 	w.oA.MQTT.AckWait = testXAckWait
@@ -520,8 +488,8 @@ func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWor
 	w.asmB = testMQTTGetAccountSessionManager(t, w.sB, cid+"-probe")
 	probe.Close()
 
-	// (1) The subscriber on A, persistent, QoS 1 on foo.
-	w.cA, w.rA = w.subscribe(t, w.oA)
+	// (1) The subscriber on A, persistent, the only member of $share/g/foo at QoS 1.
+	w.cA, w.rA = testV5InflightSubscriber(t, w.oA, cid, "$share/g/foo", 1)
 	t.Cleanup(func() { w.cA.Close() })
 	w.asmA, w.sessA = testResidentSession(t, w.sA, cid)
 	w.sessA.mu.Lock()
@@ -604,7 +572,7 @@ func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWor
 	w.pubConn, w.pubR = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, w.oA.MQTT.Host, w.oA.MQTT.Port)
 	t.Cleanup(func() { w.pubConn.Close() })
 	testMQTTCheckConnAck(t, w.pubR, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, w.pubConn, w.pubR, w.qos(), false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, w.pubConn, w.pubR, 1, false, false, "foo", 1, []byte("one"))
 	select {
 	case w.pi = <-w.sec.parked:
 	case <-time.After(10 * time.Second):
@@ -632,7 +600,7 @@ func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWor
 	}
 
 	// (5) The client resumes on B. A's original connection stays open on the client side.
-	w.cB, w.rB = w.reconnect(t, w.oB)
+	w.cB, w.rB = testV5InflightReconnect(t, w.oB, cid)
 	t.Cleanup(func() { w.cB.Close() })
 	var asmB *mqttAccountSessionManager
 	asmB, w.sessB = testResidentSession(t, w.sB, cid)
@@ -705,13 +673,6 @@ func testXHarnessOver(t *testing.T, w *testXWorld, beforeResume func(w *testXWor
 		}
 		t.Logf("A-first ordering checked: certificate %+v persisted, token cleared; entry %d %s", *cert, w.pi, desc)
 	}
-
-	// (6b) Message 2, delivered by B through B's own section and NOT acknowledged. Not in the shared
-	// world: message 2 exists so B's UNSUBSCRIBE stages a real drain, which a shared filter never
-	// stages, and the group may hand it to A's displaced member while A's eviction is held.
-	if !w.sharedQoS1 {
-		w.startMessage2(t)
-	}
 	return w
 }
 
@@ -727,47 +688,6 @@ func (w *testXWorld) requireANotResident(t *testing.T) {
 		}
 		return nil
 	})
-}
-
-// startMessage2 is step 6b: message 2 published, delivered to the client on B through B's own
-// section, and left unacknowledged, so B's UNSUBSCRIBE stages a real drain.
-func (w *testXWorld) startMessage2(t *testing.T) {
-	t.Helper()
-	testMQTTPublish(t, w.pubConn, w.pubR, w.qos(), false, false, "foo", 2, []byte("two"))
-	deadline := time.Now().Add(10 * time.Second)
-	for w.pi2 == 0 && time.Now().Before(deadline) {
-		p, ok, eof := testRead(t, w.rB, time.Until(deadline))
-		if eof {
-			t.Fatalf("fixture: the client's connection on B ended; packets %v", w.pkts)
-		}
-		if !ok {
-			break
-		}
-		w.pkts = append(w.pkts, p)
-		if p.typ == mqttPacketPub && p.payload == "two" {
-			w.pi2 = p.pi
-		}
-	}
-	if w.pi2 == 0 {
-		t.Fatalf("fixture: message 2 never reached the client on B; packets %v", w.pkts)
-	}
-	if w.pi2 == w.pi {
-		t.Fatalf("CONTRACT: B allocated message 1's identifier %d to message 2 while message 1's exchange is un-ended", w.pi)
-	}
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		w.sessB.mu.Lock()
-		defer w.sessB.mu.Unlock()
-		a2 := w.sessB.pendingPublish[w.pi2]
-		if a2 == nil || !a2.acts() || !a2.transmitted {
-			return fmt.Errorf("fixture: message 2 must stand started on B (acting, transmitted): %+v", a2)
-		}
-		return nil
-	})
-	reg2, _, _ := w.asmB.jsa.loadInflightRecord(mqttInflightSubject(w.idHash, w.gen, w.pi2))
-	if reg2 == nil {
-		t.Fatalf("fixture: message 2's register does not load")
-	}
-	w.lin2 = reg2.Lin
 }
 
 // observeA releases A's parked section and reports what it did, every observation through
@@ -866,12 +786,8 @@ func (w *testXWorld) state(sess *mqttSession, asm *mqttAccountSessionManager) st
 // released on sess.
 func (w *testXWorld) released(sess *mqttSession, asm *mqttAccountSessionManager) error {
 	x, _, err := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.lin)
-	end, name := mqttExchangeTerminal, "Terminal"
-	if w.rejected {
-		end, name = mqttExchangeRejected, "Rejected"
-	}
-	if err != nil || x == nil || x.Phase != end {
-		return fmt.Errorf("the exchange is not %s", name)
+	if err != nil || x == nil || x.Phase != mqttExchangeTerminal {
+		return errors.New("the exchange is not Terminal")
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -884,18 +800,11 @@ func (w *testXWorld) released(sess *mqttSession, asm *mqttAccountSessionManager)
 	return nil
 }
 
-// awaitReleased polls released; a miss is a CONTRACT failure reported with the dump.
-//
-// A PUBACK releases at once. A QoS 2 world's PUBCOMP ends the exchange, but a terminal whose source
-// may still re-offer keeps its register and the identifier's exclusion until that source settles
-// (mqttTerminalRetainedReoffer, issue #100): its release is the source's AckWait re-offer, so the
-// wait covers one AckWait, and still no resume.
+// awaitReleased polls released, without another offer or resume; a miss is a CONTRACT failure reported
+// with the dump.
 func (w *testXWorld) awaitReleased(t *testing.T, sess *mqttSession, asm *mqttAccountSessionManager, what string) bool {
 	t.Helper()
-	wait, without := 15*time.Second, "another offer or resume"
-	if !w.sharedQoS1 {
-		wait, without = testXColdRead, "a resume"
-	}
+	const wait = 15 * time.Second
 	deadline := time.Now().Add(wait)
 	for {
 		err := w.released(sess, asm)
@@ -903,8 +812,8 @@ func (w *testXWorld) awaitReleased(t *testing.T, sess *mqttSession, asm *mqttAcc
 			return true
 		}
 		if time.Now().After(deadline) {
-			t.Errorf("%s: %v after %v without %s; state: %s; packets %v",
-				what, err, wait, without, w.state(sess, asm), w.pkts)
+			t.Errorf("%s: %v after %v without another offer or resume; state: %s; packets %v",
+				what, err, wait, w.state(sess, asm), w.pkts)
 			return false
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -913,8 +822,7 @@ func (w *testXWorld) awaitReleased(t *testing.T, sess *mqttSession, asm *mqttAcc
 
 // checkNoConflict is the assertion both contracts share: B never opened a section for message
 // 1's identifier (so never allocated or transmitted it) while the exchange was un-ended, and the
-// generation holds no exchange beyond message 1's and message 2's (no second exchange for the
-// source delivery).
+// generation holds no exchange beyond message 1's (no second exchange for the source delivery).
 func (w *testXWorld) checkNoConflict(t *testing.T, asm *mqttAccountSessionManager) {
 	t.Helper()
 	if opened, onPI := w.sec.openedB(); onPI {
@@ -927,10 +835,9 @@ func (w *testXWorld) checkNoConflict(t *testing.T, asm *mqttAccountSessionManage
 	}
 	for s := range subjects {
 		lin := s[strings.LastIndexByte(s, '.')+1:]
-		if lin != w.lin && lin != w.lin2 {
+		if lin != w.lin {
 			x, _, _ := asm.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, lin)
-			t.Errorf("CONTRACT: a further exchange %q exists beside message 1's %q and message 2's %q: %+v",
-				lin, w.lin, w.lin2, x)
+			t.Errorf("CONTRACT: a further exchange %q exists beside message 1's %q: %+v", lin, w.lin, x)
 		}
 	}
 }
@@ -1005,7 +912,7 @@ func (w *testXWorld) coldOnA(t *testing.T) (*mqttSession, []testCancel, func() *
 	})
 	t.Cleanup(restoreOffers)
 	w.coldOffers = func() int { return int(offers.Load()) }
-	c3, r3 := w.reconnect(t, w.oA)
+	c3, r3 := testV5InflightReconnect(t, w.oA, w.cid)
 	t.Cleanup(func() { c3.Close() })
 	_, sess3 := testResidentSession(t, w.sA, w.cid)
 	sess3.mu.Lock()
@@ -1035,7 +942,8 @@ func (w *testXWorld) coldOnA(t *testing.T) (*mqttSession, []testCancel, func() *
 }
 
 // coldContract runs the cold contract after coldOnA: message 1 restored ACTING, re-offered with
-// DUP=1 within AckWait + 15 s, ended by its PUBACK, and the advance clears the cancellation.
+// DUP=1 within AckWait + 15 s, ended by its PUBACK, and the advance clears the cancellation. The
+// client's UNSUBSCRIBE left the group, which alone offers the source, so it subscribes again first.
 func (w *testXWorld) coldContract(t *testing.T, sess3 *mqttSession, met []testCancel, byRecord, byVerdict bool,
 	advanced func() *mqttInflightRecord, c3 net.Conn, r3 *mqttReader) {
 	t.Helper()
@@ -1057,6 +965,9 @@ func (w *testXWorld) coldContract(t *testing.T, sess3 *mqttSession, met []testCa
 	if !acting {
 		t.Errorf("CONTRACT (cold): message 1 must be restored ACTING on A's third tenure; state %s", w.state(sess3, w.asmA))
 		return
+	}
+	if rc := testMQTTSubV5(t, c3, r3, 8, []mqttV5SubFilter{{topic: "$share/g/foo", opts: 1}}); len(rc) != 1 || rc[0] != 1 {
+		t.Fatalf("fixture: SUBSCRIBE $share/g/foo after the resume: %v", rc)
 	}
 	start := time.Now()
 	deadline := start.Add(testXColdRead)
@@ -1095,7 +1006,7 @@ func (w *testXWorld) coldContract(t *testing.T, sess3 *mqttSession, met []testCa
 	if got.payload != "one" || got.flags&mqttPubFlagDup == 0 {
 		t.Errorf("CONTRACT (cold): message 1's retransmission must carry DUP=1 and its payload, got %v", *got)
 	}
-	testCompleteQoS2Exchange(t, c3, r3, w.pi, &w.pkts)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c3, w.pi)
 	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, cold PUBACK on A after the observed retransmission)")
 	if a := advanced(); a == nil || a.Cancelled || a.CancelOrigin != _EMPTY_ {
 		t.Errorf("CONTRACT (cold): the PUBACK's advance must clear Cancelled and CancelOrigin, got %+v", a)
@@ -1131,38 +1042,33 @@ func (w *testXWorld) requireTombstoneLanded(t *testing.T, label string, attempts
 	}
 }
 
-// requireEnrolledNoTombstone asserts what B's UNSUBSCRIBE does with a POSSIBLY ATTEMPTED message 1
-// (issue #90 fix I): its drain CLAIMS the delivery as started, B keeps the acting entry, and no
-// tombstone reaches the commit seam.
-func (w *testXWorld) requireEnrolledNoTombstone(t *testing.T, label string, attempts func() []testCrossTenureAttempt) {
+// requireKeptNoTombstone asserts what B's UNSUBSCRIBE does with a POSSIBLY ATTEMPTED message 1
+// (issue #90 fix I): the membership goes, B keeps the acting entry, and no tombstone reaches the commit
+// seam. UNSUBACK answers the committed removal, but the release of what it gave up runs on after it, so
+// the entry must stay kept for a while.
+func (w *testXWorld) requireKeptNoTombstone(t *testing.T, label string, attempts func() []testCrossTenureAttempt) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		w.sessB.mu.Lock()
-		st := w.sessB.drainSeqLocked(w.srcDur, w.srcSeq)
-		claimed := st != nil && st.claimed
+		member := len(w.sessB.subs)
 		a := w.sessB.pendingPublish[w.pi]
 		kept := a != nil && a.regNonce == w.nonce && a.acts() && a.transmitted
 		w.sessB.mu.Unlock()
 		for _, at := range attempts() {
 			if at.kind == mqttTransitionTombstoneRegister {
-				t.Fatalf("%s: a possibly-attempted delivery must be enrolled, never tombstoned: %v", label, at)
+				t.Fatalf("%s: a possibly-attempted delivery must be kept, never tombstoned: %v", label, at)
 			}
 		}
-		if claimed && kept {
-			t.Logf("%s: message 1 enrolled in the drain (claimed), entry kept, no tombstone", label)
-			return
+		if member != 0 || !kept {
+			t.Fatalf("%s: B's UNSUBSCRIBE must end the subscription (left %d) and keep message 1's entry (%v); "+
+				"attempts %v; state %s", label, member, kept, attempts(), w.state(w.sessB, w.asmB))
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: B's UNSUBSCRIBE must enrol message 1 (drain claimed %v, entry kept %v); attempts %v; state %s",
-				label, claimed, kept, attempts(), w.state(w.sessB, w.asmB))
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
+	t.Logf("%s: message 1's entry kept, no tombstone", label)
 }
 
 // testPS1 is WP1 through the REACH for the cold test. A-FIRST since issue #90's fix I: a B-first
-// recovery now reads A's outstanding token as a possible attempt and enrols the delivery, so the
+// recovery now reads A's outstanding token as a possible attempt and keeps the delivery, so the
 // only schedule left that hands B's teardown a tombstone input is A-first — A's certificate
 // cleared the token before B's read, and A's post-certification intent (issue #123) then removes the
 // marker B's proven-unsent entry relied on.
@@ -1187,7 +1093,7 @@ func testPS1(t *testing.T, cid string) (*testXWorld, func() []testCrossTenureAtt
 // PS-1, COLD. A-first (re-checked under issue #90's fix I, which removed the B-first input): A's
 // certificate cleared its token before B's recovery, so B derives a proven-unsent entry; A's
 // released section then records intent after certification (issue #123) with its gate sealed, so
-// nothing is written; B's UNSUBSCRIBE (a real drain, message 2 started) lands the standalone
+// nothing is written; B's UNSUBSCRIBE, which gives a proven-unsent delivery up, lands the standalone
 // occupant tombstone over the now markerless register. No PUBACK on B; the client resumes on A under a
 // third tenure. Recovery's classification must meet message 1 markerless and cancelled, restore it
 // ACTING, re-offer it with DUP=1, and its PUBACK — legitimate, because it answers a retransmission
@@ -1388,13 +1294,13 @@ func TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold(t *testing.T) {
 	asmB := testMQTTGetAccountSessionManager(t, sB, cid+"-probe")
 	probe.Close()
 
-	cA, rA := testInflightSubscriber(t, oA, cid, 2)
+	cA, rA := testV5InflightSubscriber(t, oA, cid, "$share/g/foo", 1)
 	t.Cleanup(func() { cA.Close() })
 	asmA, sessA := testResidentSession(t, sA, cid)
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, oA.MQTT.Host, oA.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("one"))
 	first, ok, _ := testRead(t, rA, 10*time.Second)
 	if !ok || first.typ != mqttPacketPub || first.payload != "one" {
 		t.Fatalf("fixture: the client must receive message 1 on A, read %v (ok %v)", first, ok)
@@ -1428,7 +1334,7 @@ func TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold(t *testing.T) {
 		}
 	})
 	t.Cleanup(restoreOffers)
-	cB, rB := testInflightReconnect(t, oB, cid)
+	cB, rB := testV5InflightReconnect(t, oB, cid)
 	t.Cleanup(func() { cB.Close() })
 	_, sessB := testResidentSession(t, sB, cid)
 	w.sessB = sessB
@@ -1452,7 +1358,7 @@ func TestCrossTenureVerdictOverAPossiblyAttemptedRegisterCold(t *testing.T) {
 	if got.payload != "one" || got.flags&mqttPubFlagDup == 0 {
 		t.Errorf("CONTRACT: the retransmission must carry DUP=1 and message 1's payload, got %v", *got)
 	}
-	testCompleteQoS2Exchange(t, cB, rB, pi, &w.pkts)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, cB, pi)
 	w.awaitReleased(t, sessB, asmB, "CONTRACT (C1 closure, PUBACK answering the observed retransmission)")
 	t.Logf("W-PS2C: retransmission %v (offers %d), completed", *got, offers.Load())
 }
@@ -1537,7 +1443,7 @@ func testDrainWithoutIntentThenRetransmit(t *testing.T, w *testXWorld, label str
 		t.Errorf("%s: B's retransmission must carry DUP=1 and message 1's payload, got %v", label, *got)
 	}
 	w.pkts = append(w.pkts, pkts...)
-	testCompleteQoS2Exchange(t, w.cB, w.rB, w.pi, &w.pkts)
+	testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
 	w.awaitReleased(t, w.sessB, w.asmB, "CONTRACT (C1 closure, PUBACK answering B's retransmission)")
 }
 
@@ -1579,7 +1485,7 @@ func TestRecoveredTokenNoIntentDrainKeepsMarkerDebt(t *testing.T) {
 		t.Errorf("CONTRACT: B's transmission must carry DUP=1 and message 1's payload, got %v", *got)
 	}
 	// The second recovery, before any acknowledgement: a cold resume on A (a fresh object).
-	sess3, _, _, c3, r3 := w.coldOnA(t)
+	sess3, _, _, c3, _ := w.coldOnA(t)
 	sess3.mu.Lock()
 	e3 := sess3.pendingPublish[w.pi]
 	ok := e3 != nil && e3.regNonce == w.nonce && e3.transmitted && e3.markerSeq == 0
@@ -1590,8 +1496,8 @@ func TestRecoveredTokenNoIntentDrainKeepsMarkerDebt(t *testing.T) {
 	if m, _ := w.asmA.jsa.loadLastMsgFor(mqttSessStreamName, w.markSubj); m != nil {
 		t.Errorf("CONTRACT: a real transmission must not leave the unsent marker standing")
 	}
-	testCompleteQoS2Exchange(t, c3, r3, w.pi, &w.pkts)
-	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, the QoS 2 handshake after the second recovery)")
+	testMQTTSendPIPacket(mqttPacketPubAck, t, c3, w.pi)
+	w.awaitReleased(t, sess3, w.asmA, "CONTRACT (C1 closure, PUBACK after the second recovery)")
 }
 
 // issue #123, PINNED DEFECTIVE BEHAVIOUR, in BOTH race orderings. This test characterizes a defect; it
@@ -1609,7 +1515,7 @@ func TestRecoveredTokenNoIntentDrainKeepsMarkerDebt(t *testing.T) {
 //     and no AckRoute, and the ledger keeps holding and charging the identifier: a markerless
 //     reservation no legitimate acknowledgement will ever release.
 //   - B-FIRST (repaired by issue #90's fix I): B read A's token and kept the delivery possibly attempted,
-//     so the UNSUBSCRIBE enrols it and nothing is stranded; before the fix this ordering stranded
+//     so the UNSUBSCRIBE keeps it and nothing is stranded; before the fix this ordering stranded
 //     exactly as A-first does (witness runs 2-3).
 //
 // Per-ordering premises, CHECKED (a different ordering is a fixture failure):
@@ -1653,12 +1559,12 @@ func testRun(t *testing.T, cid string, order testOrder) {
 	w.checkWindow(t, "B's UNSUBSCRIBE")
 	if order.bFirst() {
 		// B-FIRST, REPAIRED by issue #90's fix I: B's recovery read A's outstanding token and kept the
-		// delivery POSSIBLY ATTEMPTED with the marker as debt, so the UNSUBSCRIBE enrols it — no
+		// delivery POSSIBLY ATTEMPTED with the marker as debt, so the UNSUBSCRIBE keeps it — no
 		// withdrawal, no tombstone — and the exchange stays owed at Publish on B's acting entry. The
 		// post-certification intent asserted above is issue #123's and is unchanged; it no longer
 		// strands anything here. The conservative cost: nothing was written, yet the delivery is
 		// retained and will be offered again with DUP=1 (CONFORMANCE).
-		w.requireEnrolledNoTombstone(t, "issue #123 (B-first, repaired)", attempts)
+		w.requireKeptNoTombstone(t, "issue #123 (B-first, repaired)", attempts)
 		if x, _, _ := w.asmB.jsa.loadOutboundExchange(w.cid, w.epoch, w.gen, w.lin); x == nil || x.Phase != mqttExchangePublish {
 			t.Errorf("issue #123 (B-first, repaired): the preserved exchange must stand at Publish, got %+v", x)
 		}
@@ -1715,8 +1621,7 @@ func testRun(t *testing.T, cid string, order testOrder) {
 // with the marker kept as deletion debt (issue #90 fix I; before it, B derived proven-unsent and the
 // delivery was lost — witness runs 3, 4/4). A's released section records intent and its writer
 // WRITES message 1 to the old connection — the client's old reader READS it, which is decisive.
-// B's UNSUBSCRIBE (a real drain, message 2 started) then ENROLS message 1 in the drain as a started
-// delivery: no withdrawal, no tombstone. The client's PUBACK on B answers the PUBLISH it received —
+// B's UNSUBSCRIBE then KEEPS message 1 as a started delivery: no withdrawal, no tombstone. The client's PUBACK on B answers the PUBLISH it received —
 // a LEGITIMATE acknowledgement — and C1's closure statement requires the exchange to reach
 // Terminal with its identifier, charge and send reservation released, without another offer or
 // resume.
@@ -1731,14 +1636,14 @@ func testRun(t *testing.T, cid string, order testOrder) {
 // A-side rejection. A failure of the contract is issue #90's contract failure, recorded as such.
 //
 // Witness: B's recovered classification (premise), the old connection's reader (wire receipt), A's
-// token drain, the drain's claim of message 1 with no tombstone at the commit seam, the exchange
+// token drain, message 1's kept entry with no tombstone at the commit seam, the exchange
 // phase and B's ledger after the PUBACK. Input: production-reached on two real Servers sharing one
 // JetStream, real clients and packets; A's delivery held at RESERVED and its eviction worker held
 // before its record load. Not exercised: abrupt process death; the production timing of A's
 // eviction against B's resume.
 //
 // Mutations: X6 (recovery ignores ActionToken: the premise fails), X4a only if this route is the
-// AckRoute's (it is not: the drain enrols the entry, so completion is the entry's own).
+// AckRoute's (it is not: the entry is kept, so completion is the entry's own).
 func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 	// Not parallel: the send-window, writer and eviction hooks are process-wide or account-wide.
 	w := testXHarness(t, "f088-legit", testBFirstEvictHeld)
@@ -1765,17 +1670,16 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 	w.releaseEvict()
 	w.requireANotResident(t)
 
-	// (3) B's UNSUBSCRIBE: message 1 ENROLLED in the drain as a started delivery, no tombstone.
+	// (3) B's UNSUBSCRIBE: message 1 kept as a started delivery, no tombstone.
 	attempts := testRecordAttempts(t, &w.asmB.jsa, w.regSubj)
 	testUnsub(t, w.cB, w.rB, 7, &w.pkts)
-	w.requireEnrolledNoTombstone(t, "W-LEGIT", attempts)
+	w.requireKeptNoTombstone(t, "W-LEGIT", attempts)
 	w.checkWindow(t, "B's UNSUBSCRIBE")
 
-	// (4) The client's QoS 2 handshake on B, answering the PUBLISH it received.
-	testCompleteQoS2Exchange(t, w.cB, w.rB, w.pi, &w.pkts)
+	// (4) The client's PUBACK on B, answering the PUBLISH it received.
+	testMQTTSendPIPacket(mqttPacketPubAck, t, w.cB, w.pi)
 
 	// (5) CONTRACT, classified only after the fixture is re-checked through completion.
-	// The source's AckWait re-offer is what releases a QoS 2 terminal's identifier (awaitReleased).
 	var rerr error
 	deadline := time.Now().Add(testXColdRead)
 	for {
@@ -1788,11 +1692,11 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 		t.Fatalf("fixture: B opened a section for message 1's identifier %d before the outcome: %v", w.pi, opened)
 	}
 	if rerr != nil {
-		t.Errorf("CONTRACT (C1 closure, legitimate QoS 2 handshake on B for the PUBLISH the client received): %v after one AckWait "+
+		t.Errorf("CONTRACT (C1 closure, legitimate PUBACK on B for the PUBLISH the client received): %v after one AckWait "+
 			"without a resume; attempts %v; state %s; packets on B %v",
 			rerr, attempts(), w.state(w.sessB, w.asmB), w.pkts)
 	} else {
-		t.Logf("CONTRACT held: the legitimate QoS 2 handshake on B ended the exchange and released the identifier, charge and reservation")
+		t.Logf("CONTRACT held: the legitimate PUBACK on B ended the exchange and released the identifier, charge and reservation")
 	}
 	for _, at := range attempts() {
 		if at.kind == mqttTransitionTombstoneRegister {
@@ -1818,7 +1722,7 @@ func TestCrossTenureLegitimateTransmissionThenCancellation(t *testing.T) {
 // the identifier, charge and send reservation released, without another offer or resume.
 func TestCrossTenureAckBeforeTheHoldersDrainCompletes(t *testing.T) {
 	// Not parallel: the send-window, writer and eviction hooks are process- or account-wide.
-	w := testXHarnessShared(t, "f088-ackearly", testBFirstEvictHeld)
+	w := testXHarness(t, "f088-ackearly", testBFirstEvictHeld)
 	b := w.ccA.outBind
 	if c := b.closeCert(); c != nil || !b.mayWrite() || !w.evictReached.Load() {
 		t.Fatalf("fixture: before A's release the eviction hold must be reached (%v) and A's gate open (%v) with no "+
@@ -1878,215 +1782,116 @@ func TestCrossTenureAckBeforeTheHoldersDrainCompletes(t *testing.T) {
 	}
 }
 
-// W-DRN. A drain whose claimed delivery was RECOVERED (no jsAckSubject) still finishes.
+// W-DRN. A drain whose deliveries were RECOVERED still finishes. The client holds message 1 from A
+// when it resumes on B, gets message 2 there, and unsubscribes; the drain then waits for both exchanges.
 //
-// The W-LEGIT schedule through the enrolment (message 1 legitimately written by A and enrolled in
-// B's drain, message 2 started on B); the client then acknowledges both messages.
-//
-//   - BASELINE: the claim retires, the exchange completes, the resources are released and the
-//     drain's consumer is deleted IN-SESSION.
-//   - ONE FAILED SAVE (the existing save-failure seam, mqttTestSessSaveHookV): the failure is
-//     consumed and, before any resume, the claim retires, the exchange completes and the resources
-//     are released. The rest of this arm is the issue #126 CHARACTERIZATION OF THE CURRENT DEFECTIVE
-//     CONSEQUENCE, re-expressed when issue #126 lands: the retry that marks the removal runs with no
-//     connection, so the consumer's disposal is not decided in-session; at the next resume the
-//     issue #107 7f executor decides it under the resuming entitlement and the consumer is then
-//     authoritatively absent (a CLASSIFIED consumer-not-found; any other lookup error fails). This
-//     arm earns no credit for in-session disposal after a failure.
-//
-// A's eviction is released after the enrolment and before the acknowledgements: a displaced
-// resident subscription otherwise keeps re-offering and refusing admissions (issue #124), and the drain
-// consumer would keep a live subscriber.
-func TestRecoveredDrainClaimRetiresDespiteAFailedSave(t *testing.T) {
-	// Not parallel: the send-window, writer, eviction and save hooks are process- or account-wide.
-	t.Run("baseline", func(t *testing.T) { testRecoveredDrainRun(t, "f088-drn-base", false) })
-	t.Run("one failed save", func(t *testing.T) { testRecoveredDrainRun(t, "f088-drn-fail", true) })
+//   - BASELINE: once both ended the record omits the drain, and its consumer is deleted IN-SESSION.
+//   - ONE FAILED SAVE (the save-failure seam, mqttTestSessSaveHookV), the one that would omit the drain:
+//     both exchanges still end and free their identifiers before any resume, the consumer stands for
+//     as long as the record names it, and the next resume retires the drain and deletes the consumer (a
+//     CLASSIFIED consumer-not-found; any other lookup error fails).
+func TestRecoveredDrainRetiresDespiteAFailedSave(t *testing.T) {
+	// Not parallel: the save hook is process-wide.
+	for _, refuse := range []bool{false, true} {
+		name := "baseline"
+		if refuse {
+			name = "one failed save"
+		}
+		t.Run(name, func(t *testing.T) {
+			testOnWindowPairs(t, 2*time.Second, func(t *testing.T, p *testWindowPair) { testRecoveredDrainRun(t, p, refuse) })
+		})
+	}
 }
 
-func testRecoveredDrainRun(t *testing.T, cid string, inject bool) {
-	// MQTT 5 at QoS 2, answered with a FAILED PUBREC: that is the acknowledgement that ends the
-	// exchange at its PUBLISH terminal (Rejected) and finalizes the drain claim, as a PUBACK did
-	// before QoS 1 took the fast path; a successful PUBREC would move finalization to the PUBREL.
-	w := testXHarnessV5(t, cid, testBFirstEvictHeld)
-	w.rejected = true
-	obs := w.observeA(t)
-	if !obs.wireReceipt(w.pi) {
-		t.Fatalf("REACH: the client's old reader must READ message 1's PUBLISH: %v", obs)
+func testRecoveredDrainRun(t *testing.T, p *testWindowPair, refuse bool) {
+	p.publish(2, "m1")
+	pi1 := p.receive("m1", false)
+	p.move(p.b)
+	if got := p.receive("m1", true); got != pi1 {
+		t.Fatalf("message 1 was sent again as %d, want its identifier %d", got, pi1)
 	}
-	attempts := testRecordAttempts(t, &w.asmB.jsa, w.regSubj)
-	testUnsub(t, w.cB, w.rB, 7, &w.pkts)
-	w.requireEnrolledNoTombstone(t, "W-DRN", attempts)
-	w.sessB.mu.Lock()
-	ent := w.sessB.pendingPublish[w.pi]
-	noAckSubject := ent != nil && ent.jsAckSubject == _EMPTY_
-	w.sessB.mu.Unlock()
-	if !noAckSubject {
-		t.Fatalf("fixture: message 1's recovered entry must carry no jsAckSubject, got %+v", ent)
+	p.publish(2, "m2")
+	pi2 := p.receive("m2", false)
+	sb := p.sess(p.b)
+	dur := p.durable(sb)
+	if codes := testMQTTUnsubV5(t, p.c, p.r, 2, []string{testWindowTopic}); len(codes) != 1 || codes[0] != mqttReasonSuccess {
+		t.Fatalf("UNSUBACK %v", codes)
 	}
-	w.releaseEvict()
-	w.requireANotResident(t)
-	var failed atomic.Int32
-	if inject {
-		// issue #126's population is a connectionless retry that removes the drain's LAST claim. Which
-		// finalize removes the last claim depends on the order the two acknowledgements are
-		// processed in, so the order is FORCED: message 2 is acknowledged and its claim removal
-		// made DURABLE first, through the connection; only then is the save that removes message
-		// 1's claim failed, so its connectionless retry is the removal that empties the drain.
-		w.sessB.mu.Lock()
-		e1, e2 := w.sessB.pendingPublish[w.pi], w.sessB.pendingPublish[w.pi2]
-		w.sessB.mu.Unlock()
-		if e1 == nil || e2 == nil {
-			t.Fatalf("fixture: both messages must be pending before the acknowledgements: %+v %+v", e1, e2)
-		}
-		seq1, seq2 := e1.sseq, e2.sseq
-		claimState := func(seq uint64) (claimed, unconfirmed, present bool) {
-			w.sessB.mu.Lock()
-			defer w.sessB.mu.Unlock()
-			d := w.sessB.drainForDurableLocked(w.srcDur)
-			if d == nil {
-				return false, false, false
-			}
-			st := d.seqs[seq]
-			if st == nil {
-				return false, false, false
-			}
-			return st.claimed, st.unclaimUnconfirmed, true
-		}
-		testSendPubRec(t, w.cB, w.pi2, mqttReasonUnspecifiedError)
-		deadline := time.Now().Add(15 * time.Second)
-		for {
-			c2, u2, _ := claimState(seq2)
-			c1, _, p1 := claimState(seq1)
-			fenceIdle := false
-			if tok, ok := w.sessB.tryBeginRecordTx(); ok {
-				fenceIdle = true
-				if err := w.sessB.endRecordTx(tok); err != nil {
-					t.Fatalf("fixture: releasing the probe transaction: %v", err)
-				}
-			}
-			if !c2 && !u2 && p1 && c1 && fenceIdle {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("fixture: message 2's claim removal must be durable, and message 1 still claimed, "+
-					"before message 1 is acknowledged (message 2 claimed %v unconfirmed %v; message 1 claimed %v present %v)",
-					c2, u2, c1, p1)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		restore := setMQTTTestSessSaveHook(func(s *mqttSession) error {
-			if s != w.sessB {
+	if n := testDrainCount(sb); n != 1 {
+		t.Fatalf("fixture: %d drains stand over the two open deliveries, want 1", n)
+	}
+	// The one refused save is the first that omits the drain.
+	var refused atomic.Int32
+	if refuse {
+		t.Cleanup(setMQTTTestSessSaveHook(func(s *mqttSession) error {
+			if s != sb {
 				return nil
 			}
-			// ONLY the save that removes message 1's claim: it is unclaimed and unconfirmed while
-			// that save is in flight.
-			if c1, u1, p1 := claimState(seq1); p1 && !c1 && u1 && failed.CompareAndSwap(0, 1) {
-				return errors.New("test: one injected save failure")
+			s.mu.Lock()
+			d := s.drainForDurableLocked(dur)
+			omits := d != nil && d.removalMarked
+			s.mu.Unlock()
+			if !omits || !refused.CompareAndSwap(0, 1) {
+				return nil
 			}
-			return nil
-		})
-		t.Cleanup(restore)
-		testSendPubRec(t, w.cB, w.pi, mqttReasonUnspecifiedError)
-	} else {
-		failed.Store(1) // nothing to consume on the baseline arm
-		testSendPubRec(t, w.cB, w.pi, mqttReasonUnspecifiedError)
-		testSendPubRec(t, w.cB, w.pi2, mqttReasonUnspecifiedError)
+			return errDrainTestSaveFailed
+		}))
 	}
-	// (1) The claim retires, the exchange completes and the resources are released — message 2's
-	// as well as message 1's, both released asynchronously by their terminal cleanup — the injected
-	// failure consumed.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		w.sessB.mu.Lock()
-		d := w.sessB.drainForDurableLocked(w.srcDur)
-		m2 := w.sessB.pendingPublish[w.pi2]
-		m2Held := w.sessB.custody.holdsPI(w.pi2) || w.sessB.custody.chargesPI(w.pi2) || w.sessB.sendReservedLocked(w.pi2)
-		w.sessB.mu.Unlock()
-		rerr := w.released(w.sessB, w.asmB)
-		if d == nil && rerr == nil && m2 == nil && !m2Held && failed.Load() == 1 {
-			break
+	named := func() bool {
+		ps, _ := testLoadSessRecordByHash(t, sb.asm, getHash(p.id))
+		if ps == nil {
+			t.Fatal("the session has no record")
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("CONTRACT: the drain's claim must retire, the exchange complete and the resources be released despite "+
-				"one failed save (drain %v, released %v, message 2 entry %+v held %v, injected %d); state %s",
-				d != nil, rerr, m2, m2Held, failed.Load(), w.state(w.sessB, w.asmB))
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	// (2) The drain's consumer. Its resource is read through its name ownership, the inc captured
-	// now so it stays addressable whatever the deletion does to the ownership.
-	own, _, oerr := w.asmB.jsa.loadNameOwnershipPhysical(w.epoch, mqttOwnedStreamMsgs, w.srcDur)
-	if oerr != nil || own == nil {
-		t.Fatalf("fixture: the drain consumer %q must have a name ownership: %+v (%v)", w.srcDur, own, oerr)
-	}
-	inc := own.OwnerInc
-	// consumerGone reports a CLASSIFIED consumer-not-found; any other lookup error fails the test.
-	consumerGone := func(within time.Duration) bool {
-		for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-			_, cerr := w.asmB.jsa.lookupConsumer(mqttStreamName, w.srcDur)
-			if cerr == nil {
-				continue
+		for _, d := range ps.Drains {
+			if d != nil && d.Cons != nil && d.Cons.Durable == dur {
+				return true
 			}
-			if isErrorOtherThan(cerr, JSConsumerNotFoundErr) {
-				t.Fatalf("the drain consumer %q lookup failed with an unclassified error: %v", w.srcDur, cerr)
-			}
-			return true
 		}
 		return false
 	}
-	if !inject {
-		// BASELINE: disposed of IN-SESSION.
-		if !consumerGone(10 * time.Second) {
-			r, _, _ := w.asmB.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, inc)
-			t.Fatalf("CONTRACT: the retired drain's consumer %q must be deleted in-session; resource %+v; state %s",
-				w.srcDur, r, w.state(w.sessB, w.asmB))
+	// gone reports a CLASSIFIED consumer-not-found; any other lookup error fails the test.
+	gone := func() bool {
+		_, err := sb.jsa.lookupConsumer(mqttStreamName, dur)
+		if err != nil && isErrorOtherThan(err, JSConsumerNotFoundErr) {
+			t.Fatalf("the drain consumer %q lookup failed with an unclassified error: %v", dur, err)
 		}
-		t.Logf("W-DRN baseline: drain retired, consumer %q deleted in-session", w.srcDur)
+		return err != nil
+	}
+	retired := func(what string) {
+		t.Helper()
+		checkFor(t, 15*time.Second, 50*time.Millisecond, func() error {
+			if n, g := named(), gone(); n || !g {
+				return fmt.Errorf("%s: the record names the drain %v, its consumer is gone %v", what, n, g)
+			}
+			return nil
+		})
+	}
+	p.finish(pi1)
+	p.finish(pi2)
+	checkFor(t, 15*time.Second, 20*time.Millisecond, func() error {
+		sb.mu.Lock()
+		held := sb.sendReservedLocked(pi1) || sb.sendReservedLocked(pi2)
+		sb.mu.Unlock()
+		if n, stored := testWindowEntries(sb), len(testStoredWindow(t, sb).E); n != 0 || stored != 0 || held {
+			return fmt.Errorf("the window holds %d exchanges, its record %d, an identifier is held %v", n, stored, held)
+		}
+		if refuse && refused.Load() == 0 {
+			return errors.New("no save tried to omit the drain")
+		}
+		return nil
+	})
+	if !refuse {
+		retired("both exchanges ended")
 		return
 	}
-	// INJECTED ARM — issue #126 CHARACTERIZATION of the current defective consequence: the retry that
-	// marked the drain's removal ran with no connection, so its disposal decision carries no
-	// entitlement and is not recorded; the consumer is left for recovery. These assertions pin that
-	// consequence and are re-expressed when issue #126 lands.
-	if consumerGone(10 * time.Second) {
-		t.Fatalf("issue #126 characterization: the consumer %q was deleted in-session; issue #126's consequence no longer "+
-			"holds — re-express this arm", w.srcDur)
-	}
-	if r, _, _ := w.asmB.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, inc); r == nil || r.Disposal != nil {
-		t.Fatalf("issue #126 characterization: before the resume the drain consumer's resource must carry NO disposal "+
-			"decision, got %+v", r)
-	}
-	// The next resume: the issue #107 7f executor decides the consumer under the resuming tenure, and the
-	// consumer is then authoritatively absent.
-	w.cB.Close()
-	cB2, _ := testInflightReconnect(t, w.oB, w.cid)
-	t.Cleanup(func() { cB2.Close() })
-	_, sessR := testResidentSession(t, w.sB, w.cid)
-	sessR.mu.Lock()
-	entR := sessR.boundEnt
-	sessR.mu.Unlock()
-	var r *mqttOutboundResource
-	deadline = time.Now().Add(15 * time.Second)
-	for {
-		r, _, _ = w.asmB.jsa.loadOutboundResource(w.cid, w.epoch, w.gen, inc)
-		if r != nil && r.Disposal != nil &&
-			(r.State == mqttResourceDeleteAuthorized || r.State == mqttResourceCleanupComplete) {
-			break
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		// Read in this order: an omission that lands between the two reads licenses the delete.
+		if g := gone(); g && named() {
+			t.Fatalf("the consumer %q was deleted while the record names its drain", dur)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the next resume's issue #107 7f executor must decide the drain consumer's disposal and authorize its "+
-				"deletion, resource %+v", r)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	if r.Disposal.Gen != w.gen || r.Disposal.Tenure != entR.Tenure {
-		t.Errorf("the 7f decision must be taken under the resuming entitlement %+v, got %+v", entR, *r.Disposal)
-	}
-	if !consumerGone(15 * time.Second) {
-		t.Errorf("the drain consumer %q must be authoritatively absent after the resume's decision; resource %+v", w.srcDur, r)
-	}
-	t.Logf("W-DRN injected (issue #126 characterization): resume decision %+v, resource state %v; consumer %q not found",
-		*r.Disposal, r.State, w.srcDur)
+	p.move(p.a)
+	retired("resumed after a refused omission")
 }
 
 // W-RESID. A RESIDENT same-object reconnect over this object's OWN live section, which holds the
@@ -2125,7 +1930,7 @@ func testResidentClearedRun(t *testing.T, cid string, abort bool) {
 	o.MQTT.AckWait = testXAckWait
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	cOld, _ := testInflightSubscriber(t, o, cid, 2)
+	cOld, _ := testV5InflightSubscriber(t, o, cid, "$share/g/foo", 1)
 	t.Cleanup(func() { cOld.Close() })
 	asm, sess := testResidentSession(t, s, cid)
 	sess.mu.Lock()
@@ -2152,7 +1957,7 @@ func testResidentClearedRun(t *testing.T, cid string, abort bool) {
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("one"))
 	var pi uint16
 	select {
 	case pi = <-sec.parked:
@@ -2173,7 +1978,7 @@ func testResidentClearedRun(t *testing.T, cid string, abort bool) {
 		t.Fatalf("fixture: the resident must be this object's unsent-classified entry with its section open, got %+v", resident)
 	}
 
-	cNew, rNew := testInflightReconnect(t, o, cid)
+	cNew, rNew := testV5InflightReconnect(t, o, cid)
 	t.Cleanup(func() { cNew.Close() })
 	if cur, _, err := asm.jsa.loadInflightRecord(regSubj); err != nil || cur == nil || cur.Nonce != nonce || cur.ActionToken != _EMPTY_ {
 		t.Fatalf("CONTRACT: the resume's walk must clear the open section's token by its marker, register %+v (%v)", cur, err)
@@ -2215,11 +2020,11 @@ func testResidentClearedRun(t *testing.T, cid string, abort bool) {
 		}
 		return nil
 	})
-	first := testReadDeliveries(t, cNew, rNew, "foo", 1, 2*testXAckWait)
-	if flags, ok := first[pi]; !ok || flags&mqttPubFlagDup == 0 {
-		t.Errorf("CONTRACT: the new connection must receive identifier %d with DUP=1, first frames %v", pi, first)
+	got, pkts := testAwaitPublish(t, rNew, pi, time.Now().Add(2*testXAckWait))
+	if got == nil || got.flags&mqttPubFlagDup == 0 {
+		t.Errorf("CONTRACT: the new connection must receive identifier %d with DUP=1, read %v", pi, pkts)
 	}
-	t.Logf("W-RESID cleared (abort=%v): windows %v, first frames %v", abort, sec.windowsA(), first)
+	t.Logf("W-RESID cleared (abort=%v): windows %v, packets %v", abort, sec.windowsA(), pkts)
 }
 
 func testResidentRun(t *testing.T, cid string, abort bool) {
@@ -2227,7 +2032,7 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 	o.MQTT.AckWait = testXAckWait
 	s := testMQTTRunServer(t, o)
 	t.Cleanup(func() { testMQTTShutdownServer(s) })
-	cOld, _ := testInflightSubscriber(t, o, cid, 2)
+	cOld, _ := testV5InflightSubscriber(t, o, cid, "$share/g/foo", 1)
 	t.Cleanup(func() { cOld.Close() })
 	asm, sess := testResidentSession(t, s, cid)
 	sess.mu.Lock()
@@ -2265,7 +2070,7 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 	pub, pubr := testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
 	t.Cleanup(func() { pub.Close() })
 	testMQTTCheckConnAck(t, pubr, mqttConnAckRCConnectionAccepted, false)
-	testMQTTPublish(t, pub, pubr, 2, false, false, "foo", 1, []byte("one"))
+	testMQTTPublish(t, pub, pubr, 1, false, false, "foo", 1, []byte("one"))
 	var pi uint16
 	select {
 	case pi = <-sec.parked:
@@ -2288,7 +2093,7 @@ func testResidentRun(t *testing.T, cid string, abort bool) {
 	}
 	revs := testObserveVerdictRevisions(t, asm, cid)
 
-	cNew, _ := testInflightReconnect(t, o, cid)
+	cNew, _ := testV5InflightReconnect(t, o, cid)
 	t.Cleanup(func() { cNew.Close() })
 	sess.mu.Lock()
 	ack := sess.pendingPublish[pi]
@@ -2576,40 +2381,8 @@ func TestD4W6aRecoveryDropOverALiveSection(t *testing.T) {
 	_ = rNew
 }
 
-// The witnesses whose contract is the register, marker and action protocol run at QoS 2: that
-// protocol is the durable path's, which an ordinary QoS 1 delivery no longer takes (qos1_fast.go).
-
 // testV5Readers marks the readers of MQTT 5 connections, whose PUBLISH carries properties.
 var testV5Readers sync.Map
-
-// qos is the wire QoS the world's messages are published and subscribed at.
-func (w *testXWorld) qos() byte {
-	if w.sharedQoS1 {
-		return 1
-	}
-	return 2
-}
-
-// subscribe connects the world's client to o and subscribes it.
-func (w *testXWorld) subscribe(t *testing.T, o *Options) (net.Conn, *mqttReader) {
-	t.Helper()
-	switch {
-	case w.sharedQoS1:
-		return testV5InflightSubscriber(t, o, w.cid, "$share/g/foo", 1)
-	case w.v5:
-		return testV5InflightSubscriber(t, o, w.cid, "foo", 2)
-	}
-	return testInflightSubscriber(t, o, w.cid, 2)
-}
-
-// reconnect reattaches the world's client to its persistent session on o.
-func (w *testXWorld) reconnect(t *testing.T, o *Options) (net.Conn, *mqttReader) {
-	t.Helper()
-	if w.v5 {
-		return testV5InflightReconnect(t, o, w.cid)
-	}
-	return testInflightReconnect(t, o, w.cid)
-}
 
 // testV5InflightSubscriber is testInflightSubscriber over MQTT 5. With the single-member shared
 // filter $share/g/foo at QoS 1 the delivery keeps the durable register path (shared QoS 1 is not on
@@ -2637,48 +2410,4 @@ func testV5InflightReconnect(t *testing.T, o *Options, clientID string) (net.Con
 	}
 	testV5Readers.Store(r, true)
 	return c, r
-}
-
-// testSendPubRec answers a QoS 2 PUBLISH with PUBREC carrying reason (0 is success).
-func testSendPubRec(t *testing.T, c net.Conn, pi uint16, reason byte) {
-	t.Helper()
-	if reason == 0 {
-		testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
-		return
-	}
-	if _, err := testMQTTWrite(c, []byte{mqttPacketPubRec, 3, byte(pi >> 8), byte(pi), reason}); err != nil {
-		t.Fatalf("Error writing PUBREC: %v", err)
-	}
-}
-
-// testFinishQoS2Exchange reads up to the PUBREL for pi and answers it with PUBCOMP. A resumed
-// binding may retransmit pi's PUBLISH (DUP) before it reads the PUBREC; that is answered with PUBREC
-// again ([MQTT-4.3.3]). Any other packet is appended to other, unanswered, for the caller's checks.
-func testFinishQoS2Exchange(t *testing.T, c net.Conn, r *mqttReader, pi uint16, other *[]testPacket) {
-	t.Helper()
-	for {
-		p, ok, _ := testRead(t, r, 15*time.Second)
-		if !ok {
-			t.Fatalf("no PUBREL for %d; other packets %v", pi, *other)
-		}
-		switch {
-		case p.typ == mqttPacketPub && p.pi == pi && p.flags&mqttPubFlagDup != 0:
-			testSendPubRec(t, c, pi, 0)
-		case p.typ == mqttPacketPubRel && p.pi == pi:
-			testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
-			return
-		case p.pi == pi:
-			t.Fatalf("expected PUBREL for %d, read %v", pi, p)
-		default:
-			*other = append(*other, p)
-		}
-	}
-}
-
-// testCompleteQoS2Exchange is PUBREC then testFinishQoS2Exchange, for a witness with nothing to
-// observe between the two.
-func testCompleteQoS2Exchange(t *testing.T, c net.Conn, r *mqttReader, pi uint16, other *[]testPacket) {
-	t.Helper()
-	testSendPubRec(t, c, pi, 0)
-	testFinishQoS2Exchange(t, c, r, pi, other)
 }

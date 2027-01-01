@@ -38,12 +38,12 @@ func testNoStreamErr() *ApiError {
 	return &ApiError{Code: 404, ErrCode: uint16(JSStreamNotFoundErr), Description: "stream not found"}
 }
 
-// testStrandedHolder is the crash cut issue #247 is about: an ordinary QoS 2 delivery acquired by a
+// testStrandedHolder is the crash cut issue #247 is about: a shared QoS 1 delivery acquired by a
 // connection that never recorded intent (its unsent marker stands beside its token) and never
 // drained, and no certificate. The returned section is the holder's.
 func testStrandedHolder(t *testing.T, clientID string) (*testRow2PubSection, *mqttInflightRecord, uint64) {
 	t.Helper()
-	s := testRow2OpenSection(t, clientID, 2)
+	s := testRow2OpenSection(t, clientID, 1)
 	s.acquire(t)
 	pre, smsg, err := s.e.asm.loadInflightRecord(s.subject)
 	if err != nil || smsg == nil || pre == nil || pre.ActionToken == _EMPTY_ {
@@ -217,25 +217,46 @@ func TestClearanceNeedsItsOwnPerformedConsumption(t *testing.T) {
 	}
 }
 
-// A PUBLISH token past PUBREC is never a clearance's to end. The fixture is a synthetic post-PUBREC
-// register whose marker is deliberately left standing, so the phase guard alone refuses it.
+// A PUBLISH token past PUBREC is never a clearance's to end. The fixture is a stored QoS 2 delivery
+// answered under its live acquisition, whose marker is deliberately left standing, so the phase
+// guard alone refuses it.
 func TestPublishTokenPastPubRecIsNotClearedByAMarker(t *testing.T) {
-	s, _, _ := testStrandedHolder(t, "mpc-pubrec")
-	held, hsmsg, _ := s.e.asm.loadInflightRecord(s.subject)
-	if _, err := s.e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
-		ID: s.e.sess.id, Epoch: s.e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-test-pubrec",
-		Gen: s.e.sess.gen, Nonce: held.Lin, To: mqttExchangePubRecObserved, Acq: held.Acq,
-		Register: held, RegisterSeq: hsmsg.Sequence,
+	e := testNewInflightEnv(t, "mpc-pubrec")
+	testReadyForRealPubRelDelivery(t, e)
+	pi := e.trackStored(t, 2)
+	e.sess.mu.Lock()
+	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
+	e.sess.mu.Unlock()
+	ent, _ := e.c.outboundEntitlement()
+	free, fsmsg, err := e.asm.loadInflightRecord(subject)
+	if err != nil || free == nil || fsmsg == nil {
+		t.Fatalf("the admitted register does not load: %v", err)
+	}
+	if _, _, err := e.asm.jsa.opAcquireAction(&mqttAcquireActionRequest{
+		ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-test-acquire",
+		Gen: ent.Gen, Tenure: ent.Tenure, Nonce: free.Lin, Acq: free.Acq + 1, Kind: mqttActionPublish,
+		Binding: mqttBindConnection(e.c.cid), Register: free, RegisterSeq: fsmsg.Sequence, Token: mqttNewInflightNonce(),
+	}); err != nil {
+		t.Fatalf("the PUBLISH acquisition was refused: %v", err)
+	}
+	held, hsmsg, err := e.asm.loadInflightRecord(subject)
+	if err != nil || held == nil || held.ActionToken == _EMPTY_ || !testMarkerStands(t, e, subject, held.Nonce) {
+		t.Fatalf("the fixture needs a live token beside its unsent marker: %+v (%v)", held, err)
+	}
+	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
+		ID: e.sess.id, Epoch: e.asm.sessStreamEpoch, Txn: mqttNewInflightNonce(), Op: "op-test-pubrec",
+		Gen: ent.Gen, Nonce: held.Lin, To: mqttExchangePubRecObserved, Acq: held.Acq,
+		Register: held, RegisterSeq: hsmsg.Sequence, RelID: mqttNewInflightNonce(),
 	}); err != nil {
 		t.Fatalf("the PUBREC over the live token was refused: %v", err)
 	}
-	cur, _, _ := s.e.asm.loadInflightRecord(s.subject)
-	if cur == nil || cur.State != mqttInflightPubRelIntended || cur.ActionToken == _EMPTY_ {
-		t.Fatalf("the fixture needs the token standing in pubrel_intended: %+v", cur)
+	cur, _, _ := e.asm.loadInflightRecord(subject)
+	if cur == nil || cur.State != mqttInflightPubRelReady || cur.ActionToken != held.ActionToken {
+		t.Fatalf("the fixture needs the token standing in pubrel_ready: %+v", cur)
 	}
-	testSupersedeTenure(t, s.e)
-	c2 := testSuccessorConn(t, s.e)
-	if r := s.e.sess.clearMarkerProvenActionToken(c2, s.subject); r.cleared {
+	testSupersedeTenure(t, e)
+	c2 := testSuccessorConn(t, e)
+	if r := e.sess.clearMarkerProvenActionToken(c2, subject); r.cleared {
 		t.Fatal("a token past PUBREC was ended by a marker clearance")
 	}
 }
@@ -340,10 +361,10 @@ func TestConsumedMarkerWithoutClearanceStaysReserved(t *testing.T) {
 func TestResumeClearsOneRegisterAtATime(t *testing.T) {
 	s, pre1, _ := testStrandedHolder(t, "mpc-serial")
 	e := s.e
-	pi2 := e.trackAdmitted(t, testRealPubRelSrcDur, testRealPubRelSrcSeq+1, 2)
+	pi2 := e.track(t, testSharedSrcDur, testSharedSrcSeq+1, 1)
 	subject2 := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi2)
 	e.sess.mu.Lock()
-	tok2, ok := e.sess.beginSendLocked(e.c, pi2, testRealPubRelSrcDur, testRealPubRelSrcSeq+1)
+	tok2, ok := e.sess.beginSendLocked(e.c, pi2, testSharedSrcDur, testSharedSrcSeq+1)
 	e.sess.mu.Unlock()
 	if !ok || !e.sess.acquirePublishAction(e.c, pi2, &tok2) {
 		t.Fatal("the fixture's second delivery did not acquire")
@@ -401,7 +422,7 @@ func TestAcquisitionRefreshesItsSectionAfterAMarkerClearance(t *testing.T) {
 			ack.sendNonce = _EMPTY_
 			ack.sendSettle = mqttSendSettle{}
 			delete(e.sess.sendsInFlight, s.pi)
-			tok, ok := e.sess.beginSendLocked(c3, s.pi, testRealPubRelSrcDur, testRealPubRelSrcSeq)
+			tok, ok := e.sess.beginSendLocked(c3, s.pi, testSharedSrcDur, testSharedSrcSeq)
 			e.sess.mu.Unlock()
 			if !ok || tok.markerSeq != markerSeq || tok.dup != tc.debt {
 				t.Fatalf("the successor's section did not capture the marker: ok %v %+v", ok, tok)

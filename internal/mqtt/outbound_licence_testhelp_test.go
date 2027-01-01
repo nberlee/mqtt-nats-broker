@@ -90,18 +90,3 @@ func testHookAcceptedClient(as *mqttAccountSessionManager, sess *mqttSession) *c
 	as.mu.Unlock()
 	return c
 }
-
-// testHookSeedCustody gives a hook-driven rig the custody ledger its resume census would have
-// built from the exchanges beside recs (issue #107 7b): each record's lineage held, charged, on its
-// identifier. A rig with no JetStream cannot run the inventory traversal, and the resume's install
-// gate admits only a lineage the ledger holds, exactly as it does in production.
-func testHookSeedCustody(sess *mqttSession, recs ...*mqttInflightRecord) {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if sess.custody == nil {
-		sess.custody = newMQTTCustodyLedger(sess.gen)
-	}
-	for _, r := range recs {
-		sess.custody.ensureExchangeLocked(r.Lin, r.PI)
-	}
-}

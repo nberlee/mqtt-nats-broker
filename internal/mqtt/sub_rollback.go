@@ -156,7 +156,7 @@ func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 	}
 	// Committed, but deliberately NOT given delivery here. This path closed no
 	// subscription to reopen, and the resume installs source interest later —
-	// recoverDrainPubRels, recoverDrains and restoreDrains all run after the accept
+	// recoverDrains and restoreDrains both run after the accept
 	// transaction is released and treat a converted drain exactly as they treat a
 	// record-restored one. Reaching for a subscription now would duplicate that.
 	sess.finishDowngradeDrains(c, conv)

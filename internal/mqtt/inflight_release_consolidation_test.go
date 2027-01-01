@@ -6,8 +6,6 @@ package mqtt
 
 import (
 	"errors"
-	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -30,9 +28,9 @@ func TestSlotAuthorityPermitsReleaseIsTotal(t *testing.T) {
 	// here and an automatic failure below.
 	disps := []mqttInflightDisposition{
 		mqttSlotDeleteComplete, mqttSlotDeleteTerminal, mqttSlotDeleteNeverTransmitted,
-		mqttSlotMarkRetired, mqttSlotMarkCancelled, mqttSlotDrainAction,
+		mqttSlotMarkCancelled, mqttSlotDrainAction,
 		mqttSlotReplacePublish,
-		mqttSlotAdvancePhase, mqttSlotDeletePublishTerminal, mqttSlotRebindCanonical,
+		mqttSlotAdvancePhase, mqttSlotDeletePublishTerminal,
 	}
 	want := map[mqttSlotAuthority]map[mqttInflightDisposition]bool{
 		mqttSlotTerminalAuthority: {
@@ -375,7 +373,7 @@ func TestEvidenceForRefusesAStagedVerdict(t *testing.T) {
 	nonce := mqttNewInflightNonce()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: "SRC", Seq: 7, QoS: 2, Nonce: nonce,
+		PI: pi, Dur: "SRC", Seq: 7, QoS: 1, Nonce: nonce,
 		State: mqttInflightPublish,
 		Claim: e.sess.regClaim, ClaimSeq: 1,
 	})
@@ -427,7 +425,7 @@ func TestVerdictSurvivesADeleteThatRemovedNothing(t *testing.T) {
 	nonce := mqttNewInflightNonce()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: "SRC", Seq: 9, QoS: 2, Nonce: nonce,
+		PI: pi, Dur: "SRC", Seq: 9, QoS: 1, Nonce: nonce,
 		State: mqttInflightPublish,
 		Claim: e.sess.regClaim, ClaimSeq: 1,
 	})
@@ -442,10 +440,10 @@ func TestVerdictSurvivesADeleteThatRemovedNothing(t *testing.T) {
 	e.sess.creditVoidedRegsLocked(e.sess.voidedRegsRev)
 	e.sess.mu.Unlock()
 
-	// A SAME-IDENTITY REWRITE lands: a retirement mark, a custody write — anything that
+	// A SAME-IDENTITY REWRITE lands: a custody write, a phase write - anything that
 	// moves the record to a new sequence without changing whose exchange it is.
 	rewritten := *rec
-	rewritten.Retired = true
+	rewritten.ClaimSeq++
 	if _, err := e.asm.jsa.storeInflightCAS(subject, seq, &rewritten); err != nil {
 		t.Fatalf("rewriting the register: %v", err)
 	}
@@ -619,9 +617,9 @@ func TestPubRelOpenerCarriesTheExclusionAcrossAReplacement(t *testing.T) {
 func TestMQTTDeferredSettlementExcludesOnlyARegisterBackedIdentifier(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-deferred-exclusion")
-	dur := e.sess.idHash + "_deferred"
+	dur := e.sharedDur(t)
 	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
+	pi := e.track(t, dur, sseq, 1)
 
 	e.sess.mu.Lock()
 	e.sess.c = e.c
@@ -710,11 +708,11 @@ func TestConfirmSlotReleasedNeverReadsAFailedReadAsAnAbsence(t *testing.T) {
 	t.Parallel()
 	const subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
 	ours := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	other := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_other", Seq: 99, QoS: 2,
+		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_other", Seq: 99, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	for _, tc := range []struct {
@@ -818,9 +816,9 @@ func TestMQTTTerminalCleanupHoldsAnUnconfirmedRelease(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "client-unconfirmed-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq, reply := e.publishOfferedSource(t, dur)
-			pi := e.trackAdmitted(t, dur, sseq, 2, reply)
+			pi := e.track(t, dur, sseq, 1, reply)
 			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 
 			e.sess.mu.Lock()
@@ -924,9 +922,9 @@ func TestMQTTColdRecoveryDropReservesUntilItsDeleteIsProven(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "cold-drop-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 
 			// The source is acknowledged, so this register's classification reaches the
@@ -1092,9 +1090,9 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "expiry-drop-"+nuid.Next())
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 2)
+			pi := e.track(t, dur, sseq, 1)
 
 			// RECOVERED, which is the shape that reaches expiry holding a register: the
 			// entry is rebuilt from the durable record rather than from this process's
@@ -1147,207 +1145,5 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 					"subject is proven empty must release it", pi, mintable, tc.wantMintable)
 			}
 		})
-	}
-}
-
-// A RETAINED TERMINAL SLOT KEEPS ITS IDENTIFIER EXCLUDED WHILE RELEASING ITS CAPACITY
-// (issue #100, holistic review round 5).
-//
-// `mqttTerminalRetainedReoffer` is the disposition where finalizeTerminalSlot deliberately
-// KEEPS the register, because the source may still re-offer. The terminal reservation must go
-// — the client already completed this exchange, so holding its entry would consume Receive
-// Maximum for a finished delivery and stall a client whose Receive Maximum is 1 — but the
-// register is still standing by construction and nothing has confirmed it gone.
-//
-// Capacity and identifier are two different things, and this site had merged them. The two
-// assertions below are exactly that separation: the identifier stays excluded, AND allocation
-// still works on another identifier, which is what proves the capacity really was released
-// rather than the whole space wedged.
-//
-// The cold case is the one that bites: after a restart there is no resident send hold left to
-// carry the obligation, and `bumpPI` asks the send registry rather than the durable record.
-// The store's fail-closed behaviour over a retained terminal slot does not cover a retained
-// snapshot allocation, which takes its identifier from bumpPI without consulting any register.
-//
-// Mutation: call releaseTerminalReservation instead of releaseRetainedTerminalReservation at
-// any of the three retained-reoffer sites. The exclusion assertion fails.
-func TestMQTTRetainedTerminalSlotExcludesItsIdentifierButNotItsCapacity(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "retained-terminal-"+nuid.Next())
-	dur := e.sess.idHash + "_" + nuid.Next()
-	sseq := e.publishSource(t, dur)
-	pi := e.track(t, dur, sseq, 2)
-	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-
-	cur, smsg, lerr := e.asm.loadInflightRecord(subject)
-	if lerr != nil || cur == nil || smsg == nil {
-		t.Fatalf("fixture: the register must be readable: rec=%+v err=%v", cur, lerr)
-	}
-	publishRef := mqttSlotRefFromRecord(subject, smsg.Sequence, cur)
-	if publishRef == nil {
-		t.Fatal("fixture: the register must yield a reference")
-	}
-	// The exchange completed: its slot is pubrel_terminal, kept for a re-offering source.
-	seq, ok := e.sess.casInflightSlot(e.c, *publishRef, mqttInflightPublish, mqttSlotAdvancePhase,
-		func(next *mqttInflightRecord) {
-			next.State = mqttInflightPubRelTerminal
-			next.PubRelDurable, next.PubRelStreamSeq = "PUBREL", 9
-		})
-	if !ok {
-		t.Fatal("fixture: advancing the slot to pubrel_terminal")
-	}
-	terminal, _, lerr := e.asm.loadInflightRecord(subject)
-	if lerr != nil || terminal == nil || terminal.State != mqttInflightPubRelTerminal {
-		t.Fatalf("fixture: the terminal slot must be readable: rec=%+v err=%v", terminal, lerr)
-	}
-	ref := mqttSlotRefFromRecord(subject, seq, terminal)
-	if ref == nil {
-		t.Fatal("fixture: the terminal slot must yield a reference")
-	}
-
-	// A COLD resume: no entry, no hold and an unreconstructed custody ledger, which is the
-	// state a restart leaves and the one in which nothing but this call can reserve the
-	// identifier. The completed exchange's terminal reservation is its only resident state and
-	// takes the only Receive Maximum slot. The dispatcher is held so no census rebuilds custody
-	// under the measurement.
-	testHoldCustodyDispatcher(t, e.sess)
-	e.forgetInMemory()
-	e.sess.mu.Lock()
-	e.sess.sendsInFlight = nil
-	e.sess.custody = newMQTTCustodyLedger(e.sess.gen)
-	e.sess.rmax = 1
-	installed := e.sess.installTerminalReservationLocked(*ref)
-	occupied := e.sess.receiveMaxOccupancyLocked()
-	e.sess.mu.Unlock()
-	if !installed || occupied != 1 {
-		t.Fatalf("fixture: the terminal reservation must install and take the only slot: "+
-			"installed %v, occupancy %d", installed, occupied)
-	}
-
-	e.sess.releaseRetainedTerminalReservation(e.c, *ref)
-
-	if testInflightMints(t, e.sess, pi) {
-		t.Fatalf("identifier %d became allocatable when its RETAINED terminal reservation "+
-			"was released: the register on %q is deliberately kept, so nothing has confirmed "+
-			"the identifier free", pi, subject)
-	}
-	// The exclusion itself, read off the hold: the fixture's exchange is never ended, so its
-	// custody hold alone would also refuse the allocator probe above.
-	e.sess.mu.Lock()
-	excluded := slotExclusionHeldLocked(e.sess.sendsInFlight[pi])
-	e.sess.mu.Unlock()
-	if !excluded {
-		t.Fatalf("the retained terminal release installed no exclusion for identifier %d", pi)
-	}
-	// ...and the capacity really did come back: the slot is free, and another identifier still
-	// allocates. Without this, "exclude everything" would satisfy the assertion above and wedge
-	// the session.
-	e.sess.mu.Lock()
-	occupied = e.sess.receiveMaxOccupancyLocked()
-	e.sess.mu.Unlock()
-	if occupied != 0 {
-		t.Fatalf("the retained terminal release kept the completed exchange's Receive Maximum slot: occupancy %d", occupied)
-	}
-	e.sess.mu.Lock()
-	other := e.sess.trackPublishRetained(1)
-	e.sess.mu.Unlock()
-	if other == 0 || other == pi {
-		t.Fatalf("retained allocation returned %d, want a different nonzero identifier: the "+
-			"retained terminal slot must hold ONE identifier, not the whole space", other)
-	}
-}
-
-// EVERY RETAINED-REOFFER ARM USES THE RESERVING RELEASE (issue #100, holistic review round 5).
-//
-// The regression above proves what `releaseRetainedTerminalReservation` DOES; it cannot prove
-// that the three arms which must call it actually do. Mutating a call site left that test
-// green, which is the "a fixture must reach its route" failure in miniature — so the call
-// sites get their own tripwire.
-//
-// It reads the source, deliberately. The three arms live in three files and two of them are
-// reached only through a live PUBCOMP or a cold resume with a re-offerable source, which no
-// unit fixture here drives end to end; an inventory that fails loudly when a fourth arm
-// appears, or when one reverts to the bare release, is worth more than three fixtures that
-// each almost reach their route.
-//
-// TWO predicates, because one was not enough and the second exists for a reason. The first
-// walks the arms of a `mqttTerminalRetainedReoffer` switch case. The second walks every
-// production call of the bare `releaseTerminalReservation` and refuses one gated on
-// `settled()` — which is TRUE for a retained slot, so it can never license a release on its
-// own. Round 6 found a FOURTH route through exactly that gate, in the retry worker, which the
-// first predicate could not see because the route names no case at all.
-//
-// Every OTHER disposition may legitimately call the bare release: those slots are gone rather
-// than retained.
-func TestEveryRetainedReofferArmReservesTheIdentifier(t *testing.T) {
-	t.Parallel()
-	arms := 0
-	for _, file := range censusProductionFiles(t) {
-		src, err := os.ReadFile(file)
-		if err != nil {
-			t.Fatalf("read %s: %v", file, err)
-		}
-		lines := strings.Split(string(src), "\n")
-		for i, ln := range lines {
-			if !strings.Contains(ln, "case mqttTerminalRetainedReoffer:") {
-				continue
-			}
-			arms++
-			// The arm runs to the next case/closing brace at the same depth; scanning a
-			// bounded window is enough to catch a release inside it and cannot reach the
-			// following arm's body in any current shape.
-			var arm []string
-			for j := i + 1; j < len(lines) && j < i+22; j++ {
-				if strings.Contains(lines[j], "\tcase ") || strings.Contains(lines[j], "\tdefault:") {
-					break
-				}
-				arm = append(arm, lines[j])
-			}
-			body := strings.Join(arm, "\n")
-			reserving := strings.Contains(body, "releaseRetainedTerminalReservation(")
-			bare := strings.Contains(body, "sess.releaseTerminalReservation(")
-			excluding := strings.Contains(body, "excludeIdentifierLocked(")
-			if bare && !reserving {
-				t.Errorf("%s:%d: a retained-reoffer arm calls the BARE releaseTerminalReservation: "+
-					"the register is deliberately KEPT here, so the identifier is not free even "+
-					"though the capacity is (issue #100)", file, i+1)
-			}
-			if !reserving && !excluding {
-				t.Errorf("%s:%d: a retained-reoffer arm neither reserves the identifier nor "+
-					"excludes it; every arm of this disposition owes one or the other", file, i+1)
-			}
-		}
-		// THE SECOND PREDICATE: a bare release gated on settled().
-		for i, ln := range lines {
-			if !strings.Contains(ln, "sess.releaseTerminalReservation(") {
-				continue
-			}
-			// The window reaches back over the WHOLE switch, not just the immediate
-			// condition: a release gated on settled() is acceptable exactly when the same
-			// switch dispatches the retained disposition first, and that arm's body sits
-			// between the two.
-			var gate []string
-			for j := i - 1; j >= 0 && j > i-16; j-- {
-				gate = append(gate, lines[j])
-				if strings.Contains(lines[j], "switch ") {
-					break
-				}
-			}
-			g := strings.Join(gate, "\n")
-			if strings.Contains(g, ".settled()") && !strings.Contains(g, "mqttTerminalRetainedReoffer") {
-				t.Errorf("%s:%d: a bare releaseTerminalReservation is gated on settled(), which "+
-					"is TRUE for mqttTerminalRetainedReoffer — a retained slot keeps its "+
-					"register, so settled() alone never licenses freeing its identifier (issue #100)",
-					file, i+1)
-			}
-		}
-	}
-	// A FLOOR, so the scan cannot shrink silently: the package carries four retained-reoffer
-	// arms (the register, PUBCOMP processing, the PUBREL action and PUBCOMP completion), and a
-	// scan that finds fewer has lost a file rather than an arm.
-	const wantArms = 4
-	if arms < wantArms {
-		t.Fatalf("found %d mqttTerminalRetainedReoffer arms, want at least %d: the scan no longer "+
-			"reaches every file that dispatches the retained disposition", arms, wantArms)
 	}
 }

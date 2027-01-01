@@ -14,9 +14,7 @@
 package mqtt
 
 import (
-	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -67,15 +65,15 @@ func TestMQTTInflightDestructiveDispositionsRefuseALiveAction(t *testing.T) {
 			t.Run(tc.name+" under "+owner+" token", func(t *testing.T) {
 				t.Parallel()
 				e := testNewInflightEnv(t, "veto")
-				pi := uint16(5)
+				var pi uint16
 				var subject string
 				switch tc.state {
 				case mqttInflightPublishTerminal:
 					// An ordinary terminal slot needs its terminal exchange and a settled
 					// source before the live-action guard can be tested independently.
-					dur := e.sess.idHash + "_terminal_veto"
+					dur := e.sharedDur(t)
 					sseq, reply := e.publishOfferedSource(t, dur)
-					pi = e.trackAdmitted(t, dur, sseq, 2, reply)
+					pi = e.track(t, dur, sseq, 1, reply)
 					subject = mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 					r, m := testRegisterAt(t, e, pi)
 					seq := testAdvanceTerminalPair(t, e, subject, m.Sequence, r)
@@ -94,9 +92,9 @@ func TestMQTTInflightDestructiveDispositionsRefuseALiveAction(t *testing.T) {
 					// door now refuses (WP3 edit 2), so the positive control could not reach the
 					// delete. The slot is now a REAL admission (register, exchange and unsent
 					// marker in one batch) carrying a live token; every assertion is unchanged.
-					dur := e.sess.idHash + "_publish_veto"
+					dur := e.sharedDur(t)
 					sseq, reply := e.publishOfferedSource(t, dur)
-					pi = e.trackAdmitted(t, dur, sseq, 2, reply)
+					pi = e.track(t, dur, sseq, 1, reply)
 					subject = mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 					r, m := testRegisterAt(t, e, pi)
 					r.ActionToken = mqttNewInflightNonce()
@@ -106,9 +104,10 @@ func TestMQTTInflightDestructiveDispositionsRefuseALiveAction(t *testing.T) {
 					}
 					testInstallPassThroughSeams(e)
 				default:
-					testReadyForPubRelDelivery(t, e)
+					testReadyForRealPubRelDelivery(t, e)
 					// The guard cannot distinguish our token from a peer's token.
-					subject = testVetoSeedSlot(t, e, pi, tc.state, mqttNewInflightNonce())
+					_, subject = testVetoSeedSlot(t, e, tc.state, mqttNewInflightNonce())
+					testInstallPassThroughSeams(e)
 				}
 
 				cur, smsg, err := e.asm.loadInflightRecord(subject)
@@ -157,9 +156,8 @@ func TestMQTTInflightDestructiveDispositionsRefuseALiveAction(t *testing.T) {
 func TestMQTTInflightReplacementRefusesALiveAction(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "veto-replace")
-	testReadyForPubRelDelivery(t, e)
-	const pi = uint16(6)
-	subject := testVetoSeedSlot(t, e, pi, mqttInflightPublish, mqttNewInflightNonce())
+	testReadyForRealPubRelDelivery(t, e)
+	_, subject := testVetoSeedSlot(t, e, mqttInflightPublish, mqttNewInflightNonce())
 	cur, smsg, err := e.asm.loadInflightRecord(subject)
 	if err != nil || cur == nil || smsg == nil {
 		t.Fatalf("loading the seeded slot: rec=%+v err=%v", cur, err)
@@ -178,34 +176,39 @@ func TestMQTTInflightReplacementRefusesALiveAction(t *testing.T) {
 	}
 }
 
-// testVetoSeedSlot installs a legal slot in the given phase carrying a live action token, and
-// returns its subject. The action's custody equals the slot's, which the validator requires.
-func testVetoSeedSlot(t *testing.T, e *testInflightEnv, pi uint16, state mqttInflightState, token string) string {
+// testVetoSeedSlot admits a stored QoS 2 delivery, brings its slot to the given phase (publish or
+// pubrel_terminal) and installs a live action token on it. It returns the identifier and the slot's
+// subject. The action's custody equals the slot's, which the validator requires.
+func testVetoSeedSlot(t *testing.T, e *testInflightEnv, state mqttInflightState, token string) (uint16, string) {
 	t.Helper()
-	testSeedPubRelReadySlot(t, e, pi)
+	var pi uint16
+	switch state {
+	case mqttInflightPublish:
+		pi = e.trackStored(t, 2)
+	case mqttInflightPubRelTerminal:
+		seed := testSeedRealPubRelReady(t, e)
+		pi = seed.pi
+		testCompleteStored(t, e, seed)
+	default:
+		t.Fatalf("fixture: no slot at %s is seeded here", state)
+	}
 	e.sess.mu.Lock()
-	idHash, gen := e.sess.idHash, e.sess.gen
+	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	e.sess.mu.Unlock()
-	subject := mqttInflightSubject(idHash, gen, pi)
 	cur, smsg, err := e.asm.loadInflightRecord(subject)
-	if err != nil || cur == nil || smsg == nil {
-		t.Fatalf("loading the ready slot: rec=%+v err=%v", cur, err)
+	if err != nil || cur == nil || smsg == nil || cur.State != state {
+		t.Fatalf("loading the %s slot: rec=%+v err=%v", state, cur, err)
 	}
 	next := *cur
-	next.State = state
-	if state == mqttInflightPublish || state == mqttInflightPublishTerminal {
-		// PUBLISH-side phases carry no canonical PUBREL identity.
-		next.PubRelDurable, next.PubRelStreamSeq = _EMPTY_, 0
-	}
 	next.ActionToken = token
 	next.ActionClaim, next.ActionClaimSeq = next.Claim, next.ClaimSeq
 	if verr := mqttValidateInflightShape(&next); verr != nil {
 		t.Fatalf("the seeded %s slot is not a shape this broker writes: %v", state, verr)
 	}
-	if _, serr := e.asm.testInflightStore(subject, smsg.Sequence, &next); serr != nil {
+	if _, serr := e.asm.jsa.storeInflightCAS(subject, smsg.Sequence, &next); serr != nil {
 		t.Fatalf("installing the %s slot: %v", state, serr)
 	}
-	return subject
+	return pi, subject
 }
 
 // G1a (C13's gate for finding 0), through the production route: PUBCOMP arrives while a
@@ -221,7 +224,6 @@ func testVetoSeedSlot(t *testing.T, e *testInflightEnv, pi uint16, state mqttInf
 // return in finalizeTerminalSlot) fails the "kept with its token" assertion.
 func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.T) {
 	e := testNewInflightEnv(t, "client-terminal-held")
-	// ON THE REAL STORE (consult 26): an ordinary exchange's PUBCOMP is one authority batch.
 	testReadyForRealPubRelDelivery(t, e)
 	seed := testSeedRealPubRelReady(t, e)
 	pi := seed.pi
@@ -230,13 +232,13 @@ func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.
 	e.sess.mu.Unlock()
 
 	// Copy 1 goes out and its write returns.
-	testDeliverPubRelAs(t, e, pi, seed.reply(1), seed.nonce)
+	testEmitPubRel(e, seed)
 
 	// Copy 2 blocks INSIDE its send section, holding a durable action on the slot.
 	blocked, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	restore := setMQTTTestPubRelWriteBlock(func() {
+	restore := testHookPubRelWrite(func(*mqttSendAction) {
 		close(blocked)
 		<-release
 	})
@@ -244,7 +246,7 @@ func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.
 	defer func() { unblock(); <-done }()
 	go func() {
 		defer close(done)
-		testDeliverPubRelAs(t, e, pi, seed.reply(2), seed.nonce)
+		testEmitPubRel(e, seed)
 	}()
 	select {
 	case <-blocked:
@@ -255,48 +257,19 @@ func TestMQTTInflightPubCompUnderALiveActionKeepsTheSlotForItsHolder(t *testing.
 		t.Fatalf("the fixture must hold a LIVE durable action while the write is out: rec=%+v err=%v", cur, err)
 	}
 
-	// PUBCOMP for copy 1, through the real handler, while the action is live — with every
-	// PUBREL-subject scan COUNTED. Terminal cleanup's disposal of canonical and duplicate
-	// records begins with that scan, so a scan here is disposal
-	// work started under a holder that may still transmit. The gate would still refuse the
-	// final delete; only this observation catches cleanup that runs everything before it
-	// (mutation M91b, which the slot assertions below cannot see).
-	//
-	// Counted on this goroutine only, which runs the PUBCOMP: the blocked copy's delivery and
-	// any other session's recovery scan PUBREL subjects on their own.
-	var disposalScans atomic.Int32
-	var watching atomic.Bool
-	watching.Store(true)
-	pubComp := testGoroutineID()
-	restoreScan := setMQTTTestLoadNextMsgHook(func(stream, subject string, _ uint64) error {
-		if watching.Load() && stream == mqttOutStreamName && strings.HasPrefix(subject, mqttPubRelSubjectPrefix) &&
-			testRunningOn(pubComp) {
-			disposalScans.Add(1)
-		}
-		return nil
-	})
-	defer restoreScan()
-	// A PUBREL scan on another goroutine is not the PUBCOMP's.
-	e.sess.mu.Lock()
-	pubRelSubject := e.sess.pubRelSubject
-	e.sess.mu.Unlock()
-	scannedElsewhere := make(chan bool)
-	go func() {
-		_, _, ok := e.sess.scanPubRelRecords(pubRelSubject)
-		scannedElsewhere <- ok
-	}()
-	if !<-scannedElsewhere {
-		t.Fatal("fixture: the PUBREL scan on another goroutine did not complete")
-	}
-	if n := disposalScans.Load(); n != 0 {
-		t.Fatalf("fixture: a PUBREL scan on another goroutine was counted as the PUBCOMP's (%d)", n)
+	// PUBCOMP for copy 1, through the real handler, while the action is live. Terminal cleanup begins
+	// with the disposal of the canonical PUBREL, so a canonical gone here is disposal work done under a
+	// holder that may still transmit. The gate would still refuse the final delete; only this
+	// observation catches cleanup that runs everything before it (mutation M91b, which the slot
+	// assertions below cannot see).
+	ready := testRealSlot(t, e, seed)
+	if ready == nil || !testCanonicalStands(t, e, ready.RelSubj) {
+		t.Fatalf("fixture: the seeded exchange has no canonical PUBREL: %+v", ready)
 	}
 	e.c.mqttProcessPubComp(pi)
-	watching.Store(false)
-	restoreScan()
-	if n := disposalScans.Load(); n != 0 {
-		t.Fatalf("terminal cleanup scanned the PUBREL records %d time(s) under a live action: disposal "+
-			"work may not start before the holder's own drain", n)
+	if !testCanonicalStands(t, e, ready.RelSubj) {
+		t.Fatal("terminal cleanup disposed of the canonical PUBREL under a live action: disposal work may " +
+			"not start before the holder's own drain")
 	}
 
 	cur, smsg, err := e.asm.loadInflightRecord(subject)

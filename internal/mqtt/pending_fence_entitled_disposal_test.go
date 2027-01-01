@@ -100,7 +100,7 @@ func TestPreparedAdmissionLosesItsAuthorityCASToTheFence(t *testing.T) {
 	f.e.asm.jsa.testTransitionCommit.Store(&commit)
 	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
 
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be admitted")
 	}
 	if !paused.Load() || !sent.Load() {
@@ -204,7 +204,7 @@ func TestUnsettledPostFenceAttemptCannotLandAfterDisposal(t *testing.T) {
 	f.e.asm.jsa.testTransitionCommit.Store(&commit)
 	t.Cleanup(func() { f.e.asm.jsa.testTransitionCommit.Store(nil) })
 
-	if f.admit() {
+	if f.admit(t) {
 		t.Fatal("a cancelled allocation must not be admitted")
 	}
 	if !cancelled.Load() || held == nil {
@@ -270,7 +270,7 @@ func TestDisplacedLadderCannotDisposeOfAServingFence(t *testing.T) {
 	other := mqttNewInflightNonce()
 	_, fseq := testWriteFence(t, f.e, f.pi, f.dur, f.sseq+100, other)
 	stale := staleClient(t, f)
-	if f.e.sess.admitInflightPublish(stale, f.pi, f.qos, f.dur, f.sseq, f.nonce, nil) {
+	if f.e.sess.admitSharedInflightPublish(stale, f.pi, f.qos, f.dur, f.sseq, f.nonce, f.e.sharedDependency(t, f.dur), nil) {
 		t.Fatal("a displaced connection's admission must not succeed")
 	}
 	if ok, seq := f.fenceStands(t); !ok || seq != fseq {
@@ -339,7 +339,7 @@ func pausedLadder(t *testing.T, f *t36Fix) (resume func() (admitted bool, refuse
 	}
 	f.e.asm.mu.Unlock()
 	done := make(chan bool, 1)
-	go func() { done <- f.admit() }()
+	go func() { done <- f.admit(t) }()
 	select {
 	case <-paused:
 	case <-time.After(10 * time.Second):

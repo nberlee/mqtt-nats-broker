@@ -476,7 +476,7 @@ func (h *testHintRig) arm(is ...int) {
 // replay runs this binding's initial replay again, from not ready.
 func (h *testHintRig) replay() {
 	h.locked(func(sess *mqttSession) { sess.restoredHintsReady = false })
-	h.sess.resendPendingRedelivery(h.client, nil, nil)
+	h.sess.resendPendingRedelivery(h.client, nil)
 }
 
 // claimed is the stream sequences whose hints were claimed so far.

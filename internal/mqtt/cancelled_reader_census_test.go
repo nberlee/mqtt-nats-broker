@@ -112,8 +112,7 @@ var frozenCancelledReaders = map[string]struct {
 		"our landed register already withdrawn: not confirmed (no live entry for an ended exchange)"},
 	"endUnsentBeforeDestroy": {1, cancelledEndedWithdrawal,
 		"after a LANDED withdrawal, only OUR tombstone (by identity) may be deleted"},
-	"retainedPairVerdict":    {1, cancelledEndedWithdrawal, "a tombstone over an ENDED retained exchange"},
-	"pubRelAdmissionContext": {1, cancelledConservative, "a cancelled slot contradicts a stored PUBREL: admission refused"},
+	"retainedPairVerdict": {1, cancelledEndedWithdrawal, "a tombstone over an ENDED retained exchange"},
 }
 
 // scanCancelledReaders counts, per enclosing production function, the `.Cancelled` selectors

@@ -54,9 +54,6 @@ type mqttPublish struct {
 //     contains the original message QoS.
 //   - "Nmqtt-Subject" contains the original MQTT subject from mqttParsePub.
 //   - "Nmqtt-Mapped" contains the mapping during mqttParsePub.
-//
-// When we submit a PUBREL for delivery, we add a "Nmqtt-PubRel" header that
-// contains the PI.
 const (
 	// NATS header that indicates that the message originated from MQTT and
 	// stores the published message QOS.
@@ -82,10 +79,6 @@ const (
 	// regardless of which server (or cache) serves it. Absent when the retained
 	// message has no expiry. Spec5 [3.3.2.3.3].
 	mqttNatsRetainedMessageExpiry = "Nmqtt-RExp"
-
-	// NATS header that indicates that the message is an MQTT PubRel and stores
-	// the PI.
-	mqttNatsPubRelHeader = "Nmqtt-PubRel"
 
 	// NATS headers to store the original MQTT subject and the subject mapping.
 	mqttNatsHeaderSubject = "Nmqtt-Subject"
@@ -158,18 +151,6 @@ func mqttParsePublishNATSHeader(headerBytes []byte) *mqttParsedPublishNATSHeader
 	return h
 }
 
-func mqttParsePubRelNATSHeader(headerBytes []byte) uint16 {
-	if len(headerBytes) == 0 {
-		return 0
-	}
-
-	pubrelValue := getHeader(mqttNatsPubRelHeader, headerBytes)
-	if len(pubrelValue) == 0 {
-		return 0
-	}
-	pi, _ := strconv.ParseUint(string(pubrelValue), 10, 16)
-	return uint16(pi)
-}
 func (c *client) mqttParsePub(r *mqttReader, pl int, pp *mqttPublish, hasMappings bool) error {
 	qos := mqttGetQoS(pp.flags)
 	if qos > 2 {

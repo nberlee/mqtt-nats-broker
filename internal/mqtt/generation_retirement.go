@@ -246,6 +246,10 @@ func (jsa *mqttJSA) retireGeneration(id, epoch, gen string, admit func() bool) e
 			if cerr := jsa.closeQoS1Checkpoint(idHash, gen); cerr != nil {
 				return cerr
 			}
+			// And so is its QoS 2 window, for the same reason.
+			if cerr := jsa.closeQoS2Window(idHash, gen); cerr != nil {
+				return cerr
+			}
 			_, last, serr := jsa.streamSubjects(mqttSessStreamName, mqttOutboundAuthoritySubject(idHash))
 			if serr != nil {
 				return serr

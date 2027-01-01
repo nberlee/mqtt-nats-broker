@@ -225,8 +225,8 @@ func TestValidateWillQStream(t *testing.T) {
 // validateMsgsStream's list differs from every register store's, because this
 // owner stores deliverable messages under interest retention and creates
 // consumers. The acceptance rows pin the deliberate asymmetries — most
-// importantly ConsumerLimits.InactiveThreshold, which is fatal on $MQTT_out
-// but a runtime refusal here (mutation 5's discriminator: the two runtime
+// importantly ConsumerLimits.InactiveThreshold, which refuses nothing at startup
+// and is a runtime refusal here (mutation 5's discriminator: the two runtime
 // tests impose the limit post-startup and cannot catch an over-strict
 // validator; this row is the only thing that can).
 func TestValidateMsgsStream(t *testing.T) {
@@ -292,7 +292,7 @@ func TestValidateMsgsStream(t *testing.T) {
 		// 10's counterpart on $MQTT_rmsgs).
 		{"deny delete is not a prerequisite", func(c *StreamConfig) { c.DenyDelete = true }},
 		{"deny purge is not a prerequisite", func(c *StreamConfig) { c.DenyPurge = true }},
-		// THE asymmetry: fatal on $MQTT_out, runtime-refused here (drain +
+		// THE asymmetry: accepted at startup, runtime-refused (drain +
 		// shared-subscription guards; docs/CONFORMANCE.md).
 		{"consumer inactivity limit is not a prerequisite", func(c *StreamConfig) { c.ConsumerLimits.InactiveThreshold = time.Minute }},
 		// The threshold form's boundary: a limit AT the effective cap changes
@@ -398,95 +398,6 @@ func TestValidateRetainedStream(t *testing.T) {
 		})
 	}
 
-}
-
-// validateOutStream's list is DIFFERENT from the register streams', because the
-// broker does different things to $MQTT_out: append-only stores, consumer
-// delivery, interest-based drop, exact-sequence deletes. It never purges there, so
-// DenyPurge is deliberately NOT a prerequisite — a positive row asserts that.
-func TestValidateOutStream(t *testing.T) {
-	t.Parallel()
-	good := func() *StreamInfo {
-		return &StreamInfo{Config: StreamConfig{
-			Name:      mqttOutStreamName,
-			Subjects:  []string{mqttOutSubjectPrefix + ">"},
-			Storage:   FileStorage,
-			Retention: InterestPolicy,
-			Replicas:  3,
-			Metadata:  map[string]string{mqttSessEpochMetaKey: testBundleEpoch},
-		}}
-	}
-	if err := validateOutStream(good(), 3, mqttDefaultMaxAckPending, testBundleEpoch); err != nil {
-		t.Fatalf("the create path's own configuration was rejected: %v", err)
-	}
-	if err := validateOutStream(good(), 1, mqttDefaultMaxAckPending, testBundleEpoch); err == nil {
-		t.Fatal("a replica mismatch must be rejected")
-	}
-	if err := validateOutStream(nil, 3, mqttDefaultMaxAckPending, testBundleEpoch); err == nil {
-		t.Fatal("expected nil stream info to be rejected")
-	}
-	for _, tc := range []struct {
-		name string
-		mut  func(cfg *StreamConfig)
-	}{
-		{"deny purge is not a prerequisite", func(c *StreamConfig) { c.DenyPurge = true }},
-		// The explicit boundary of the MaxAckPending threshold form: a stream
-		// limit AT the broker's effective cap changes nothing, so it must start.
-		// Only a limit BELOW the cap makes JetStream reject the consumer creates.
-		{"consumer max_ack_pending at the cap is not a prerequisite", func(c *StreamConfig) {
-			c.ConsumerLimits.MaxAckPending = mqttDefaultMaxAckPending
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			si := good()
-			tc.mut(&si.Config)
-			if err := validateOutStream(si, 3, mqttDefaultMaxAckPending, testBundleEpoch); err != nil {
-				t.Fatalf("%s, but it was rejected: %v", tc.name, err)
-			}
-		})
-	}
-	for _, tc := range []struct {
-		name string
-		mut  func(cfg *StreamConfig)
-	}{
-		{"wrong subject", func(c *StreamConfig) { c.Subjects = []string{"other.>"} }},
-		{"extra subject", func(c *StreamConfig) { c.Subjects = append(c.Subjects, "other.>") }},
-		{"memory storage", func(c *StreamConfig) { c.Storage = MemoryStorage }},
-		{"limits retention", func(c *StreamConfig) { c.Retention = LimitsPolicy }},
-		{"max msgs per subject", func(c *StreamConfig) { c.MaxMsgsPer = 1 }},
-		{"global max msgs", func(c *StreamConfig) { c.MaxMsgs = 100 }},
-		{"global max bytes", func(c *StreamConfig) { c.MaxBytes = 1 << 20 }},
-		{"global max age", func(c *StreamConfig) { c.MaxAge = time.Hour }},
-		{"mirror", func(c *StreamConfig) { c.Mirror = &StreamSource{Name: "X"} }},
-		{"sources", func(c *StreamConfig) { c.Sources = []*StreamSource{{Name: "X"}} }},
-		{"wrong replicas", func(c *StreamConfig) { c.Replicas = 1 }},
-		{"max msg size", func(c *StreamConfig) { c.MaxMsgSize = 1024 }},
-		{"no ack", func(c *StreamConfig) { c.NoAck = true }},
-		// The broker deletes exact sequences here (a terminal exchange's PUBREL records).
-		{"deny delete", func(c *StreamConfig) { c.DenyDelete = true }},
-		{"sealed", func(c *StreamConfig) { c.Sealed = true }},
-		{"subject transform", func(c *StreamConfig) { c.SubjectTransform = &SubjectTransformConfig{Source: "a", Destination: "b"} }},
-		{"republish", func(c *StreamConfig) { c.RePublish = &RePublish{Source: "a", Destination: "b"} }},
-		{"subject delete marker ttl", func(c *StreamConfig) { c.SubjectDeleteMarkerTTL = time.Minute }},
-		{"allow msg counter", func(c *StreamConfig) { c.AllowMsgCounter = true }},
-		{"allow rollup", func(c *StreamConfig) { c.AllowRollup = true }},
-		{"async persist mode", func(c *StreamConfig) { c.PersistMode = AsyncPersistMode }},
-		{"stream-forced consumer inactivity", func(c *StreamConfig) { c.ConsumerLimits.InactiveThreshold = time.Minute }},
-		// The durables here are per session (the PUBREL consumer), so a finite cap
-		// eventually rejects a legitimate session's resume.
-		{"finite max consumers", func(c *StreamConfig) { c.MaxConsumers = 5 }},
-		// Below the effective cap JetStream rejects the durable creates outright,
-		// failing every QoS 2 resume. (At the cap it must be accepted; see above.)
-		{"consumer max_ack_pending below the cap", func(c *StreamConfig) { c.ConsumerLimits.MaxAckPending = 1 }},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			si := good()
-			tc.mut(&si.Config)
-			if err := validateOutStream(si, 3, mqttDefaultMaxAckPending, testBundleEpoch); err == nil {
-				t.Fatalf("expected %s to be rejected", tc.name)
-			}
-		})
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +553,6 @@ var mqttTestBrokerStreamNames = []string{
 	mqttWillQStreamName,
 	mqttStreamName,
 	mqttQoS2IncomingMsgsStreamName,
-	mqttOutStreamName,
 	mqttRetainedMsgsStreamName,
 }
 
@@ -652,10 +562,10 @@ var mqttTestBrokerStreamNames = []string{
 // The order is the whole point, and getting it wrong is a live trap: the table
 // is built before any epoch exists, $MQTT_sess MINTS one into its own create
 // config, the loop adopts THAT value in $MQTT_sess's post step, and only then do
-// the other five entries' preCreate hooks stamp it. Presetting an unrelated
+// the other four entries' preCreate hooks stamp it. Presetting an unrelated
 // epoch on the manager and then running every preCreate — which an earlier
 // version of this helper did — leaves $MQTT_sess carrying one value and the
-// other five carrying another, so every caller sees a bundle that disagrees
+// other four carrying another, so every caller sees a bundle that disagrees
 // with itself even against correct code.
 //
 // So: build, run entry 0's post over its own config to adopt, then run the
@@ -681,7 +591,7 @@ func testBrokerStreamSpecsAt(replicas int) []brokerStreamSpec {
 }
 
 // TestBrokerStreamsEnforceARequestedSingleReplica: a required count of 1 is enforced on every
-// one of the six streams like any other count. There is no count that skips the comparison
+// one of the five streams like any other count. There is no count that skips the comparison
 // (issue #171), so a stream created at another count is refused at 1 as it is at 3.
 func TestBrokerStreamsEnforceARequestedSingleReplica(t *testing.T) {
 	t.Parallel()
@@ -734,7 +644,7 @@ func TestStartupRefusesABundleAtAnotherReplicaCount(t *testing.T) {
 
 // With provisioning table-driven, bypassing ensureBrokerStream requires
 // deleting a stream's entry — which this test refuses: the table must name
-// exactly the six $MQTT_* streams, each with a non-nil validator and a config
+// exactly the five $MQTT_* streams, each with a non-nil validator and a config
 // the validator itself accepts.
 func TestBrokerStreamSpecTable(t *testing.T) {
 	t.Parallel()
@@ -777,7 +687,7 @@ func TestBrokerStreamSpecTable(t *testing.T) {
 	}
 	for _, spec := range specs {
 		if got := spec.cfg.Metadata[mqttSessEpochMetaKey]; got != epoch {
-			t.Fatalf("entry %q would be created carrying %q, want the minted %q: the six "+
+			t.Fatalf("entry %q would be created carrying %q, want the minted %q: the five "+
 				"streams are one recreation unit and every one of them is stamped", spec.name, got, epoch)
 		}
 	}
@@ -915,7 +825,7 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		"AllowMsgSchedules":  {kind: dispWaived, reason: "the owner never emits schedule headers; independently enableable under DiscardOld, so this is a waiver, not domination — note a DEPLOYED schedules-enabled stream necessarily carries AllowRollup (forced at creation, checkStreamCfgLocked in server/stream.go), which the shared shape rejects on readback"},
 		"Duplicates":         {kind: dispWaived, reason: "this owner sets no Nats-Msg-Id, so a deduplication window is inert"},
 		// REJECTED for every validator, not waived: the account's recovery epoch
-		// lives in this map, and it is what makes the six broker-owned streams one
+		// lives in this map, and it is what makes the five broker-owned streams one
 		// recreation unit (issue #70). This row is also the mechanical guard that no
 		// validator FORGOT the stamp check — the mutator writes a malformed epoch, so
 		// a validator missing validateBundleEpochStamp fails the bijection here rather
@@ -941,7 +851,7 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		d["ConsumerLimits.MaxAckPending"] = fieldDisposition{kind: dispWaived, reason: "no consumer is ever created on this stream, so a stream-forced consumer limit cannot affect its owner"}
 		d["AllowMsgTTL"] = fieldDisposition{kind: dispWaived, reason: "this owner sends no Nats-TTL header, so the capability is inert if enabled"}
 	}
-	// The interest-delivery commons (msgs, out): unlimited subjects, consumers.
+	// Interest delivery (msgs): unlimited subjects, consumers.
 	interest := func() {
 		d["Retention"] = fieldDisposition{kind: dispRejected, errWant: "retention"}
 		d["Discard"] = fieldDisposition{kind: dispWaived, reason: "inert: every global and per-subject limit is required unlimited, so no discard policy ever applies"}
@@ -992,17 +902,6 @@ func dispositionsFor(stream string) map[string]fieldDisposition {
 		d["AllowMsgTTL"] = fieldDisposition{kind: dispRejected, errWant: "allow_msg_ttl"}
 		d["ConsumerLimits.InactiveThreshold"] = fieldDisposition{kind: dispWaived, reason: "the limit can be imposed after startup, so the authority is at runtime: admission against a source consumer refuses a stream limit and the consumer's effective threshold (issue #107 7c-lc), and the drain and shared paths refuse a stream-forced limit (docs/CONFORMANCE.md, the supported-configuration boundary); a startup check would cover nothing those do not"}
 		d["Duplicates"] = fieldDisposition{kind: dispWaived, reason: "the release msgId is best-effort narrowing of the move protocol's unresolved interval only; ownership never rests on the window (qos2_move.go)"}
-	case mqttOutStreamName:
-		interest()
-		d["AllowMsgTTL"] = fieldDisposition{kind: dispWaived, reason: "this owner sends no Nats-TTL header, so the capability is inert if enabled"}
-		d["ConsumerLimits.InactiveThreshold"] = fieldDisposition{kind: dispRejected, errWant: "inactivity"}
-		// Overrides the interest-commons waiver above: since issue #69 this owner DOES
-		// delete a message here — a materialization attempt withdraws the exact
-		// sequence of a copy no claim of its incarnation can authorize, and denied,
-		// that copy NAK-loops behind the fail-closed delivery gate for the session's
-		// whole life. DenyPurge stays waived: nothing purges by subject.
-		d["DenyDelete"] = fieldDisposition{kind: dispRejected, errWant: "deny_delete"}
-		d["Duplicates"] = fieldDisposition{kind: dispWaived, reason: "the drained-PUBREL msgId is best-effort narrowing only; arbitration is the durable drain record, never the window (pubrel_correlation.go)"}
 	case mqttRetainedMsgsStreamName:
 		register()
 		d["AllowMsgTTL"] = fieldDisposition{kind: dispRejected, errWant: "allow_msg_ttl"}

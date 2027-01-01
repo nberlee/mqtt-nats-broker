@@ -237,8 +237,7 @@ func testRestartPreservingStore(t *testing.T, s *Server, o *Options) *Server {
 }
 
 // testAssertColdRestore fails unless the session was rebuilt from the record rather than
-// found resident. pubRelVerified is false on every fresh restore by construction, and a
-// resident object that has already served a connection has it set.
+// found resident.
 func testAssertColdRestore(t *testing.T, sess *mqttSession, prior *mqttSession) {
 	t.Helper()
 	if sess == prior {
@@ -813,8 +812,8 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 		t.Fatalf("the QoS 2 exchange %d must retransmit at QoS 2 with DUP, got flags 0x%x — a drain-wide "+
 			"maximum or a membership-derived QoS is what gets this wrong", pi2, f)
 	}
-	// Two owners: the QoS 1 exchange is the checkpoint's, the QoS 2 one the drain's claim over its
-	// register.
+	// Two owners: the QoS 1 exchange is the checkpoint's, the QoS 2 one the window's. The drain claims
+	// neither.
 	sess.mu.Lock()
 	fast1 := sess.pendingPublish[pi1] != nil && sess.pendingPublish[pi1].kind == mqttPendingFast
 	q2 := sess.pendingPublish[pi2]
@@ -824,51 +823,36 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 	if !fast1 {
 		t.Fatalf("the QoS 1 exchange %d is not checkpoint-owned", pi1)
 	}
-	if q2 == nil || q2.kind == mqttPendingFast || q2.qos != 2 {
-		t.Fatalf("the QoS 2 exchange %d is not register-backed: %+v", pi2, q2)
+	if got := testWindowState(sess, pi2); got != mqttQoS2WinPublish || q2 != nil {
+		t.Fatalf("the QoS 2 exchange %d is not the window's alone: window %q, entry %+v", pi2, got, q2)
 	}
-	if claims != 1 {
-		t.Fatalf("the drain must claim exactly the QoS 2 source, got %d claims", claims)
+	if claims != 0 {
+		t.Fatalf("the drain claims %d source(s) other records own", claims)
 	}
-	if rec, _, err := sess.asm.loadInflightRecord(subject2); err != nil || rec == nil {
-		t.Fatalf("no in-flight register stands for the QoS 2 exchange %d: %v", pi2, err)
+	if rec, _, err := sess.asm.loadInflightRecord(subject2); err != nil || rec != nil {
+		t.Fatalf("an in-flight register stands for the QoS 2 exchange %d: %+v, %v", pi2, rec, err)
 	}
 
-	// The PUBACK ends the fast obligation while the QoS 2 one stands.
+	// The PUBACK ends the fast obligation while the QoS 2 one stands, and the drain with it.
+	standing := func(when, want string) {
+		t.Helper()
+		sess.mu.Lock()
+		drained := sess.drains[sid] != nil
+		sess.mu.Unlock()
+		if got := testWindowState(sess, pi2); got != want || !drained {
+			t.Fatalf("%s: the QoS 2 exchange stands at %q, want %q; its drain stands: %v", when, got, want, drained)
+		}
+	}
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, pi1)
 	testRequireQoS1CheckpointSettled(t, sess, pi1)
-	if n := testDrainClaims(sess); n != 1 {
-		t.Fatalf("the QoS 1 PUBACK touched the QoS 2 claim: %d claims", n)
-	}
+	standing("after the QoS 1 PUBACK", mqttQoS2WinPublish)
 
-	// The QoS 2 claim is removed once its PUBREL is confirmed; the identifier stays owned until
-	// PUBCOMP.
+	// The identifier stays owned, and the drain with it, until PUBCOMP.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi2)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, pi2)
-	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the confirmed PUBREL must remove the QoS 2 claim, still %d", n)
-		}
-		return nil
-	})
-	sess.mu.Lock()
-	_, relOwned := sess.pendingPubRel[pi2]
-	sess.mu.Unlock()
-	if !relOwned {
-		t.Fatalf("identifier %d was released before PUBCOMP", pi2)
-	}
+	standing("before PUBCOMP", mqttQoS2WinReleased)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi2)
-	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
-		sess.mu.Lock()
-		defer sess.mu.Unlock()
-		if _, still := sess.pendingPubRel[pi2]; still {
-			return fmt.Errorf("PUBCOMP left the PUBREL of %d standing", pi2)
-		}
-		if sess.drains[sid] != nil {
-			return fmt.Errorf("the drain over %q outlived both its owners", dur)
-		}
-		return nil
-	})
+	testAwaitDrainRetired(t, s, sess, dur)
 }
 
 // testMQTTExpectRefusedResume fails unless the CONNECT was refused. A pre-CONNACK refusal
@@ -1046,31 +1030,30 @@ func TestMQTTRestoreLaterFailureDoesNotRollBackAConfirmedConversion(t *testing.T
 	}
 }
 
-// TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange is T17.
+// TestMQTTNoLocalDoesNotAckAwayAStartedDrainedExchange is T17.
 //
-// The No Local arm ACKNOWLEDGES the source and returns. Applying it to a claimed drained
-// sequence therefore does not merely withhold a retransmission — it destroys the message
-// while leaving the drain's claim standing.
+// The No Local arm ACKNOWLEDGES the source and returns. Applying it to a delivery the client
+// already holds therefore does not merely withhold a retransmission — it destroys the message
+// while its exchange stands.
 //
 // This arm is the PRE-EXISTING route, and it needs no restore at all: a live re-SUBSCRIBE
 // turns No Local on ([MQTT-3.8.4-3] replaces the subscription), and a later UNSUBSCRIBE
 // stages a drain that copies the NEW option over an exchange started under the old one.
 // Fixing only the restore-converted drain's field would leave exactly this standing.
 //
-// WHAT IT DETECTS, exactly. Two guards keep this exchange: the claimed-sequence exemption
-// (`!drainClaimed` in the delivery callback) and, since issue #119, the ownership-time No Local
-// stamp, which is EMPTY here because the message was owned and delivered before No Local was
-// turned on. The fixture detects the COMBINED regression (mutation: delete the exemption AND
-// judge by the live option `sub.mqtt.noLocal`, the pre-issue #119 rule), not the removal of either
-// guard alone. On this fixture's production path a message carrying a matching exclusion stamp
-// is filtered before delivery and so can never become the claimed exchange; that bounds what it
-// can reach, and is not a claim about every recovery path.
+// WHAT IT DETECTS, exactly. Two guards keep this exchange: the window decides every offer of its
+// source ahead of the No Local arm (offerToWindowLocked) and, since issue #119, the ownership-time
+// No Local stamp, which is EMPTY here because the message was owned and delivered before No Local
+// was turned on. The fixture detects the COMBINED regression (mutation: the No Local arm runs ahead
+// of the window AND judges by the live option `sub.mqtt.noLocal`, the pre-issue #119 rule), not the
+// removal of either guard alone. On this fixture's production path a message carrying a matching
+// exclusion stamp is filtered before delivery and so can never become the started exchange; that
+// bounds what it can reach, and is not a claim about every recovery path.
 //
-// The oracle is the re-offer reaching the send section: this MQTT 5.0 connection holds the
-// PUBLISH, so the re-offer is refused there as a resend ([MQTT-4.4.0-1]) rather than written,
-// and the No Local arm precedes that refusal. Under the mutation the arm acknowledges the source
-// and returns first, so no refusal is ever observed.
-func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
+// The oracle is the re-offer reaching the window: this MQTT 5.0 connection holds the PUBLISH, so
+// the re-offer is refused there as a resend ([MQTT-4.4.0-1]) rather than written. Under the
+// mutation the arm acknowledges the source and returns first, so no refusal is ever observed.
+func TestMQTTNoLocalDoesNotAckAwayAStartedDrainedExchange(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = time.Second
 	s := testMQTTRunServer(t, o)
@@ -1085,8 +1068,8 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 		t.Fatalf("CONNACK reason %x", rc)
 	}
 
-	// Granted WITHOUT No Local, so the self-published message is delivered. QoS 2: a drain claims
-	// a register-backed exchange, and an ordinary QoS 1 delivery has no register.
+	// Granted WITHOUT No Local, so the self-published message is delivered. QoS 2: the QoS 1 twin is
+	// TestMQTTNoLocalDoesNotAckAwayAStandingFastDelivery.
 	if codes := testMQTTSubV5(t, c, r, 1, []mqttV5SubFilter{{topic: topic, opts: 0x02}}); len(codes) != 1 || codes[0] != 2 {
 		t.Fatalf("SUBACK %v", codes)
 	}
@@ -1120,26 +1103,21 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 
 	sess.mu.Lock()
 	d := sess.drainByDur[dur]
-	claims := testDrainClaimsLocked(sess)
+	var started mqttQoS2WindowEntry
+	if e := sess.win.t.byPI[pi]; e != nil {
+		started = e.rec
+	}
 	sess.mu.Unlock()
 	if d == nil {
 		t.Fatalf("the UNSUBSCRIBE must have staged a drain for durable %q", dur)
 	}
-	if claims != 1 {
-		t.Fatalf("the drain must claim the started exchange, got %d claims", claims)
+	if started.U != dur || started.S != mqttQoS2WinPublish || started.Q == 0 {
+		t.Fatalf("the window must hold the started exchange of %q at %d, got %+v", dur, pi, started)
 	}
+	srcSeq := started.Q
 
-	// The claimed re-offer must pass the No Local arm and reach the send section, where it is
-	// refused as a resend; its source must not be acknowledged before the client answers.
-	sess.mu.Lock()
-	var srcSeq uint64
-	if e := sess.pendingPublish[pi]; e != nil {
-		srcSeq = e.sseq
-	}
-	sess.mu.Unlock()
-	if srcSeq == 0 {
-		t.Fatalf("no in-flight entry for identifier %d: the fixture never reached its route", pi)
-	}
+	// The re-offer must pass the No Local arm and reach the window, where it is refused as a
+	// resend; its source must not be acknowledged before the client answers.
 	refused := make(chan struct{}, 1)
 	mqttTestSameConnectionResendRefusedHook.Set(func(packet byte, rpi uint16) {
 		if packet == mqttPacketPub && rpi == pi {
@@ -1163,22 +1141,17 @@ func TestMQTTNoLocalDoesNotAckAwayAClaimedDrainedExchange(t *testing.T) {
 	select {
 	case <-refused:
 	case <-time.After(10 * o.MQTT.AckWait):
-		t.Fatalf("no re-offer of the claimed exchange reached the send section: the No Local arm took it")
+		t.Fatalf("no re-offer of the started exchange reached the window: the No Local arm took it")
 	}
 	if ackedEarly.Load() {
-		t.Fatal("the claimed exchange's source was acknowledged before the client answered it")
+		t.Fatal("the started exchange's source was acknowledged before the client answered it")
 	}
 	mqttTestSourceAckObserver.Store(nil)
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 	testMQTTFlush(t, c, nil, r)
-	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("the completed handshake must release the drain's claim, still %d", n)
-		}
-		return nil
-	})
+	testAwaitDrainRetired(t, s, sess, dur)
 }
 
 // testNoLocalPublishQoS2SelfEcho publishes payload at QoS 2 on a topic the same MQTT 5.0
@@ -1345,13 +1318,12 @@ func TestMQTTRestoreLevelUpCompanionConvertsWithItsParent(t *testing.T) {
 	}
 }
 
-// Scheduling evidence disappears at the acknowledgement, but §6 now retains the terminal
-// register until source completion. A refused claim-removal save must still
-// withhold the source, claim and durable; the terminal carrier prevents replay.
-//
-// The acknowledgement is a refused PUBREC (MQTT 5.0, reason 0x80): the QoS 2 answer that ends a
-// register-backed exchange while its source is unacknowledged.
-func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T) {
+// TestMQTTRestoredDrainWithholdsTheSourceWhileTheRefusalIsUnrecorded: a drain a CONNECT restored holds
+// an exchange the client ends with a refused PUBREC (MQTT 5.0, reason 0x80), and the window record that
+// would say so cannot be written. Nothing is settled ahead of it: the source stays unacknowledged (an
+// acknowledgement would consume it from an interest-retained stream), the drain and its consumer stand,
+// and its AckWait re-offers send nothing. Once the write lands, all of it retires.
+func TestMQTTRestoredDrainWithholdsTheSourceWhileTheRefusalIsUnrecorded(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 500 * time.Millisecond
 	s := testMQTTRunServer(t, o)
@@ -1374,100 +1346,38 @@ func TestMQTTRestoreMissingExchangeEvidenceWithholdsWithoutSettling(t *testing.T
 	if mqttGetQoS(flags) != 2 || flags&mqttPubFlagDup == 0 {
 		t.Fatalf("want the restored exchange's QoS 2 DUP retransmission, got flags %x", flags)
 	}
-
-	// The save fails definitely after protocol advancement. The scheduling entry
-	// is gone, but the terminal source carrier must remain.
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		return errors.New("test: the drained completion's claim-removal save is refused")
-	})
-	defer restore()
-
-	answered, resent := testDrainWatchSameConnectionResend(t, sess, rpi)
-	testDrainRefusePubRec(t, c, rpi)
-	testMQTTFlush(t, c, nil, r)
-	answered()
-
-	// The claim survives the failed save. Without this the rest of the test would be
-	// asserting things about a state it never reached.
-	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 1 {
-			return fmt.Errorf("the failed save must leave the claim standing, got %d", n)
-		}
-		sess.mu.Lock()
-		known := sess.claimedExchangeQoSKnownLocked(dur, testDrainOnlySeqLocked(sess, dur))
-		sess.mu.Unlock()
-		if known {
-			return fmt.Errorf("the exchange evidence is still present, so C2's route is not reached")
-		}
-		return nil
-	})
-
-	testDrainRetainedTerminalSource(t, sess, dur, rpi)
-	// Now let AckWait re-offer it. Nothing may be settled by that redelivery.
-	beforeExists := testDurableExists(t, s, dur)
-	time.Sleep(1500 * time.Millisecond)
-
-	if n := testDrainClaims(sess); n != 1 {
-		t.Fatalf("the withheld redelivery must NOT clear the claim, got %d claims", n)
-	}
-	if testDurableExists(t, s, dur) != beforeExists {
-		t.Fatalf("the withheld redelivery must not delete durable %q", dur)
-	}
 	sess.mu.Lock()
 	d := sess.drains[sid]
 	sess.mu.Unlock()
 	if d == nil {
-		t.Fatalf("the drain for sid %q must still be there", sid)
+		t.Fatalf("the restore must convert the consumer of sid %q into a drain", sid)
 	}
-	// And nothing went to the client: a retransmission at an invented QoS is the defect.
-	if err := c.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
-	}
-	var buf [64]byte
-	if n, rerr := c.Read(buf[:]); rerr == nil && n > 0 && buf[0]&mqttPacketMask == mqttPacketPub {
-		t.Fatalf("a claimed sequence with no exchange QoS must be WITHHELD, not retransmitted; "+
-			"got a PUBLISH (%d bytes)", n)
-	}
-	if resent() {
-		t.Fatal("a claimed sequence with no exchange QoS must be WITHHELD, not admitted to the send section")
-	}
-	// The decisive oracle, and the one that separates WITHHOLDING from SETTLING: the source
-	// message must still be unacknowledged on the durable. Acknowledging it would consume it
-	// from an interest-retained stream — destroying a message whose exchange this broker
-	// cannot prove complete — while leaving the claim standing, which is strictly worse than
-	// the retention the residual accepts.
-	if ap := testConsumerAckPending(t, s, dur); ap == 0 {
-		t.Fatalf("the withheld redelivery must leave the source UNACKNOWLEDGED on durable %q: "+
-			"ack_pending is 0, so it was consumed", dur)
-	}
-	testDrainRetainedTerminalSource(t, sess, dur, rpi)
-}
 
-// Check the durable premise independently of the missing scheduling entry.
-func testDrainRetainedTerminalSource(t *testing.T, sess *mqttSession, dur string, pi uint16) {
-	t.Helper()
-	// The acknowledgement's terminal advance lands after the handler returns, so the carrier is
-	// awaited — the SAME predicate, never a weaker one: an exact terminal pair, the retained
-	// source carrier and its installed suppression, all at once.
-	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		sess.mu.Lock()
-		subject := mqttInflightSubject(sess.idHash, sess.gen, pi)
-		held := false
-		for key := range sess.terminalSources {
-			held = held || (key.subject == subject && key.dur == dur)
-		}
-		sess.mu.Unlock()
-		r, smsg, err := sess.asm.loadInflightRecord(subject)
-		if err != nil || r == nil || smsg == nil || r.Dur != dur ||
-			!mqttTerminalSourceCarrier(r) || !held {
-			return fmt.Errorf("missing terminal source carrier/suppression: record=%+v err=%v held=%v", r, err, held)
-		}
-		ref := mqttSlotRefFromRecord(subject, smsg.Sequence, r)
-		if ref == nil || !sess.terminalSourcePair(*ref, r) {
-			return fmt.Errorf("the source carrier must have its exact terminal exchange")
-		}
-		return nil
-	})
+	refused, restore := testFailWindowEndings(t, sess)
+	answered, resent := testDrainWatchSameConnectionResend(t, sess, rpi)
+	testDrainRefusePubRec(t, c, rpi)
+	testMQTTFlush(t, c, nil, r)
+	answered()
+	waitFor(t, "the write that records the refusal to be refused", func() bool { return refused.Load() != 0 })
+	testRequireUnrecordedRefusal(t, s, sess, dur, rpi)
+
+	// Now let AckWait re-offer it. Nothing may be settled or sent by that redelivery.
+	testMQTTExpectNothingFor(t, r, 3*o.MQTT.AckWait)
+	if resent() {
+		t.Fatal("an answered delivery was admitted again while its refusal is not recorded")
+	}
+	testRequireUnrecordedRefusal(t, s, sess, dur, rpi)
+	sess.mu.Lock()
+	still := sess.drains[sid]
+	sess.mu.Unlock()
+	if still != d || !testDurableExists(t, s, dur) {
+		t.Fatalf("the withheld redelivery took the drain of sid %q or its durable %q away", sid, dur)
+	}
+
+	// Healthy storage completes it without another client packet.
+	restore()
+	testAwaitDrainRetired(t, s, sess, dur)
+	testMQTTExpectNothing(t, r)
 }
 
 // testConsumerAckPending reports how many messages the durable has delivered and not had
@@ -1484,102 +1394,6 @@ func testConsumerAckPending(t *testing.T, s *Server, durable string) int {
 		t.Fatalf("ConsumerInfo(%q): %v", durable, err)
 	}
 	return ci.NumAckPending
-}
-
-// testDrainOnlySeqLocked returns the single claimed sequence of the named durable's drain,
-// for fixtures that hold exactly one. sess.mu must be held.
-func testDrainOnlySeqLocked(sess *mqttSession, dur string) uint64 {
-	d := sess.drainByDur[dur]
-	if d == nil {
-		return 0
-	}
-	for seq, st := range d.seqs {
-		if st != nil && st.claimed {
-			return seq
-		}
-	}
-	return 0
-}
-
-// §6 replaces the old deleted-register/retransmission contract for an
-// acknowledged ordinary exchange. Positive subscription QoS cannot resurrect
-// that exchange while its drain's claim-removal save is refused.
-//
-// The acknowledgement is a refused PUBREC (MQTT 5.0, reason 0x80): the QoS 2 answer that ends a
-// register-backed exchange while its source is unacknowledged.
-func TestMQTTPositiveQoSDrainRetainsTerminalSourceUntilClaimRemoval(t *testing.T) {
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 500 * time.Millisecond
-	s := testMQTTRunServer(t, o)
-	defer testMQTTShutdownServer(s)
-
-	const topic = "q0r/posqos"
-	conn, sess, pi := testDrainSetupV5QoS2(t, s, o, "q0rpos", topic)
-	defer conn.c.Close()
-
-	// UNSUBSCRIBE stages a drain that keeps the SUBSCRIPTION's QoS 2.
-	testMQTTUnsubV5(t, conn.c, conn.r, 2, []string{topic})
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	sess.mu.Lock()
-	var dur string
-	for d := range sess.drainByDur {
-		dur = d
-	}
-	sess.mu.Unlock()
-	if dur == _EMPTY_ {
-		t.Fatal("the UNSUBSCRIBE must have staged a drain")
-	}
-
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error {
-		return errors.New("test: the drained completion's claim-removal save is refused")
-	})
-	defer restore()
-
-	answered, resent := testDrainWatchSameConnectionResend(t, sess, pi)
-	testDrainRefusePubRec(t, conn.c, pi)
-	testMQTTFlush(t, conn.c, nil, conn.r)
-	answered()
-	checkFor(t, 3*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 1 {
-			return fmt.Errorf("the failed save must leave the claim standing, got %d", n)
-		}
-		sess.mu.Lock()
-		known := sess.claimedExchangeQoSKnownLocked(dur, testDrainOnlySeqLocked(sess, dur))
-		sess.mu.Unlock()
-		if known {
-			return fmt.Errorf("the exchange evidence is still present, so this is not the state under test")
-		}
-		return nil
-	})
-
-	testDrainRetainedTerminalSource(t, sess, dur, pi)
-	testMQTTExpectNothingFor(t, conn.r, 1500*time.Millisecond)
-	if resent() {
-		t.Fatal("the acknowledged exchange was admitted again while its claim removal is refused")
-	}
-	if ap := testConsumerAckPending(t, s, dur); ap == 0 {
-		t.Fatal("a refused claim removal must leave the source unacknowledged")
-	}
-	testDrainRetainedTerminalSource(t, sess, dur, pi)
-
-	// Healthy storage must complete the installed owner without another MQTT ACK.
-	restore()
-	checkFor(t, 10*time.Second, 20*time.Millisecond, func() error {
-		if testDrainClaims(sess) != 0 {
-			return errors.New("claim removal has not converged")
-		}
-		sess.mu.Lock()
-		subject := mqttInflightSubject(sess.idHash, sess.gen, pi)
-		sess.mu.Unlock()
-		_, smsg, err := sess.asm.loadInflightRecord(subject)
-		if err != nil {
-			return err
-		}
-		if smsg != nil {
-			return errors.New("terminal source carrier has not been released")
-		}
-		return nil
-	})
 }
 
 // TestMQTTRestoreRecordNamesTheDurableContinuously is T9.

@@ -79,7 +79,7 @@ func TestComposedRegisterOnlyReplacementCommits(t *testing.T) {
 	adm := r.replacingFor(t, mqttReplaceRegisterOnly, "txn-comp-inherit")
 	// The caller offers the wrong QoS; the composer derives it from the occupant, because it is
 	// what the modes disagree about and a caller's opinion of it is not an input.
-	adm.Register.QoS = 1
+	adm.Register.QoS = 2
 	tr, err := mqttReplacePublishTransition(adm)
 	if err != nil {
 		t.Fatalf("composing a register-only replacement failed: %v", err)
@@ -118,7 +118,7 @@ func TestComposedPairReplacementCommits(t *testing.T) {
 	// The predecessor is LIVE, so this batch is the one that ends it. Overwriting a register
 	// does not remove its exchange, and a predecessor left standing holds this identifier.
 	pred := *r.occExchange(t)
-	pred.Phase = mqttExchangeRejected
+	pred.Phase = mqttExchangeTerminal
 	adm.Predecessor, adm.PredecessorSeq = &pred, r.exchangeSeq(t, r.occLin)
 
 	tr, err := mqttReplacePublishTransition(adm)
@@ -146,7 +146,7 @@ func TestComposerRefusesAMixedReplacement(t *testing.T) {
 		adm := r.replacingFor(t, mqttReplaceRegisterOnly, "txn-comp-mixed")
 		adm.Exchange = &mqttOutboundExchange{
 			ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: adm.Register.Lin,
-			PI: r.pi, QoS: 2, Phase: mqttExchangePublish, AdmitTxn: "x", Tenure: adm.Auth.Tenure,
+			PI: r.pi, QoS: r.occ.QoS, Phase: mqttExchangePublish, AdmitTxn: "x", Tenure: adm.Auth.Tenure,
 		}
 		// A continued obligation already holds its edges; admitting a second would duplicate
 		// its charge and its dependencies. The refusal must be THAT rule, not the lineage

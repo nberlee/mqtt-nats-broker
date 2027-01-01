@@ -282,12 +282,11 @@ type mqttOutboundExchange struct {
 	// was acknowledged when it was admitted. Immutable, and still here once the register is gone.
 	Body string `json:"body,omitempty"`
 
-	// Holds names the logical-use resources — the source consumer and, for QoS 2, the canonical
-	// PUBREL consumer — this obligation holds an edge on (issue #107 7c-lc). It is the REVERSE INDEX of
+	// Holds names the logical-use resources, the source consumer, this obligation holds an edge on (issue #107 7c-lc). It is the REVERSE INDEX of
 	// those resources' Deps: a resource is keyed (gen, inc) and names its dependents, so without
 	// this the batch that ENDS the obligation could not name the records it must release without
 	// walking the generation. Written once, by the admitting batch, equal to exactly the edges that
-	// batch adds for this nonce in those two roles (the write boundary re-derives both directions);
+	// batch adds for this nonce in that role (the write boundary re-derives both directions);
 	// carried unchanged through every later phase. The resources are in the exchange's own
 	// generation. Absent, not null, when there is none.
 	Holds []mqttExchangeHold `json:"holds,omitempty"`
@@ -310,14 +309,14 @@ type mqttExchangeHold struct {
 
 var mqttExchangeHoldMembers = map[string]struct{}{"inc": {}, "role": {}}
 
-// mqttHoldRole reports whether an edge role is one an exchange's Holds index: the two roles whose
+// mqttHoldRole reports whether an edge role is one an exchange's Holds index: the role whose
 // discharge is the obligation's own ending and whose resource is a name-owned consumer.
 func mqttHoldRole(r mqttResourceRole) bool {
-	return r == mqttRoleSourceReplay || r == mqttRoleCanonicalPubRel
+	return r == mqttRoleSourceReplay
 }
 
 // mqttValidateExchangeHolds is the closed schema of the index: present means non-empty, each hold
-// a well-formed incarnation in a hold role, no hold twice, and the canonical PUBREL only at QoS 2.
+// a well-formed incarnation in a hold role, and no hold twice.
 func mqttValidateExchangeHolds(e *mqttOutboundExchange) error {
 	if e.Holds == nil {
 		return nil
@@ -332,9 +331,6 @@ func mqttValidateExchangeHolds(e *mqttOutboundExchange) error {
 		}
 		if !mqttHoldRole(h.Role) {
 			return fmt.Errorf("outbound exchange holds %q in role %q, which the holds index does not carry", h.Inc, h.Role)
-		}
-		if h.Role == mqttRoleCanonicalPubRel && e.QoS != 2 {
-			return fmt.Errorf("a QoS %d outbound exchange holds a canonical PUBREL consumer", e.QoS)
 		}
 		if _, dup := seen[h]; dup {
 			return fmt.Errorf("outbound exchange holds %q in role %q twice", h.Inc, h.Role)

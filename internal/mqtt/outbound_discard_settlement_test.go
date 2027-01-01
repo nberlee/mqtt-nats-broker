@@ -31,7 +31,7 @@ import (
 // of positive submissions (ackedSources), which the gate writes in the submission's critical section.
 
 func (f *testWithdrawFix) reply(n int) string {
-	return testInflightAckSubject(testRealPubRelSrcDur, f.sseq, n)
+	return testInflightAckSubject(testSharedSrcDur, f.sseq, n)
 }
 
 // testSettlingDiscard is testWithdrawAdmitted with the session's custody dispatcher held: each test runs
@@ -50,13 +50,13 @@ func (f *testWithdrawFix) discard(lic mqttDestroyLicence) {
 func (f *testWithdrawFix) acknowledged() bool {
 	f.e.sess.mu.Lock()
 	defer f.e.sess.mu.Unlock()
-	return f.e.sess.ackedSources.has(testRealPubRelSrcDur, f.sseq)
+	return f.e.sess.ackedSources.has(testSharedSrcDur, f.sseq)
 }
 
 func (f *testWithdrawFix) settlement() *mqttDiscardSettlement {
 	f.e.sess.mu.Lock()
 	defer f.e.sess.mu.Unlock()
-	return f.e.sess.discardSettle[mqttDeferredKey{testRealPubRelSrcDur, f.sseq}]
+	return f.e.sess.discardSettle[mqttDeferredKey{testSharedSrcDur, f.sseq}]
 }
 
 func (f *testWithdrawFix) owed() *mqttWithdrawOwed {
@@ -70,7 +70,7 @@ func (f *testWithdrawFix) owed() *mqttWithdrawOwed {
 func (f *testWithdrawFix) reoffer(n int) uint16 {
 	f.e.sess.mu.Lock()
 	defer f.e.sess.mu.Unlock()
-	pi, _ := f.e.sess.trackPublish(testRealPubRelSrcDur, f.reply(n), mqttOfferOrigin{})
+	pi, _ := f.e.sess.trackPublish(testSharedSrcDur, f.reply(n), mqttOfferOrigin{})
 	return pi
 }
 
@@ -114,7 +114,7 @@ func TestLandedWithdrawalAcknowledgesDespiteItsCleanup(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testSettlingDiscard(t, "dsettle-land-"+nuid.Next(), 2)
+			f := testSettlingDiscard(t, "dsettle-land-"+nuid.Next(), 1)
 			if tc.fault != nil {
 				tc.fault(f)
 			}
@@ -138,7 +138,7 @@ func TestLandedWithdrawalAcknowledgesDespiteItsCleanup(t *testing.T) {
 //
 // Mutation MB1 (acknowledge unconditionally): the source is acknowledged.
 func TestDisplacedWithdrawalIsRefusedAtItsCommit(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-commit-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-commit-"+nuid.Next(), 1)
 	var once sync.Once
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawAfterEvidence = func() {
@@ -166,7 +166,7 @@ func TestDisplacedWithdrawalIsRefusedAtItsCommit(t *testing.T) {
 // decided the discard: the withdrawal finds no marker, and a marker positively gone concludes the
 // settlement without an acknowledgement.
 func TestDiscardOnAConsumedMarkerDoesNotAcknowledge(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-marker-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-marker-"+nuid.Next(), 1)
 	mk := f.e.asm.jsa.loadOccupantMarkerLoad(f.subject)
 	if got := f.e.asm.consumeInflightMarker("successor", f.subject, mk.seq); got != mqttMarkerConsumePerformed {
 		t.Fatalf("fixture: the successor's consumption reported %v", got)
@@ -188,7 +188,7 @@ func TestDiscardOnAConsumedMarkerDoesNotAcknowledge(t *testing.T) {
 //
 // Mutation MB13 (acknowledge on another allocation): the source is acknowledged.
 func TestSameSourceReplacementIsNotAcknowledgedByTheDiscard(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-repl-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-repl-"+nuid.Next(), 1)
 	cur, seq := f.register(t)
 	next := *cur
 	next.Nonce = mqttNewInflightNonce()
@@ -242,7 +242,7 @@ func TestRetryableDiscardRefusalIsRetriedByItsOwedWithdrawal(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := testSettlingDiscard(t, "dsettle-retry-"+nuid.Next(), 2)
+			f := testSettlingDiscard(t, "dsettle-retry-"+nuid.Next(), 1)
 			heal := tc.fault(f)
 			f.discard(mqttTestLicence(f.e.sess, nil))
 			if f.acknowledged() {
@@ -278,7 +278,7 @@ func TestRetryableDiscardRefusalIsRetriedByItsOwedWithdrawal(t *testing.T) {
 // is not kept): either way the next unit reads the committed ending as discharged and acknowledges
 // nothing.
 func TestCommittedButUnresolvedWithdrawalIsAttributedByItsHandle(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-handle-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-handle-"+nuid.Next(), 1)
 	var unresolvable atomic.Bool
 	unresolvable.Store(true)
 	f.e.asm.mu.Lock()
@@ -323,7 +323,7 @@ func TestCommittedButUnresolvedWithdrawalIsAttributedByItsHandle(t *testing.T) {
 func testCountSourceAcks(t *testing.T, f *testWithdrawFix) func() int {
 	t.Helper()
 	var n atomic.Int32
-	src := testRealPubRelSrcDur
+	src := testSharedSrcDur
 	obs := func(reply string, positive bool) {
 		if dur, seq := testInflightAckSubjectSource(reply); positive && dur == src && seq == f.sseq {
 			n.Add(1)
@@ -340,7 +340,7 @@ func testCountSourceAcks(t *testing.T, f *testWithdrawFix) func() int {
 //
 // Mutation MB17 (Retired kept as a back-off): the settlement stands and withholds the source.
 func TestRetiredAttemptEndsTheSettlement(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-retired-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-retired-"+nuid.Next(), 1)
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(*mqttWithdrawUnsentRequest, func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		return mqttOpOutcome{}, errors.New("test: refused before the batch was sent")
@@ -379,7 +379,7 @@ func TestRetiredAttemptEndsTheSettlement(t *testing.T) {
 //
 // Mutation MB6 (the owed unit acknowledges on Unlicensed).
 func TestOwedSettlementEndsWithoutAcknowledgement(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-owed-end-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-owed-end-"+nuid.Next(), 1)
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(_ *mqttWithdrawUnsentRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		return mqttOpOutcome{}, errors.New("test: refused before the batch was sent")
@@ -407,7 +407,7 @@ func TestOwedSettlementEndsWithoutAcknowledgement(t *testing.T) {
 //
 // Mutation MB7 (the settlement is carried over whatever the entitlement).
 func TestOtherEntitlementOwedRecordEndsTheSettlement(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-other-ent-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-other-ent-"+nuid.Next(), 1)
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(*mqttWithdrawUnsentRequest, func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		return mqttOpOutcome{}, errors.New("test: refused before the batch was sent")
@@ -447,7 +447,7 @@ func TestRunningWithdrawalSurvivesItsRecordsReplacement(t *testing.T) {
 			name = "its landing is unknown"
 		}
 		t.Run(name, func(t *testing.T) {
-			f := testSettlingDiscard(t, "dsettle-running-"+nuid.Next(), 2)
+			f := testSettlingDiscard(t, "dsettle-running-"+nuid.Next(), 1)
 			var phase atomic.Int32 // 0: refuse; 1: replace the record, then write
 			var unresolvable atomic.Bool
 			f.e.asm.mu.Lock()
@@ -502,7 +502,7 @@ func TestRunningWithdrawalSurvivesItsRecordsReplacement(t *testing.T) {
 //
 // Mutation MB12 (the settlements survive the generation discard).
 func TestGenerationDiscardDropsPendingSettlements(t *testing.T) {
-	f := testWithdrawAdmitted(t, "dsettle-gen-"+nuid.Next(), 2) // the dispatcher runs: the discard drains it
+	f := testWithdrawAdmitted(t, "dsettle-gen-"+nuid.Next(), 1) // the dispatcher runs: the discard drains it
 	f.e.asm.mu.Lock()
 	f.e.asm.testWithdrawUnsent = func(*mqttWithdrawUnsentRequest, func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		return mqttOpOutcome{}, errors.New("test: refused before the batch was sent")
@@ -537,10 +537,10 @@ func TestRegisterlessDiscardAcknowledgesAtOnce(t *testing.T) {
 	e := testNewInflightEnv(t, "dsettle-regless-"+nuid.Next())
 	testReadyForRealPubRelDelivery(t, e)
 	for i, opened := range []bool{false, true} {
-		sseq := testRealPubRelSrcSeq + uint64(10+i)
-		reply := testInflightAckSubject(testRealPubRelSrcDur, sseq, 1)
+		sseq := testSharedSrcSeq + uint64(10+i)
+		reply := testInflightAckSubject(testSharedSrcDur, sseq, 1)
 		e.sess.mu.Lock()
-		pi, isNew := e.sess.trackPublish(testRealPubRelSrcDur, reply, mqttOfferOrigin{})
+		pi, isNew := e.sess.trackPublish(testSharedSrcDur, reply, mqttOfferOrigin{})
 		if pi == 0 || !isNew {
 			e.sess.mu.Unlock()
 			t.Fatalf("fixture: allocation refused (%d, %v)", pi, isNew)
@@ -552,7 +552,7 @@ func TestRegisterlessDiscardAcknowledgesAtOnce(t *testing.T) {
 		e.sess.mu.Unlock()
 		e.sess.discardUnsentDelivery(e.c, pi, nil, mqttTestLicence(e.sess, nil), reply)
 		e.sess.mu.Lock()
-		acked := e.sess.ackedSources.has(testRealPubRelSrcDur, sseq)
+		acked := e.sess.ackedSources.has(testSharedSrcDur, sseq)
 		_, tracked := e.sess.pendingPublish[pi]
 		e.sess.mu.Unlock()
 		switch {
@@ -569,7 +569,7 @@ func TestRegisterlessDiscardAcknowledgesAtOnce(t *testing.T) {
 //
 // Mutation MB14 (the settlement's acknowledgement bypasses that record).
 func TestLostDiscardAcknowledgementIsResubmitted(t *testing.T) {
-	f := testSettlingDiscard(t, "dsettle-lost-ack-"+nuid.Next(), 2)
+	f := testSettlingDiscard(t, "dsettle-lost-ack-"+nuid.Next(), 1)
 	mqttTestSourceAckDropHook.Set(func(string) bool { return true })
 	t.Cleanup(func() { mqttTestSourceAckDropHook.Set(nil) })
 	f.discard(mqttTestLicence(f.e.sess, nil))
@@ -586,7 +586,7 @@ func TestLostDiscardAcknowledgementIsResubmitted(t *testing.T) {
 // Mutation MB20 (a standing token always read as a successor's): the settlement ends unacknowledged
 // and the exchange keeps its charge.
 func TestOwnTokenLeftByAFailedDrainIsRetried(t *testing.T) {
-	s := testRow2OpenSection(t, "dsettle-own-token-"+nuid.Next(), 2)
+	s := testRow2OpenSection(t, "dsettle-own-token-"+nuid.Next(), 1)
 	t.Cleanup(testHoldCustodyDispatcher(t, s.e.sess))
 	s.acquire(t)
 	cur, _, err := s.e.asm.loadInflightRecord(s.subject)
@@ -594,7 +594,7 @@ func TestOwnTokenLeftByAFailedDrainIsRetried(t *testing.T) {
 		t.Fatalf("fixture: the section's token does not stand: %+v (%v)", cur, err)
 	}
 	f := &testWithdrawFix{e: s.e, pi: s.pi, subject: s.subject, gen: s.tok.slot.name.gen, lin: cur.Lin, nonce: cur.Nonce,
-		sseq: testRealPubRelSrcSeq}
+		sseq: testSharedSrcSeq}
 	// The drain did not land: the discard runs with the section's token still standing.
 	f.discard(mqttTestLicence(s.e.sess, nil))
 	if f.acknowledged() {

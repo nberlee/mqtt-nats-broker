@@ -20,11 +20,9 @@ import (
 
 // Destruction is authorized by the resource, not by the teardown (issue #107, row 8).
 //
-// This is the defect issue #107 was filed for, in its most direct form. deleteTeardownTargets
-// removed the ordinary source consumers and then the PUBREL consumer, and because $MQTT_out is
-// interest-retained, deleting that consumer dropped the records it carried — which are the only
-// evidence the client answered PUBREC. The register may survive and prove nothing. A teardown
-// destroyed the completion route of an obligation admitted before it, and never knew.
+// This is the defect issue #107 was filed for, in its most direct form: a teardown deleted a consumer
+// whose interest-retained records were the only evidence of an obligation admitted before it. The
+// register may survive and prove nothing. A teardown destroyed the completion route, and never knew.
 //
 // # Why a count was not enough
 //

@@ -55,9 +55,9 @@ func TestTerminalPendingDrainStillHoldsItsCharge(t *testing.T) {
 // back through capacityAvailableLocked with Receive Maximum the binding budget.
 func TestUnreadableObligationsOccupyCapacity(t *testing.T) {
 	t.Parallel()
-	readable := testWithdrawAdmitted(t, "custody-unreadable-occupy", 2)
+	readable := testWithdrawAdmitted(t, "custody-unreadable-occupy", 1)
 	e := readable.e
-	unreadable := testWithdrawAdmitMore(t, e, testRealPubRelSrcSeq+7, 2)
+	unreadable := testWithdrawAdmitMore(t, e, testSharedSrcSeq+7, 1)
 	sess := e.sess
 	sess.mu.Lock()
 	sess.rmax, sess.maxp = 10, 100

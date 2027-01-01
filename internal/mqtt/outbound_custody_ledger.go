@@ -30,7 +30,7 @@ import (
 //
 // So the charge has one owner, this ledger, and exactly two ways to lose it:
 //
-//   - an ADMISSION reservation (one admitInflightPublish call) is removed only once its ladder
+//   - an ADMISSION reservation (one admission's ladder) is removed only once its ladder
 //     has returned and every attempt it submitted is positively settled — Landed, whose
 //     exchange entry already carries the charge, or NeverLanded by the create-only abort;
 //   - an EXCHANGE entry is removed only by an exact read of that exchange at an ENDED phase,
@@ -285,7 +285,7 @@ func (l *mqttCustodyLedger) attemptRetired(gen, nonce string, h *mqttTransitionH
 }
 
 // finishAdmission marks the admission's ladder returned and removes the reservation when
-// nothing it submitted is still unsettled. Deferred on every return of admitInflightPublish.
+// nothing it submitted is still unsettled. Deferred on every return of the admission.
 func (l *mqttCustodyLedger) finishAdmission(gen, nonce string) mqttAdmissionRemoval {
 	if !l.forGen(gen) {
 		return mqttAdmissionRemoval{}

@@ -61,8 +61,8 @@ the reply subjects under `$MQTT.>`.
 `start MQTT listener:` and names the stream and the reason, for example
 `replicas is 1 (want 3)`, `storage is memory (want file)` or a `max_consumers` limit. The
 streams are one unit and are not repaired in place: stop every broker for the account,
-delete all six streams, and start again, which discards the broker state
-([Operations](OPERATIONS.md#the-six-streams)). Related refusals:
+delete all five streams, and start again, which discards the broker state
+([Operations](OPERATIONS.md#the-five-streams)). Related refusals:
 
 - `broker-owned streams are in another persisted format (...)`: the streams were written
   by a broker release that uses another format, named in the message. Run a release that
@@ -71,14 +71,15 @@ delete all six streams, and start again, which discards the broker state
 - `broker-owned streams carry no "mqtt_nats_broker_format" metadata (...)`: the streams
   were written before the format was versioned, or by something else — nats-server's own
   MQTT listener leaves such streams ([Migration](MIGRATION.md)). They cannot be read:
-  with every broker stopped, delete all six.
-- `this account holds N of the 6 broker-owned streams ...`: a partial set that stayed
+  with every broker stopped, delete all five.
+- `this account holds N of the 5 broker-owned streams ...`: a partial set that stayed
   partial for 30 s. If another broker is starting, wait for it and restart this one;
-  only with every broker stopped, delete all six.
+  only with every broker stopped, delete all five.
 - `this account still holds $MQTT_origin, ...`: a stream an earlier build created;
   stop every broker and delete it.
-- `this account still holds $MQTT_qos2assign, ...`: a stream of persisted format 4, left
-  behind when the others were recreated; stop every broker and delete that one stream.
+- `this account still holds $MQTT_out, ...` or `... $MQTT_qos2assign, ...`: a stream of an
+  earlier persisted format, left behind when the others were recreated; stop every broker
+  and delete the streams the message names, no other.
 
 **The embedded configuration is refused.** Messages start with
 `embedded NATS configuration`: a variable the configuration references is unset, or
@@ -162,7 +163,7 @@ particular streams instead of `$JS.ACK.>`. Grant `$JS.ACK.>`
 
 The streams were created with one replica: `-stream-replicas` was set to `1` on a
 clustered NATS ([Configuration](CONFIGURATION.md#stream-replicas)). Check with
-`nats stream info '$MQTT_sess'`. Moving to three replicas means recreating the six
+`nats stream info '$MQTT_sess'`. Moving to three replicas means recreating the five
 streams, which discards the broker state.
 
 ## After a power loss on a single server
@@ -178,8 +179,9 @@ Failed restoring partial batch write for stream '<account> > $MQTT_sess' at sequ
 The line appears only when the stream ends inside such an update, so its absence does not
 prove the store whole. What a client can meet:
 
-- **Every CONNECT of one client ID closes without a CONNACK**, and the broker logs an
-  error. First try one Clean Start (Clean Session in 3.1.1), which discards that session.
+- **Every CONNECT of one client ID closes without a CONNACK or is refused**, and the broker
+  logs an error, for example `the generation's QoS 2 window is absent`. First try one Clean
+  Start (Clean Session in 3.1.1), which discards that session.
   If that is refused too, the error says what to do:
   - `did not land within ... compositions` or `is retiring`: the lifecycle sweep may still
     repair it. Stop the client, because its CONNECTs can postpone the sweep, and leave the
@@ -191,7 +193,7 @@ prove the store whole. What a client can meet:
     using the ID: the broker does not repair this.
 
   Only when the broker does not repair it, or the sweeps passed without effect, recreate
-  the six streams or restore a backup ([Operations](OPERATIONS.md#the-six-streams)).
+  the five streams or restore a backup ([Operations](OPERATIONS.md#the-five-streams)).
   **Both affect every client**: recreating discards all broker state, restoring discards
   what was written since the backup. If one client ID is all that is affected, giving that
   client another ID avoids both.

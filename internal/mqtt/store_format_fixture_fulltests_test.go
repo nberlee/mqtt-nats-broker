@@ -48,12 +48,14 @@ const (
 	goldenSub     = "golden-sub"    // persistent, golden/q at QoS 1 and golden/q2 at QoS 2
 	goldenPub     = "golden-pub"    // publisher, clean session
 	goldenQ2In    = "golden-q2in"   // inbound QoS 2 held: PUBREC received, PUBREL withheld
-	goldenQ2Out   = "golden-q2out"  // outbound QoS 2: PUBREC sent, PUBCOMP withheld
+	goldenQ2Out   = "golden-q2out"  // outbound QoS 2: one PUBCOMP withheld, and one PUBREC
 	goldenShared  = "golden-shared" // MQTT 5 shared member, never-expiring session
 	goldenGone    = "golden-gone"   // a session discarded by a clean start: a closed authority
 	goldenFast    = "golden-fast"   // persistent, golden/f at QoS 1: a fast delivery left unacknowledged
 	goldenGroup   = "goldengrp"
 	goldenPayload = "golden"
+	// goldenUnanswered is the payload of the outbound QoS 2 delivery the client did not answer.
+	goldenUnanswered = "golden unanswered"
 	// goldenFastPI is the identifier the fast delivery goes out under: the session's first
 	// allocation.
 	goldenFastPI = 1
@@ -157,8 +159,9 @@ func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 	testMQTTDisconnect(t, ic, nil)
 	ic.Close()
 
-	// 4. An outbound QoS 2 exchange: the client acknowledged receipt (PUBREC), the
-	//    broker sent PUBREL, the client withholds PUBCOMP.
+	// 4. Two outbound QoS 2 exchanges, in the session's QoS 2 window. Of the first the client
+	//    acknowledged receipt (PUBREC), the broker sent PUBREL, the client withholds PUBCOMP. The
+	//    second it received and did not answer.
 	oc, or := storeFormatConnect(t, o, goldenQ2Out, false)
 	testMQTTCheckConnAck(t, or, mqttConnAckRCConnectionAccepted, false)
 	testMQTTSub(t, 1, oc, or, []*mqttFilter{{filter: "golden/out", qos: 2}}, []byte{2})
@@ -167,6 +170,17 @@ func storeFormatScenario(t *testing.T, s *Server, o *Options) {
 	pi := testMQTTCheckPubMsgNoAck(t, oc, or, "golden/out", mqttPubQoS2, []byte(goldenPayload))
 	testMQTTSendPIPacket(mqttPacketPubRec, t, oc, pi)
 	testMQTTReadPIPacket(mqttPacketPubRel, t, or, pi)
+	testMQTTPublish(t, pc, pr, 2, false, false, "golden/out", 6, []byte(goldenUnanswered))
+	pi2 := testMQTTCheckPubMsgNoAck(t, oc, or, "golden/out", mqttPubQoS2, []byte(goldenUnanswered))
+	osess := testMQTTGetClient(t, s, goldenQ2Out).mqtt.sess
+	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
+		if got, got2 := testStoredWindowState(t, osess, pi), testStoredWindowState(t, osess, pi2); got != mqttQoS2WinReleased ||
+			got2 != mqttQoS2WinPublish {
+			return fmt.Errorf("%s: the stored window holds %d at %q and %d at %q, want %q and %q", goldenQ2Out,
+				pi, got, pi2, got2, mqttQoS2WinReleased, mqttQoS2WinPublish)
+		}
+		return nil
+	})
 	testMQTTDisconnect(t, oc, nil)
 	oc.Close()
 
@@ -226,7 +240,6 @@ var storeFormatScenarioStreams = map[string]uint64{
 	mqttSessStreamName:             4,
 	mqttStreamName:                 1,
 	mqttQoS2IncomingMsgsStreamName: 1,
-	mqttOutStreamName:              1,
 	mqttRetainedMsgsStreamName:     1,
 }
 
@@ -502,27 +515,35 @@ func storeFormatReadBack(t *testing.T, s *Server, o *Options) {
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r, pi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, pi)
 
-	// 4. The outbound exchange resumes at PUBREL.
+	// 4. The outbound exchanges resume where the window has them: the PUBREL of the first needs no
+	//    offer of its source, and the second is sent again under its identifier, with DUP, from the
+	//    source JetStream offers again.
 	t.Logf("read-back step 4")
 	oc, or := storeFormatConnect(t, o, goldenQ2Out, false)
 	defer oc.Close()
 	testMQTTCheckConnAck(t, or, mqttConnAckRCConnectionAccepted, true)
-	// After a restart the stored PUBREL is redelivered once its AckWait has run from the
-	// generator's delivery, not at once: the immediate redelivery needs the original
-	// connection's per-attempt ack subject, which a restarted broker does not have (the
-	// stated residual "Promptness, not continuity, still depends on the reconnect being
-	// same-process" in docs/CONFORMANCE.md). So the wait is the contract's — AckWait and a
-	// margin — and only matters for a fixture younger than AckWait.
+	osess := testMQTTGetClient(t, s, goldenQ2Out).mqtt.sess
+	var open [2]uint16 // awaiting PUBCOMP, awaiting PUBREC
+	for _, e := range testStoredWindow(t, osess).E {
+		switch e.S {
+		case mqttQoS2WinReleased:
+			open[0] = e.P
+		case mqttQoS2WinPublish:
+			open[1] = e.P
+		}
+	}
+	if open[0] == 0 || open[1] == 0 {
+		t.Fatalf("%s: the stored window holds no exchange in one of its phases: %v", goldenQ2Out, open)
+	}
+	testMQTTReadPIPacket(mqttPacketPubRel, t, or, open[0])
+	testMQTTSendPIPacket(mqttPacketPubComp, t, oc, open[0])
 	storeFormatAwaitBytes(t, oc, or, mqttDefaultAckWait+15*time.Second)
-	b, _ := testMQTTReadPacket(t, or)
-	if pt := b & mqttPacketMask; pt != mqttPacketPubRel {
-		t.Fatalf("%s: want the withheld exchange's PUBREL, got packet %#x", goldenQ2Out, pt)
+	if got := testMQTTCheckPubMsgNoAck(t, oc, or, "golden/out", mqttPubQoS2|mqttPubFlagDup, []byte(goldenUnanswered)); got != open[1] {
+		t.Fatalf("%s: the unanswered delivery came under %d, want its %d", goldenQ2Out, got, open[1])
 	}
-	opi, err := or.readUint16("packet identifier")
-	if err != nil {
-		t.Fatal(err)
-	}
-	testMQTTSendPIPacket(mqttPacketPubComp, t, oc, opi)
+	testMQTTSendPIPacket(mqttPacketPubRec, t, oc, open[1])
+	testMQTTReadPIPacket(mqttPacketPubRel, t, or, open[1])
+	testMQTTSendPIPacket(mqttPacketPubComp, t, oc, open[1])
 
 	// 5. The shared member's restored subscription, WITHOUT subscribing again: a
 	//    resubscription would mask a lost one.

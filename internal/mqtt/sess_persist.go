@@ -114,7 +114,6 @@ func (sess *mqttSession) buildPersistedSessionLocked() mqttPersistedSession {
 		SubIDs:            sess.subIDs,
 		SharedSubs:        sess.sharedSubs,
 		Cons:              cons,
-		PubRel:            sess.pubRelConsumer,
 		Gen:               sess.gen,
 		VoidedRegs:        mqttSortedNonces(sess.voidedRegNonces),
 		AcqReleases:       sess.acqReleasesSortedLocked(),

@@ -283,6 +283,9 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 		sess.releaseTerminalCleanupHoldLocked(rec.pi, rec.nonce)
 	}
 	sess.fastSettling = nil
+	// And its QoS 2 window, with every exchange in it.
+	sess.stopWindowLocked()
+	sess.win = nil
 	// So are its redelivery hints, source verdicts and NAKed-in-flight sources.
 	sess.fastHintPIs, sess.replayHintPIs, sess.restoredHintsReady = nil, nil, false
 	sess.fastSources, sess.deferredNaked, sess.deferredAt, sess.deferredFast, sess.withheldExpires = nil, nil, nil, nil, nil
@@ -343,20 +346,6 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// about to discharge.
 	sess.adoptedDrains = nil
 	sess.fastFence = nil
-	sess.pubRelConsumer = nil
-	sess.pubRelVerified = false
-	// The PUBREL delivery subject is RE-MINTED below with the new incarnation, so a
-	// flag that means "already subscribed" would refer to a subscription on the
-	// RETIRED subject. Left set, a reused session object skips processSub and then
-	// creates a consumer delivering to a subject nothing is listening on — and
-	// because $MQTT_out is interest-retained, every PUBREL it stores is dropped and
-	// the client can never complete a QoS 2 exchange.
-	//
-	// The CONNECT reuse path happens to clear this again after calling clear(), so
-	// the hazard is not reachable through it today; that is a caller compensating
-	// for state clear() left inconsistent, in one of its seven call sites. The
-	// invariant belongs here, beside the re-mint that breaks it.
-	sess.pubRelSubscribed = false
 	// Re-mint the incarnation generation. clear() is not only a teardown: two paths
 	// REUSE this very object as a fresh session (the clean-start discard and the
 	// overdue-record path), and both must provision under a generation that the
@@ -390,7 +379,7 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	sess.tmaxack = 0
 	// Discarded session: reset the PI counter too so a reused session object
 	// does not inherit the previous session's identifiers. Spec [MQTT-3.1.2-6].
-	sess.last_pi = 0
+	sess.last_pi, sess.allocatedPI = 0, 0
 	// sendsInFlight deliberately SURVIVES the discard (issue #89 WP5, class F2). With the
 	// counter back at zero a reused session object can mint PI 1 for the new incarnation
 	// while the displaced connection's PI 1 write is still blocked in a synchronous
@@ -574,7 +563,6 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	}()
 
 	var durs []string
-	var pubRelDur string
 
 	// No inbound QoS 2 release of this incarnation is executing: each runs under its
 	// completion lease, and the permit proves the tracker drained (sess_lease.go).
@@ -621,10 +609,6 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 	// them from that ledger — sealing it first, so no late join can add to it — before the
 	// record is deleted (closeSharedGeneration). No name derived from this session's own
 	// membership decides another member's consumer. Spec5 [4.8.2].
-	if sess.pubRelConsumer != nil {
-		pubRelDur = sess.pubRelConsumer.Durable
-	}
-
 	sess.mu.Unlock()
 
 	// THE RESET, taken once the claim decided the object is retired (won, superseded, or no
@@ -645,7 +629,7 @@ func (p *mqttPreparedClear) destroyReleasing(permit mqttRetirementPermit, noWait
 
 	target := &mqttTeardownTarget{
 		id: id, idHash: idHash, gen: retiringGen,
-		durs: durs, pubRelDur: pubRelDur,
+		durs: durs,
 	}
 
 	// THE RETIREMENT THIS DISCARD AUTHORIZES. The claim binds it to the standing ownership and

@@ -52,7 +52,7 @@ func TestBrokerStreamBundleRefusesAPartialAccount(t *testing.T) {
 				t.Fatalf("first bring-up: %v", err)
 			}
 			// Every member carries the adopted epoch: that stamp is what makes the
-			// six one unit, and a fixture whose premise is unchecked proves nothing.
+			// five one unit, and a fixture whose premise is unchecked proves nothing.
 			for _, name := range mqttTestBrokerStreamNames {
 				si, lerr := asm1.jsa.lookupStream(name)
 				if lerr != nil || si == nil {
@@ -75,26 +75,26 @@ func TestBrokerStreamBundleRefusesAPartialAccount(t *testing.T) {
 			s2.bundleSettleBudget = 0
 			_, err = s2.getOrCreateMQTTAccountSessionManager(c2)
 			if err == nil {
-				t.Fatalf("an account holding five of the six broker-owned streams must fail "+
+				t.Fatalf("an account holding four of the five broker-owned streams must fail "+
 					"initialization; %s was deleted and the rest were silently reprovisioned", missing)
 			}
 			// The PREFLIGHT's reason specifically. Without this the test passes on any
 			// refusal at all — including a later epoch mismatch — which would make it
 			// blind to the preflight being removed entirely.
-			for _, want := range []string{"of the 6 broker-owned streams", "ONE recreation unit"} {
+			for _, want := range []string{"of the 5 broker-owned streams", "ONE recreation unit"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("the refusal must name %q, got: %v", want, err)
 				}
 			}
 			// The two LISTS, not just the name somewhere in the message: the
-			// refusal also enumerates all six as the streams to delete, so a
+			// refusal also enumerates all five as the streams to delete, so a
 			// bare Contains passes even when both vectors are empty.
 			gotPresent, gotAbsent := testBundleRefusalLists(t, err)
 			if len(gotAbsent) != 1 || gotAbsent[0] != missing {
 				t.Errorf("the refusal's absent list is %v, want exactly [%s]", gotAbsent, missing)
 			}
 			if len(gotPresent) != len(mqttTestBrokerStreamNames)-1 {
-				t.Errorf("the refusal's present list is %v, want the other six streams", gotPresent)
+				t.Errorf("the refusal's present list is %v, want the other four streams", gotPresent)
 			}
 			// And it must not have recreated what it refused: a preflight that creates
 			// is the defect this whole mechanism exists to prevent. Checked through
@@ -140,7 +140,7 @@ func TestBrokerStreamBundleRefusesAForeignEpochMember(t *testing.T) {
 					t.Errorf("the refusal must name %q, got: %v", want, err)
 				}
 			}
-			if strings.Contains(err.Error(), "of the 6 broker-owned streams") {
+			if strings.Contains(err.Error(), "of the 5 broker-owned streams") {
 				t.Fatalf("the refusal came from the count rule, so the epoch comparison was never reached: %v", err)
 			}
 		})

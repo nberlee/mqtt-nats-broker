@@ -49,10 +49,6 @@ type mqttSourceRetirement struct {
 	// gen and name identify the consumer; inc is its resource incarnation, empty until known.
 	gen, name, inc string
 	reason         string
-	// stream is the stream whose name ownership names the consumer: the source stream when
-	// empty. A PUBREL consumer's is $MQTT_out (issue #107 7d); its only producer is its generation's
-	// discard, which the recovery executor retires, so no live route sets it today.
-	stream mqttOwnedStream
 	// ent is the serving entitlement the route decided under.
 	ent mqttOutboundEntitlement
 	// txn names the disposal write, so a lost response is recognisable as this decision.
@@ -229,11 +225,7 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 
 	// (1) WHICH INCARNATION. A route names a consumer; its resource is the name's owner.
 	if it.inc == _EMPTY_ {
-		stream := it.stream
-		if stream == _EMPTY_ {
-			stream = mqttOwnedStreamMsgs
-		}
-		own, _, oerr := jsa.loadNameOwnershipPhysical(epoch, stream, it.name)
+		own, _, oerr := jsa.loadNameOwnershipPhysical(epoch, mqttOwnedStreamMsgs, it.name)
 		if oerr != nil {
 			return mqttReclaimWithheld, fmt.Errorf("the ownership of %q could not be read: %w", it.name, oerr)
 		}
@@ -313,10 +305,10 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 		// A QoS 1 fast-path delivery writes no dependency, so its hold is the session's own: an
 		// allocation of this source, a Fast Hold standing for one, or a settlement still confirming.
 		sess.mu.Lock()
-		held := r.Kind != mqttResourcePubRelConsumer && sess.fastSourceHeldLocked(r.Name)
+		held := sess.fastSourceHeldLocked(r.Name)
 		sess.mu.Unlock()
 		if held {
-			return mqttReclaimWithheld, fmt.Errorf("a QoS 1 fast-path delivery still holds %q", it.name)
+			return mqttReclaimWithheld, fmt.Errorf("an ordinary delivery still holds %q", it.name)
 		}
 		txn := mqttNewInflightNonce()
 		if _, aerr := jsa.opAuthorizeDeletion(id, epoch, txn, "op-retire-source", it.gen, it.inc); aerr != nil {
@@ -325,11 +317,7 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 		return mqttReclaimProgress, nil
 
 	case mqttResourceDeleteAuthorized:
-		stream := mqttStreamName
-		if r.Kind == mqttResourcePubRelConsumer {
-			stream = mqttOutStreamName
-		}
-		outcome, ok, paced := sess.deleteRetiredConsumer(stream, r.Name)
+		outcome, ok, paced := sess.deleteRetiredConsumer(mqttStreamName, r.Name)
 		if paced {
 			// NO SLOT (issue #212): nothing was sent; the owner retries this copy once one is due.
 			return mqttReclaimWithheld, fmt.Errorf("deleting %q: %w", r.Name, errMQTTDeletePaced)
@@ -338,6 +326,12 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 			// AN AMBIGUOUS DELETE RECORDS NOTHING: the duty stays open and the delete is repeated.
 			return mqttReclaimWithheld, fmt.Errorf("the delete of %q was unresolved", r.Name)
 		}
+		sess.mu.Lock()
+		if sess.win != nil {
+			sess.win.t.consumerGone(r.Name) // what it finished here is offered by nobody any more
+			sess.kickWindowLocked(sess.win)
+		}
+		sess.mu.Unlock()
 		ord, oerr := jsa.resourceDutyOrdinal(id, epoch, it.gen, it.inc, mqttDutyCleanup)
 		if oerr != nil {
 			return mqttReclaimWithheld, oerr

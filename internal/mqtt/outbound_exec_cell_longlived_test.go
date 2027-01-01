@@ -29,12 +29,11 @@ import (
 // A long-lived connection keeps no execution history per transmission (issue #107 integrated gate, round
 // 1): the consume-once fact lives on each acquisition's holder, so once every exchange a connection
 // carried has ended, nothing reachable from the connection and its session grows with how many it
-// carried. The schedules that end an entered PUBREL unwritten (S6, S8) repeat in a sibling test on the
+// carried. The schedule that ends an entered PUBREL unwritten (S8) repeats in a sibling test on the
 // same harness: since issue #118 an attempt whose frame was provably not emitted gives its PUBCOMP unit back,
 // so each such exchange ends with the one PUBCOMP its written retransmission is owed. A sibling rather
-// than two more schedules here only for the run's length: every exchange costs the store a little more
-// than the last, so one connection carrying all eight takes about as long as the two tests together
-// and fits no shard's budget. Each is also its own single-shot test below.
+// than one more schedule here only for the run's length: every exchange costs the store a little more
+// than the last. It is also its own single-shot test below.
 
 const (
 	testLongLivedPhase1 = 10
@@ -56,7 +55,7 @@ type testLongLived struct {
 	goBase int
 }
 
-// nextSeq is a fresh source sequence: every exchange is its own delivery of the source.
+// nextSeq is a fresh source sequence: every shared exchange is its own delivery of the source.
 func (l *testLongLived) nextSeq() uint64 {
 	l.sseq++
 	return l.sseq
@@ -112,7 +111,7 @@ func (l *testLongLived) requireCell(t *testing.T, what, lin string, acq uint64, 
 func (l *testLongLived) publishSection(t *testing.T, pi uint16, sseq uint64) mqttSendToken {
 	t.Helper()
 	l.e.sess.mu.Lock()
-	tok, ok := l.e.sess.beginSendLocked(l.e.c, pi, testRealPubRelSrcDur, sseq)
+	tok, ok := l.e.sess.beginSendLocked(l.e.c, pi, testSharedSrcDur, sseq)
 	l.e.sess.mu.Unlock()
 	if !ok || tok.out == nil {
 		t.Fatalf("the send section for %d did not open with its output object: ok=%v", pi, ok)
@@ -128,13 +127,13 @@ func (l *testLongLived) publishSection(t *testing.T, pi uint16, sseq uint64) mqt
 
 // s3s1 is ONE QoS 1 exchange carrying S3 then S1: a section acquired and ended UNWRITTEN (its
 // drain records the acquisition ABANDONED), then a section that executes the next acquisition,
-// and the client's refused PUBREC ends the exchange. They share an exchange so that S3's delivery is
+// and the client's PUBACK ends the exchange. They share an exchange so that S3's delivery is
 // still completed: an abandoned section leaves the delivery owed.
 func (l *testLongLived) s3s1(t *testing.T, first bool) {
 	t.Helper()
 	e := l.e
 	sseq := l.nextSeq()
-	pi := e.trackAdmitted(t, testRealPubRelSrcDur, sseq, 2)
+	pi := e.track(t, testSharedSrcDur, sseq, 1)
 	subject := mqttInflightSubject(e.sess.idHash, l.gen, pi)
 
 	// S3: acquired, never written; its end drains it.
@@ -189,8 +188,8 @@ func (l *testLongLived) s3s1(t *testing.T, first bool) {
 			t.Fatal("S1: the executed PUBLISH wrote nothing")
 		}
 	}
-	if err := e.c.mqttProcessPubRec(pi, mqttReasonUnspecifiedError); err != nil {
-		t.Fatalf("S1: the refused PUBREC for %d was refused: %v", pi, err)
+	if err := e.c.mqttProcessPubAck(pi); err != nil {
+		t.Fatalf("S1: the PUBACK for %d was refused: %v", pi, err)
 	}
 	l.awaitEnded(t, pi, subject, "S3/S1")
 }
@@ -201,7 +200,7 @@ func (l *testLongLived) s3s1(t *testing.T, first bool) {
 func (l *testLongLived) s4s2(t *testing.T, first bool) {
 	t.Helper()
 	e := l.e
-	seed := testSeedRealPubRelReadyAt(t, e, l.nextSeq())
+	seed := testSeedRealPubRelReady(t, e)
 	before := len(l.tc.written)
 
 	// S4.
@@ -214,9 +213,9 @@ func (l *testLongLived) s4s2(t *testing.T, first bool) {
 		}
 	}
 
-	// S2, step by step in the delivery callback's own order: the send section, the action bound as
+	// S2, step by step in emitRetainedPubRelOnce's own order: the send section, the action bound as
 	// the PUBREL entry (so the PUBCOMP can answer the stored record), entry, the authorized write,
-	// and the exits in the callback's LIFO order — relinquish, endSend, then the drain.
+	// and the exits in its LIFO order: relinquish, endSend, then the drain.
 	act, cur2 := testRow2AcquiredPubRel(t, e, seed)
 	func() {
 		defer e.sess.startActionDrain(e.c, act)
@@ -228,7 +227,7 @@ func (l *testLongLived) s4s2(t *testing.T, first bool) {
 		}
 		emitted := false
 		defer func() { e.sess.endPubRelSend(e.c, seed.pi, sendTok, emitted) }()
-		if !e.sess.bindActionToPubRelLocked(seed.pi, act, seed.reply(1)) ||
+		if !e.sess.bindRetainedPubRelLocked(seed.pi, act) ||
 			!e.sess.pubRelWriteKindLocked(seed.pi, act) {
 			e.sess.mu.Unlock()
 			t.Fatal("S2: the acquired action did not become the PUBREL entry")
@@ -252,30 +251,6 @@ func (l *testLongLived) s4s2(t *testing.T, first bool) {
 	}
 	e.c.mqttProcessPubComp(seed.pi)
 	l.awaitEnded(t, seed.pi, seed.subject, "S4/S2")
-}
-
-// s5 is ONE QoS 2 exchange at pubrel_ready carrying S5: a stored PUBREL delivered through the
-// delivery callback executes its acquisition, and the client's PUBCOMP ends the exchange.
-func (l *testLongLived) s5(t *testing.T, first bool) {
-	t.Helper()
-	e := l.e
-	seed := testSeedRealPubRelReadyAt(t, e, l.nextSeq())
-	before := len(l.tc.written)
-	_, cur, _ := testRow2Ref(t, e, seed.subject)
-	writes := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelCorrelated(t, e, seed.pi, seed.reply(1), seed.nonce, testRealPubRelSrcDur, seed.sseq)
-	})
-	if first {
-		if writes != 1 {
-			t.Fatalf("S5: the delivery entered its write %d times, want once", writes)
-		}
-		l.requireCell(t, "S5 (executed PUBREL via delivery)", cur.Lin, cur.Acq+1, mqttFrameFinished)
-		if !bytes.Equal(l.tc.written[before:], testRow2PubRelFrame(seed.pi)) {
-			t.Fatalf("S5: the wire carries %x, want one PUBREL", l.tc.written[before:])
-		}
-	}
-	e.c.mqttProcessPubComp(seed.pi)
-	l.awaitEnded(t, seed.pi, seed.subject, "S5")
 }
 
 // testRetainedQoS2Replayed replays ONE retained QoS 2 PUBLISH on e's connection through the driver's
@@ -341,47 +316,19 @@ func (l *testLongLived) iteration(t *testing.T, first bool) {
 	t.Helper()
 	l.s3s1(t, first)
 	l.s4s2(t, first)
-	l.s5(t, first)
 	l.s7(t, first)
 }
 
-// refusedIteration runs every repeated schedule that ends an entered PUBREL unwritten once (issue #118).
+// refusedIteration runs the schedule that ends an entered PUBREL unwritten once (issue #118).
 func (l *testLongLived) refusedIteration(t *testing.T, first bool) {
 	t.Helper()
-	l.s6(t, first)
 	l.s8(t, first)
-}
-
-// s6 is ONE QoS 2 exchange at pubrel_ready carrying S6 then S5: a stored PUBREL delivered through
-// the delivery callback enters its write and is refused by the client's Maximum Packet Size, then
-// its redelivery executes the next acquisition, and the client's ONE PUBCOMP ends the exchange. The
-// refused attempt's unit was given back (issue #118), so that one PUBCOMP is all the identifier owes.
-func (l *testLongLived) s6(t *testing.T, first bool) {
-	t.Helper()
-	e := l.e
-	seed := testSeedRealPubRelReadyAt(t, e, l.nextSeq())
-	before := len(l.tc.written)
-	prev := testLongLivedMaxPacketSize(e.c, 3)
-	testDeliverPubRelCorrelated(t, e, seed.pi, seed.reply(1), seed.nonce, testRealPubRelSrcDur, seed.sseq)
-	testLongLivedMaxPacketSize(e.c, prev)
-	if len(l.tc.written) != before {
-		t.Fatalf("S6: a PUBREL refused for size put %x on the wire", l.tc.written[before:])
-	}
-	testActionDrained(t, e, seed.pi)
-	writes := testCountPubRelWrites(t, e, func() {
-		testDeliverPubRelCorrelated(t, e, seed.pi, seed.reply(2), seed.nonce, testRealPubRelSrcDur, seed.sseq)
-	})
-	if writes != 1 || !bytes.Equal(l.tc.written[before:], testRow2PubRelFrame(seed.pi)) {
-		t.Fatalf("S6: the redelivery entered its write %d times and the wire carries %x, want one PUBREL",
-			writes, l.tc.written[before:])
-	}
-	e.c.mqttProcessPubComp(seed.pi)
-	l.awaitEnded(t, seed.pi, seed.subject, "S6")
 }
 
 // s8 is ONE retained QoS 2 exchange carrying S8 then S7: the client's PUBREC emits the PUBREL, which
 // enters its write and is refused by the client's Maximum Packet Size, then a re-emission executes
-// the next acquisition, and the client's ONE PUBCOMP ends the exchange (issue #118, as in s6).
+// the next acquisition, and the client's ONE PUBCOMP ends the exchange. The refused attempt's unit was
+// given back (issue #118), so that one PUBCOMP is all the identifier owes.
 func (l *testLongLived) s8(t *testing.T, first bool) {
 	t.Helper()
 	e := l.e
@@ -535,7 +482,7 @@ func testExecCellEnv(t *testing.T, clientID string) (*testInflightEnv, *testFram
 	testStampAcceptedConnection(t, e)
 	// JetStream's confirmation of a source acknowledgement, and nothing else: every source sequence
 	// here names a message that was never stored, which no consumer delivery can confirm, so without
-	// the seam each PUBREC waits out the confirmation timeout and retires its source instead. The
+	// the seam each PUBACK waits out the confirmation timeout and retires its source instead. The
 	// HandBack gate still runs first (confirmInflightSourceAckFor).
 	e.asm.mu.Lock()
 	e.asm.testInflightSourceAck = func(string) error { return nil }
@@ -544,7 +491,7 @@ func testExecCellEnv(t *testing.T, clientID string) (*testInflightEnv, *testFram
 }
 
 // TestALongLivedConnectionRetainsNoTransmissionHistory drives complete exchanges of the repeated
-// execution schedules (S1, S2, S3, S4, S5, S7) on ONE connection, phase 1 then a further, ten times
+// execution schedules (S1, S2, S3, S4, S7) on ONE connection, phase 1 then a further, ten times
 // longer phase 2, and requires that every exchange ends with nothing left for its identifier and
 // that nothing reachable from the connection and its session is longer after phase 2 than after
 // phase 1.
@@ -552,9 +499,9 @@ func TestALongLivedConnectionRetainsNoTransmissionHistory(t *testing.T) {
 	testLongLivedRun(t, "f105-longlived", (*testLongLived).iteration)
 }
 
-// TestALongLivedConnectionEndsRefusedPubRelsWithOnePubComp is the same for S6 and S8, the
-// schedules that end an entered PUBREL unwritten and then complete with ONE PUBCOMP: before issue #118 each
-// refusal left a send hold {no token, no action, pubCompOwed 1}, two per round, 220 after 110.
+// TestALongLivedConnectionEndsRefusedPubRelsWithOnePubComp is the same for S8, the schedule that ends
+// an entered PUBREL unwritten and then completes with ONE PUBCOMP: before issue #118 each refusal left a
+// send hold {no token, no action, pubCompOwed 1}.
 func TestALongLivedConnectionEndsRefusedPubRelsWithOnePubComp(t *testing.T) {
 	testLongLivedRun(t, "f116-longlived", (*testLongLived).refusedIteration)
 }
@@ -617,11 +564,11 @@ var testLongLivedBoundedContainers = map[string]int{
 
 // THE COMPLETION BARRIER. Every driven call has returned; what may still be running is an
 // asynchronous continuation one of them started, and each is waited on through its OWN completion
-// signal before a sample is taken. The driven calls are those of S1-S8: the PUBLISH section
+// signal before a sample is taken. The driven calls are those of the schedules: the PUBLISH section
 // (beginSendLocked, acquirePublishAction, recordSendIntent, mqttEnqueuePreparedPublishMsgTo,
 // endPublishSend), the PUBREL acquisition, entry, write and drain (mqttAcquirePubRelAction,
-// enterPubRelWriteLocked, mqttWriteAuthorizedPubRel, startActionDrain), mqttDeliverPubRelCb, the
-// retained replay (replayDurableItem) and its PUBREC emission (emitRetainedPubRel ->
+// enterPubRelWriteLocked, mqttWriteAuthorizedPubRel, startActionDrain), the
+// retained replay (replayDurableItem) and its PUBREC emission (queuePubRel ->
 // emitRetainedPubRelOnce), and the PUBACK / PUBREC / PUBCOMP handlers. The continuations they reach:
 //
 //   - outbound_source_completion.go:459, the terminal retry (time.AfterFunc), armed by
@@ -649,20 +596,12 @@ var testLongLivedBoundedContainers = map[string]int{
 //     indeterminate: it queues a paced retry in sess.custodyRetry and the dispatcher can exit
 //     with the retry still due later, again with no goroutine and no hint left: done when
 //     sess.custodyRetry is empty.
-//   - retained_terminal_cleanup.go:115 (a terminal slot over a live source),
-//     pubrel_action.go:1355 / :1423 / :1822 (action reconcile, owed materialization), inflight_register.go:7502 (an unresolved PUBLISH drain), pubrel_intent_resolution.go:55
-//     (an unresolved PUBREC intent), pubcomp_completion.go:136 (an owed PUBCOMP completion),
-//     outbound_disposal.go:263 (a disposal), outbound_pubrel_rematerialize.go:160 (a missing
-//     canonical), outbound_retained_replay.go:236 / :302 / :320 (an owed retained emission, close or
-//     abandonment): each is armed only on a failed, refused or unresolved step, and each registers
-//     itself before arming — sess.retainedCleanups, s.owedActions, s.owedDrains, s.owedIntents,
-//     sess.pubCompOwed, sess.disposals / s.owedDisposals, sess.retainedDriver.owed / .abandons —
-//     so the registries reading empty is the evidence none is outstanding.
-//   - the endPublishSend / finishActionAndWake wake (pubrel_action.go:3026
-//     wakePubRelRedriveIfClear) runs synchronously inside the driven call and acts only on a
-//     registered redrive waiter (sess.pubRelRedrive, required empty); the PUBREL consumer has no
-//     delivery subscription (testReadyForRealPubRelDelivery), so no NAK it could send re-enters
-//     the delivery callback.
+//   - the continuations armed only on a failed, refused or unresolved step (an action reconcile, an
+//     unresolved PUBLISH drain, an unresolved PUBREC intent, an owed PUBCOMP completion, a disposal,
+//     an owed retained emission, close or abandonment): each registers itself before arming, in
+//     s.owedActions, s.owedDrains, s.owedIntents, sess.pubCompOwed, sess.disposals /
+//     s.owedDisposals, sess.retainedDriver.owed / .abandons, so the registries reading empty is the
+//     evidence none is outstanding.
 //
 // Every other `go` / time.AfterFunc site in the package is on a path no driven call reaches —
 // CONNECT, takeover, resume and recovery, Will, session expiry, shutdown, the shared group, the
@@ -676,8 +615,7 @@ func (l *testLongLived) awaitQuiescent(t *testing.T, phase string) {
 		var why []string
 		for name, n := range map[string]int{
 			"sess.terminalRetries": len(sess.terminalRetries), "sess.terminalSources": len(sess.terminalSources),
-			"sess.retainedCleanups": len(sess.retainedCleanups), "sess.custodyHints": len(sess.custodyHints),
-			"sess.pubRelRedrive": len(sess.pubRelRedrive), "sess.pubCompOwed": len(sess.pubCompOwed),
+			"sess.custodyHints": len(sess.custodyHints), "sess.pubCompOwed": len(sess.pubCompOwed),
 			"sess.disposals": len(sess.disposals), "sess.srcAckOwed": len(sess.srcAckOwed),
 			"sess.releaseOwed": len(sess.releaseOwed), "sess.custodyRetry": len(sess.custodyRetry),
 		} {
@@ -709,7 +647,6 @@ func (l *testLongLived) awaitQuiescent(t *testing.T, phase string) {
 			"s.owedIntents":   func() int { s.owedIntentsMu.Lock(); defer s.owedIntentsMu.Unlock(); return len(s.owedIntents) },
 			"s.owedDisposals": func() int { s.owedDisposalsMu.Lock(); defer s.owedDisposalsMu.Unlock(); return len(s.owedDisposals) },
 			"s.owedActions":   func() int { s.owedActionsMu.Lock(); defer s.owedActionsMu.Unlock(); return len(s.owedActions) },
-			"s.owedRetained":  func() int { s.owedRetainedMu.Lock(); defer s.owedRetainedMu.Unlock(); return len(s.owedRetained) },
 		} {
 			if v := n(); v != 0 {
 				why = append(why, fmt.Sprintf("%s=%d", name, v))
@@ -850,13 +787,13 @@ func (h *testEnteredHolder) capture(sess *mqttSession, pi uint16, lin string, ac
 	h.held = act
 }
 
-// requireRefusedAfterEntry is what both single-shot tests assert once the production call returned:
+// requireRefusedAfterEntry is what the single-shot test asserts once the production call returned:
 // entry happened once, nothing reached the wire, the EXACT holder's cell is ABANDONED at the
 // acquisition's key, its action and token drained on the store, and the attempt's PUBCOMP unit was
 // given back (issue #118): the refusal is a provably prevented write, so no PUBCOMP is owed for it.
 //
 // NOT asserted: that the identifier is free. The exchange is still at pubrel_ready and its PUBREL
-// is still owed, so the identifier stays the exchange's; s6 and s8 carry it on to its PUBCOMP.
+// is still owed, so the identifier stays the exchange's; s8 carries it on to its PUBCOMP.
 func (h *testEnteredHolder) requireRefusedAfterEntry(t *testing.T, e *testInflightEnv, tc *testFrameConn,
 	subject, gen, lin string, acq uint64) {
 	t.Helper()
@@ -892,29 +829,6 @@ func (h *testEnteredHolder) requireRefusedAfterEntry(t *testing.T, e *testInflig
 	if owed != 0 {
 		t.Fatalf("the size-refused attempt kept %d PUBCOMP unit(s) on %d: nothing was emitted, so none is owed", owed, pi)
 	}
-}
-
-// S6. An ordinary PUBREL delivered through mqttDeliverPubRelCb enters its write and is refused by
-// the client's Maximum Packet Size before consuming its acquisition: relinquish records the exact
-// holder's acquisition ABANDONED, nothing is written, and the action drains.
-func TestAnEnteredPubRelRefusedBySizeIsAbandonedOnItsHolder(t *testing.T) {
-	e, tc := testExecCellEnv(t, "f105-s6-size")
-	seed := testSeedRealPubRelReady(t, e)
-	gen := testRow2Gen(e)
-	_, cur, _ := testRow2Ref(t, e, seed.subject)
-	lin, acq := cur.Lin, cur.Acq+1
-	if n := len(testRow2PubRelFrame(seed.pi)); n <= 3 {
-		t.Fatalf("the fixture's limit must be below the %d-byte PUBREL", n)
-	}
-
-	var h testEnteredHolder
-	restore := setMQTTTestPubRelWriteBlock(func() { h.capture(e.sess, seed.pi, lin, acq, nil) })
-	prev := testLongLivedMaxPacketSize(e.c, 3)
-	testDeliverPubRelAs(t, e, seed.pi, seed.reply(1), seed.nonce)
-	testLongLivedMaxPacketSize(e.c, prev)
-	restore()
-
-	h.requireRefusedAfterEntry(t, e, tc, seed.subject, gen, lin, acq)
 }
 
 // S8. A retained exchange's PUBREL, emitted through emitRetainedPubRelOnce by the client's PUBREC,

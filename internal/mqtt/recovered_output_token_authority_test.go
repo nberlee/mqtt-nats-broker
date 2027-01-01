@@ -33,7 +33,7 @@ import (
 func testAcquireLeaving(t *testing.T, f *testWithdrawFix) mqttSendToken {
 	t.Helper()
 	f.e.bind()
-	tok := f.e.openSection(t, f.pi, testRealPubRelSrcDur, f.sseq)
+	tok := f.e.openSection(t, f.pi, testSharedSrcDur, f.sseq)
 	if !f.e.sess.acquirePublishAction(f.e.c, f.pi, &tok) {
 		t.Fatalf("fixture: A's section must acquire the output token for %d", f.pi)
 	}
@@ -74,7 +74,7 @@ func requireRecoveredPossiblyAttempted(t *testing.T, label string, f *testWithdr
 // by nonce and nothing is restored.
 func TestRecoveredTokenWithVerdictAndStandingMarkerIsRestored(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-mf2a", 2)
+	f := testWithdrawAdmitted(t, "f088-mf2a", 1)
 	tok := testAcquireLeaving(t, f)
 	f.e.sess.mu.Lock()
 	staged := f.e.sess.stageVoidVerdictLocked(mqttTestLicenceLocked(f.e.sess, nil), f.nonce)
@@ -109,12 +109,12 @@ func TestRecoveredTokenWithVerdictAndStandingMarkerIsRestored(t *testing.T) {
 // drop-consumed and nothing is restored.
 func TestRecoveredTokenOverLostSourceIsRestored(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-mf2b", 2)
+	f := testWithdrawAdmitted(t, "f088-mf2b", 1)
 	tok := testAcquireLeaving(t, f)
-	if ci, err := f.e.asm.jsa.lookupConsumer(mqttStreamName, testRealPubRelSrcDur); err != nil || ci == nil {
+	if ci, err := f.e.asm.jsa.lookupConsumer(mqttStreamName, testSharedSrcDur); err != nil || ci == nil {
 		t.Fatalf("fixture: the source consumer must exist before it is deleted: %v", err)
 	}
-	if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, testRealPubRelSrcDur, false, mqttDeleteForeground); err != nil {
+	if _, err := f.e.asm.jsa.deleteConsumer(mqttStreamName, testSharedSrcDur, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("fixture: deleting the source consumer: %v", err)
 	}
 	p := testResumeOnPeerComplete(t, f, "node2-mf2b")
@@ -130,7 +130,7 @@ func TestGenuineMarkerStandingCancellationStaysFenced(t *testing.T) {
 	t.Parallel()
 	t.Run("recovery", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f088-wstand-rec", 2)
+		f := testWithdrawAdmitted(t, "f088-wstand-rec", 1)
 		if cur, _ := f.register(t); cur == nil || cur.ActionToken != _EMPTY_ {
 			t.Fatalf("fixture: the register must carry no output token, got %+v", cur)
 		}
@@ -154,14 +154,14 @@ func TestGenuineMarkerStandingCancellationStaysFenced(t *testing.T) {
 	})
 	t.Run("fence", func(t *testing.T) {
 		t.Parallel()
-		f := testWithdrawAdmitted(t, "f088-wstand-fence", 2)
+		f := testWithdrawAdmitted(t, "f088-wstand-fence", 1)
 		f.e.bind()
 		f.e.sess.mu.Lock()
 		ent := f.e.sess.pendingPublish[f.pi]
 		sendable := ent != nil && ent.acts() && ent.markerSeq != 0 && ent.sendNonce == _EMPTY_
 		staged := f.e.sess.stageVoidVerdictLocked(mqttTestLicenceLocked(f.e.sess, nil), f.nonce)
 		f.e.sess.c = f.e.c
-		_, opened := f.e.sess.beginSendLocked(f.e.c, f.pi, testRealPubRelSrcDur, f.sseq)
+		_, opened := f.e.sess.beginSendLocked(f.e.c, f.pi, testSharedSrcDur, f.sseq)
 		f.e.sess.mu.Unlock()
 		if !sendable || !staged {
 			t.Fatalf("fixture: an acting, marker-standing entry and a staged verdict are required (sendable %v staged %v)",
@@ -189,7 +189,7 @@ func TestGenuineMarkerStandingCancellationStaysFenced(t *testing.T) {
 // removal; when false the token still stands on return, and endHolder ends it.
 func testRecoveredUntracked(t *testing.T, clientID string, drainHolder bool) (*testWithdrawFix, *testPeer, mqttPending, func()) {
 	t.Helper()
-	f := testWithdrawAdmitted(t, clientID, 2)
+	f := testWithdrawAdmitted(t, clientID, 1)
 	tok := testAcquireLeaving(t, f)
 	p := testResumeOnPeerComplete(t, f, "node2-"+clientID)
 	requireRecoveredPossiblyAttempted(t, "fixture", f, p)
@@ -245,9 +245,9 @@ func TestForkUnionResurrectedVerdictIsRetiredAgain(t *testing.T) {
 	e := testNewRejectionEnv(t, cid)
 	e.dropPersistObservations(t, e.idHash)
 	testReadyForRealPubRelDelivery(t, e.testInflightEnv)
-	f := testWithdrawAdmitMore(t, e.testInflightEnv, testRealPubRelSrcSeq, 2)
+	f := testWithdrawAdmitMore(t, e.testInflightEnv, testSharedSrcSeq, 1)
 	e.testInflightEnv.bind()
-	e.transmit(t, f.pi, testRealPubRelSrcDur, f.sseq, true)
+	e.transmit(t, f.pi, testSharedSrcDur, f.sseq, true)
 	if f.markerStands() {
 		t.Fatal("fixture: the transmission must have consumed the unsent marker")
 	}
@@ -325,10 +325,10 @@ func TestForkUnionResurrectedVerdictIsRetiredAgain(t *testing.T) {
 }
 
 // W-ACKRT. A RECOVERED possible attempt removed UNANSWERED installs the allocation-bound AckRoute
-// (its evidence is PossiblyAttempted, fix I), and the client's late refused PUBREC completes the exchange
+// (its evidence is PossiblyAttempted, fix I), and the client's late PUBACK completes the exchange
 // through the resolver.
 //
-// Mutation M-F5 (installAckRouteForRemovalLocked returns false): no binding, the refused PUBREC completes
+// Mutation M-F5 (installAckRouteForRemovalLocked returns false): no binding, the PUBACK completes
 // nothing and the exchange stays at Publish.
 func TestRecoveredPossibleAttemptUnansweredRemovalRoutesLateAck(t *testing.T) {
 	t.Parallel()
@@ -336,12 +336,12 @@ func TestRecoveredPossibleAttemptUnansweredRemovalRoutesLateAck(t *testing.T) {
 	if b := testPeerBinding(p, f.gen, f.pi); b == nil || b.role != mqttAckRoleAckRoute || b.ev.lin != f.lin {
 		t.Errorf("the unanswered removal of a recovered possible attempt must install its AckRoute, got %+v", b)
 	}
-	if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
-		t.Fatalf("refused PUBREC on B: %v", err)
+	if err := p.c.mqttProcessPubAck(f.pi); err != nil {
+		t.Fatalf("PUBACK on B: %v", err)
 	}
-	testCustodyEventually(t, "the late refused PUBREC ends the exchange through the AckRoute", func() bool {
+	testCustodyEventually(t, "the late PUBACK ends the exchange through the AckRoute", func() bool {
 		x := f.exchange(t)
-		return x != nil && x.Phase == mqttExchangeRejected
+		return x != nil && x.Phase == mqttExchangeTerminal
 	})
 }
 
@@ -385,10 +385,10 @@ func TestRecoveredPossibleAttemptAckRouteVetoes(t *testing.T) {
 	}
 	// The lineage ENDS, and no AckRoute is installed for it again.
 	endHolder()
-	if err := p.c.mqttProcessPubRec(f.pi, mqttReasonUnspecifiedError); err != nil {
-		t.Fatalf("refused PUBREC on B: %v", err)
+	if err := p.c.mqttProcessPubAck(f.pi); err != nil {
+		t.Fatalf("PUBACK on B: %v", err)
 	}
-	testCustodyEventually(t, "the refused PUBREC ends the lineage", func() bool {
+	testCustodyEventually(t, "the PUBACK ends the lineage", func() bool {
 		p.sess.mu.Lock()
 		defer p.sess.mu.Unlock()
 		return p.sess.custody.lineageEnded(f.gen, f.lin)

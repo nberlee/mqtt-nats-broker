@@ -224,18 +224,10 @@ func TestConversionRefusesWhenTheMembershipIsNotZero(t *testing.T) {
 // neither restored nor released. The un-convert runs first so the existing
 // classification can see it.
 //
-// This is the UNIT half of that guarantee, and it complements rather than replaces
-// TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable, which drives the same
-// ordering through a real client and a real rollback. Keeping both is deliberate: this one
-// states the map contract in isolation, so a future reader can see what the ordering is
-// FOR without reconstructing a four-way schedule.
-//
-// A note worth keeping, because it cost a review round: this test was briefly the ONLY
-// coverage, on the mistaken ground that a consumer created by the packet could never hold
-// a transmitted delivery. The subscription barrier does not give that — wait blocks only
-// for SUBSCRIBEs already in flight when it sampled, so a publisher that sampled earlier
-// can land its store mid-packet. The end-to-end test exists because the population is
-// real.
+// This is the UNIT half of that guarantee: it states the map contract in isolation. The end-to-end
+// half is TestMQTTQoS0DowngradeRollbackKeepsTheConsumerLive, a converted consumer the packet did not
+// create. One the packet itself created has nothing started on it to convert for: its offers are
+// withheld until the packet commits (TestMQTTQoS0DowngradeRollbackReleasesAPacketCreatedDurable).
 func TestUnconvertRestoresAConvertedConsumerBeforeRollbackEnumerates(t *testing.T) {
 	t.Parallel()
 	_, c, sess, _ := drainTestSession(t, "qos0-unconvert")

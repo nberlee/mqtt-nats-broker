@@ -55,31 +55,26 @@ func testRequireHolds(t *testing.T, jsa *mqttJSA, x *mqttOutboundExchange, stand
 // releases nothing. The index names exactly what admission took.
 func TestAckEndingLeavesItsHoldsOwed(t *testing.T) {
 	for name, tc := range map[string]struct {
-		qos   byte
 		incs  []string
 		steps []mqttExchangePhase
 		ended bool
 	}{
-		"QoS 1 PUBACK":               {1, []string{"inc-src"}, []mqttExchangePhase{mqttExchangeTerminal}, true},
-		"QoS 2 PUBREC then PUBCOMP":  {2, []string{"inc-src", "inc-rel"}, []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminal}, true},
-		"QoS 2 refused PUBREC":       {2, []string{"inc-src", "inc-rel"}, []mqttExchangePhase{mqttExchangeRejected}, true},
-		"QoS 2 PUBREC only":          {2, []string{"inc-src", "inc-rel"}, []mqttExchangePhase{mqttExchangePubRecObserved}, false},
-		"QoS 2 pending drain":        {2, []string{"inc-src", "inc-rel"}, []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain}, false},
-		"QoS 2 pending drain, drain": {2, []string{"inc-src", "inc-rel"}, []mqttExchangePhase{mqttExchangePubRecObserved, mqttExchangeTerminalPendingDrain, mqttExchangeTerminal}, true},
+		"QoS 1 PUBACK":            {[]string{"inc-src"}, []mqttExchangePhase{mqttExchangeTerminal}, true},
+		"QoS 1 PUBACK, two holds": {[]string{"inc-src", "inc-src2"}, []mqttExchangePhase{mqttExchangeTerminal}, true},
+		"QoS 1 unanswered":        {[]string{"inc-src"}, nil, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, done := testNewEnv(t, "f105-holds-"+strings.ReplaceAll(strings.ToLower(name), " ", "-"))
 			defer done()
 			e.bootstrap(t, "txn-1")
-			testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-			testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
-			nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, tc.qos, tc.incs...)
+			var want []mqttExchangeHold
+			for _, inc := range tc.incs {
+				testPlantResource(t, e, inc, mqttResourceSourceConsumer)
+				want = append(want, mqttExchangeHold{Inc: inc, Role: mqttRoleSourceReplay})
+			}
+			nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, tc.incs...)
 
 			x, _ := testLoadExchange(t, e, testGen, nonce)
-			want := []mqttExchangeHold{{Inc: "inc-src", Role: mqttRoleSourceReplay}}
-			if tc.qos == 2 {
-				want = append(want, mqttExchangeHold{Inc: "inc-rel", Role: mqttRoleCanonicalPubRel})
-			}
 			if !mqttHoldsEqual(x.Holds, want) {
 				t.Fatalf("admission indexed holds %v, want %v", x.Holds, want)
 			}
@@ -126,29 +121,52 @@ func TestAckEndingLeavesItsHoldOwed(t *testing.T) {
 	testRequireHolds(t, &e.asm.jsa, end, true)
 }
 
-// T1, through a real session: a proven-unsent withdrawal releases the obligation's holds, and an
+// T1: a proven-unsent withdrawal releases the obligation's holds in its own batch, and an
 // abandonment — which is not an ending — releases nothing.
 func TestWithdrawalReleasesAndAbandonmentKeepsTheHolds(t *testing.T) {
-	t.Parallel()
-	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-	for _, qos := range []byte{2} {
-		f := testWithdrawAdmitted(t, "holds-withdraw-q"+string('0'+qos), qos)
-		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), true)
-		if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil).removed == nil {
-			t.Fatalf("QoS %d: the disposal found no entry to remove", qos)
-		}
-		f.requireWithdrawnAndGone(t)
-		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), false)
+	admitted := func(t *testing.T, id string) (*testOutboundEnv, *mqttOutboundAuthority, string, *mqttInflightRecord, string) {
+		e, done := testNewEnv(t, id)
+		t.Cleanup(done)
+		auth, _ := e.bootstrap(t, "txn-1")
+		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+		nonce, subj, reg, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+		x, _ := testLoadExchange(t, e, testGen, nonce)
+		testRequireHolds(t, &e.asm.jsa, x, true)
+		return e, auth, nonce, reg, subj
 	}
-	// An ordinary delivery is QoS 2: an ordinary QoS 1 one takes the fast path and no register.
-	for _, qos := range []byte{2} {
-		f := testAbandonAdmitted(t, "holds-abandon-q"+string('0'+qos), qos)
-		f.deny()
-		f.requireAbandoned(t)
+	t.Run("withdrawal", func(t *testing.T) {
+		e, auth, nonce, reg, subj := admitted(t, "f105-holds-withdraw")
+		if _, err := e.asm.jsa.opWithdrawUnsent(&mqttWithdrawUnsentRequest{
+			ID: e.id, Epoch: e.epoch, Txn: mqttNewInflightNonce(), Op: "op-withdraw", Gen: testGen,
+			Subject: subj, Nonce: reg.Nonce, Lin: reg.Lin,
+			Licence: mqttEntitlementLicence(mqttOutboundEntitlement{Gen: auth.Gen, Tenure: auth.Tenure}, true),
+		}); err != nil {
+			t.Fatalf("the withdrawal was refused: %v", err)
+		}
+		x, _ := testLoadExchange(t, e, testGen, nonce)
+		if x.Phase != mqttExchangeWithdrawnUnsent {
+			t.Fatalf("the unsent obligation reads phase %d, want WithdrawnUnsent (%d)", x.Phase, mqttExchangeWithdrawnUnsent)
+		}
+		testRequireHolds(t, &e.asm.jsa, x, false)
+	})
+	t.Run("abandonment", func(t *testing.T) {
+		e, auth, nonce, reg, subj := admitted(t, "f105-holds-abandon")
+		if _, err := e.asm.jsa.opAbandonDeniedDelivery(&mqttAbandonDeliveryRequest{
+			ID: e.id, Epoch: e.epoch, Txn: mqttNewInflightNonce(), Op: "op-abandon", VettedAcq: reg.Acq,
+			Evidence: mqttDenyEvidence{Gen: auth.Gen, Tenure: auth.Tenure, Subject: subj, Dur: reg.Dur, Seq: reg.Seq,
+				Nonce: reg.Nonce, Lin: reg.Lin, PI: reg.PI, Reason: mqttAbandonReasonACLDeny,
+				Reply: testInflightAckSubject(reg.Dur, reg.Seq, 2)},
+		}); err != nil {
+			t.Fatalf("the abandonment was refused: %v", err)
+		}
 		// THE ABANDONMENT SUCCEEDED and the edges are untouched: a refusal alone would hide a
 		// release on DeliveryAbandoned (M4).
-		testRequireHolds(t, &f.e.asm.jsa, f.exchange(t), true)
-	}
+		x, _ := testLoadExchange(t, e, testGen, nonce)
+		if x.Phase != mqttExchangeDeliveryAbandoned {
+			t.Fatalf("the exchange stands at phase %d, want DeliveryAbandoned", x.Phase)
+		}
+		testRequireHolds(t, &e.asm.jsa, x, true)
+	})
 }
 
 // testHoldsLegitEnding composes a legitimate terminal ending of a QoS 1 obligation holding
@@ -221,7 +239,7 @@ func TestEndingWithoutReleaseIsRefused(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		err := testReleaseDependency(t, e, "inc-src", nonce, "txn-rel")
 		refused(t, err, "does not move that obligation into an ending")
 	})
@@ -233,10 +251,10 @@ func TestEndingWithoutReleaseIsRefused(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		x, xSeq := testLoadExchange(t, e, testGen, nonce)
 		ended := *x
-		ended.Phase = mqttExchangeRejected
+		ended.Phase = mqttExchangeTerminal
 		b, _ := json.Marshal(&ended)
 		msg, hdr := mqttFrameBatchWrite(xSeq, b, _EMPTY_, 0, false)
 		if _, err := e.asm.jsa.storeMsg(mqttExchangeSubject(getHash(e.id), testGen, nonce), hdr, msg); err != nil {
@@ -283,7 +301,7 @@ func TestEndingWithoutReleaseIsRefused(t *testing.T) {
 		},
 		"a release of an obligation this batch does not end": func(t *testing.T, e *testOutboundEnv, tr *mqttAuthorityTransition, i int) {
 			// A second obligation on the same resource; drop ITS edge too, under this ending.
-			other := testAdmitOn(t, e, "txn-adm-other", 8, "inc-src")
+			other, _, _, _ := testAdmitQoS(t, e, "txn-adm-other", 8, 1, "inc-src")
 			r, seq := testBoundaryLoadResource(t, e, "inc-src")
 			var keep []mqttResourceEdge
 			for _, d := range r.Deps {
@@ -339,7 +357,7 @@ func TestHoldsMatchAdmittedEdges(t *testing.T) {
 			x.Holds = append(x.Holds, mqttExchangeHold{Inc: "inc-ghost", Role: mqttRoleSourceReplay})
 		},
 		"wrong role": func(x *mqttOutboundExchange) {
-			x.Holds = []mqttExchangeHold{{Inc: "inc-src", Role: mqttRoleCanonicalPubRel}}
+			x.Holds = []mqttExchangeHold{{Inc: "inc-src", Role: mqttRoleRetainedMaterial}}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -376,15 +394,15 @@ func TestHoldsMatchAdmittedEdges(t *testing.T) {
 		defer done()
 		e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		testPlantResource(t, e, "inc-rel", mqttResourcePubRelConsumer)
-		nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-src", "inc-rel")
+		testPlantResource(t, e, "inc-src2", mqttResourceSourceConsumer)
+		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src", "inc-src2")
 		cur, curSeq := testLoadExchange(t, e, testGen, nonce)
 		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-		tr, err := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-pr", "op-pr", cur, curSeq, mqttExchangePubRecObserved)
+		tr, err := mqttAdvanceExchangeTransition(al.rec, al.seq, "txn-pa", "op-pa", cur, curSeq, mqttExchangeTerminal)
 		if err != nil {
 			t.Fatal(err)
 		}
-		tr = testWithSlotMember(t, &e.asm.jsa, tr, testGen, nonce, mqttExchangePubRecObserved)
+		tr = testWithSlotMember(t, &e.asm.jsa, tr, testGen, nonce, mqttExchangeTerminal)
 		var x mqttOutboundExchange
 		_ = json.Unmarshal(tr.Extra[0].body, &x)
 		x.Holds = x.Holds[:1]
@@ -430,31 +448,31 @@ func TestEndingBatchCarriesNoUnrelatedResource(t *testing.T) {
 		}
 	})
 	t.Run("withdraw", func(t *testing.T) {
-		f := testWithdrawAdmitted(t, "holds-h2-withdraw", 2)
-		jsa := &f.e.asm.jsa
-		id, epoch := f.e.sess.id, f.e.asm.sessStreamEpoch
-		other := &mqttOutboundResource{ID: id, Epoch: epoch, Gen: f.gen, Inc: "inc-other",
-			Kind: mqttResourceSourceConsumer, Name: "$MQTT_inc-other", State: mqttResourceLive,
-			Prov: mqttProvisioningPending, Deps: []mqttResourceEdge{}, ProvTenure: "prov-t0"}
-		b, _ := json.Marshal(other)
-		msg, hdr := mqttFrameBatchWrite(0, b, _EMPTY_, 0, false)
-		if _, err := jsa.storeMsg(mqttResourceSubject(getHash(id), f.gen, "inc-other"), hdr, msg); err != nil {
-			t.Fatal(err)
-		}
+		e, done := testNewEnv(t, "f105-holds-h2-withdraw")
+		defer done()
+		auth, _ := e.bootstrap(t, "txn-1")
+		jsa := &e.asm.jsa
+		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+		testPlantUnsealedResource(t, e, "inc-other", mqttResourceSourceConsumer)
+		_, subj, reg, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		var refusal error
 		hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 			if tr.Attempt.Kind == mqttTransitionWithdrawUnsent {
-				tr.Extra = append(tr.Extra, testSealMember(t, jsa, id, epoch, f.gen, "inc-other"))
+				tr.Extra = append(tr.Extra, testSealMember(t, jsa, e.id, e.epoch, testGen, "inc-other"))
 				_, refusal = send()
 				return 0, refusal
 			}
 			return send()
 		}
 		jsa.testTransitionCommit.Store(&hook)
-		f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil)
+		_, _ = jsa.opWithdrawUnsent(&mqttWithdrawUnsentRequest{
+			ID: e.id, Epoch: e.epoch, Txn: mqttNewInflightNonce(), Op: "op-withdraw", Gen: testGen,
+			Subject: subj, Nonce: reg.Nonce, Lin: reg.Lin,
+			Licence: mqttEntitlementLicence(mqttOutboundEntitlement{Gen: auth.Gen, Tenure: auth.Tenure}, true),
+		})
 		jsa.testTransitionCommit.Store(nil)
 		testRequireRefusal(t, refusal, "a resource member is an edge change")
-		if r, _, _ := jsa.loadOutboundResource(id, epoch, f.gen, "inc-other"); r.Prov == mqttProvisioningSealed {
+		if r, _, _ := jsa.loadOutboundResource(e.id, e.epoch, testGen, "inc-other"); r.Prov == mqttProvisioningSealed {
 			t.Fatal("a withdrawal batch sealed an unrelated resource")
 		}
 	})

@@ -103,17 +103,11 @@ func TestARetainedSourceMayNotFabricateADelivery(t *testing.T) {
 
 // TestACanonicalReferenceIsAKindNotAValue pins the second union.
 //
-// An ordinary exchange's release lives on $MQTT_out at a sequence; a retained one has no such
-// consumer, so its canonical record lives at a unique exchange-specific subject on
-// the $MQTT.inflight. space. Those are different KINDS of reference, and the identity beside the in-flight
-// subject is what makes the difference safe: a subject locates an ADDRESS, and this project has
-// been bitten before by treating an address as an identity.
+// An exchange's canonical PUBREL lives at a unique exchange-specific subject on the
+// $MQTT.inflight. space, and the identity beside that subject is what makes the reference safe: a
+// subject locates an ADDRESS, and this project has been bitten before by treating an address as an
+// identity.
 func TestACanonicalReferenceIsAKindNotAValue(t *testing.T) {
-	if err := mqttValidateCanonicalRef(&mqttCanonicalRef{
-		Kind: mqttCanonicalConsumer, Consumer: "$MQTT_pubrel", Seq: 3,
-	}); err != nil {
-		t.Fatalf("a consumer reference was refused: %v", err)
-	}
 	if err := mqttValidateCanonicalRef(&mqttCanonicalRef{
 		Kind: mqttCanonicalInflight, Subject: "$MQTT.inflight.ob.rel.x", Identity: "rel-1",
 	}); err != nil {
@@ -127,14 +121,9 @@ func TestACanonicalReferenceIsAKindNotAValue(t *testing.T) {
 			Kind: mqttCanonicalInflight, Subject: "$MQTT.inflight.ob.rel.x"},
 		"an in-flight reference with no subject": {
 			Kind: mqttCanonicalInflight, Identity: "rel-1"},
-		"an in-flight reference carrying consumer coordinates": {
-			Kind: mqttCanonicalInflight, Subject: "s", Identity: "rel-1",
-			Consumer: "$MQTT_pubrel", Seq: 3},
-		"a consumer reference carrying an in-flight subject": {
-			Kind: mqttCanonicalConsumer, Consumer: "c", Seq: 1, Subject: "s"},
-		"a consumer reference at sequence zero": {
-			Kind: mqttCanonicalConsumer, Consumer: "c"},
-		"a reference with no kind": {},
+		"a reference of a kind this broker does not write": {
+			Kind: "consumer", Subject: "$MQTT.inflight.ob.rel.x", Identity: "rel-1"},
+		"a reference with no kind": {Subject: "$MQTT.inflight.ob.rel.x", Identity: "rel-1"},
 	} {
 		if err := mqttValidateCanonicalRef(r); err == nil {
 			t.Fatalf("%s was accepted", name)
