@@ -369,6 +369,7 @@ func TestMQTTRestoreQoS0OverLiveConsumerCompletesQoS2ExchangeThroughPubComp(t *t
 
 	s = testRestartPreservingStore(t, s, o)
 
+	resumed := time.Now()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "q0r2"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
@@ -384,7 +385,8 @@ func TestMQTTRestoreQoS0OverLiveConsumerCompletesQoS2ExchangeThroughPubComp(t *t
 		t.Fatalf("the retransmission must reuse identifier %d, got %d", pi, rpi)
 	}
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, rpi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, rpi)
+	testReadPubRelPastRetransmissions(t, r, &testRetransmitted{qos: 2, pi: rpi, topic: "q0r/two/x",
+		payload: "payload", since: resumed, ackWait: o.MQTT.AckWait})
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, rpi)
 	testMQTTFlush(t, c, nil, r)
 	// PUBCOMP ends the last delivery the drain waited for.
@@ -410,6 +412,7 @@ func TestMQTTRestoreConvertedDrainIsPersistedAtQoSZero(t *testing.T) {
 	conn.c.Close()
 
 	s = testRestartPreservingStore(t, s, o)
+	resumed := time.Now()
 	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "q0rqz"}, o.MQTT.Host, o.MQTT.Port)
 	defer c.Close()
 	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, true)
@@ -441,7 +444,8 @@ func TestMQTTRestoreConvertedDrainIsPersistedAtQoSZero(t *testing.T) {
 		t.Fatalf("the retransmission must reuse identifier %d, got %d", pi, rpi)
 	}
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c, rpi)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r, rpi)
+	testReadPubRelPastRetransmissions(t, r, &testRetransmitted{qos: 2, pi: rpi, topic: "q0r/qz/x",
+		payload: "payload", since: resumed, ackWait: o.MQTT.AckWait})
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, rpi)
 }
 
@@ -772,6 +776,7 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 	conn.c.Close()
 
 	s = testRestartPreservingStore(t, s, o)
+	resumed := time.Now()
 	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "q0rmix"}, o.MQTT.Host, o.MQTT.Port)
 	defer c2.Close()
 	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
@@ -830,7 +835,8 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 
 	// The identifier stays owned, and the drain with it, until PUBCOMP.
 	testMQTTSendPIPacket(mqttPacketPubRec, t, c2, pi2)
-	testMQTTReadPIPacket(mqttPacketPubRel, t, r2, pi2)
+	testReadPubRelPastRetransmissions(t, r2, &testRetransmitted{qos: 2, pi: pi2, topic: "q0r/mix/b",
+		payload: "two", since: resumed, ackWait: o.MQTT.AckWait})
 	standing("before PUBCOMP", mqttQoS2WinReleased)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c2, pi2)
 	testAwaitDrainRetired(t, s, sess, dur)
