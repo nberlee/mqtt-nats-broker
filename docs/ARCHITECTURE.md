@@ -8470,7 +8470,10 @@ discard's WITHDRAWAL instead (below). So the untrack is not the moment the ident
 becomes free: the delete can be refused by the freshness fence when a peer acquired or
 rewrote the slot, or it can fail. The two sites therefore share ONE removal,
 `dropProvenUnsentEntryFor`, which installs the exclusion under the same lock as the
-untrack for a register-backed entry and discharges it only on a confirmed absence. The
+untrack for a register-backed entry and discharges it only on a confirmed absence.
+Message Expiry decides before that lock and outside it, so the removal asks again: an
+allocation that may have been sent since is kept, because the client may hold it and its
+next offer would otherwise be acknowledged without being sent. The
 population that arrives holding a register is the RECOVERED never-transmitted entry,
 restored as a live source and disposed of on a later delivery — which recovery's own
 exclusions cannot cover, because at recovery time nothing was removed.
