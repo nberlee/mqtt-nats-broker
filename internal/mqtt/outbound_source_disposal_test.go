@@ -68,51 +68,26 @@ func testResourceMember(t *testing.T, e *testOutboundEnv, r *mqttOutboundResourc
 	return mqttTransitionMember{subj: mqttResourceSubject(getHash(e.id), r.Gen, r.Inc), expect: seq, body: b}
 }
 
-// T4: an admission and a disposal contend on the resource record, in both orders.
-func TestDisposalRequestFencesAdmission(t *testing.T) {
-	t.Run("disposal first refuses the admission at the boundary", func(t *testing.T) {
+// T4: a disposal decision ends a consumer's use, licenses its retirement and is never taken back.
+func TestDisposalDecisionEndsAConsumersUse(t *testing.T) {
+	t.Run("a disposed consumer is not ready for use", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-disp-t4a")
 		defer done()
 		auth, _ := e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 		testRequestDisposal(t, e, auth, "inc-src", "txn-disp")
-		// THROUGH THE OPERATION, which composes the edge without consulting the decision: the
-		// refusal is the boundary's (M6).
-		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-		_, err := e.asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
-			ID: e.id, Epoch: e.epoch, Txn: "txn-adm", Op: "op-adm", Gen: al.rec.Gen, Tenure: al.rec.Tenure,
-			Register: freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1, Nonce: mqttNewInflightNonce(),
-			}),
-			Deps: []mqttAdmitDependency{{Inc: "inc-src", Role: mqttRoleSourceReplay}},
-		})
-		testRequireRefusal(t, err, "admits no new obligation")
-		testRequireDeps(t, e, "inc-src")
-		// And readiness says so too, before any batch.
 		if rerr := testReadyForUse(&e.asm.jsa, e.id, e.epoch, testGen, "inc-src"); rerr == nil {
 			t.Fatal("a disposed consumer was reported ready for use")
 		}
 	})
-	t.Run("admission first holds the retirement until its ending", func(t *testing.T) {
+	t.Run("a disposed consumer is retired with its name", func(t *testing.T) {
 		e, done := testNewEnv(t, "f105-disp-t4b")
 		defer done()
 		auth, _ := e.bootstrap(t, "txn-1")
 		testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-		nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
 		testRequestDisposal(t, e, auth, "inc-src", "txn-disp")
-		if _, err := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth-early", "op-a", testGen, "inc-src"); err == nil {
-			t.Fatal("a disposed consumer was authorized while an obligation still holds it")
-		}
-		if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
-			t.Fatalf("ending the obligation was refused: %v", err)
-		}
-		// The acknowledgement ending leaves its hold release-owed: still held until released.
-		if _, err := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth-owed", "op-a", testGen, "inc-src"); err == nil {
-			t.Fatal("a disposed consumer was authorized while an ended obligation's hold is still owed")
-		}
-		testReleaseOwed(t, e, nonce)
 		if _, err := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-a", testGen, "inc-src"); err != nil {
-			t.Fatalf("authorizing the disposed, released consumer was refused: %v", err)
+			t.Fatalf("authorizing the disposed consumer was refused: %v", err)
 		}
 		r, _ := testBoundaryLoadResource(t, e, "inc-src")
 		if r.State != mqttResourceDeleteAuthorized || r.Disposal == nil {

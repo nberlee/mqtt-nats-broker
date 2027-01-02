@@ -11,7 +11,7 @@ func (te *testTerminalEnv) waitSourceOwnerGone(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		te.sess.mu.Lock()
-		held := te.sess.sourceRetiredLocked(te.dur, te.sseq)
+		held := te.sess.sourceEndingHeldLocked(te.dur, te.sseq)
 		owners := len(te.sess.terminalSources)
 		retries := len(te.sess.terminalRetries)
 		h := te.sess.sendsInFlight[te.pi]

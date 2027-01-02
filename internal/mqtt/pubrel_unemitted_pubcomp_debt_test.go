@@ -29,13 +29,12 @@ import (
 //
 // Every test here drives a process-wide seam, so none is parallel.
 
-// testHold is pi's send hold as the tests read it: the owed count, the open token and the
-// open attempt's write-entry fact. present is false when there is no hold at all.
+// testHold is pi's send hold as the tests read it: the owed count and the open token. present is
+// false when there is no hold at all.
 type testHold struct {
 	present bool
 	owed    int
 	token   string
-	entered bool
 }
 
 func testReadHold(e *testInflightEnv, pi uint16) testHold {
@@ -45,7 +44,7 @@ func testReadHold(e *testInflightEnv, pi uint16) testHold {
 	if h == nil {
 		return testHold{}
 	}
-	return testHold{present: true, owed: h.pubCompOwed, token: h.token, entered: h.relEntered}
+	return testHold{present: true, owed: h.pubCompOwed, token: h.token}
 }
 
 // testOwed is pi's owed count, zero with no hold.
@@ -269,82 +268,39 @@ func TestAStaleCloserLeavesTheSuccessorsSection(t *testing.T) {
 	e.sess.endPubRelSend(e.c, pi, tokB, true)
 }
 
-// T8. relEntered describes exactly the open attempt: set at write entry, cleared with the token,
-// and reset by the next opener even when something left it true.
-//
-// Mutations M12a (not cleared with the token), M12b (not reset by the opener).
-func TestTheWriteEntryFactBelongsToTheOpenAttempt(t *testing.T) {
-	e, _ := testExecCellEnv(t, "f116-t8")
-	const pi = uint16(10)
-	t.Run("cleared with the token", func(t *testing.T) {
-		e.sess.mu.Lock()
-		tok, ok := e.sess.beginPubRelSendLocked(e.c, pi)
-		if ok {
-			e.sess.markPubRelEnteredLocked(pi, tok)
-		}
-		e.sess.mu.Unlock()
-		if h := testReadHold(e, pi); !ok || !h.entered {
-			t.Fatalf("write entry must mark the open attempt entered: %+v", h)
-		}
-		e.sess.endPubRelSend(e.c, pi, tok, true)
-		if h := testReadHold(e, pi); h.entered || h.token != _EMPTY_ {
-			t.Fatalf("the fact must go with the token: %+v", h)
-		}
-	})
-	t.Run("reset by the opener", func(t *testing.T) {
-		e.sess.mu.Lock()
-		h := e.sess.sendsInFlight[pi]
-		if h == nil || h.pubCompOwed == 0 {
-			e.sess.mu.Unlock()
-			t.Fatal("fixture: the written attempt's hold must remain")
-		}
-		h.relEntered = true // seeded: whatever left it true, the next attempt has not entered
-		tok, ok := e.sess.beginPubRelSendLocked(e.c, pi)
-		e.sess.mu.Unlock()
-		if got := testReadHold(e, pi); !ok || got.entered {
-			t.Fatalf("a fresh attempt must not read as entered: %+v", got)
-		}
-		e.sess.endPubRelSend(e.c, pi, tok, true)
-	})
-}
-
-// testReleaseLineage applies an accepted ending of lin, as acceptExchangeObservationLocked
-// does, and reports what that left on pi's PUBREL map.
-func testReleaseLineage(e *testInflightEnv, pi uint16, lin string) (released bool, entry *mqttPending) {
+// testReleaseLineage applies an accepted ending of lin, as acceptExchangeObservationLocked does.
+func testReleaseLineage(e *testInflightEnv, lin string) {
 	e.sess.mu.Lock()
 	defer e.sess.mu.Unlock()
 	testReleaseLineageLocked(e.sess, lin)
-	p := e.sess.pendingPubRel[pi]
-	return p != nil && p.awaitingPubCompOwner != 0, p
 }
 
-// testNoReleasedDelivery requires that pi carries no released delivery: absent, or the
+// testNoActingPubRel requires that pi carries no PUBREL entry that acts: absent, or the
 // terminal reservation the worker keeps for a slot cleanup it owns.
-func testNoReleasedDelivery(t *testing.T, e *testInflightEnv, pi uint16, what string) {
+func testNoActingPubRel(t *testing.T, e *testInflightEnv, pi uint16, what string) {
 	t.Helper()
 	e.sess.mu.Lock()
 	p := e.sess.pendingPubRel[pi]
+	acts := p != nil && p.acts()
 	e.sess.mu.Unlock()
-	if p != nil && p.awaitingPubCompOwner != 0 {
-		t.Fatalf("%s: a released delivery awaiting owner %d remains on %d: %+v", what, p.awaitingPubCompOwner, pi, p)
+	if acts {
+		t.Fatalf("%s: an acting PUBREL entry of the released exchange remains on %d: %+v", what, pi, p)
 	}
 }
 
-// T7. A lineage release while the only attempt has NOT entered its write makes no released delivery:
-// that attempt can no longer emit, so no PUBCOMP will ever answer one. The release lands before the
+// T7. A lineage release while the only attempt has NOT entered its write leaves nothing owed: that
+// attempt can no longer emit, so no PUBCOMP will ever answer it. The release lands before the
 // attempt's send section, or inside it before the write entry.
-//
-// Mutation M8 (the release counts the unentered unit: the second arm).
-func TestALineageReleaseBeforeEntryMakesNoReleasedDelivery(t *testing.T) {
+func TestALineageReleaseBeforeEntryLeavesNothingOwed(t *testing.T) {
 	t.Run("before the send section", func(t *testing.T) {
 		e, tc := testExecCellEnv(t, "f116-t7")
 		seed := testSeedRealPubRelReady(t, e)
 		written := len(tc.written)
-		var released bool
-		testAfterAcquisition(t, e, func() { released, _ = testReleaseLineage(e, seed.pi, seed.lin) })
+		reached := false
+		testAfterAcquisition(t, e, func() { reached = true; testReleaseLineage(e, seed.lin) })
 		writes := testCountPubRelWrites(t, e, func() { testEmitPubRel(e, seed) })
-		if released {
-			t.Fatal("a release before write entry made a released delivery for a PUBREL that cannot be emitted")
+		if !reached {
+			t.Fatal("fixture: the release never ran between the acquisition and the write entry")
 		}
 		if writes != 0 || len(tc.written) != written {
 			t.Fatalf("a released exchange's PUBREL must not be written: entered %d", writes)
@@ -352,7 +308,7 @@ func TestALineageReleaseBeforeEntryMakesNoReleasedDelivery(t *testing.T) {
 		if got := testOwed(e, seed.pi); got != 0 {
 			t.Fatalf("the unentered attempt's unit must be given back: owed %d", got)
 		}
-		testNoReleasedDelivery(t, e, seed.pi, "after the emission")
+		testNoActingPubRel(t, e, seed.pi, "after the emission")
 	})
 	t.Run("in the open section", func(t *testing.T) {
 		e, _ := testExecCellEnv(t, "f116-t7-open")
@@ -360,31 +316,27 @@ func TestALineageReleaseBeforeEntryMakesNoReleasedDelivery(t *testing.T) {
 		e.sess.mu.Lock()
 		tok, ok := e.sess.beginPubRelSendLocked(e.c, seed.pi)
 		e.sess.mu.Unlock()
-		if h := testReadHold(e, seed.pi); !ok || h.owed != 1 || h.entered {
+		if h := testReadHold(e, seed.pi); !ok || h.owed != 1 || h.token != tok {
 			t.Fatalf("fixture: an attempt must be open and not entered: %+v", h)
 		}
-		if released, _ := testReleaseLineage(e, seed.pi, seed.lin); released {
-			t.Fatal("a release before write entry made a released delivery for a PUBREL that cannot be emitted")
-		}
+		testReleaseLineage(e, seed.lin)
 		e.sess.endPubRelSend(e.c, seed.pi, tok, false)
 		if got := testOwed(e, seed.pi); got != 0 {
 			t.Fatalf("the unentered attempt's unit must be given back: owed %d", got)
 		}
-		testNoReleasedDelivery(t, e, seed.pi, "after the refused attempt")
+		testNoActingPubRel(t, e, seed.pi, "after the refused attempt")
 	})
 }
 
 // T7b. The same release over a written copy still unanswered keeps that copy's unit - a real PUBCOMP is
 // owed - and the refused attempt gives back only its own; that PUBCOMP then answers the copy. The
 // released exchange's entry itself goes: a stored PUBREL has no delivery left to settle.
-//
-// Mutation M8's converse guard: a reader that discounted the written unit too would fail here.
 func TestALineageReleaseBeforeEntryKeepsAWrittenCopysUnit(t *testing.T) {
 	e, _ := testExecCellEnv(t, "f116-t7b")
 	seed := testSeedRealPubRelReady(t, e)
 	testWritten(t, e, seed)
 	reached := false
-	testAfterAcquisition(t, e, func() { reached = true; testReleaseLineage(e, seed.pi, seed.lin) })
+	testAfterAcquisition(t, e, func() { reached = true; testReleaseLineage(e, seed.lin) })
 	testEmitPubRel(e, seed)
 	if !reached {
 		t.Fatal("fixture: the release never ran between the acquisition and the write entry")
@@ -392,29 +344,29 @@ func TestALineageReleaseBeforeEntryKeepsAWrittenCopysUnit(t *testing.T) {
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("the written copy's unit must stay: owed %d", got)
 	}
-	testNoReleasedDelivery(t, e, seed.pi, "after the release")
+	testNoActingPubRel(t, e, seed.pi, "after the release")
 	testActionDrained(t, e, seed.pi)
 	e.c.mqttProcessPubComp(seed.pi)
 	if got := testOwed(e, seed.pi); got != 0 {
 		t.Fatalf("the PUBCOMP must answer the written copy: owed %d", got)
 	}
-	testNoReleasedDelivery(t, e, seed.pi, "after the PUBCOMP")
+	testNoActingPubRel(t, e, seed.pi, "after the PUBCOMP")
 }
 
 // testReleaseAtEntry releases seed's lineage at the write hook, after write entry and before the writer,
-// and limits the client's Maximum Packet Size so the writer refuses the frame. It reports whether the
-// attempt had entered its write at the release.
-func testReleaseAtEntry(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed) (entered bool) {
+// and limits the client's Maximum Packet Size so the writer refuses the frame. It reports what was owed
+// at the release, the entered attempt's own unit included; zero says no attempt reached its write.
+func testReleaseAtEntry(t *testing.T, e *testInflightEnv, seed testRealPubRelSeed) (owed int) {
 	t.Helper()
 	restore := testHookPubRelWrite(func(*mqttSendAction) {
-		entered = testReadHold(e, seed.pi).entered
-		testReleaseLineage(e, seed.pi, seed.lin)
+		owed = testOwed(e, seed.pi)
+		testReleaseLineage(e, seed.lin)
 	})
 	prev := testLongLivedMaxPacketSize(e.c, 3)
 	testEmitPubRel(e, seed)
 	testLongLivedMaxPacketSize(e.c, prev)
 	restore()
-	return entered
+	return owed
 }
 
 // T7c. A release after write entry, over a frame the writer then refuses on size: the attempt's unit is
@@ -425,8 +377,8 @@ func TestAnEnteredAttemptRefusedAfterAReleaseGivesItsUnitBack(t *testing.T) {
 	e, tc := testExecCellEnv(t, "f116-t7c")
 	seed := testSeedRealPubRelReady(t, e)
 	written := len(tc.written)
-	if !testReleaseAtEntry(t, e, seed) {
-		t.Fatal("fixture: the hook must run after write entry")
+	if owed := testReleaseAtEntry(t, e, seed); owed != 1 {
+		t.Fatalf("fixture: the release must run after write entry, with the attempt's unit owed, got %d", owed)
 	}
 	if len(tc.written) != written {
 		t.Fatalf("a PUBREL refused for size put %x on the wire", tc.written[written:])
@@ -434,7 +386,7 @@ func TestAnEnteredAttemptRefusedAfterAReleaseGivesItsUnitBack(t *testing.T) {
 	if got := testOwed(e, seed.pi); got != 0 {
 		t.Fatalf("the size-refused attempt's unit must be given back: owed %d", got)
 	}
-	testNoReleasedDelivery(t, e, seed.pi, "after the size refusal")
+	testNoActingPubRel(t, e, seed.pi, "after the size refusal")
 }
 
 // T7d. The same over a written copy still unanswered: that copy's unit stays until its PUBCOMP.
@@ -444,11 +396,11 @@ func TestAnEnteredAttemptRefusedAfterAReleaseKeepsAWrittenCopysUnit(t *testing.T
 	e, _ := testExecCellEnv(t, "f116-t7d")
 	seed := testSeedRealPubRelReady(t, e)
 	testWritten(t, e, seed)
-	if !testReleaseAtEntry(t, e, seed) {
-		t.Fatal("fixture: the hook must run after write entry")
+	if owed := testReleaseAtEntry(t, e, seed); owed != 2 {
+		t.Fatalf("fixture: the release must run after write entry, with both units owed, got %d", owed)
 	}
 	if got := testOwed(e, seed.pi); got != 1 {
 		t.Fatalf("the written copy's unit must stay: owed %d", got)
 	}
-	testNoReleasedDelivery(t, e, seed.pi, "after the size refusal")
+	testNoActingPubRel(t, e, seed.pi, "after the size refusal")
 }

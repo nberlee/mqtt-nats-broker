@@ -35,9 +35,10 @@ import (
 // testOutboundEnv is a live account session manager plus the exact identities its records are
 // attributed by.
 type testOutboundEnv struct {
-	asm   *mqttAccountSessionManager
-	id    string
-	epoch string
+	asm    *mqttAccountSessionManager
+	id     string
+	epoch  string
+	shared map[string]*mqttAdmitShared // by generation: the group its QoS 1 deliveries come from
 }
 
 func testNewEnv(t *testing.T, clientID string) (*testOutboundEnv, func()) {
@@ -473,11 +474,11 @@ func TestResolutionRefusesAReceiptForAnotherMutation(t *testing.T) {
 	// register alone is refused; all of those are reasons that have nothing to do with the
 	// digest.
 	xchBody := func(nonce string) []byte {
-		b, merr := json.Marshal(&mqttOutboundExchange{
+		b, merr := json.Marshal(testPaired(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: nonce,
 			PI: 7, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: "txn-d", Tenure: auth.Tenure,
-		})
+		}))
 		if merr != nil {
 			t.Fatalf("marshalling the exchange body failed: %v", merr)
 		}
@@ -761,10 +762,7 @@ func TestSweepSkipsArbitrationRecords(t *testing.T) {
 // reason the production writer would not.
 func testSweepRegister(t *testing.T, e *testOutboundEnv) *mqttInflightRecord {
 	t.Helper()
-	return freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 9, Dur: "$MQTT_sweep", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	return testSourceRegister(9, testPairDur(), 1)
 }
 
 // TestSweepStaysBoundedOverArbitrationRecords pins that the skip charges the record

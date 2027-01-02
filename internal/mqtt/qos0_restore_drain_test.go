@@ -314,20 +314,16 @@ func TestMQTTRestoreQoS0OverLiveConsumerCompletesQoS1Exchange(t *testing.T) {
 }
 
 // testRequireCheckpointOwnedQoS1 requires pi to be a QoS 1 exchange the checkpoint owns: a fast
-// entry, no drain claim, and no in-flight register stored under the identifier.
+// entry, and no in-flight register stored under the identifier.
 func testRequireCheckpointOwnedQoS1(t *testing.T, sess *mqttSession, pi uint16) {
 	t.Helper()
 	sess.mu.Lock()
 	ack := sess.pendingPublish[pi]
 	fast := ack != nil && ack.kind == mqttPendingFast
-	claims := testDrainClaimsLocked(sess)
 	subject := mqttInflightSubject(sess.idHash, sess.gen, pi)
 	sess.mu.Unlock()
 	if !fast {
 		t.Fatalf("identifier %d is not a fast (checkpoint-owned) delivery: %+v", pi, ack)
-	}
-	if claims != 0 {
-		t.Fatalf("a drain claims %d sequence(s) while the only exchange is checkpoint-owned", claims)
 	}
 	if rec, _, err := sess.asm.loadInflightRecord(subject); err == nil && rec != nil {
 		t.Fatalf("an in-flight register is stored under %d for a checkpoint-owned delivery: %+v", pi, rec)
@@ -391,12 +387,8 @@ func TestMQTTRestoreQoS0OverLiveConsumerCompletesQoS2ExchangeThroughPubComp(t *t
 	testMQTTReadPIPacket(mqttPacketPubRel, t, r, rpi)
 	testMQTTSendPIPacket(mqttPacketPubComp, t, c, rpi)
 	testMQTTFlush(t, c, nil, r)
-	checkFor(t, 2*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess); n != 0 {
-			return fmt.Errorf("PUBCOMP must release the drain's claim, still %d", n)
-		}
-		return nil
-	})
+	// PUBCOMP ends the last delivery the drain waited for.
+	testAwaitDrainRetired(t, s, sess, dur)
 }
 
 // TestMQTTRestoreConvertedDrainIsPersistedAtQoSZero is T19.
@@ -523,7 +515,7 @@ func TestMQTTRestoreQoS0NothingOwedPersistsTheReferenceRemovalBeforeDeleting(t *
 //
 // A stream-imposed ConsumerLimits.InactiveThreshold gives every consumer a delete timer it
 // cannot opt out of, so a drain would be reaped with its started messages. The restore must
-// then refuse the conversion — with a STARTED claim present, so that the eligibility guard is
+// then refuse the conversion — with a STARTED delivery present, so that the eligibility guard is
 // what is being tested rather than stageDrain's emptiness. Until issue #107 7c-lc the fallback was the
 // destructive teardown; it is now the downgrade's disposal decision, which waits for the
 // obligation holding the consumer (renamed from ...StillTearsDown).
@@ -534,8 +526,7 @@ func TestMQTTRestoreDrainingNotAllowedRetainsAHeldConsumer(t *testing.T) {
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const topic = "q0r/nodrain/#"
-	// A register-backed exchange (QoS 2, in its PUBLISH phase): the disposal and verdicts under test
-	// are the register's; an ordinary QoS 1 delivery has none.
+	// A QoS 2 exchange in its PUBLISH phase, which the session's window holds.
 	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rnd", topic, 2)
 	prior := testMQTTResidentSession(t, s, "q0rnd")
 	conn.c.Close()
@@ -568,13 +559,8 @@ func TestMQTTRestoreDrainingNotAllowedRetainsAHeldConsumer(t *testing.T) {
 			"rather than convert it: a drain reaped with its messages is worse than the teardown")
 	}
 	// NOT TORN DOWN UNDER ITS STARTED DELIVERY (issue #107 7c-lc). The restore still refuses to convert
-	// to a drain, and the downgrade's disposal decision stands; but the started claim's obligation
-	// holds the source consumer, and deleting a consumer an admitted obligation holds is the defect
-	// issue #107 removes. The downgrade's purge cancelled that obligation's register WITHOUT unsent
-	// evidence (it was transmitted), so its exchange stays at Publish until the generation is
-	// discarded — issue #108's accepted cost — and its hold retains the consumer for as long. The
-	// client-visible outcome is the baseline's (the started delivery is not redelivered); the
-	// added cost is the retained consumer, stated in docs/CONFORMANCE.md.
+	// to a drain, and the downgrade's disposal decision stands; but the window still names the started
+	// delivery's source, so the session withholds the consumer's retirement (fastSourceHeldLocked).
 	time.Sleep(2 * time.Second)
 	if !testDurableExists(t, s, dur) {
 		t.Fatalf("the durable %q was deleted while its started delivery's obligation still held it", dur)
@@ -812,12 +798,10 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 		t.Fatalf("the QoS 2 exchange %d must retransmit at QoS 2 with DUP, got flags 0x%x — a drain-wide "+
 			"maximum or a membership-derived QoS is what gets this wrong", pi2, f)
 	}
-	// Two owners: the QoS 1 exchange is the checkpoint's, the QoS 2 one the window's. The drain claims
-	// neither.
+	// Two owners: the QoS 1 exchange is the checkpoint's, the QoS 2 one the window's.
 	sess.mu.Lock()
 	fast1 := sess.pendingPublish[pi1] != nil && sess.pendingPublish[pi1].kind == mqttPendingFast
 	q2 := sess.pendingPublish[pi2]
-	claims := testDrainClaimsLocked(sess)
 	subject2 := mqttInflightSubject(sess.idHash, sess.gen, pi2)
 	sess.mu.Unlock()
 	if !fast1 {
@@ -825,9 +809,6 @@ func TestMQTTRestoreMixedQoSDrainRetransmitsEachAtItsOwnQoS(t *testing.T) {
 	}
 	if got := testWindowState(sess, pi2); got != mqttQoS2WinPublish || q2 != nil {
 		t.Fatalf("the QoS 2 exchange %d is not the window's alone: window %q, entry %+v", pi2, got, q2)
-	}
-	if claims != 0 {
-		t.Fatalf("the drain claims %d source(s) other records own", claims)
 	}
 	if rec, _, err := sess.asm.loadInflightRecord(subject2); err != nil || rec != nil {
 		t.Fatalf("an in-flight register stands for the QoS 2 exchange %d: %+v, %v", pi2, rec, err)
@@ -1605,19 +1586,15 @@ func TestMQTTRestoreAmbiguousLandedSaveKeepsTheStagedDrain(t *testing.T) {
 	}
 	rpi := testMQTTCheckPubMsgNoAck(t, c2, r2, "q0r/amb/x", mqttPubQos1|mqttPubFlagDup, []byte("payload"))
 	// The ORIGINAL identifier: [MQTT-4.4.0-1] binds it to the exchange, and without this a
-	// regression that reassigns one still satisfies the PUBLISH check and the zero-claims
-	// assertion below.
+	// regression that reassigns one still satisfies the PUBLISH check and the drain's
+	// retirement below.
 	if rpi != pi {
 		t.Fatalf("the cold resume must retransmit under the original identifier %d, got %d", pi, rpi)
 	}
 	testMQTTSendPIPacket(mqttPacketPubAck, t, c2, rpi)
 	testMQTTFlush(t, c2, nil, r2)
-	checkFor(t, 5*time.Second, 20*time.Millisecond, func() error {
-		if n := testDrainClaims(sess2); n != 0 {
-			return fmt.Errorf("the exchange must complete once the ambiguity resolves, %d claims left", n)
-		}
-		return nil
-	})
+	// The exchange completes once the ambiguity resolves, and the drain with it.
+	testAwaitDrainRetired(t, s, sess2, loaded.cc.Durable)
 }
 
 // The uncertain-cleanup refusal (settleRestoredDowngrades' isSeqUncertain guard) has NO
@@ -1636,33 +1613,30 @@ func TestMQTTRestoreAmbiguousLandedSaveKeepsTheStagedDrain(t *testing.T) {
 // testQoS0OverLiveConsTwoHalves, was deleted as unreachable; a future attempt starts
 // from its git history.
 
-// TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts is T7b, and it is a
+// TestMQTTRestoreDefiniteFailureRestoresTheReleasedConsumer is T7b, and it is a
 // DIFFERENT contract from T7's.
 //
 // T7 exercises a CONVERTED descriptor, whose consumer the un-convert restores. This one
-// exercises the destructive population: draining is forbidden, so the staging voids the
-// durable's TRANSMITTED registers and records "never transmitted" verdicts for exchanges
-// the client is actually holding. If the boundary's save then definitely fails, those
-// verdicts must be WITHDRAWN along with the restored Cons entry — otherwise a later
-// resident save persists an authorization to abandon a live register, and the identifier is
-// reserved for the life of the session with no message behind it.
+// exercises the destructive population: draining is forbidden, so the staging releases the
+// Cons entry for disposal. If the boundary's save then definitely fails, that entry must be
+// RESTORED and nothing deleted: the client is still holding the consumer's delivery. An
+// ordinary delivery has no register, so no void verdict may stand either.
 //
 // mayDrain() is packet-wide, so this cannot be combined with a converting descriptor.
-func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T) {
+func TestMQTTRestoreDefiniteFailureRestoresTheReleasedConsumer(t *testing.T) {
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 30 * time.Second
 	s := testMQTTRunServer(t, o)
 	defer func() { testMQTTShutdownServer(s) }()
 
 	const filter = "q0r/withdraw/#"
-	// A register-backed exchange (QoS 2, in its PUBLISH phase): the verdicts under test are the
-	// register's; an ordinary QoS 1 delivery has none.
+	// A QoS 2 exchange in its PUBLISH phase, which the session's window holds.
 	conn, dur, sid, _ := testQoS0OverLiveConsRecord(t, s, o, "q0rwd", filter, 2)
 	prior := testMQTTResidentSession(t, s, "q0rwd")
 	conn.c.Close()
 
 	// Draining forbidden, so the descriptor takes the destructive route and its staging
-	// voids the transmitted register rather than preserving it for a drain.
+	// releases the consumer rather than preserving it for a drain.
 	si, lerr := prior.jsa.lookupStream(mqttStreamName)
 	if lerr != nil || si == nil {
 		t.Fatalf("lookupStream: %v", lerr)
@@ -1698,17 +1672,16 @@ func TestMQTTRestoreDefiniteFailureWithdrawsTheTransmittedVerdicts(t *testing.T)
 
 	sess := testMQTTResidentSession(t, s, "q0rwd")
 
-	// The verdicts are withdrawn. voidedRegNonces is where a standing "never
-	// transmitted" verdict lives, and any left there is one a later save would make
-	// durable against a register whose delivery is still owed.
+	// voidedRegNonces is where a standing "never transmitted" verdict lives, and any there
+	// is one a later save would make durable.
 	sess.mu.Lock()
 	standing := len(sess.voidedRegNonces)
 	cc := sess.cons[sid]
 	d := sess.drains[sid]
 	sess.mu.Unlock()
 	if standing != 0 {
-		t.Fatalf("a definite boundary failure must WITHDRAW the transmitted-register verdicts it "+
-			"staged: %d are still standing, and the next save would persist them", standing)
+		t.Fatalf("a definite boundary failure must leave no void verdict: %d are standing, and the "+
+			"next save would persist them", standing)
 	}
 	// The released Cons entry is back, with the same identity: the record still names this
 	// durable, so memory must agree or the next save drops it.

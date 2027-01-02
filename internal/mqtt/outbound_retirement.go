@@ -164,18 +164,16 @@ func mqttResourceWalkFilter(idHash, gen string) string {
 
 // mqttResourceRole is the closed set of reasons an obligation needs a resource.
 //
-// Two roles, and they are not free text: the whole point of a role is that releasing one
-// proves THAT need ended and says nothing about the other. Each is written by exactly one
-// admission route and each is discharged by its exchange's durable ending.
+// One role, written by the retained admission and discharged by its exchange's durable ending. It is
+// stated on the edge rather than implied, so that releasing an edge proves that need ended.
 //
-// EVERY FORMER ROLE IS REFUSED, NOT MIGRATED (output-action, ack-handler, source-settlement,
-// shared-affine and canonical-pubrel): a persisted edge carrying one is an unsupported shape, so it meets the same "unsupported role"
-// refusal as any unknown string (the compatibility boundary: refuse, never reinterpret).
+// EVERY FORMER ROLE IS REFUSED, NOT MIGRATED (source-replay, output-action, ack-handler,
+// source-settlement, shared-affine and canonical-pubrel): a persisted edge carrying one is an
+// unsupported shape, so it meets the same "unsupported role" refusal as any unknown string (the
+// compatibility boundary: refuse, never reinterpret).
 type mqttResourceRole string
 
 const (
-	// mqttRoleSourceReplay: the resource is required for permitted replay.
-	mqttRoleSourceReplay mqttResourceRole = "source-replay"
 	// mqttRoleRetainedMaterial: a retained exchange needs its payload's material to replay its
 	// PUBLISH (issue #107 7c). Released when the exchange can no longer replay: ended, carrying the
 	// retained abandonment fact, or its generation closed with Discard (mqttCheckResourceStep).
@@ -183,11 +181,7 @@ const (
 )
 
 func mqttValidResourceRole(r mqttResourceRole) bool {
-	switch r {
-	case mqttRoleSourceReplay, mqttRoleRetainedMaterial:
-		return true
-	}
-	return false
+	return r == mqttRoleRetainedMaterial
 }
 
 // mqttRoleDischargeEvidence is what the boundary must establish before a role's edge is removed.
@@ -221,7 +215,7 @@ const (
 // mqttRoleDischarge reports what evidence releasing this role requires.
 func mqttRoleDischarge(r mqttResourceRole) mqttRoleDischargeEvidence {
 	switch r {
-	case mqttRoleSourceReplay, mqttRoleRetainedMaterial:
+	case mqttRoleRetainedMaterial:
 		return mqttDischargeByExchangeEnding
 	}
 	// FAILS CLOSED for anything else. Decoding already refuses every role outside the closed
@@ -549,6 +543,12 @@ func mqttValidateOutboundResource(r *mqttOutboundResource, wantID, wantEpoch, wa
 		}
 		seen[e] = struct{}{}
 	}
+	// A SOURCE CONSUMER HAS NO DEPENDENTS. What keeps it is the checkpoint, the window and the shared
+	// acquisition; the one edge an admission writes is on a retained payload.
+	if mqttResourceLogicalUseKind(r.Kind) && len(r.Deps) != 0 {
+		return fmt.Errorf("outbound resource %q of kind %q names %d dependent obligation(s), which no "+
+			"admission writes on one", r.Inc, r.Kind, len(r.Deps))
+	}
 	switch r.State {
 	case mqttResourceLive:
 		if r.AuthTxn != _EMPTY_ || r.Outcome != _EMPTY_ {
@@ -777,9 +777,8 @@ func mqttResourceReleaseDependency(r *mqttOutboundResource, e mqttResourceEdge) 
 	if r.State != mqttResourceLive {
 		return nil, fmt.Errorf("resource %q is in state %d and admits no dependency change", r.Inc, r.State)
 	}
-	// RELEASES THE EXACT EDGE, never the obligation. An exchange holding the same resource in
-	// two roles keeps the other one, which is the entire reason the role is in the key: a
-	// release that matched on the nonce would discharge a need whose evidence nobody produced.
+	// RELEASES THE EXACT EDGE, nonce and role: a release that matched on the nonce alone would
+	// discharge a need whose evidence nobody produced.
 	out := make([]mqttResourceEdge, 0, len(r.Deps))
 	found := false
 	for _, have := range r.Deps {

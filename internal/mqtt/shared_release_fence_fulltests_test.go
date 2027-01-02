@@ -883,9 +883,7 @@ func TestFailingSharedClosingDoesNotStopTheDiscard(t *testing.T) {
 	const n = 140
 	nonces := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		inc := fmt.Sprintf("inc-%03d", i)
-		testPlantResource(t, e, inc, mqttResourceSourceConsumer)
-		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%03d", i), uint16(i+1), 1, inc)
+		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%03d", i), uint16(i+1), 1)
 		nonces = append(nonces, nonce)
 	}
 	testDiscardClose(t, e)

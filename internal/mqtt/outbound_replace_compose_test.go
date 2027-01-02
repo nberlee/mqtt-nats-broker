@@ -110,11 +110,11 @@ func TestComposedPairReplacementCommits(t *testing.T) {
 	defer done()
 
 	adm := r.replacingFor(t, mqttReplacePair, "txn-comp-pair")
-	adm.Exchange = &mqttOutboundExchange{
+	adm.Exchange = testPaired(&mqttOutboundExchange{
 		ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: adm.Register.Lin,
 		PI: r.pi, QoS: r.occ.QoS, Phase: mqttExchangePublish,
 		AdmitTxn: "txn-comp-pair", Tenure: adm.Auth.Tenure,
-	}
+	})
 	// The predecessor is LIVE, so this batch is the one that ends it. Overwriting a register
 	// does not remove its exchange, and a predecessor left standing holds this identifier.
 	pred := *r.occExchange(t)
@@ -144,10 +144,10 @@ func TestComposerRefusesAMixedReplacement(t *testing.T) {
 		defer done()
 		r.deleteMarker(t)
 		adm := r.replacingFor(t, mqttReplaceRegisterOnly, "txn-comp-mixed")
-		adm.Exchange = &mqttOutboundExchange{
+		adm.Exchange = testPaired(&mqttOutboundExchange{
 			ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: adm.Register.Lin,
 			PI: r.pi, QoS: r.occ.QoS, Phase: mqttExchangePublish, AdmitTxn: "x", Tenure: adm.Auth.Tenure,
-		}
+		})
 		// A continued obligation already holds its edges; admitting a second would duplicate
 		// its charge and its dependencies. The refusal must be THAT rule, not the lineage
 		// agreement a mis-built fixture would trip first.
@@ -161,11 +161,11 @@ func TestComposerRefusesAMixedReplacement(t *testing.T) {
 		r, done := testNewReplEnv(t, "f105-comp-pd")
 		defer done()
 		adm := r.replacingFor(t, mqttReplacePair, "txn-comp-pd")
-		adm.Exchange = &mqttOutboundExchange{
+		adm.Exchange = testPaired(&mqttOutboundExchange{
 			ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: adm.Register.Lin,
 			PI: r.pi, QoS: r.occ.QoS, Phase: mqttExchangePublish,
 			AdmitTxn: "txn-comp-pd", Tenure: adm.Auth.Tenure,
-		}
+		})
 		pred := *r.occExchange(t)
 		pred.Phase = mqttExchangeTerminalPendingDrain
 		adm.Predecessor, adm.PredecessorSeq = &pred, r.exchangeSeq(t, r.occLin)

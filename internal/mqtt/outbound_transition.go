@@ -787,7 +787,7 @@ func (jsa *mqttJSA) commitAuthorityTransition(t *mqttAuthorityTransition) (uint6
 		// A GENERATION IS CLAIMED ONCE: an acceptance installs exactly its lifecycle's next
 		// ordinal, which the kind rule checks arithmetically (mqttCheckInstallsNextGeneration), so
 		// no closure has to be read to know a generation is fresh (issue #133).
-		if err := jsa.checkResourceOverwrites(a, t.Extra, xchPred); err != nil {
+		if err := jsa.checkResourceOverwrites(a, t.Extra); err != nil {
 			return 0, err
 		}
 		// A GENERATION IS FENCED ONLY ONCE ITS WORK IS FINISHED, read from the store here rather
@@ -1110,7 +1110,7 @@ func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransit
 
 // mqttKindMayOmitAuthority reports the kinds that may run AUTHORITY-FREE: a completion of an
 // exchange already admitted, which a client's answer drives across tenures and which every
-// member it writes fences by its own CAS; the release of what endings already earned; and the
+// member it writes fences by its own CAS; the resolution of the duties endings already earned; and the
 // retirement of finished positions, which the generation ledger fences (opAdvanceFloor). The last
 // two never carry an authority. Every other kind writes it.
 //
@@ -1118,18 +1118,18 @@ func mqttCheckClosingEnrolment(a *mqttTransitionAttempt, t *mqttAuthorityTransit
 // (mqttFenceAdvanceOnAuthority). Which shape an attempt has is its revision: zero proposes none
 // (mqttAttemptAuthorityFree).
 func mqttKindMayOmitAuthority(k mqttTransitionKind) bool {
-	return k == mqttTransitionAdvanceExchange || k == mqttTransitionReleaseHolds ||
+	return k == mqttTransitionAdvanceExchange || k == mqttTransitionResolveDuties ||
 		k == mqttTransitionAdvanceFloor
 }
 
 // mqttKindWritesReceipt reports whether a kind's commit writes an outcome (issue #192). The
 // receipt-free kinds are arbitrated by a mandatory member's CAS and no caller resolves or aborts
-// them: an acknowledgement advance and a hold release (the exchange, the changed resource or
-// duty), and a floor advance (the ledger). Every other kind writes one, and these are the kinds
-// that may omit the authority, so every receipted attempt writes it.
+// them: an acknowledgement advance (the exchange), a duty resolution (the duty), and a floor advance
+// (the ledger). Every other kind writes one, and these are the kinds that may omit the authority, so
+// every receipted attempt writes it.
 func mqttKindWritesReceipt(k mqttTransitionKind) bool {
 	switch k {
-	case mqttTransitionAdvanceExchange, mqttTransitionReleaseHolds, mqttTransitionAdvanceFloor:
+	case mqttTransitionAdvanceExchange, mqttTransitionResolveDuties, mqttTransitionAdvanceFloor:
 		return false
 	}
 	return true
@@ -1159,7 +1159,7 @@ func mqttKindCarriesMembers(k mqttTransitionKind) bool {
 		mqttTransitionProvisionResource, mqttTransitionDisposeResource,
 		mqttTransitionMaterializePayload, mqttTransitionWithdrawUnsent, mqttTransitionAbandonDelivery,
 		mqttTransitionTombstoneRegister, mqttTransitionDiscardExchange,
-		mqttTransitionAdvanceFloor, mqttTransitionReleaseHolds:
+		mqttTransitionAdvanceFloor, mqttTransitionResolveDuties:
 		return true
 	}
 	return false
@@ -1429,12 +1429,6 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 				exchanges++
 				continue
 			}
-			// A HOLD RELEASE (issue #107 7c-lc): an ending releases its source and canonical-PUBREL
-			// edges in its own batch. checkResourceOverwrites confines such a member to exactly the
-			// release this batch's endings justify.
-			if cls, ok := mqttOutboundObligationClass(e.subj); ok && cls == mqttResourceClassTk {
-				continue
-			}
 			if _, perr := mqttParseInflightSubject(e.subj); perr == nil {
 				if rec, derr := mqttDecodeInflightRecord(e.body); derr == nil && mqttAdvanceKindSlotState(rec) {
 					continue // a slot member of the advance; checkAckPhaseAdvanceMembers validates it
@@ -1447,29 +1441,23 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 			return fmt.Errorf("an advance-exchange transition carries no exchange to advance")
 		}
 
-	case mqttTransitionReleaseHolds:
-		// AUTHORITY-FREE, ALWAYS, and ONLY EDGE REMOVALS AND DUTY RESOLUTIONS. It releases what
-		// endings already earned: each resource member is confined by checkResourceOverwrites to
-		// removing hold edges of obligations the store shows ended, and each duty member by
-		// checkDutyEndingIsEarned. It creates nothing, so no member is create-only.
+	case mqttTransitionResolveDuties:
+		// AUTHORITY-FREE, ALWAYS, and ONLY DUTY RESOLUTIONS, each confined by checkDutyEndingIsEarned to
+		// an obligation the store shows owes no further delivery. It creates nothing, so no member is
+		// create-only.
 		if t.Auth != nil || t.Prev != nil {
-			return fmt.Errorf("a release-holds transition carries an authority: it writes none")
+			return fmt.Errorf("a resolve-duties transition carries an authority: it writes none")
 		}
 		if len(t.Extra) == 0 {
-			return fmt.Errorf("a release-holds transition carries nothing to release or resolve")
+			return fmt.Errorf("a resolve-duties transition carries nothing to resolve")
 		}
 		for _, e := range t.Extra {
 			if e.expect == 0 {
-				return fmt.Errorf("a release-holds transition carries member %q create-only: it creates nothing", e.subj)
+				return fmt.Errorf("a resolve-duties transition carries member %q create-only: it creates nothing", e.subj)
 			}
-			if cls, ok := mqttOutboundObligationClass(e.subj); ok && cls == mqttResourceClassTk {
-				continue
+			if !mqttIsDutySubject(e.subj) {
+				return fmt.Errorf("a resolve-duties transition carries member %q, which is not a duty it resolves", e.subj)
 			}
-			if mqttIsDutySubject(e.subj) {
-				continue
-			}
-			return fmt.Errorf("a release-holds transition carries member %q, which is neither a resource "+
-				"whose released holds it removes nor a duty it resolves", e.subj)
 		}
 
 	case mqttTransitionDiscardExchange:
@@ -1479,9 +1467,9 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 		if err := mqttCheckEndingPreservesAuthority(t, "a discard-exchange"); err != nil {
 			return err
 		}
-		// EXACTLY ONE EXCHANGE, AN OVERWRITE, AND ITS HOLD RELEASES, AND NOTHING ELSE. Without
-		// "nothing else" the kind exempt from the serving requirement would carry registers,
-		// actions, inventory or admissions under a closed authority.
+		// EXACTLY ONE EXCHANGE, AN OVERWRITE, AND NOTHING ELSE. Without "nothing else" the kind exempt
+		// from the serving requirement would carry registers, actions, resources, inventory or
+		// admissions under a closed authority.
 		exchanges := 0
 		for _, e := range t.Extra {
 			if e.expect == 0 {
@@ -1492,13 +1480,8 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 				exchanges++
 				continue
 			}
-			// The discarded obligation's hold releases, confined by checkResourceOverwrites to
-			// exactly the edges this ending releases.
-			if cls, ok := mqttOutboundObligationClass(e.subj); ok && cls == mqttResourceClassTk {
-				continue
-			}
-			return fmt.Errorf("a discard-exchange transition carries member %q, which is neither the "+
-				"exchange it discards nor one of that exchange's hold releases", e.subj)
+			return fmt.Errorf("a discard-exchange transition carries member %q, which is not the "+
+				"exchange it discards", e.subj)
 		}
 		if exchanges != 1 {
 			return fmt.Errorf("a discard-exchange transition carries %d exchange(s): it ends exactly one", exchanges)
@@ -1530,11 +1513,6 @@ func mqttCheckTransitionKindRules(t *mqttAuthorityTransition) error {
 				}
 				xGen, xNonce = toks[2], toks[3]
 				xchs++
-				continue
-			}
-			// The withdrawn obligation's hold releases (issue #107 7c-lc), confined by
-			// checkResourceOverwrites to exactly the edges this ending releases.
-			if cls, ok := mqttOutboundObligationClass(e.subj); ok && cls == mqttResourceClassTk {
 				continue
 			}
 			if name, perr := mqttParseInflightSubject(e.subj); perr == nil {
@@ -2061,14 +2039,7 @@ func mqttCheckObligationMember(a *mqttTransitionAttempt, idHash, cls string,
 		// Every other kind still admits only its own generation: an ADMISSION that could
 		// name another generation's resource would let a fresh obligation take a dependency
 		// on something a closed generation owns.
-		// AND AN ENDING KIND'S HOLD RELEASE names its obligation's own generation, which is an
-		// earlier one when a G1 obligation ends while G2 serves (issue #107 7c-lc, P-4); what such a
-		// member may change is confined by checkResourceOverwrites.
-		// And a release-holds batch, which releases finished history of any generation as
-		// dispose-resource disposes it (confined by checkResourceOverwrites to ended holds).
-		if a.Kind != mqttTransitionDisposeResource && a.Kind != mqttTransitionReleaseHolds &&
-			!mqttKindEndsEarlierGeneration(a.Kind) &&
-			toks[2] != a.Gen {
+		if a.Kind != mqttTransitionDisposeResource && toks[2] != a.Gen {
 			return fmt.Errorf("transition %q carries resource %q, which names generation %q rather than %q",
 				a.Txn, e.subj, toks[2], a.Gen)
 		}
@@ -2182,11 +2153,11 @@ func (jsa *mqttJSA) checkExchangeOverwrites(a *mqttTransitionAttempt,
 		}
 		if next.Phase == mqttExchangeDiscarded {
 			// NOT a protocol advance and absent from the successor table. Only an obligation that
-			// has not released its holds is discarded: an ended one keeps its own ending, which is
-			// the evidence it already carries (issue #107 7d).
-			if mqttExchangeReleasesHolds(cur.Phase) {
+			// has not ended is discarded: an ended one keeps its own ending, which is the evidence it
+			// already carries (issue #107 7d).
+			if mqttExchangeEndedOrDiscarded(cur.Phase) {
 				return nil, fmt.Errorf("transition %q discards exchange %q from phase %d, which already "+
-					"released its holds: an ending is preserved, never rewritten", a.Txn, nonce, cur.Phase)
+					"ended: an ending is preserved, never rewritten", a.Txn, nonce, cur.Phase)
 			}
 			// THE LICENCE: this exchange's own generation is committed closed, which is discarded.
 			// The closure is create-only and immutable, so what is read here cannot become false
@@ -3134,16 +3105,10 @@ func (jsa *mqttJSA) checkPredecessorAgainstStore(a *mqttTransitionAttempt,
 // proposed body is not that claim at all — a caller could supply DELETE_AUTHORIZED with
 // Deps=0 over a resource standing at Deps=1 and authorize deleting the material an
 // outstanding exchange needs to complete. The builder checks this; the builder is optional.
-func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mqttTransitionMember,
-	xchPred map[string]mqttExchangePhase) error {
+func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mqttTransitionMember) error {
 	// The exchanges THIS batch installs, so an added edge can be checked against an
-	// admission rather than taken on trust; and the exchanges THIS batch moves into an ending
-	// (endedHere, keyed "gen.nonce"), computed ONCE from the validated standing phase of each
-	// overwritten exchange and the phase the batch proposes for it, so every rule that asks
-	// "does this batch end that obligation" asks the same set.
+	// admission rather than taken on trust.
 	createdHere := map[string]struct{}{}
-	createdX := map[string]*mqttOutboundExchange{}
-	endedHere := map[string]*mqttOutboundExchange{}
 	for _, e := range extra {
 		cls, ok := mqttOutboundObligationClass(e.subj)
 		if !ok || cls != mqttExchangeClassTk {
@@ -3153,25 +3118,11 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 		if len(toks) != 4 {
 			continue
 		}
-		x, derr := mqttDecodeOutboundExchange(e.body, a.ID, a.Epoch, toks[2], toks[3])
-		if derr != nil {
+		if _, derr := mqttDecodeOutboundExchange(e.body, a.ID, a.Epoch, toks[2], toks[3]); derr != nil {
 			continue // refused by mqttCheckObligationMember
 		}
 		if e.expect == 0 {
 			createdHere[toks[3]] = struct{}{}
-			createdX[toks[3]] = x
-			continue
-		}
-		// A HOLD-RELEASING move: an ending, or the generation's discard (issue #107 7d), which releases
-		// holds without being an identifier ending.
-		if prev, known := xchPred[e.subj]; known && !mqttExchangeReleasesHolds(prev) && mqttExchangeReleasesHolds(x.Phase) {
-			// AN ACKNOWLEDGEMENT ENDING LEAVES ITS HOLDS RELEASE-OWED (mqttCompletionReleasesInBatch):
-			// their release is a later release-holds batch's, so it is not in endedHere, and a
-			// release of them in this batch is refused like any release without its ending.
-			if a.Kind == mqttTransitionAdvanceExchange && !mqttCompletionReleasesInBatch(x) {
-				continue
-			}
-			endedHere[toks[2]+"."+toks[3]] = x
 		}
 	}
 	// A DISPOSE-RESOURCE BATCH OVERWRITES AT MOST ONE RESOURCE (issue #107 7c-lc, closing the H-1..H-3
@@ -3190,9 +3141,6 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 		return fmt.Errorf("transition %q of kind %q mutates %d resources: a dispose-resource transition "+
 			"overwrites at most one", a.Txn, a.Kind, disposed)
 	}
-	// What each resource member's hold edges did, for the two batch-level properties below.
-	addedHolds := map[string][]mqttExchangeHold{}           // nonce -> holds this batch added
-	releasedHolds := map[string]map[mqttExchangeHold]bool{} // gen.nonce -> holds this batch released
 	// AN ENDING IS ABSORBING, so reading the exchange through the latest record is sound in
 	// the only direction that matters: a read that says ended still says ended now, and one
 	// that says otherwise refuses a release that can simply be retried. The unsafe
@@ -3274,37 +3222,6 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 		}
 		return nil
 	}
-	// ownedLive answers whether a resource whose NAME is governed by an ownership record (the
-	// source consumers, §5.1) may have a new dependency admitted against it: its
-	// name must stand LIVE and be owned by exactly this incarnation. A resource kind whose
-	// name the ownership record does not govern (a payload) passes — its
-	// lifecycle is arbitrated elsewhere. The read is client-agnostic-free here: the resource
-	// record already names this client (a.ID), so the strict loader is right.
-	ownedLive := func(r *mqttOutboundResource) error {
-		stream, governed := mqttOwnedStreamForResourceKind(r.Kind)
-		if !governed {
-			return nil
-		}
-		o, _, lerr := jsa.loadNameOwnership(a.ID, a.Epoch, stream, r.Name)
-		if lerr != nil {
-			return fmt.Errorf("its name-ownership could not be read: %w", lerr)
-		}
-		if o == nil {
-			return fmt.Errorf("no name-ownership record stands for %q on %q, so nothing licenses "+
-				"depending on it: a dependency is admitted only against a LIVE owned name", r.Name, stream)
-		}
-		if o.State != mqttNameOwnLive {
-			return fmt.Errorf("the name %q on %q is in ownership state %d, not LIVE: a spent name "+
-				"admits no new dependency", r.Name, stream, o.State)
-		}
-		if o.OwnerGen != r.Gen || o.OwnerInc != r.Inc {
-			return fmt.Errorf("the name %q on %q is owned by incarnation %q/%q, but this resource is "+
-				"%q/%q: a dependency must name the exact live owner", r.Name, stream,
-				o.OwnerGen, o.OwnerInc, r.Gen, r.Inc)
-		}
-		return nil
-	}
-
 	for _, e := range extra {
 		if cls, ok := mqttOutboundObligationClass(e.subj); !ok || cls != mqttResourceClassTk {
 			continue
@@ -3337,27 +3254,7 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 		retained := func(r *mqttOutboundResource, nonce string) error {
 			return jsa.retainedMaterialNoLongerNeeded(a, r, nonce)
 		}
-		// A RELEASE-HOLDS BATCH releases what STORED endings earned: the obligations whose hold
-		// edges it removes are read here, and only one standing at a hold-releasing phase is
-		// released for. An ending is absorbing, so a read that says ended still says ended at the
-		// commit; a removal whose obligation does not read ended is left out of the map and
-		// refused by the step.
-		releasable := endedHere
-		if a.Kind == mqttTransitionReleaseHolds {
-			releasable = map[string]*mqttOutboundExchange{}
-			_, removedR, _ := mqttResourceEdgeChanges(cur, next)
-			for _, ed := range removedR {
-				if !mqttHoldRole(ed.Role) || !mqttResourceLogicalUseKind(cur.Kind) {
-					return fmt.Errorf("transition %q of kind %q removes %s from resource %q: a release-holds "+
-						"batch releases hold edges and nothing else", a.Txn, a.Kind, ed, cur.Inc)
-				}
-				if x, _, xerr := jsa.loadOutboundExchange(a.ID, a.Epoch, gen, ed.Nonce); xerr == nil && x != nil &&
-					mqttExchangeReleasesHolds(x.Phase) {
-					releasable[gen+"."+ed.Nonce] = x
-				}
-			}
-		}
-		if err := mqttCheckResourceStep(a, cur, next, createdHere, releasable, terminal, sealable, ownedLive, retained); err != nil {
+		if err := mqttCheckResourceStep(a, cur, next, createdHere, terminal, sealable, retained); err != nil {
 			return err
 		}
 		if cur.State == mqttResourceDeleteAuthorized && next.State == mqttResourceCleanupComplete {
@@ -3366,69 +3263,24 @@ func (jsa *mqttJSA) checkResourceOverwrites(a *mqttTransitionAttempt, extra []mq
 			}
 		}
 		addedE, removedE, _ := mqttResourceEdgeChanges(cur, next)
-		if mqttResourceLogicalUseKind(cur.Kind) {
-			for _, ed := range addedE {
-				if mqttHoldRole(ed.Role) {
-					addedHolds[ed.Nonce] = append(addedHolds[ed.Nonce], mqttExchangeHold{Inc: cur.Inc, Role: ed.Role})
-				}
-			}
-			for _, ed := range removedE {
-				if mqttHoldRole(ed.Role) {
-					k := cur.Gen + "." + ed.Nonce
-					if releasedHolds[k] == nil {
-						releasedHolds[k] = map[mqttExchangeHold]bool{}
-					}
-					releasedHolds[k][mqttExchangeHold{Inc: cur.Inc, Role: ed.Role}] = true
-				}
-			}
-		}
 		// OUTSIDE A DISPOSE-RESOURCE TRANSITION, A RESOURCE OVERWRITE IS AN EDGE CHANGE AND NOTHING
 		// ELSE (issue #107 7c-lc; P-4, holistic H-2 and H-3, closed as a property rather than per kind).
-		// Sealing, authorizing, completing and disposing are the dispose-resource kind's; every
-		// other kind that carries a resource member carries it to take the edges its own admissions
-		// create or to release the holds its own endings end, and the rules above judge those
-		// edges. Without this a SEPARATE resource member — another resource sealed with no edge
-		// change of its own — could ride an admission, a pair replacement, an advance or a
-		// withdrawal, and nothing else would refuse it. The ending kinds also take no edge at all.
+		// Sealing, authorizing, completing and disposing are the dispose-resource kind's; the one
+		// other kind that overwrites a resource, an admission, does it to take the edge its
+		// retained exchange needs, and the rules above judge that edge. Without this a SEPARATE
+		// resource member — another resource sealed with no edge change of its own — could ride an
+		// admission, and nothing else would refuse it.
 		if a.Kind != mqttTransitionDisposeResource {
 			if len(addedE) == 0 && len(removedE) == 0 {
 				return fmt.Errorf("transition %q of kind %q mutates resource %q without changing its "+
 					"dependents: outside a dispose-resource transition a resource member is an edge change",
 					a.Txn, a.Kind, cur.Inc)
 			}
-			if (mqttKindEndsEarlierGeneration(a.Kind) || a.Kind == mqttTransitionReleaseHolds) && len(addedE) != 0 {
-				return fmt.Errorf("transition %q of kind %q mutates resource %q other than by releasing "+
-					"the holds of an obligation it ends", a.Txn, a.Kind, cur.Inc)
-			}
 			want := *cur
 			want.Deps = next.Deps
 			if !reflect.DeepEqual(&want, next) {
 				return fmt.Errorf("transition %q of kind %q changes resource %q beyond its dependents: "+
 					"outside a dispose-resource transition a resource member is an edge change", a.Txn, a.Kind, cur.Inc)
-			}
-		}
-	}
-	// THE HOLDS INDEX OF EVERY OBLIGATION THIS BATCH ADMITS IS EXACTLY THE HOLD EDGES IT ADDS, in
-	// both directions: an index naming an edge that was not taken would make its ending release
-	// nothing real, and an edge the index omits could never be released by that ending.
-	for nonce, x := range createdX {
-		if !mqttHoldsEqual(x.Holds, addedHolds[nonce]) {
-			return fmt.Errorf("transition %q admits obligation %q with holds %v, but the batch adds the "+
-				"hold edges %v: the index is derived from the edges, never asserted beside them",
-				a.Txn, nonce, x.Holds, addedHolds[nonce])
-		}
-	}
-	// AND EVERY OBLIGATION THIS BATCH ENDS RELEASES EVERY HOLD IT HAS, IN THIS BATCH — except an
-	// acknowledgement ending, which leaves them RELEASE-OWED (never in endedHere): its
-	// delivery duty stays pending until a release-holds batch has released them, so the release
-	// is a durable, discoverable debt rather than a crash window (outbound_release_holds.go). An
-	// ending committed apart from its release with no such duty would pin a consumer no later
-	// act is entitled to free, which is why every other ending still releases here.
-	for key, x := range endedHere {
-		for _, h := range x.Holds {
-			if !releasedHolds[key][h] {
-				return fmt.Errorf("transition %q ends obligation %q without releasing its hold on %q "+
-					"in role %q: an ending releases its holds in the same batch", a.Txn, x.Nonce, h.Inc, h.Role)
 			}
 		}
 	}
@@ -3514,9 +3366,8 @@ func mqttResourceEdgeChanges(cur, next *mqttOutboundResource) (added, removed []
 // createdHere names the exchanges this batch installs create-only, and terminal reports
 // whether an exchange has durably reached its end.
 func mqttCheckResourceStep(a *mqttTransitionAttempt, cur, next *mqttOutboundResource,
-	createdHere map[string]struct{}, endedHere map[string]*mqttOutboundExchange,
-	terminal func(gen, nonce string) error,
-	sealable func(r *mqttOutboundResource) error, ownedLive func(r *mqttOutboundResource) error,
+	createdHere map[string]struct{}, terminal func(gen, nonce string) error,
+	sealable func(r *mqttOutboundResource) error,
 	retained func(r *mqttOutboundResource, nonce string) error) error {
 
 	if next.Kind != cur.Kind || next.Name != cur.Name {
@@ -3532,70 +3383,18 @@ func mqttCheckResourceStep(a *mqttTransitionAttempt, cur, next *mqttOutboundReso
 		return fmt.Errorf("transition %q mutates resource %q's dependents illegitimately: %w",
 			a.Txn, cur.Inc, derr)
 	}
-	// A HOLD RELEASE IS ITS EXCHANGE'S ENDING'S, AND ONLY THAT (issue #107 7c-lc). The source-replay and
-	// canonical-PUBREL edges of a name-owned consumer are released either IN THE BATCH that moves
-	// their exchange into an ending that releases there, or by a release-holds batch once the
-	// store shows the exchange ended (an acknowledgement ending leaves them release-owed,
-	// outbound_release_holds.go) — never earlier. The caller passes, as endedHere, exactly the
-	// endings that license a release in this batch: the endings THIS batch makes (S-xor-Delta: the
-	// batch is atomic, and the stored exchange is the state before it), or for release-holds the
-	// stored endings it read. Several may leave one record in one act: each is its own
-	// obligation's ending, proven separately. Every other role keeps the single-edge rule and its
-	// own evidence below.
-	var holdRemoved, otherRemoved []mqttResourceEdge
-	for _, e := range removedAll {
-		if mqttHoldRole(e.Role) && mqttResourceLogicalUseKind(cur.Kind) {
-			holdRemoved = append(holdRemoved, e)
-		} else {
-			otherRemoved = append(otherRemoved, e)
-		}
-	}
-	// SEVERAL ADMISSIONS MAY ADD THEIR EDGES IN ONE ACT, and only as HOLDS of a name-owned
-	// consumer: a batch admitting several deliveries of one subscription (one atomic batch, one
-	// member per resource) adds one source-replay or canonical-PUBREL edge per obligation it
-	// creates. Each is its own obligation's dependency, proven separately below exactly as a
-	// single one is. Every other role, and any resource that is not logical-use, keeps the
-	// single-edge rule.
+	// ONE ACT CHANGES ONE DEPENDENCY: one edge taken, or one released, never both.
 	if len(addedAll) > 1 {
-		for _, e := range addedAll {
-			if !mqttHoldRole(e.Role) || !mqttResourceLogicalUseKind(cur.Kind) {
-				return fmt.Errorf("transition %q mutates resource %q's dependents illegitimately: more "+
-					"than one dependency admitted at once, and %s is not a hold of a name-owned consumer",
-					a.Txn, cur.Inc, e)
-			}
-		}
+		return fmt.Errorf("transition %q mutates resource %q's dependents illegitimately: more than "+
+			"one dependency admitted at once", a.Txn, cur.Inc)
 	}
-	if len(otherRemoved) > 1 {
+	if len(removedAll) > 1 {
 		return fmt.Errorf("transition %q mutates resource %q's dependents illegitimately: more than "+
 			"one dependency released at once", a.Txn, cur.Inc)
 	}
-	if len(otherRemoved) == 1 && (len(addedAll) > 0 || len(holdRemoved) > 0) {
+	if len(removedAll) == 1 && len(addedAll) == 1 {
 		return fmt.Errorf("transition %q mutates resource %q's dependents illegitimately: one act "+
-			"both released %s and changed another dependency", a.Txn, cur.Inc, otherRemoved[0])
-	}
-	for _, h := range holdRemoved {
-		x := endedHere[cur.Gen+"."+h.Nonce]
-		if x == nil {
-			return fmt.Errorf("transition %q releases %s from resource %q, but this batch does not "+
-				"move that obligation into an ending that releases in its own batch, and it is not a "+
-				"release-holds batch over a stored ending: a source or canonical-PUBREL edge is "+
-				"released by nothing else", a.Txn, h, cur.Inc)
-		}
-		held := false
-		for _, xh := range x.Holds {
-			if xh.Inc == cur.Inc && xh.Role == h.Role {
-				held = true
-				break
-			}
-		}
-		if !held {
-			return fmt.Errorf("transition %q releases %s from resource %q, which that obligation's "+
-				"holds index does not name", a.Txn, h, cur.Inc)
-		}
-	}
-	var removed *mqttResourceEdge
-	if len(otherRemoved) == 1 {
-		removed = &otherRemoved[0]
+			"both released %s and changed another dependency", a.Txn, cur.Inc, removedAll[0])
 	}
 	// THE DISPOSAL FACT IS WRITTEN ONCE AND CARRIED (issue #107 7c-lc). Introduced only on a LIVE
 	// resource, by a batch that changes nothing else about it, in this transition's own name (the
@@ -3618,44 +3417,21 @@ func mqttCheckResourceStep(a *mqttTransitionAttempt, cur, next *mqttOutboundReso
 				a.Txn, cur.Inc, next.Disposal.Txn)
 		}
 	}
-	// EVERY ADDED EDGE IS JUDGED, each exactly as a single admission's is.
-	for i := range addedAll {
-		added := &addedAll[i]
-		if cur.Disposal != nil {
-			// A DISPOSED CONSUMER TAKES NO NEW DEPENDENT. The disposal and the admission both CAS this
-			// record, so whichever lands second meets the other: admission-first holds the retirement
-			// until its ending; disposal-first refuses the admission here.
-			return fmt.Errorf("transition %q makes resource %q depend on obligation %q, but the resource "+
-				"was disposed (%s): a consumer a route has ended admits no new obligation",
-				a.Txn, cur.Inc, added.Nonce, cur.Disposal.Reason)
-		}
-		if _, ok := createdHere[added.Nonce]; !ok {
+	if len(addedAll) == 1 {
+		if _, ok := createdHere[addedAll[0].Nonce]; !ok {
 			return fmt.Errorf("transition %q makes resource %q depend on obligation %q, which "+
 				"this transition does not admit: a dependency is taken by the admission that "+
 				"creates the obligation, never asserted over one that already exists",
-				a.Txn, cur.Inc, added.Nonce)
-		}
-		// AND, FOR A NAME-OWNED CONSUMER, THE NAME MUST BE LIVE AND OWNED BY THIS INCARNATION
-		// (issue #107 §5.1 point 3, Codex consult 11). Admission takes a dependency edge; that edge
-		// is what stops a teardown deleting the consumer that carries this obligation's PUBREC
-		// evidence. But the edge alone says nothing about whether the NAME is still this
-		// resource's to depend on: a retirement may have already spent it. Retirement CASes
-		// this same resource record, so an ownership read taken here is serialized against it
-		// by the resource CAS — the winner is decided on this record, and a retirement that
-		// beat us bumps the sequence so our own resource CAS fails. Depending on a RETIRED or
-		// foreign-owned name is refused, which is the admission-versus-retirement contention.
-		if err := ownedLive(cur); err != nil {
-			return fmt.Errorf("transition %q admits a dependency on resource %q, but %w",
-				a.Txn, cur.Inc, err)
+				a.Txn, cur.Inc, addedAll[0].Nonce)
 		}
 	}
-	if removed != nil {
+	if len(removedAll) == 1 {
+		removed := removedAll[0]
 		// THE EXCHANGE'S ENDING IS A FLOOR, NOT THE PROOF, and this is where that stops being a
 		// comment and becomes a rule.
 		//
 		// The floor is necessary for every role: a need of a LIVE obligation is not discharged.
-		// It is SUFFICIENT only for the roles the protocol itself concludes (the two hold roles
-		// of a name-owned consumer are judged above, against this batch's own endings).
+		// It is SUFFICIENT only for a role the protocol itself concludes.
 		// A RETAINED-MATERIAL edge has two further floors (issue #107 7c): an exchange carrying the
 		// retained abandonment fact for this payload never replays its PUBLISH again, whatever
 		// phase a late PUBREC moved it to, and a generation closed with Discard has no serving

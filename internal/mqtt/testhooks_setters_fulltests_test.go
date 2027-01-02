@@ -237,3 +237,13 @@ func setMQTTTestPublishDrainedPause(h func(pi uint16)) func() {
 	}
 	return mqttTestRestoreOnce(func() { mqttTestPublishDrainedPauseV.Store(prev) })
 }
+
+func setMQTTTestRecordTxReleaseHook(h func(sess *mqttSession)) func() {
+	prev := mqttTestRecordTxReleaseHookV.Load()
+	if h == nil {
+		mqttTestRecordTxReleaseHookV.Store(nil)
+	} else {
+		mqttTestRecordTxReleaseHookV.Store(&h)
+	}
+	return mqttTestRestoreOnce(func() { mqttTestRecordTxReleaseHookV.Store(prev) })
+}

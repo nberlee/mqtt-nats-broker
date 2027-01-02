@@ -44,7 +44,7 @@ func testSettlingDiscard(t *testing.T, clientID string, qos byte) *testWithdrawF
 }
 
 func (f *testWithdrawFix) discard(lic mqttDestroyLicence) {
-	f.e.sess.discardUnsentDelivery(f.e.c, f.pi, nil, lic, f.reply(1))
+	f.e.sess.discardUnsentDelivery(f.pi, nil, lic, f.reply(1))
 }
 
 func (f *testWithdrawFix) acknowledged() bool {
@@ -550,7 +550,7 @@ func TestRegisterlessDiscardAcknowledgesAtOnce(t *testing.T) {
 			t.Fatal("fixture: the admission could not be opened")
 		}
 		e.sess.mu.Unlock()
-		e.sess.discardUnsentDelivery(e.c, pi, nil, mqttTestLicence(e.sess, nil), reply)
+		e.sess.discardUnsentDelivery(pi, nil, mqttTestLicence(e.sess, nil), reply)
 		e.sess.mu.Lock()
 		acked := e.sess.ackedSources.has(testSharedSrcDur, sseq)
 		_, tracked := e.sess.pendingPublish[pi]

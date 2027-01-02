@@ -23,7 +23,7 @@ func testCensusSlot(state mqttInflightState) (*mqttInflightRecord, string) {
 		rec.QoS, rec.Payload, rec.Digest = 2, mqttNewInflightNonce(), "digest"
 		rec.RelSubj, rec.RelID = mqttRetainedRelSubject(idHash, gen, rec.Lin), mqttNewInflightNonce()
 	} else {
-		rec.Dur, rec.Seq = "SRC", 41
+		rec.Dur, rec.Seq = testSharedSrcDur, 41
 	}
 	if state == mqttInflightPubRelReady {
 		// A token is legal in every phase now, so the fixture picks one phase to carry
@@ -143,31 +143,6 @@ func TestMQTTPublishAcknowledgementReleaseKeepsSuccessfulPubRecSlot(t *testing.T
 	}
 }
 
-// A consumer purge drops the suppression of the sources it was offered, and no register with it: the
-// exchange that retired a source owns its identifier.
-func TestConsumerPurgeOfARetiredSourceDeletesNoRegister(t *testing.T) {
-	t.Parallel()
-	const (
-		dur  = "SRC"
-		sseq = uint64(41)
-		pi   = uint16(7)
-	)
-	key := mqttDeferredKey{jsDur: dur, sseq: sseq}
-	sess := &mqttSession{
-		srcAckOwed: map[mqttDeferredKey]*mqttRetiredSource{
-			key: {pi: pi, nonce: mqttNewInflightNonce()},
-		},
-	}
-
-	regs, _ := sess.purgeConsumerPendingLocked(dur, mqttTestLicenceLocked(sess, nil))
-	if _, present := sess.srcAckOwed[key]; present {
-		t.Fatal("consumer purge kept source suppression after its consumer was removed")
-	}
-	if len(regs) != 0 {
-		t.Fatalf("consumer purge queued a retired source's owner slot for deletion: %+v", regs)
-	}
-}
-
 // A consumer teardown deletes a register in its publish phase only: neither one past PUBREC nor one whose
 // acknowledgement was recorded, the later phase a register that names a source reaches.
 func TestConsumerTeardownCannotDeleteALaterPhaseSlot(t *testing.T) {
@@ -198,7 +173,7 @@ func TestConsumerTeardownTombstonesSameExchangeRewrite(t *testing.T) {
 	const pi = uint16(7)
 	subject := mqttInflightSubject(idHash, gen, pi)
 	current := mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "SRC", Seq: 41, QoS: 1,
+		State: mqttInflightPublish, PI: pi, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	}
 	currentSeq := uint64(91)
@@ -266,7 +241,7 @@ func TestPendingCancellationCannotRewritePastPubRecSlot(t *testing.T) {
 		regClaim: mqttNewInflightNonce(),
 	}
 	err = sess.markInflightRegisterCancelledPending(nil, mqttRegCancellation{
-		pi: rec.PI, nonce: rec.Nonce, durable: "SRC", sseq: 41,
+		pi: rec.PI, nonce: rec.Nonce, durable: testSharedSrcDur, sseq: 41,
 	}, mqttTestLicence(sess, nil))
 	if err == nil {
 		t.Fatal("pending cancellation rewrote a slot after it crossed PUBREC")
@@ -326,67 +301,6 @@ func TestMQTTInflightRecoveryBatchReadFailureReservesTheIdentifierSpace(t *testi
 	}
 	if !sess.piSpaceIncomplete {
 		t.Fatal("a failed batch read was treated as an empty identifier space")
-	}
-}
-
-// C39a/C39b: identity release leaves a slot past its publish phase to its owner and never sends either
-// the first or a rewritten sequence through the PUBLISH-completion delete. A slot past PUBREC names no
-// source, so a release by source meets it as another exchange's and finds its own register gone; a slot
-// whose acknowledgement was recorded is the source's own, and its terminal continuation releases it.
-func TestMQTTIdentityReleaseInitialEdgeIsGated(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		state mqttInflightState
-		want  mqttInflightIdentityOutcome
-	}{
-		{mqttInflightPubRelReady, mqttInflightAlreadyGone},
-		{mqttInflightPublishTerminal, mqttInflightReleased},
-	} {
-		t.Run(string(tc.state), func(t *testing.T) {
-			t.Parallel()
-			rec, subject := testCensusSlot(tc.state)
-			sess, deleted := testCensusSessionForSlot(t, rec, subject, 91)
-			if got := sess.asm.releaseInflightRegisterByIdentity(nil, sess, subject, "SRC", 41); got != tc.want {
-				t.Fatalf("handoff outcome over a %s slot = %v, want %v", tc.state, got, tc.want)
-			}
-			if len(*deleted) != 0 {
-				t.Fatalf("identity release deleted a %s slot: %v", tc.state, *deleted)
-			}
-		})
-	}
-}
-
-func TestMQTTIdentityReleaseRewrittenEdgeIsGated(t *testing.T) {
-	t.Parallel()
-	rec, subject := testCensusSlot(mqttInflightPublish)
-	ended := *rec
-	ended.State = mqttInflightPublishTerminal
-	ended.Claim, ended.ClaimSeq = mqttNewInflightNonce(), 3
-	as := &mqttAccountSessionManager{}
-	reads := 0
-	var deleted []uint64
-	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		reads++
-		if reads == 1 {
-			return rec, &StoredMsg{Sequence: 91, Subject: subject}, nil
-		}
-		return &ended, &StoredMsg{Sequence: 92, Subject: subject}, nil
-	}
-	as.testInflightDelete = func(seq uint64) error {
-		deleted = append(deleted, seq)
-		return nil
-	}
-	// The initial PUBLISH observation's own marker, so the release is licensed to delete
-	// 91 and the test actually REACHES its rewrite. The rewritten occupant shares this
-	// allocation's nonce, so it is covered by the same marker, which is deliberate: its
-	// protection must come from the PHASE GATE and from nothing else.
-	testPlantUnsentMarkers(as, map[string]string{subject: rec.Nonce})
-	sess := &mqttSession{asm: as, voidedRegNonces: make(map[string]uint64)}
-	if got := as.releaseInflightRegisterByIdentity(nil, sess, subject, rec.Dur, rec.Seq); got != mqttInflightReleased {
-		t.Fatalf("rewritten later-phase handoff outcome = %v, want Released", got)
-	}
-	if len(deleted) != 1 || deleted[0] != 91 {
-		t.Fatalf("deletes = %v, want only the original PUBLISH sequence 91", deleted)
 	}
 }
 

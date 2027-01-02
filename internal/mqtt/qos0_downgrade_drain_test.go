@@ -80,9 +80,9 @@ func TestConversionTransfersTheDurablesLiveWithheldMarkers(t *testing.T) {
 }
 
 // TestConversionRestoresMarkersEvenWhenStageDrainRefuses is the helper contract for
-// stageDrain's third refusal site.
+// stageDrain's last refusal site.
 //
-// stageDrain returns false in three places and one of them — len(d.seqs) == 0 — is AFTER
+// stageDrain returns false when everything mapped was proven unsent, and that is AFTER
 // the I5 drop has already run. A transfer that re-installed only on success would lose the
 // markers there. There is no production producer for that site (a delivery callback holds
 // sess.mu from its closed check through trackPublish, so no fresh allocation lands after
@@ -105,12 +105,11 @@ func TestConversionRestoresMarkersEvenWhenStageDrainRefuses(t *testing.T) {
 	}
 	sess.cons[sid] = cfg
 	sess.subs[sid] = 0
-	// Every pending entry is regPending, so stageDrain cancels them all and reaches its
-	// post-drop refusal with an empty started set.
-	sess.cpending = map[string]map[uint64]uint16{dur: {51: 2}}
-	sess.pendingPublish = map[uint16]*mqttPending{
-		2: {jsDur: dur, sseq: 51, jsAckSubject: "ack.51", regPending: true, regNonce: "nonce-51"},
-	}
+	// The only pending entry was never sent, so stageDrain withdraws it and refuses with nothing
+	// left that needs the consumer.
+	sess.mu.Unlock()
+	testFastDelivery(sess, dur, 51, 2, false)
+	sess.mu.Lock()
 	sess.deferred = map[mqttDeferredKey]string{withheld: "ack.88"}
 	sess.mu.Unlock()
 
@@ -311,7 +310,7 @@ func TestCompletionReopensTheDeliveryItStaged(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{41: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()
@@ -345,7 +344,7 @@ func TestCompletionReopensNothingForARetiredDrain(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{42: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.retired = cfg, true
 	sess.mu.Unlock()
@@ -374,7 +373,7 @@ func TestCompletionReopensNothingForAForeignDrainObject(t *testing.T) {
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
 	// The maps hold a DIFFERENT drain object for this durable.
-	resident := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{43: {claimed: true}})
+	resident := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	resident.cc = cfg
 	sess.mu.Unlock()
@@ -409,7 +408,7 @@ func TestCompletionReopensNothingForADetachedClient(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{44: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()
@@ -438,21 +437,21 @@ func TestCompletionReopensNothingForADetachedClient(t *testing.T) {
 //
 // The held drain keeps the slot and this consumer takes the ordinary destructive
 // teardown — the same disposition draining-not-allowed uses. Overwriting the held drain
-// would erase a past-PUBREC intent by routine client behaviour (issue #96).
+// would take its slot while the omission of its reference may already be durable (issue #96).
 //
 // A unit fixture, because the state has no client-reachable producer: it needs a
 // quarantined drain under a sid that also carries a live consumer. The consumer is given
-// STARTED work, not merely a cancelled registration, or the refusal would never be
-// reached at all.
+// STARTED work, or the refusal would never be reached at all.
 func TestConversionRefusesWhenAHeldDrainOwnsTheSid(t *testing.T) {
 	t.Parallel()
 	_, c, sess, _ := drainTestSession(t, "qos0-held")
 
 	const dur, sid = "dur-qos0-held", "foo"
 	// The held drain, on a durable of its own.
-	held := addTestDrain(sess, sid, dur+"-held", sid, 2, map[uint64]*drainSeq{
-		41: {claimed: true, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	held := addTestDrain(sess, sid, dur+"-held", sid, 2)
+	sess.mu.Lock()
+	held.removalMarked = true
+	sess.mu.Unlock()
 	// And a live consumer under the same sid, with started work of its own.
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sess.mu.Lock()
@@ -465,20 +464,14 @@ func TestConversionRefusesWhenAHeldDrainOwnsTheSid(t *testing.T) {
 	sess.cons[sid] = cfg
 	sess.subs[sid] = 0
 	sess.cpending = map[string]map[uint64]uint16{dur: {51: 5}}
-	// regNonce AND markerSeq are both required, not decoration. voidRegistrationsLocked
-	// records a verdict only for an entry that HAS a nonce, and since issue #103 only for one
-	// that is PROVEN UNSENT — its durable pair still holding the unsent marker, which is
-	// what markerSeq says. Without either, the refusal's void would be vacuously empty and
-	// the assertion below would pass against a broker that voided nothing.
 	sess.pendingPublish = map[uint16]*mqttPending{
 		5: {
 			jsDur: dur, sseq: 51, jsAckSubject: "ack.51",
-			regNonce: "yyyyyyyyyyyyyyyyyyyyyy", markerSeq: 4242,
 		},
 	}
 	hold := sess.drainSidHoldLocked(sid)
 	sess.mu.Unlock()
-	if hold != mqttDrainHeldPastPubRecIntent {
+	if hold != mqttDrainHeldRemovalOutstanding {
 		t.Fatalf("the fixture must be HELD, or there is no refusal to prove, got %v", hold)
 	}
 
@@ -495,13 +488,8 @@ func TestConversionRefusesWhenAHeldDrainOwnsTheSid(t *testing.T) {
 	// The assertion is on the HELD drain's survival, not on the absence of a new one: an
 	// absence would also hold if the conversion had done nothing at all.
 	if !stillHeld {
-		t.Fatal("the older HELD drain must keep the sid: overwriting it erases a " +
-			"past-PUBREC intent that routine client behaviour must not destroy (issue #96)")
-	}
-	// And the ordinary teardown's verdicts ride this record instead.
-	if len(conv.voided) == 0 {
-		t.Fatal("a refused conversion must void the transmitted registers HERE, so the " +
-			"verdicts ride the same record that removes the membership")
+		t.Fatal("the older HELD drain must keep the sid: its retirement finds itself through " +
+			"that slot, and routine client behaviour must not take it (issue #96)")
 	}
 }
 
@@ -567,8 +555,8 @@ func TestUnconvertIsScopedToThisConversionsDrains(t *testing.T) {
 	const mineDur, mineSid = "dur-qos0-scoped-mine", "foo"
 	const otherDur, otherSid = "dur-qos0-scoped-other", "bar"
 
-	mine := addTestDrain(sess, mineSid, mineDur, mineSid, 1, map[uint64]*drainSeq{41: {claimed: true}})
-	other := addTestDrain(sess, otherSid, otherDur, otherSid, 1, map[uint64]*drainSeq{42: {claimed: true}})
+	mine := addTestDrain(sess, mineSid, mineDur, mineSid, 1)
+	other := addTestDrain(sess, otherSid, otherDur, otherSid, 1)
 	sess.mu.Lock()
 	mine.cc = &ConsumerConfig{Durable: mineDur, DeliverSubject: mqttSubPrefix + mineDur}
 	other.cc = &ConsumerConfig{Durable: otherDur, DeliverSubject: mqttSubPrefix + otherDur}
@@ -611,7 +599,7 @@ func TestCompletionReopensNothingForAReplacedSubscription(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	staged := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{45: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()
@@ -658,7 +646,7 @@ func TestAmbiguousDowngradeSaveDefersTheCompletionToTheResolver(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{41: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()
@@ -709,7 +697,7 @@ func TestForkedDowngradeSaveDiscardsTheCompletion(t *testing.T) {
 	cfg := realDrainConsumer(t, sess, dur, sid)
 	sub := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{41: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()
@@ -744,111 +732,15 @@ func TestForkedDowngradeSaveDiscardsTheCompletion(t *testing.T) {
 	}
 }
 
-// TestStagingCancelsAnAllocationWhoseStoreIsStillInFlight is T17 and M3's designated
-// test: it is why the pending cancellation happens at the FILTER's staging rather than at
-// the conversion boundary.
-//
-// The delivery barrier does not stop a callback that is already past it. beginSendLocked
-// tests the pending entry's registration state — regPending, regCancelled, regForeign —
-// and never sub.mqtt.closed, so an allocation whose register store is still in flight
-// would otherwise confirm and transmit under a membership the packet has removed.
-// Cancelling at staging is what refuses it; deferring that to the boundary widens the
-// window by the whole filter loop.
-//
-// The oracle is the SEND GATE's refusal, asserted positively, plus the withheld marker
-// that lets a freed slot NAK the delivery forward.
-func TestStagingCancelsAnAllocationWhoseStoreIsStillInFlight(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "qos0-inflight-store")
-
-	const dur, sid = "dur-qos0-inflight", "foo"
-	cfg := realDrainConsumer(t, sess, dur, sid)
-	// OPEN, unlike the completion tests: this fixture starts before the downgrade, and
-	// lowering the barrier is one of the things the staging must be observed doing.
-	sess.mu.Lock()
-	if _, err := sess.processQOS12Sub(c, []byte(cfg.DeliverSubject), []byte(cfg.DeliverSubject), nil, _EMPTY_,
-		false, 1, false, false, false, 0, cfg.Durable, mqttDeliverMsgCbQoS12, true); err != nil {
-		sess.mu.Unlock()
-		t.Fatalf("installing the delivery subscription: %v", err)
-	}
-	sess.mu.Unlock()
-
-	const pi, sseq = uint16(3), uint64(71)
-	sess.mu.Lock()
-	if sess.subs == nil {
-		sess.subs = make(map[string]byte)
-	}
-	if sess.cons == nil {
-		sess.cons = make(map[string]*ConsumerConfig)
-	}
-	sess.cons[sid] = cfg
-	sess.subs[sid] = 1
-	// An allocation whose register store is STILL IN FLIGHT: regPending, with an ack
-	// subject, exactly as a callback waiting in runInflightAdmission leaves it.
-	sess.cpending = map[string]map[uint64]uint16{dur: {sseq: pi}}
-	sess.pendingPublish = map[uint16]*mqttPending{
-		pi: {jsDur: dur, sseq: sseq, jsAckSubject: "ack.71", regPending: true, regNonce: "zzzzzzzzzzzzzzzzzzzzzz"},
-	}
-	testOpenAdmissionLocked(t, sess, pi) // its store is out
-	// The premise, or this test proves nothing: the entry matches what
-	// confirmInflightRegister requires to PROCEED — present, still regPending, and naming
-	// this durable and sequence. Its store completing would then clear regPending and the
-	// send would follow.
-	ack := sess.pendingPublish[pi]
-	proceeds := ack != nil && ack.regPending && ack.jsDur == dur && ack.sseq == sseq
-	sess.c = c
-	sess.mu.Unlock()
-	if !proceeds {
-		t.Fatal("the fixture must start with an allocation confirmation would PROCEED on, " +
-			"or the refusal below proves nothing about the cancellation")
-	}
-
-	// The QoS 0 downgrade stages a conversion candidate.
-	sess.mu.Lock()
-	cancels, closed, voided := sess.stageDeferredDeleteLocked(c, cfg, true)
-	sess.mu.Unlock()
-
-	if len(cancels) != 1 {
-		t.Fatalf("the staging must cancel the in-flight allocation, got %+v", cancels)
-	}
-	if closed == nil {
-		t.Fatal("the staging must lower the delivery barrier")
-	}
-	if len(voided) != 0 {
-		t.Fatalf("a candidate's staging must record NO verdict on a transmitted register, got %v", voided)
-	}
-
-	// Now the store completes. Confirmation must REFUSE — "the allocation was CANCELLED
-	// under us … this register describes a delivery that will never be sent" — which is
-	// the only thing standing between a completing store and a transmission under a
-	// membership the packet has removed. beginSendLocked would not have stopped it:
-	// confirmation is what clears regPending, and the gate never inspects
-	// sub.mqtt.closed.
-	confirmed := sess.confirmInflightRegister(c, mqttLandedRegister{gen: sess.gen, pi: pi, jsDur: dur, sseq: sseq,
-		regSeq: 900, nonce: "zzzzzzzzzzzzzzzzzzzzzz", lin: "zzzzzzzzzzzzzzzzzzzzzz", qos: 1}, 901, false)
-	sess.mu.Lock()
-	marker, marked := sess.deferred[mqttDeferredKey{jsDur: dur, sseq: sseq}]
-	sess.mu.Unlock()
-	if confirmed {
-		t.Fatal("confirmation must refuse a cancelled allocation: admitting it would send a " +
-			"PUBLISH under a membership this packet has already removed, and the client " +
-			"would hold an identifier for an exchange nothing on this side remembers")
-	}
-	if !marked || marker != "ack.71" {
-		t.Fatalf("the cancellation must leave a withheld marker so a freed slot can NAK "+
-			"the delivery forward, got %q present=%v", marker, marked)
-	}
-}
-
 // TestRollbackKeepsTheTransferredMarkerSoTheFirstSendIsNotDup is T7b and T23 together: a
 // marker survives a definite rollback, and the transmission that finally goes out carries
 // DUP=0.
 //
 // Both marker provenances are covered in one fixture, because the transfer does not
-// distinguish them and a test that covered only the cancelled one would miss the
+// distinguish them and a test that covered only the withdrawn one would miss the
 // regression this path would otherwise introduce:
 //
-//   - one CANCELLED at staging, whose sequence is already out of cpending;
+//   - one WITHDRAWN by the drain's staging, allocated and never sent;
 //   - one withheld at the in-flight CAP, which never had a registration at all.
 //
 // The marker's presence is asserted directly; it is what lets a freed slot NAK the
@@ -874,28 +766,28 @@ func TestRollbackKeepsTheTransferredMarkerSoTheFirstSendIsNotDup(t *testing.T) {
 	}
 	sess.cons[sid] = cfg
 	sess.subs[sid] = 1
-	const startedSeq, cancelSeq, capSeq = uint64(41), uint64(51), uint64(61)
-	sess.cpending = map[string]map[uint64]uint16{dur: {startedSeq: 1, cancelSeq: 2}}
+	const startedSeq, withdrawnSeq, capSeq = uint64(41), uint64(51), uint64(61)
+	sess.cpending = map[string]map[uint64]uint16{dur: {startedSeq: 1}}
 	sess.pendingPublish = map[uint16]*mqttPending{
 		// transmitted: the exchange the drain will owe
 		1: {jsDur: dur, sseq: startedSeq, jsAckSubject: "ack.41", regNonce: "aaaaaaaaaaaaaaaaaaaaaa", transmitted: true},
-		// still storing: the staging cancels this one and leaves its marker
-		2: {jsDur: dur, sseq: cancelSeq, jsAckSubject: "ack.51", regPending: true, regNonce: "bbbbbbbbbbbbbbbbbbbbbb"},
 	}
 	// and one withheld at the cap, with NO registration
 	sess.deferred = map[mqttDeferredKey]string{{jsDur: dur, sseq: capSeq}: "ack.61"}
 	sess.mu.Unlock()
+	testFastDelivery(sess, dur, withdrawnSeq, 2, false)
 
 	// Stage the candidate, then convert, then roll the packet back.
 	sess.mu.Lock()
-	cancels, _, _ := sess.stageDeferredDeleteLocked(c, cfg, true)
+	sess.closeTeardownDeliveryLocked(c, cfg)
 	sess.subs[sid] = 0
 	dd := &mqttDeferredDel{sid: sid, cc: cfg, convert: true}
 	conv := sess.convertDowngradeCandidatesLocked(c, []*mqttDeferredDel{dd})
+	withdrawn := sess.pendingPublish[2] == nil
 	sess.mu.Unlock()
-	if len(cancels) != 1 || len(conv.drains) != 1 {
-		t.Fatalf("the fixture must cancel one allocation and convert (cancels=%d drains=%d)",
-			len(cancels), len(conv.drains))
+	if !withdrawn || len(conv.drains) != 1 {
+		t.Fatalf("the fixture must withdraw one allocation and convert (withdrawn=%v drains=%d)",
+			withdrawn, len(conv.drains))
 	}
 
 	sess.mu.Lock()
@@ -908,7 +800,7 @@ func TestRollbackKeepsTheTransferredMarkerSoTheFirstSendIsNotDup(t *testing.T) {
 		name string
 		sseq uint64
 	}{
-		{"cancelled at staging", cancelSeq},
+		{"withdrawn by the staging", withdrawnSeq},
 		{"withheld at the in-flight cap", capSeq},
 	} {
 		sess.mu.Lock()
@@ -969,7 +861,7 @@ func TestCompletionReopensNothingWhenNothingWasCaptured(t *testing.T) {
 	// close return nil.
 	other := installClosedDelivery(t, c, sess, cfg, 1)
 
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{46: {claimed: true}})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc, d.staged = cfg, true
 	sess.mu.Unlock()

@@ -296,7 +296,7 @@ func TestIdentifierExclusivityReadsOnlyClaimedIdentifiers(t *testing.T) {
 	al := jsa.loadOutboundAuthority(e.id, e.epoch)
 	ax.Phase = mqttExchangeDeliveryAbandoned
 	ax.Abandoned = &mqttExchangeAbandonment{Reason: mqttAbandonReasonACLDeny, Tenure: al.rec.Tenure,
-		Alloc: abandoned, Acq: 1, Dur: "$MQTT_src", Seq: 1, Reply: testInflightAckSubject("$MQTT_src", 1, 1)}
+		Alloc: abandoned, Acq: 1, Dur: testPairDur(), Seq: 1, Reply: testInflightAckSubject(testPairDur(), 1, 1)}
 	abody, _ := json.Marshal(ax)
 	if _, err := jsa.storeMsg(mqttExchangeSubject(getHash(e.id), testGen, abandoned), -1, abody); err != nil {
 		t.Fatalf("planting the abandoned phase: %v", err)

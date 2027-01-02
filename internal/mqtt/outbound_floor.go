@@ -145,8 +145,8 @@ func (jsa *mqttJSA) classifyFloorPosition(id, epoch, gen string, d *mqttDutyEntr
 //
 //  1. the exchange is at an IDENTIFIER ending (mqttExchangePhaseEnded). DeliveryAbandoned and
 //     Discarded keep the identifier and are never reclaimed;
-//  2. no resource still holds an edge naming it: every hold its reverse index names, and a
-//     retained copy's owner, either stands at CleanupComplete or lists no edge for this nonce;
+//  2. no resource still holds an edge naming it: a retained copy's owner either stands at
+//     CleanupComplete or lists no edge for this nonce;
 //  3. the register subject (gen, PI) no longer names the lineage. This subsumes the canonical
 //     PUBREL (disposed before the confirmed register delete), the retained rel, the HandBack and
 //     the terminal slot kept for a re-offerable source, and with the write boundary's token rules
@@ -161,12 +161,6 @@ func (jsa *mqttJSA) classifyFloorExchange(id, epoch, gen, nonce string) (mqttFlo
 	}
 	if !mqttExchangePhaseEnded(x.Phase) {
 		return mqttFloorRelocate, nil
-	}
-	for _, h := range x.Holds {
-		cls, err := jsa.classifyFloorEdge(id, epoch, gen, h.Inc, nonce, h.Role)
-		if cls != mqttFloorReclaim {
-			return cls, err
-		}
 	}
 	if x.RetainedOwner != _EMPTY_ {
 		cls, err := jsa.classifyFloorEdge(id, epoch, gen, x.RetainedOwner, nonce, mqttRoleRetainedMaterial)

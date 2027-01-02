@@ -471,35 +471,6 @@ func (c *client) mqttProcessPublishReceived(pi uint16, isPubRec bool, reason byt
 		// C4 source-settlement seam for a live PUBREC that raced durable abandonment.
 		// Protocol advancement is independent; its source reply is not ACK authority.
 		releaseRegister(removed)
-	case deferredRelease && sess.drainOwnsSource(removed):
-		// PARKED WITH THE SETTLEMENT, and so is the source acknowledgement the drain owns.
-		//
-		// The send section that transmitted this PUBLISH is still open, which is why the
-		// register delete was parked on it above ("issuing the delete here would remove the
-		// identity of a PUBLISH still being written"). Finalizing the drain here releases
-		// that same register, so it has to wait for the same event: run now, it deletes under
-		// the writer's live action — the premature release C-IV arm 2 refuses — or, with the
-		// arm in force, it is refused — after first PERSISTING a release request for a
-		// register the writer still owns, a durable obligation that is known to be doomed.
-		// endSendWith's settlement runs the finalize once the section closes, which is the
-		// one event that can complete it.
-	case sess.finalizeDrainSource(c, removed):
-		// A drained source, already resolved (or resolving) by the drain state machine,
-		// which owns the ack.
-		//
-		// The slot owns the exchange for its whole life and was re-phased at the store.
-		//
-		// THE ACKNOWLEDGED EXCHANGE'S OWN TERMINAL CLEANUP STILL RUNS (issue #100, holistic
-		// review round 7). "The source was handled" is not "the register disappeared": the
-		// drain's release legitimately PRESERVES a transmitted register under Reserved
-		// authority, and it can equally be refused or come back indeterminate. Skipping the
-		// cleanup here left the deferred hold to be dropped with nothing having confirmed
-		// the slot gone, so the identifier became allocatable over a surviving register.
-		//
-		// releaseRegister self-gates on mqttPublishAckMayReleaseSlot, so a successful PUBREC
-		// — where the slot owns the PUBREL phase — still does nothing here, exactly as
-		// before. What changes is only the case that owed a confirmation and never got one.
-		releaseRegister(removed)
 	default:
 		// A PUBACK or a failed PUBREC of an entry with no usable durable slot. The register
 		// goes first, then the ordinary fire-and-forget ack: a lost ack costs one re-offer, which the

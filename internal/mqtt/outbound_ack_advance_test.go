@@ -23,47 +23,26 @@ import (
 // exchange nonce, the register subject, and the register record with the sequence it stands at.
 // It is testAdmitOn with the QoS as a parameter, because the acknowledgement arrows differ
 // by QoS: a PUBACK ends a QoS 1 delivery at terminal, a PUBREC a QoS 2 one at PUBREC-observed.
-func testAdmitQoS(t *testing.T, e *testOutboundEnv, txn string, pi uint16, qos byte,
-	incs ...string) (string, string, *mqttInflightRecord, uint64) {
+// The QoS 1 delivery is a shared group's; the QoS 2 one stores its own message and names no source.
+func testAdmitQoS(t *testing.T, e *testOutboundEnv, txn string, pi uint16,
+	qos byte) (string, string, *mqttInflightRecord, uint64) {
 	t.Helper()
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if al.status != mqttOutboundValid {
 		t.Fatalf("the authority does not load back: status %v", al.status)
 	}
+	var lin string
 	if qos == 2 {
-		if len(incs) != 0 {
-			t.Fatalf("fixture: a QoS 2 exchange stores its own message and needs no source, got %q", incs)
-		}
-		m, mSeq := testRetainedMaterialize(t, e, al.rec, "pay-"+txn, "inc-"+txn, []byte("stored"), 2)
-		reg := testRetainedAdmit(t, e, al.rec, pi, m, mSeq)
-		subj := mqttInflightSubject(getHash(e.id), al.rec.Gen, pi)
-		cur, smsg, lerr := e.asm.jsa.loadInflightRecord(subj)
-		if lerr != nil || cur == nil || smsg == nil {
-			t.Fatalf("the admitted register does not load back: %v", lerr)
-		}
-		return reg.Lin, subj, cur, smsg.Sequence
-	}
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: qos,
-		Nonce: mqttNewInflightNonce(),
-	})
-	deps := make([]mqttAdmitDependency, 0, len(incs))
-	for _, inc := range incs {
-		deps = append(deps, mqttAdmitDependency{Inc: inc, Role: testAdmissionRole(t, e, inc)})
-	}
-	if _, err := e.asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
-		ID: e.id, Epoch: e.epoch, Txn: txn, Op: "op-" + txn,
-		Gen: al.rec.Gen, Tenure: al.rec.Tenure,
-		Register: reg, Deps: deps,
-	}); err != nil {
-		t.Fatalf("admission %s at QoS %d was refused: %v", txn, qos, err)
+		lin, _ = testAdmitStored(t, e, txn, pi, qos)
+	} else {
+		lin = testAdmitShared(t, e, txn, pi).Lin
 	}
 	subj := mqttInflightSubject(getHash(e.id), al.rec.Gen, pi)
 	cur, smsg, lerr := e.asm.jsa.loadInflightRecord(subj)
 	if lerr != nil || cur == nil || smsg == nil {
 		t.Fatalf("the admitted register does not load back: %v", lerr)
 	}
-	return reg.Lin, subj, cur, smsg.Sequence
+	return lin, subj, cur, smsg.Sequence
 }
 
 // testAdvanceLive moves one admitted exchange to phase `to` through the production routes
@@ -243,8 +222,7 @@ func TestAckAdvanceMovesExchangeAndSlotAtomically(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-atomic")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-ack", Op: "op-ack",
@@ -314,8 +292,7 @@ func TestAckAdvanceTerminalRefusesLiveToken(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-livetoken")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, subj, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	token := mqttNewInflightNonce()
 	if _, _, err := e.asm.jsa.opAcquireAction(&mqttAcquireActionRequest{
@@ -342,8 +319,7 @@ func TestAckAdvanceTerminalIsBoundToTheAnsweredTransmission(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-acqbound")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-ack", Op: "op-ack",
@@ -361,8 +337,7 @@ func TestAckAdvanceLosesAStaleRegisterRead(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-stale")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	// An acquisition moves the register after the read above; the stale (reg, seq) is now the
 	// second broker observing the same acknowledgement.
@@ -389,8 +364,7 @@ func TestAckAdvanceBuilderRefusesAMismatchedSlot(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-mismatch")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	cur, curSeq := testLoadExchange(t, e, auth.Gen, nonce)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
@@ -412,8 +386,7 @@ func TestAckAdvancePendingDrainCarriesNoSlot(t *testing.T) {
 	e, done := testNewEnv(t, "f105-ack-drain")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	if _, err := e.asm.jsa.opAdvanceExchangeAck(&mqttAdvanceExchangeAckRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-ack", Op: "op-ack",

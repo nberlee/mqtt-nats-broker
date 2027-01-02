@@ -107,24 +107,6 @@ func TestSourcelessCoordinatesAreRefusedAtEveryOrdinarySink(t *testing.T) {
 			refused(t, "mqttRecoveryPendingMatches", func() bool {
 				return !mqttRecoveryPendingMatches(nil, rec, false)
 			})
-			refused(t, "computeDrainRegisterStateLocked", func() bool {
-				// A drain claiming exactly these coordinates on this identifier: everything the
-				// recomputation needs to call the register OWNED, but for the refusal.
-				addTestDrain(e.sess, "sourceless-sid", tc.dur, "sourceless/f", 1,
-					map[uint64]*drainSeq{tc.seq: {claimed: true, pi: pi}})
-				defer func() {
-					e.sess.mu.Lock()
-					delete(e.sess.drains, "sourceless-sid")
-					delete(e.sess.drainByDur, tc.dur)
-					e.sess.mu.Unlock()
-				}()
-				e.sess.mu.Lock()
-				defer e.sess.mu.Unlock()
-				owned, ambiguous, obs := e.sess.computeDrainRegisterStateLocked(map[string][]mqttRecoveredInflightReg{
-					"sourceless-key": {{rec: rec, seq: 11}},
-				})
-				return len(owned) == 0 && len(ambiguous) == 0 && len(obs) == 0
-			})
 			refused(t, "holdTerminalSourceLocked", func() bool {
 				ref := mqttSlotRefFromRecord(subject, 11, rec)
 				if ref == nil || !ref.slotOK() {

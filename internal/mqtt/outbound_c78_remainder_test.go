@@ -218,7 +218,7 @@ func TestConsult78Generation(t *testing.T) {
 	sess.mu.Lock()
 	clean := len(sess.abandonedAcks) == 0 && len(sess.disposals) == 0 &&
 		len(sess.disposalsBySource) == 0 && len(sess.disposalsByPI) == 0 &&
-		len(sess.srcAckOwed) == 0 && len(sess.terminalSources) == 0
+		len(sess.terminalSources) == 0
 	sess.mu.Unlock()
 	e.s.owedDisposalsMu.Lock()
 	_, stillOwed := e.s.owedDisposals[old]

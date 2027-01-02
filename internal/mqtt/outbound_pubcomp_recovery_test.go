@@ -188,11 +188,9 @@ func TestTerminalCleanupOwnersSettleByOutcome(t *testing.T) {
 	})
 }
 
-// T11. An unrelated authority writer (a second delivery's admission, which also adds its edge to
-// the same source consumer) landing inside the PUBCOMP's window does not defeat it: the
-// completion is authority-free and leaves its hold release-owed, so it writes neither record.
-// Mutation M-L1a or M-L0a (the completion writes the authority, or releases its hold on the
-// source resource, again): the first PUBCOMP batch loses its CAS.
+// T11. An unrelated authority writer (a second delivery's admission) landing inside the PUBCOMP's window does not defeat it: the
+// completion is authority-free and leaves its duty pending, so it writes neither record.
+// Mutation M-L1a (the completion writes the authority again): the first PUBCOMP batch loses its CAS.
 func TestPubCompLandsOverAnAuthorityWrite(t *testing.T) {
 	t.Parallel()
 	w := testNewPubCompWorld(t, "f105-pubcomp-contention")

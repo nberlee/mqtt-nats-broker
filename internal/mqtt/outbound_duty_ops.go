@@ -64,12 +64,10 @@ func mqttResolvedDutyBody(cur *mqttDutyEntry, outcome string) ([]byte, error) {
 // about: a duty whose obligation has not ended is refused here whatever the caller believes, and a
 // terminal entry is immutable, so this cannot reopen one.
 func (jsa *mqttJSA) opResolveDuty(root *mqttRecoveryRoot, d mqttSweptDuty, txn string) error {
-	// AN EXCHANGE DUTY ENDS WITH ITS OBLIGATION'S RELEASED HOLDS, so it is resolved by the
-	// release composer, which releases what is still listed in the same batch.
+	// An exchange duty ends without the authority (opResolveExchangeDuties); a resource's ends under it.
 	if d.Entry != nil && d.Entry.Kind == mqttDutyExchange {
-		_, err := jsa.opReleaseHolds(root.ID, root.Epoch, root.Gen, nil, []mqttSweptDuty{d}, txn,
+		return jsa.opResolveExchangeDuties(root.ID, root.Epoch, root.Gen, []mqttSweptDuty{d}, txn,
 			mqttSweptExchanges([]mqttSweptDuty{d}))
-		return err
 	}
 	auth, authSeq, err := jsa.requireAuthority(root.ID, root.Epoch)
 	if err != nil {
@@ -117,12 +115,11 @@ func (jsa *mqttJSA) opResolveDuty(root *mqttRecoveryRoot, d mqttSweptDuty, txn s
 	return cerr
 }
 
-// opResolveDuties continues several EXCHANGE duties to terminal in ONE authority-free batch, beside
-// the hold releases each still owes (issue #114: the floor unit resolves a live generation's ended
-// duties in bulk, so its writes stay a small fraction of the deliveries it trails). Each member is
-// judged by the same boundary as opResolveDuty's single one; the release composer leaves out what it
-// cannot earn rather than sending it. A resource's duty is refused: resolving it writes the
-// authority, and the floor unit asks no admission (issue #319).
+// opResolveDuties continues several EXCHANGE duties to terminal in ONE authority-free batch (issue
+// #114: the floor unit resolves a live generation's ended duties in bulk, so its writes stay a small
+// fraction of the deliveries it trails). Each member is judged by the same boundary as
+// opResolveDuty's single one; what cannot be earned is left out rather than sent. A resource's duty is
+// refused: resolving it writes the authority, and the floor unit asks no admission (issue #319).
 func (jsa *mqttJSA) opResolveDuties(root *mqttRecoveryRoot, ds []mqttSweptDuty, txn string) error {
 	if len(ds) == 0 {
 		return nil
@@ -133,8 +130,7 @@ func (jsa *mqttJSA) opResolveDuties(root *mqttRecoveryRoot, ds []mqttSweptDuty, 
 				d.Ord, root.Gen)
 		}
 	}
-	_, err := jsa.opReleaseHolds(root.ID, root.Epoch, root.Gen, nil, ds, txn, mqttSweptExchanges(ds))
-	return err
+	return jsa.opResolveExchangeDuties(root.ID, root.Epoch, root.Gen, ds, txn, mqttSweptExchanges(ds))
 }
 
 // completeCleanupAndResolve records the classified physical outcome AND ends the duty, in ONE

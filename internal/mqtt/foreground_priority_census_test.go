@@ -539,7 +539,7 @@ var fgCensusAuthorityWriters = map[string]string{
 	"outbound_floor.go:(mqttJSA).opAdvanceFloor":                             "NO CLIENT AUTHORITY: the authority-free floor advance (mqttTransitionAdvanceFloor), arbitrated by its ledger",
 	"outbound_discard.go:(mqttJSA).opDiscardExchange":                        "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt",
 	"outbound_duty_ops.go:(mqttJSA).completeCleanupAndResolve":               "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt (also the reclamation's step)",
-	"outbound_duty_ops.go:(mqttJSA).opResolveDuty":                           "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt; its exchange arm is the authority-free hold release",
+	"outbound_duty_ops.go:(mqttJSA).opResolveDuty":                           "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt; its exchange arm is the authority-free duty resolution",
 	"outbound_ops.go:(mqttJSA).opAuthorizeDeletion":                          "ADMITTED: a duty step, admitted by executeRecoveryDuty, one attempt (also the reclamation's step)",
 	"outbound_ops.go:(mqttJSA).opSealProvisioning":                           "ADMITTED: the reclamation's seal, a duty step admitted by executeRecoveryDuty, one attempt",
 	"outbound_ops.go:(mqttJSA).commitResourceStep":                           "ADMITTED: the disposal and dependency release, a duty step admitted by executeRecoveryDuty, one attempt",
@@ -547,8 +547,8 @@ var fgCensusAuthorityWriters = map[string]string{
 	"outbound_material_delete.go:(mqttAccountSessionManager).stepPurgeCount": "ADMITTED: the reclamation's purge count, a duty step admitted by executeRecoveryDuty, one attempt",
 	"shared_release_fence.go:(mqttJSA).opFenceSharedRelease":                 "ADMITTED: the release fence writes only while its generation SERVES, and a recovery visit reaches it only past a discarding closure, where executeSharedRelease's step 1b skips it",
 
-	"outbound_release_holds.go:(mqttJSA).releaseHoldsOnce":      "NO CLIENT AUTHORITY: the authority-free hold release (mqttTransitionReleaseHolds); its re-attempts stay inside the admitted duty step",
-	"shared_lifecycle_ops.go:(mqttJSA).retireSharedIncarnation": "NO CLIENT AUTHORITY: the retiring incarnation's group-only batch carries no ledger, so no authority member",
+	"outbound_duty_resolve.go:(mqttJSA).resolveExchangeDutiesOnce": "NO CLIENT AUTHORITY: the authority-free duty resolution (mqttTransitionResolveDuties); its re-attempts stay inside the admitted duty step",
+	"shared_lifecycle_ops.go:(mqttJSA).retireSharedIncarnation":    "NO CLIENT AUTHORITY: the retiring incarnation's group-only batch carries no ledger, so no authority member",
 
 	"accept_drive.go:(mqttSession).bindAcceptance":                            "FOREGROUND: the CONNECT's bind, announced",
 	"accept_drive.go:(mqttSession).resolveAcceptance":                         "FOREGROUND: the CONNECT's acceptance, announced by acceptOwnership",

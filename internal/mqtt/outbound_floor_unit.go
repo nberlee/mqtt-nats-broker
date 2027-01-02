@@ -124,10 +124,10 @@ func (sess *mqttSession) floorDueLocked(now time.Time) bool {
 // else extend or execute the horizon; then one bounded prune of the ended-lineage veto. It
 // reschedules itself from what it found, and clears the latch only when it found nothing to do.
 //
-// IT DOES NOT YIELD TO FOREGROUND OPERATIONS (issue #319), as the hold releaser does not: a client
-// whose deliveries do not pause always has one announced, and its inventory would grow for as long.
-// No batch of the unit writes the authority. What an announced operation can lose to it is a CAS on
-// the ledger or on a source resource (docs/ARCHITECTURE.md, "The floor unit").
+// IT DOES NOT YIELD TO FOREGROUND OPERATIONS (issue #319): a client whose deliveries do not pause
+// always has one announced, and its inventory would grow for as long. No batch of the unit writes the
+// authority. What an announced operation can lose to it is a CAS on the ledger
+// (docs/ARCHITECTURE.md, "The floor unit").
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) runFloorUnit(gen, epoch string) bool {

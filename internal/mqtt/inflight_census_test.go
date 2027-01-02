@@ -150,7 +150,6 @@ var mqttProtectedSinks = map[string][]string{
 		"reapLoadedRegister",
 		"deleteInflightRegisterFor",
 		"deleteInflightRegisterWith",
-		"releaseInflightRegisterByIdentity",
 		"deleteMsg",
 	},
 	"identifier-allocator": {
@@ -169,7 +168,6 @@ var mqttProtectedSinks = map[string][]string{
 		"untrackPubRel",
 		"trackAsPubRel",
 		"retrackPublishLocked",
-		"retireSourceLocked",
 	},
 }
 
@@ -178,15 +176,14 @@ var mqttProtectedSinks = map[string][]string{
 //
 // This family exists because a call-only scan proves "every call to a known helper is
 // inventoried" and NOT "every census-relevant mutation goes through one" — the exact
-// insufficiency issue #94's second escalation consult identified. `delete(sess.srcAckOwed,
-// key)` in clearRetiredSourceMatching is the concrete case: a real census edge (C08m) that no
-// sink call reaches, and the linter found it by failing rather than by anyone noticing.
+// insufficiency issue #94's second escalation consult identified. Recovery's
+// `delete(sess.pendingPublish, pi)` is the concrete case: a real census edge (C23) that no sink call
+// reaches.
 //
 // The scanner treats a `delete(recv.field, ...)` builtin on one of these as a site whose
 // sink is spelled `delete:<field>`, which keeps it in the same site space as the call
 // sinks and therefore under the same bijection and the same anti-vacuity floor.
 var mqttProtectedMaps = []string{
-	"srcAckOwed",
 	"pendingPublish",
 	"pendingPubRel",
 	"cpending",
@@ -336,24 +333,6 @@ var mqttCensusManifest = []mqttCensusRow{
 		why: "the two-walk case (issue #76, N-5.6): a marker whose register the snapshot did not see loads " +
 			"its sibling authoritatively — a present sibling reclassifies, an unresolved read fails closed",
 	},
-	{
-		id: "C39", kind: censusParent, fn: "releaseInflightRegisterByIdentity", status: censusLive,
-		why: "two deletion edges: the initial one and the rewritten-record one the reread loop reaches",
-	},
-	{
-		id: "C39a", kind: censusEdge, parent: "C39", fn: "releaseBoundInflightRegister",
-		sink: "reapLoadedRegister", status: censusLive,
-		test:     "TestMQTTIdentityReleaseInitialEdgeIsGated",
-		mutation: "N21-C39a", oracle: "slot presence at the observed sequence",
-		why: "the initial deletion edge, gated through the widened contract",
-	},
-	{
-		id: "C39b", kind: censusEdge, parent: "C39", fn: "releaseBoundInflightRegister",
-		sink: "reapLoadedRegister", status: censusLive,
-		test:     "TestMQTTIdentityReleaseRewrittenEdgeIsGated",
-		mutation: "N21-C39b", oracle: "slot presence at the observed sequence",
-		why: "the reread loop deletes again and is separately mutable",
-	},
 	// ---- THE ADMISSION HALF'S OWN EDGES. Added with the code that created them, which is
 	// what the linter's coverage check would otherwise only notice for functions the
 	// census already spoke about (see the scoping note in this file's header).
@@ -497,13 +476,6 @@ var mqttCensusManifest = []mqttCensusRow{
 	// refuses to let any of them ship unresolved. This block is the census earning its
 	// keep on the day it was written.
 	{
-		id: "C08m", kind: censusEdge, fn: "clearRetiredSourceMatching",
-		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestMQTTInflightRetiredSourceSurvivesPubComp",
-		mutation: "N21-C08m", oracle: "srcAckOwed membership",
-		why: "the retirement bookkeeping removal once the source's acknowledgement is confirmed",
-	},
-	{
 		id: "X01r", kind: censusEdge, fn: "reconcileOrphanInflight",
 		sink: "loadInflightRecord", status: censusLive,
 		test:     "TestOrphanSweepRetainsARegisterItCannotRevalidate",
@@ -518,27 +490,6 @@ var mqttCensusManifest = []mqttCensusRow{
 		why: "recovery's consumed-entry map removal, ahead of any source removal; its distinct " +
 			"input is a resident entry, never sent, whose source completed: it is no recovery " +
 			"reservation, so no drop's handoff retires it",
-	},
-	{
-		id: "C24", kind: censusEdge, fn: "recoverInflightRegistersOnce",
-		sink: "delete:srcAckOwed", status: censusLive,
-		test:     "TestRecoveryOfACompletedSourceRetiresTheResidentEntry",
-		mutation: "N21-C24", oracle: "srcAckOwed membership",
-		why: "the suppression of a source whose exchange recovery consumed goes with it",
-	},
-	{
-		id: "C39ar", kind: censusEdge, fn: "releaseBoundInflightRegister",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestInflightIdentityReleaseContract",
-		mutation: "N21-C39ar", oracle: "the delete-attempt count",
-		why: "C39a's read: an unreadable or indeterminate occupant authorizes nothing",
-	},
-	{
-		id: "C39br", kind: censusEdge, fn: "releaseBoundInflightRegister",
-		sink: "loadInflightRecord", status: censusLive,
-		test:     "TestInflightIdentityReleaseFollowsARewrite",
-		mutation: "N21-C39br", oracle: "the delete-attempt count",
-		why: "C39b's reread, separately mutable: the reread loop reads again before deleting again",
 	},
 	{
 		id: "C02r", kind: censusEdge, fn: "runInflightAdmission",

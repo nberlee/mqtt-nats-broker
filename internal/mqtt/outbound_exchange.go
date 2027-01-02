@@ -170,7 +170,7 @@ const (
 	// mqttExchangeDiscarded records that the obligation's GENERATION was discarded before the
 	// exchange ended (issue #107 7d): a session ended, so nothing will ever deliver, release or
 	// drain it. Reached ONLY by a discard-exchange transition, licensed by the generation's
-	// committed DISCARDING closure, from any phase that does not already release its holds.
+	// committed DISCARDING closure, from any phase that is not already an ending.
 	//
 	// It releases the obligation's HOLDS and ends its DUTY — the two questions a discarded
 	// generation's retirement asks — and it is deliberately NOT an ending in
@@ -194,11 +194,10 @@ func mqttValidExchangePhase(p mqttExchangePhase) bool {
 	return false
 }
 
-// mqttExchangeReleasesHolds reports whether a phase has released the obligation's holds on its
-// logical-use resources: an ending, or the generation's discard (issue #107 7d). It answers the HOLD
-// question only — which consumers an obligation may still need — and is the predicate every
-// hold-release rule reads, so a discard releases holds without becoming an identifier ending.
-func mqttExchangeReleasesHolds(p mqttExchangePhase) bool {
+// mqttExchangeEndedOrDiscarded reports whether an obligation is over: it reached an ending of its own,
+// or its generation's discard ended it (issue #107 7d). A discard is not an identifier ending
+// (mqttExchangePhaseEnded), since the client may still hold the identifier.
+func mqttExchangeEndedOrDiscarded(p mqttExchangePhase) bool {
 	return mqttExchangePhaseEnded(p) || p == mqttExchangeDiscarded
 }
 
@@ -282,15 +281,6 @@ type mqttOutboundExchange struct {
 	// was acknowledged when it was admitted. Immutable, and still here once the register is gone.
 	Body string `json:"body,omitempty"`
 
-	// Holds names the logical-use resources, the source consumer, this obligation holds an edge on (issue #107 7c-lc). It is the REVERSE INDEX of
-	// those resources' Deps: a resource is keyed (gen, inc) and names its dependents, so without
-	// this the batch that ENDS the obligation could not name the records it must release without
-	// walking the generation. Written once, by the admitting batch, equal to exactly the edges that
-	// batch adds for this nonce in that role (the write boundary re-derives both directions);
-	// carried unchanged through every later phase. The resources are in the exchange's own
-	// generation. Absent, not null, when there is none.
-	Holds []mqttExchangeHold `json:"holds,omitempty"`
-
 	// RetainedOwner is a RETAINED copy's owner: the payload resource incarnation whose
 	// retained-material edge this obligation holds (issue #114). Written once, by the retained
 	// admission batch, bound there to the admitted manifest's own `inc` in both directions
@@ -299,63 +289,6 @@ type mqttOutboundExchange struct {
 	// the material edge released; without it, a completed copy whose register is gone names its
 	// owner nowhere. Absent, not null, for a non-retained exchange.
 	RetainedOwner string `json:"retained_owner,omitempty"`
-}
-
-// mqttExchangeHold is one logical-use resource an exchange holds an edge on, and the role.
-type mqttExchangeHold struct {
-	Inc  string           `json:"inc"`
-	Role mqttResourceRole `json:"role"`
-}
-
-var mqttExchangeHoldMembers = map[string]struct{}{"inc": {}, "role": {}}
-
-// mqttHoldRole reports whether an edge role is one an exchange's Holds index: the role whose
-// discharge is the obligation's own ending and whose resource is a name-owned consumer.
-func mqttHoldRole(r mqttResourceRole) bool {
-	return r == mqttRoleSourceReplay
-}
-
-// mqttValidateExchangeHolds is the closed schema of the index: present means non-empty, each hold
-// a well-formed incarnation in a hold role, and no hold twice.
-func mqttValidateExchangeHolds(e *mqttOutboundExchange) error {
-	if e.Holds == nil {
-		return nil
-	}
-	if len(e.Holds) == 0 {
-		return fmt.Errorf("outbound exchange carries an empty holds index: absent, not empty, when there is none")
-	}
-	seen := make(map[mqttExchangeHold]struct{}, len(e.Holds))
-	for _, h := range e.Holds {
-		if !mqttOutboundIdentTk(h.Inc) {
-			return fmt.Errorf("outbound exchange holds a malformed resource incarnation %q", h.Inc)
-		}
-		if !mqttHoldRole(h.Role) {
-			return fmt.Errorf("outbound exchange holds %q in role %q, which the holds index does not carry", h.Inc, h.Role)
-		}
-		if _, dup := seen[h]; dup {
-			return fmt.Errorf("outbound exchange holds %q in role %q twice", h.Inc, h.Role)
-		}
-		seen[h] = struct{}{}
-	}
-	return nil
-}
-
-// mqttHoldsEqual compares two holds indexes as sets.
-func mqttHoldsEqual(a, b []mqttExchangeHold) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	m := make(map[mqttExchangeHold]int, len(a))
-	for _, h := range a {
-		m[h]++
-	}
-	for _, h := range b {
-		if m[h] == 0 {
-			return false
-		}
-		m[h]--
-	}
-	return true
 }
 
 // mqttExchangeAbandonment is the durable binding of one abandonment decision: why and under
@@ -515,7 +448,7 @@ var mqttExchangeMembers = map[string]struct{}{
 // mqttExchangeAllowedMembers is every member an exchange may carry: the mandatory ones, the
 // optional abandonment fact, and those that belong to one kind of source.
 var mqttExchangeAllowedMembers = func() map[string]struct{} {
-	m := map[string]struct{}{"abandoned": {}, "shared_acq": {}, "pub_qos": {}, "body": {}, "holds": {},
+	m := map[string]struct{}{"abandoned": {}, "shared_acq": {}, "pub_qos": {}, "body": {},
 		"retained_owner": {}}
 	for k := range mqttExchangeMembers {
 		m[k] = struct{}{}
@@ -568,20 +501,6 @@ func mqttDecodeOutboundExchange(data []byte, wantID, wantEpoch, wantGen, wantNon
 	}
 	if err := mqttJSONOptionalMembersNotNull(data, mqttExchangeScalarOptional, "an outbound exchange"); err != nil {
 		return nil, err
-	}
-	if hs, ok := raw["holds"]; ok {
-		var items []json.RawMessage
-		if err := json.Unmarshal(hs, &items); err != nil || items == nil {
-			return nil, fmt.Errorf("an outbound exchange's holds index is not an array")
-		}
-		for _, it := range items {
-			if err := mqttJSONMembersAreExactAndUnique(it, mqttExchangeHoldMembers, "an exchange hold"); err != nil {
-				return nil, err
-			}
-			if err := mqttJSONMembersArePresent(it, mqttExchangeHoldMembers, "an exchange hold"); err != nil {
-				return nil, err
-			}
-		}
 	}
 	e := &mqttOutboundExchange{}
 	if err := json.Unmarshal(data, e); err != nil {
@@ -685,14 +604,14 @@ func mqttValidateOutboundExchange(e *mqttOutboundExchange, wantID, wantEpoch, wa
 		return fmt.Errorf("outbound exchange carries published QoS %d: an exchange depending on a shared "+
 			"acquisition states the QoS its message was published at, 1 or 2, and no other exchange does", e.PubQoS)
 	}
-	if e.Body != _EMPTY_ && (e.QoS != 2 || e.SharedAcq != nil || e.RetainedOwner != _EMPTY_ || len(e.Holds) != 0) {
-		return fmt.Errorf("outbound exchange %q stores its own message but is at QoS %d or depends on a source, "+
-			"a retained copy or a consumer", e.Nonce, e.QoS)
+	if e.Body != _EMPTY_ && (e.QoS != 2 || e.SharedAcq != nil || e.RetainedOwner != _EMPTY_) {
+		return fmt.Errorf("outbound exchange %q stores its own message but is at QoS %d or depends on a source "+
+			"or a retained copy", e.Nonce, e.QoS)
 	}
 	if e.RetainedOwner != _EMPTY_ && !mqttOutboundIdentTk(e.RetainedOwner) {
 		return fmt.Errorf("outbound exchange carries a malformed retained owner %q", e.RetainedOwner)
 	}
-	return mqttValidateExchangeHolds(e)
+	return nil
 }
 
 // mqttValidateOutboundAction refuses a body this broker does not support.

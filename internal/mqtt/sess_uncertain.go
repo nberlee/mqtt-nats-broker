@@ -750,8 +750,8 @@ func (sess *mqttSession) clearUncertaintyLocked(seq uint64, wid, pwid string, bo
 // whose ambiguous save would otherwise sit unresolved.
 //
 // The periodic pass does handle bound sessions, but only on its own schedule, so an
-// ambiguity left for it sits unresolved in the meantime: the drain's claim neither
-// restored nor acked, and every further save on the session refused. Resolving at the
+// ambiguity left for it sits unresolved in the meantime, with every further save on the
+// session refused. Resolving at the
 // point the ambiguity arises shortens that window to nothing in the common case.
 //
 // Best effort by design: an unreadable record leaves the session unresolved for the
@@ -777,7 +777,7 @@ func (sess *mqttSession) resolveUncertainNow(c *client) mqttUncertainResolution 
 	gated := false
 	if asm := sess.asm; asm != nil {
 		// ADMITTED as a Will worker, as resolveUncertainSession is: this is the route a delivery
-		// callback, a drain finalizer or a custody worker takes to a parked action, and none of
+		// callback or a custody worker takes to a parked action, and neither of
 		// them is joined by shutdown otherwise (dischargeParkedWillsAtShutdown, issue #238).
 		// Refused, it concludes nothing, as a held gate does.
 		if jc := asm.jsa.c; jc != nil && jc.srv != nil {

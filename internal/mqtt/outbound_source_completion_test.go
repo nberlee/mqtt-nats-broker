@@ -41,12 +41,12 @@ func testUnitCTerminalSource(t *testing.T, qos byte, abandoned bool) (*testAband
 
 func TestUnitCOrdinarySourceReplyShape(t *testing.T) {
 	base := freshRegisterLineage(&mqttInflightRecord{
-		PI: 7, Dur: "SRC", Seq: 41, QoS: 1, State: mqttInflightPublish,
+		PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, State: mqttInflightPublish,
 		Nonce: mqttNewInflightNonce(),
 	})
 	for _, reply := range []string{
 		base.SourceAckReply,
-		fmt.Sprintf("$JS.ACK.DOMAIN.ACCOUNT.%s.SRC.2.41.9.0.0", mqttStreamName),
+		fmt.Sprintf("$JS.ACK.DOMAIN.ACCOUNT.%s.%s.2.41.9.0.0", mqttStreamName, testSharedSrcDur),
 	} {
 		r := *base
 		r.SourceAckReply = reply
@@ -58,14 +58,14 @@ func TestUnitCOrdinarySourceReplyShape(t *testing.T) {
 	for name, reply := range map[string]string{
 		"absent": "", "wrong stream": strings.Replace(base.SourceAckReply, mqttStreamName, "OTHER", 1),
 		"wrong consumer": testInflightAckSubject("OTHER", 41, 1),
-		"wrong sequence": testInflightAckSubject("SRC", 42, 1),
+		"wrong sequence": testInflightAckSubject(testSharedSrcDur, 42, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := *base
 			r.SourceAckReply = reply
 			body, _ := json.Marshal(&r)
-			if _, err := mqttDecodeInflightRecord(body); err == nil {
-				t.Fatal("unsupported source reply accepted")
+			if _, err := mqttDecodeInflightRecord(body); err == nil || !strings.Contains(err.Error(), "source ACK reply") {
+				t.Fatalf("an unsupported source reply was not refused for it: %v", err)
 			}
 		})
 	}
@@ -110,7 +110,7 @@ func TestUnitCTerminalDeletionRequiresSourceCompletion(t *testing.T) {
 				f, r, seq := testUnitCTerminalSource(t, qos, abandoned)
 				sess := f.e.sess
 				ref := mqttSlotRefFromRecord(f.subject, seq, r)
-				if !abandoned && (len(sess.terminalSources) != 0 || len(sess.srcAckOwed) != 0) {
+				if !abandoned && (len(sess.terminalSources) != 0) {
 					t.Fatal("M-C56 fixture is masked by an installed source owner")
 				}
 				for _, state := range []mqttInflightSourceState{
@@ -236,7 +236,7 @@ func TestUnitCTerminalStageUsesDurableReply(t *testing.T) {
 				t.Fatalf("timeout settled or wrong durable reply: %q want %q", got, want)
 			}
 			sess.mu.Lock()
-			held := sess.sourceRetiredLocked(r.Dur, r.Seq)
+			held := sess.sourceEndingHeldLocked(r.Dur, r.Seq)
 			sess.mu.Unlock()
 			if !held {
 				t.Fatal("lost confirmation released suppression")

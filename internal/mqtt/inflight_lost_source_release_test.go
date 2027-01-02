@@ -21,6 +21,15 @@ import (
 	"github.com/nats-io/nuid"
 )
 
+// awaitDroppedRegister requires pi's register to go. Recovery's drop does not wait for its delete's
+// answer, so the register may still stand when the walk returns.
+func awaitDroppedRegister(t *testing.T, e *testInflightEnv, pi uint16) {
+	t.Helper()
+	waitFor(t, "the durable register to go with the drop", func() bool {
+		return !e.registerPresent(t, e.regSubject(pi))
+	})
+}
+
 // lostSourceHook forces both source classifiers (mqttInflightSourceCache.resolve
 // short-circuits through the same hook) to one answer, so the matrix below can reach
 // states a real stream cannot be driven into reliably.
@@ -101,82 +110,16 @@ func TestMQTTInflightRecoveryConsumesAProvenUnsentRegisterOverALostSource(t *tes
 					"nothing about the register under test")
 			}
 
-			gone := !e.registerPresent(t, e.regSubject(pi))
-			if gone != tc.wantDropped {
-				t.Fatalf("register deleted=%v, want %v", gone, tc.wantDropped)
+			if tc.wantDropped {
+				awaitDroppedRegister(t, e, pi)
+			} else if !e.registerPresent(t, e.regSubject(pi)) {
+				t.Fatal("the register was deleted, want it kept")
 			}
 			if entry == tc.wantDropped {
 				t.Fatalf("pendingPublish[%d] present=%v, want %v", pi, entry, !tc.wantDropped)
 			}
 			if mapped != tc.wantMapping {
 				t.Fatalf("cpending[%s][%d] present=%v, want %v", dur, sseq, mapped, tc.wantMapping)
-			}
-		})
-	}
-}
-
-// TestMQTTInflightDrainOwnedRegisterIsNeverConsumedByTheSourceArm is the regression for
-// the defect this item nearly shipped, and it is the reason the predicate reads a ROUTED
-// flag rather than the source cache.
-//
-// A drain-owned record appends to `live` and continues BEFORE the routing site, so it
-// arrives at the reserve loop as an ordinary singleton with nothing routed. That falseness
-// is the entire exclusion — there is no test for drain ownership in the consume arm at
-// all. An earlier revision of this change consulted srcCache.state() there instead, which
-// preserved every row of the matrix above and silently made drain-owned records
-// droppable, for COMPLETE sources as well as Lost ones.
-//
-// So both rows are here. The Complete row is not redundant: it is the half that shows the
-// regression was never specific to issue #104's own classification.
-func TestMQTTInflightDrainOwnedRegisterIsNeverConsumedByTheSourceArm(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name string
-		src  mqttInflightSourceState
-	}{
-		{"complete source", mqttInflightSourceComplete},
-		{"lost source", mqttInflightSourceLost},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			e := testNewInflightEnv(t, "client-f102-drain-"+nuid.Next())
-			dur := e.sharedDur(t)
-
-			// Proven-unsent — marker present — which is exactly the shape the source arm
-			// would otherwise consume.
-			sseq := e.publishSource(t, dur)
-			pi := e.track(t, dur, sseq, 1)
-
-			// The drain OWNS this delivery: claimed, and addressing this same identifier.
-			// computeDrainRegisterStateLocked requires both, and rejects neither a
-			// Complete nor a Lost source, so ownership is what has to keep the register.
-			addTestDrain(e.sess, "sid-f102", dur, "foo.bar", 1,
-				map[uint64]*drainSeq{sseq: {claimed: true, pi: pi}})
-
-			lostSourceHook(e, tc.src)
-			e.sess.mu.Lock()
-			e.sess.pendingPublish = nil
-			e.sess.pendingPubRel = nil
-			e.sess.cpending = nil
-			e.sess.last_pi = 0
-			e.sess.mu.Unlock()
-
-			if _, err := e.sess.recoverInflightRegisters(e.c); err != nil {
-				t.Fatalf("recoverInflightRegisters: %v", err)
-			}
-
-			e.sess.mu.Lock()
-			claimed := e.sess.drainByDur[dur] != nil && e.sess.drainByDur[dur].seqs[sseq] != nil &&
-				e.sess.drainByDur[dur].seqs[sseq].claimed
-			e.sess.mu.Unlock()
-			if !claimed {
-				t.Fatal("fixture: the drain must still own this delivery, or the exclusion " +
-					"under test was never engaged")
-			}
-			if !e.registerPresent(t, e.regSubject(pi)) {
-				t.Fatalf("a DRAIN-OWNED register was consumed by the source arm over a %v "+
-					"source: the drain owns the record and recovery may neither rewrite nor "+
-					"delete it", tc.src)
 			}
 		})
 	}
@@ -244,9 +187,7 @@ func TestMQTTInflightLostSourceConsumeReleasesTheReceiveMaximumSlot(t *testing.T
 		t.Fatalf("receive-maximum occupancy = %d, want 0: a proven-unsent exchange over a source "+
 			"nothing can re-offer holds neither the identifier nor the slot", after)
 	}
-	if e.registerPresent(t, e.regSubject(pi)) {
-		t.Fatal("the durable register survived the consume arm")
-	}
+	awaitDroppedRegister(t, e, pi)
 }
 
 // TestMQTTInflightLostSourcePossiblyAttemptedKeepsItsSourceMapping is the asymmetry in
@@ -417,9 +358,7 @@ func TestMQTTInflightLostSourceDropWritesNoRegister(t *testing.T) {
 		t.Fatalf("packet identifier %d was reserved: a proven-unsent pair over a source "+
 			"nothing can re-offer was restored instead of consumed", pi)
 	}
-	if e.registerPresent(t, e.regSubject(pi)) {
-		t.Fatal("the durable register survived the drop")
-	}
+	awaitDroppedRegister(t, e, pi)
 	if n := writes.Load(); n != 0 {
 		t.Fatalf("recovery wrote %d registers; a register's ownership is its exchange's", n)
 	}

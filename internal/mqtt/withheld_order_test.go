@@ -921,7 +921,7 @@ func TestADiscardedFastAllocationReleasesWhatWaitedForItsSlot(t *testing.T) {
 	if pi == 0 || r.offer(2, 1, mqttRouteFast) {
 		t.Fatal("fixture: want one durable's source allocated and the other's withheld at the cap")
 	}
-	r.sess.discardUnsentDelivery(r.c, pi, nil, mqttLicenceOf(r.c), testInflightAckSubject(other, 1, 1))
+	r.sess.discardUnsentDelivery(pi, nil, mqttLicenceOf(r.c), testInflightAckSubject(other, 1, 1))
 	r.wantSources("NAKed by the discard", r.sent(), 2)
 }
 
@@ -1196,43 +1196,43 @@ func TestALateNAKedOfferKeepsItsPlace(t *testing.T) {
 // expiry was kept with the allocation, so a message gone from the stream by then holds the later offers
 // back until it expired, not for an AckWait.
 func TestAnAllocationTakenBackKeepsItsExpiry(t *testing.T) {
-	for name, takeBack := range map[string]func(*testOrderRig){
-		"cancelled": func(r *testOrderRig) {
-			r.sess.cancelPendingRegistrationsLocked(r.dur, mqttTestLicence(r.sess, r.c))
-		},
-		"withdrawn by a drain's staging": func(r *testOrderRig) {
-			cc := &ConsumerConfig{Durable: r.dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
-			r.sess.stageDrain("foo", cc, nil, mqttTestLicence(r.sess, r.c))
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			r := newTestOrderRig(t, _EMPTY_, 10)
-			expires := time.Now().Add(time.Second)
-			r.sess.mu.Lock()
-			pi, _ := r.sess.trackPublish(r.dur, testInflightAckSubject(r.dur, 2, 1), mqttOfferOrigin{expires: expires.UnixNano()})
-			// Expiries of offers long gone make the map rebuild itself while the allocation stands.
-			for sseq := uint64(100); sseq < 300; sseq++ {
-				r.sess.noteWithheldExpiryLocked(r.key(sseq), 1)
-			}
-			takeBack(r)
-			_, withheld := r.sess.deferred[r.key(2)]
-			r.sess.mu.Unlock()
-			if pi == 0 || !withheld {
-				t.Fatalf("fixture: source 2 allocated under %d, its marker present %v", pi, withheld)
-			}
-			r.wantSources("NAKed by a release pass", r.free(0), 2)
-			if r.offer(3, 1, mqttRouteRegister) {
-				t.Fatal("source 3 was allocated ahead of source 2, which is on its way back")
-			}
-			m, err := r.naks.NextMsg(time.Until(expires) + 3*time.Second)
-			if err != nil {
-				t.Fatalf("source 3 was not asked for when source 2 expired: %v", err)
-			}
-			r.wantSources("NAKed at the expiry", testNakedSources(t, []string{m.Subject}), 3)
-			if !r.offer(3, 2, mqttRouteRegister) {
-				t.Fatal("source 3 still waits behind source 2, which has expired")
-			}
-		})
+	r := newTestOrderRig(t, _EMPTY_, 10)
+	r.openFastRoute()
+	expires := time.Now().Add(time.Second)
+	r.sess.mu.Lock()
+	pi, _ := r.sess.trackPublishAs(r.dur, testInflightAckSubject(r.dur, 2, 1), mqttOfferOrigin{expires: expires.UnixNano()}, mqttRouteFast)
+	// Expiries of offers long gone make the map rebuild itself while the allocation stands.
+	for sseq := uint64(100); sseq < 300; sseq++ {
+		r.sess.noteWithheldExpiryLocked(r.key(sseq), 1)
+	}
+	r.sess.stageDrain("foo", &ConsumerConfig{Durable: r.dur, DeliverSubject: mqttSubPrefix + nuid.Next()}, nil)
+	_, withheld := r.sess.deferred[r.key(2)]
+	r.sess.mu.Unlock()
+	if pi == 0 || !withheld {
+		t.Fatalf("fixture: source 2 allocated under %d, its marker present %v", pi, withheld)
+	}
+	r.wantSources("NAKed by a release pass", r.free(0), 2)
+	if r.offer(3, 1, mqttRouteFast) {
+		t.Fatal("source 3 was allocated ahead of source 2, which is on its way back")
+	}
+	// A pass for another reason (a landed checkpoint) may ask for source 3 sooner; it is then withheld again.
+	for n := 2; ; n++ {
+		m, err := r.naks.NextMsg(time.Until(expires) + 3*time.Second)
+		if err != nil {
+			t.Fatalf("source 3 was not asked for when source 2 expired: %v", err)
+		}
+		r.wantSources("NAKed at the expiry", testNakedSources(t, []string{m.Subject}), 3)
+		asked := time.Now()
+		allocated := r.offer(3, n, mqttRouteFast)
+		if allocated && asked.Before(expires) && time.Now().Before(expires) {
+			t.Fatal("source 3 was allocated ahead of source 2, which has not expired")
+		}
+		if allocated {
+			return
+		}
+		if !asked.Before(expires) {
+			t.Fatal("source 3 still waits behind source 2, which has expired")
+		}
 	}
 }
 

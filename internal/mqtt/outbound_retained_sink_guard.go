@@ -31,10 +31,8 @@ import "sync/atomic"
 // a zero sequence would otherwise read as Complete against any ack floor.
 //
 // The sinks this guard claims, and no others: inflightSourceState, the source cache's resolve,
-// completeSourceFor, settleTerminalSource, mqttRecoveryPendingMatches and
-// computeDrainRegisterStateLocked take the record form; holdTerminalSourceLocked and the recovery
-// walk's reserveSource take the coordinate form. Functions outside that list that already reject
-// empty coordinates (retireSourceLocked) do so silently and are not claimed here.
+// completeSourceFor, settleTerminalSource and mqttRecoveryPendingMatches take the record form; holdTerminalSourceLocked and the recovery
+// walk's reserveSource take the coordinate form.
 //
 // The refusal is the fail-closed answer of each sink (Unknown, no completion, not grouped, no
 // owner), and it is COUNTED: the dispatch upstream is supposed to route every sourceless input away

@@ -79,7 +79,7 @@ var mqttTestDeliveryFlushHook = new(mqttKnob[func(sess *mqttSession, n int)])
 var mqttTestDeliveryOfferHook = new(mqttKnob[func(sub *subscription, reply string, col *mqttDeliveryCollector)])
 
 // mqttTestOfferContinuationHook observes an offer starting its own work after a flush, by site:
-// "terminal", "drain-resolve", "drain-finalize", "denied", "retired". Nil in production.
+// "terminal", "drain-resolve", "denied", "ended". Nil in production.
 var mqttTestOfferContinuationHook = new(mqttKnob[func(site string)])
 
 // mqttTestDeliveryCallbackDoneHook runs once as a processing callback returns, after its last
@@ -312,7 +312,7 @@ func (col *mqttDeliveryCollector) flush() {
 			col.abandon(items[i:])
 			return
 		}
-		sess.discardUnsentDelivery(d.cc, d.adm.pi, &mqttEntryIdentity{jsDur: d.adm.jsDur, sseq: d.adm.sseq, nonce: d.adm.nonce}, d.lic, d.reply)
+		sess.discardUnsentDelivery(d.adm.pi, &mqttEntryIdentity{jsDur: d.adm.jsDur, sseq: d.adm.sseq, nonce: d.adm.nonce}, d.lic, d.reply)
 	}
 	col.admitAndSend(live)
 }

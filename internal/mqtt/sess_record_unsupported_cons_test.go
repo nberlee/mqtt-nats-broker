@@ -101,7 +101,7 @@ func TestSessionRecordDecodeRefusesAnUnsupportedConsumerEntry(t *testing.T) {
 			AcqReleases: []mqttSharedAcqRef{{Group: "g", Inc: 2, Acq: "a"}},
 			Gen:         mqttNewSessGen(), WID: mqttNewRecordWID(), PWID: mqttNewRecordWID(), VoidedRegs: []string{"n"},
 			Drains: map[string]*mqttPersistedDrain{"d/e": {Cons: &ConsumerConfig{Durable: "dd"}, Subject: "s",
-				QoS: 1, Started: []mqttPersistedDrainSeq{{Seq: 3}}}},
+				QoS: 1, NoLocal: true, RAP: true, SubID: 3}},
 			Will:           &mqttPersistedWill{Topic: "w"},
 			ExpiryInterval: 60, DisconnectedAt: 5,
 			Teardown: &mqttSessTeardown{Origin: "o", Nonce: "t", StartedAt: 3},

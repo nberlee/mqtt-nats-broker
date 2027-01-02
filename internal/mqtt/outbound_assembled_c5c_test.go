@@ -24,7 +24,7 @@ func testUnitCColdPeer(t *testing.T, old *testInflightEnv) *testInflightEnv {
 	old.sess.disposals, old.sess.disposalsBySource, old.sess.disposalsByPI = nil, nil, nil
 	old.sess.terminalSources, old.sess.terminalRetries, old.sess.abandonedAcks = nil, nil, nil
 	old.sess.pendingPublish, old.sess.pendingPubRel, old.sess.cpending = nil, nil, nil
-	old.sess.srcAckOwed, old.sess.sendsInFlight = nil, nil
+	old.sess.sendsInFlight = nil
 	old.sess.mu.Unlock()
 	old.s.owedDisposalsMu.Lock()
 	old.s.owedDisposals = nil
@@ -182,9 +182,8 @@ func TestUnitCAckFirstCrash(t *testing.T) {
 					if mode == "safety" {
 						wire := testRow2Wire(e)
 						var dispatched atomic.Int32
-						d := &mqttDrain{cc: &ConsumerConfig{Durable: r.Dur}}
 						e.sess.mu.Lock()
-						e.sess.drainByDur = map[string]*mqttDrain{r.Dur: d}
+						e.sess.drainByDur = map[string]*mqttDrain{r.Dur: {cc: &ConsumerConfig{Durable: r.Dur}}}
 						e.sess.testDisposalDispatch = func() { dispatched.Add(1) }
 						e.sess.mu.Unlock()
 						pc := &client{kind: JETSTREAM}
@@ -195,13 +194,12 @@ func TestUnitCAckFirstCrash(t *testing.T) {
 							mqttDeliverMsgCbQoS12(sub, pc, nil, mqttStreamSubjectPrefix+"f092.source", r.SourceAckReply, append(hdr, 'x'))
 						})
 						e.sess.mu.Lock()
-						claimed := d.seqs[r.Seq] != nil && d.seqs[r.Seq].claimed
 						published := len(e.sess.pendingPublish) != 0 || len(e.sess.pendingPubRel) != 0
 						w := e.sess.terminalSources[mqttTerminalSourceKeyOf(*mqttSlotRefFromRecord(f.subject, seq, r))]
 						notified := w != nil && w.reply == r.SourceAckReply
 						e.sess.mu.Unlock()
-						if !notified || dispatched.Load() != 0 || claimed || published || len(wire.written) != 0 {
-							t.Fatal("terminal source re-offer produced a claim or wire output")
+						if !notified || dispatched.Load() != 0 || published || len(wire.written) != 0 {
+							t.Fatal("terminal source re-offer produced a delivery or wire output")
 						}
 						return
 					}
@@ -481,11 +479,6 @@ func TestUnitCImmutableFactAtAckBoundary(t *testing.T) {
 			}
 			if !found {
 				t.Fatal("ACK batch has no exchange member")
-			}
-			// The late acknowledgement ENDS the abandoned obligation, so its batch releases the
-			// holds the abandonment kept (issue #107 7c-lc): through the production helper.
-			if err := jsa.appendHoldReleases(tr, x, tc.to); err != nil {
-				t.Fatal(err)
 			}
 			if _, err := jsa.commitAuthorityTransition(tr); err != nil {
 				t.Fatal(err)

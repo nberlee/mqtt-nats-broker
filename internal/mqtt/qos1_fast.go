@@ -192,10 +192,10 @@ func (sess *mqttSession) fastCkFencedLocked() bool {
 }
 
 // mqttFastRouteEligible reports whether a fresh delivery takes the fast path: its wire QoS is 1,
-// its subscription is not a group's, it is not a drained claim, and its durable is an ordinary
-// source durable. Everything else keeps the durable path (QoS 2, shared, retained, drains).
-func mqttFastRouteEligible(qos byte, shared, drainClaimed bool, jsDur string) bool {
-	return qos == 1 && !shared && !drainClaimed && jsDur != _EMPTY_
+// its subscription is not a group's, and its durable is an ordinary
+// source durable. Everything else keeps the durable path (QoS 2, shared, retained).
+func mqttFastRouteEligible(qos byte, shared bool, jsDur string) bool {
+	return qos == 1 && !shared && jsDur != _EMPTY_
 }
 
 // abandonFastAllocation releases a fresh fast allocation whose first attempt never started: no

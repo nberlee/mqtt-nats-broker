@@ -183,16 +183,6 @@ func setMQTTTestWatchConsumerCreateFail(fail bool) func() {
 
 // ---- from sess_recordtx.go ----
 
-func setMQTTTestRecordTxReleaseHook(h func(sess *mqttSession)) func() {
-	prev := mqttTestRecordTxReleaseHookV.Load()
-	if h == nil {
-		mqttTestRecordTxReleaseHookV.Store(nil)
-	} else {
-		mqttTestRecordTxReleaseHookV.Store(&h)
-	}
-	return mqttTestRestoreOnce(func() { mqttTestRecordTxReleaseHookV.Store(prev) })
-}
-
 func setMQTTTestRecordTxPostReleaseHook(h func(sess *mqttSession)) func() {
 	prev := mqttTestRecordTxPostReleaseHookV.Load()
 	if h == nil {

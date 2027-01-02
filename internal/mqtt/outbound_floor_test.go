@@ -443,12 +443,12 @@ func TestAnAbandonedDeliveryIsNeverReclaimed(t *testing.T) {
 	n := testFloorAdmit(t, e, 9)
 	// The abandoned phase is written by its own kind beside a register this fixture does not
 	// build, so the record is planted directly: the classifier is what is under test.
-	x := &mqttOutboundExchange{
+	x := testPaired(&mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: n, PI: 9, QoS: 1,
 		Phase: mqttExchangeDeliveryAbandoned, AdmitTxn: "txn-x", Tenure: al.rec.Tenure,
 		Abandoned: &mqttExchangeAbandonment{Reason: mqttAbandonReasonACLDeny, Tenure: al.rec.Tenure, Alloc: n, Acq: 1,
-			Dur: "$MQTT_src", Seq: 1, Reply: testInflightAckSubject("$MQTT_src", 1, 1)},
-	}
+			Dur: testPairDur(), Seq: 1, Reply: testInflightAckSubject(testPairDur(), 1, 1)},
+	})
 	body, _ := json.Marshal(x)
 	if _, err := jsa.storeMsg(mqttExchangeSubject(getHash(e.id), testGen, n), -1, body); err != nil {
 		t.Fatalf("planting the abandoned exchange: %v", err)

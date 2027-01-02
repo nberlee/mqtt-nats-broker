@@ -139,7 +139,6 @@ var censusIngressMethods = map[string]string{
 	"loadInflightRecordsMulti":          "the reap's batched register read",
 	"deleteInflightRegistersPipelined":  "the reap's bounded-concurrency confirmed deletes",
 	"reapIncarnationRegisters":          "the teardown's bounded reap of one incarnation's registers",
-	"releaseInflightRegisterByIdentity": "the identity-conditioned, SUBJECT-addressed register release (issue #38): six outcomes, of which mismatch PRESERVES the occupant and unreadable-or-indeterminate withholds the caller's progress",
 }
 
 // censusIngressSite is one call site, as the AST sees it.
@@ -355,7 +354,6 @@ var censusInterpreters = map[string]string{
 	"reapIncarnationMarkers":       "the generation teardown's marker pass, after the register pass and under its watermark",
 	"collectInflightCandidates":    "collects orphan register candidates using the stream's own FirstSeq/LastSeq as a cursor, and, from the same walk, every PUBREL name whose $MQTT_out ownership record is RETIRED for this epoch, filed under its own name's subject and naming a PUBREL durable; any other ownership body is refused with a warning, and the walk stops at the pass's PUBREL allowance",
 	"recoverDrains":                "reconciles drains against consumer state, skipping what the barrier could not resolve",
-	"finalizeDrainDelivery":        "releases the drain's register — CONFIRMED, before the claim removal and the ack — and is the site issue #38's subject addressing corrects",
 	// The delete MOVED out of finishDrainIfEmpty when retirement was split in two: the
 	// critical section issues nothing (so it is safe under an open record transaction) and
 	// the request is a separate, CONFIRMED and classified step. The census entry moves with
@@ -407,7 +405,6 @@ var censusInterpreters = map[string]string{
 	"loadInflightRecordsMulti":         "the reap's batched register read, kept separate from the resume walk's batching because the window the reap must get right lies between the enumeration and this load",
 	"deleteInflightRegistersPipelined": "the reap's bounded-concurrency confirmed deletes, aggregating failures so a partial pass reports that it was partial — the teardown must not release the record while any register of unknown status remains",
 	"reapIncarnationRegisters":         "the teardown's BOUNDED reap, which replaced a blind filter purge: enumerate, batched load, identity classification, skip anything above the enumeration's own watermark, delete at exact sequences. Unreadable or indeterminate ABORTS the teardown, so the record is not released while a register of unknown status remains",
-	"releaseBoundInflightRegister":     "addresses a register by SUBJECT and deletes only the exact sequence the subject currently holds, and only on an identity match — the contract issue #38 introduced, because a caller holding a sequence it recorded earlier is holding a guess",
 
 	// ---- issue #107's outbound arbitration --------------------------------------
 	// These share a stream with the registers because a JetStream atomic batch is

@@ -5214,7 +5214,7 @@ func TestMQTTv5RetainedReservationsCanExhaustTheSessionCapacity(t *testing.T) {
 func TestMQTTSessionTrackPublishStarted(t *testing.T) {
 	t.Parallel()
 	sess := &mqttSession{maxp: 10}
-	const dur = "S_C"
+	const dur = mqttSharedConsumerDurablePrefix + "C"
 	// $JS.ACK.<stream>.<consumer>.<deliveries>.<streamseq>.<consumerseq>.<ts>.<pending>
 	pi1, isNew1 := sess.trackPublish(dur, "$JS.ACK.S.C.1.100.1.0.0", mqttOfferOrigin{})
 	if pi1 == 0 || !isNew1 || sess.pendingPublish[pi1].transmitted {

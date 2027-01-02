@@ -543,11 +543,10 @@ its PUBCOMP or failing PUBREC. Limits:
     advance waits for (it reclaims at least `max(32, 2 x relocations)`). No bound is
     claimed for a broker whose deliveries end faster than its store takes the floor's
     batches. The cost of an admission and of a resume grows with it.
-  - **A finished delivery's duty can stay Pending after its ending**, and its source
-    holds listed with it when the releaser has not run: the floor resolves ended duties in
-    batches, once a scan fills one or on a 30-second re-arm. The re-arm is an opportunity
-    to resolve them, not a completion bound. Nothing is re-delivered for it: the
-    exchange's ending decides that.
+  - **A finished delivery's duty can stay Pending after its ending**: the floor resolves
+    ended duties in batches, once a scan fills one or on a 30-second re-arm. The re-arm
+    is an opportunity to resolve them, not a completion bound. Nothing is re-delivered
+    for it: the exchange's ending decides that.
   - **A discarded generation's exchanges and duties stay** (the 7d residual below): the
     floor moves only in an OPEN ledger; a seal freezes it, though deletions already
     authorized below it finish before the recovery root retires.
@@ -829,8 +828,9 @@ This is accumulated, not a ceiling: no fixed bound is claimed for it.
   members and outcome, and the release's outcome. They are reclaimed with
   their scopes. A CONNECT whose acceptance landed and then failed leaves a pending
   acceptance, which the lifecycle sweep abandons.
-- **Per admitted obligation,** its exchange, an outcome per transition (the admission and
-  each later advance) and its dependency records (its duty entry and resource edges),
+- **Per admitted obligation,** its exchange, an outcome per receipted transition (the
+  admission is one; an acknowledgement advance, a duty resolution and a floor advance
+  write none) and its dependency record (its duty entry),
   written in the register's own admission batch and so adjacent to it in sequence.
 
 **A delayed close certificate can outlive its generation's purge.** Close certificates are
@@ -1183,20 +1183,20 @@ leaves:
   (the retained PUBREL action drain's completion, a PUBLISH's token drain, the denied
   delivery's disposal timer step, `abandonOwnProposal`'s settlement, record-driven
   expiry's clear, the custody dispatcher's units; among those the floor unit contends on
-  the ledger and the source resource, several times in a row while it drains a long
-  backlog), the same client's foreground operations contending with each other, and
-  store failures; the spacing adds 70-175 ms then and bounds no latency. A PUBCOMP also
-  WAITS for background work, with its connection's read loop: for the PUBREL drain of
-  its own exchange to finish its register writes, and, when an earlier PUBCOMP of that
-  exchange was handed to the completion worker, for that worker's terminal cleanup
-  (docs/ARCHITECTURE.md, "A PUBREL's drain and the PUBCOMP that answers it take turns").
-  A successful PUBREC can LOSE an attempt to the token drain of the PUBLISH it answers:
-  it uses up one of its eight attempts, and the connection's read loop waits 10-25 ms
-  and reads again. Together with other contention or store failures that can use up all
-  eight. The broker then reads the exchange once more: when that read shows the PUBREC
-  recorded it goes on, and otherwise it closes the connection of a live exchange. In
-  four traced runs of 200 shared QoS 2 deliveries on one server with a disk store, 201
-  of 800 PUBRECs lost their first attempt this way, and each landed on its second
+  the ledger, several times in a row while it drains a long backlog), the same client's
+  foreground operations contending with each other, and store failures; the spacing adds
+  70-175 ms then and bounds no latency. A PUBCOMP also WAITS for background work, with
+  its connection's read loop: for the PUBREL drain of its own exchange to finish its
+  register writes, and, when an earlier PUBCOMP of that exchange was handed to the
+  completion worker, for that worker's terminal cleanup (docs/ARCHITECTURE.md, "A
+  PUBREL's drain and the PUBCOMP that answers it take turns"). A successful PUBREC can
+  LOSE an attempt to the token drain of the PUBLISH it answers: it uses up one of its
+  eight attempts, and the connection's read loop waits 10-25 ms and reads again.
+  Together with other contention or store failures that can use up all eight. The broker
+  then reads the exchange once more: when that read shows the PUBREC recorded it goes
+  on, and otherwise it closes the connection of a live exchange. In four traced runs of
+  200 shared QoS 2 deliveries on one server with a disk store, 201 of 800 PUBRECs lost
+  their first attempt this way, and each landed on its second
   ([issue #325](https://github.com/nberlee/mqtt-nats-broker/issues/325)). A delivery of
   the QoS 2 window has no such token, so its PUBREC cannot lose an attempt this way.
   Background authority work waits, and recovery of the client's roots is refused, while
@@ -2364,13 +2364,6 @@ Residuals:
   - A live re-SUBSCRIBE that matches a **stale unmatched `Cons` entry** (one with no
     subscription, which reconciliation deliberately does not verify) installs no delivery
     interest and stays unavailable until a subsequent CONNECT reconciles it.
-- **A drain record that names a started delivery holds its filter.** This broker writes
-  none, but it reads one. While such an entry is past its PUBREC, or its register's
-  release is outstanding, a QoS > 0 re-SUBSCRIBE of the filter is answered `0x80`, and
-  fork repair does not change the filter; the client must issue the SUBSCRIBE again after
-  the drain retires. An entry past its PUBREC without a usable identity is held until an
-  operator removes the record
-  ([issue #96](https://github.com/nberlee/mqtt-nats-broker/issues/96)).
 - **Drain retirement proves disposal before releasing the sid, with one stated
   residual.** Retirement releases the sid and closes the delivery path under one
   `sess.mu` hold, and the drain object is terminally marked; disposal goes to the
@@ -2469,9 +2462,9 @@ QoS 0 membership and the drain are written in one record.
   cancelled or cap-withheld delivery is re-offered at AckWait rather than by a freed
   slot's NAK. Its DUP flag does not depend on the marker: it is the exchange's
   transmitted bit ([issue #76](https://github.com/nberlee/mqtt-nats-broker/issues/76)).
-- **"Transmitted" means what the drain's existing classification means**: register
-  confirmation is not transmission, and the existing transmission and DUP residuals
-  stated elsewhere are retained.
+- **"Transmitted" means that the PUBLISH's write may have begun**: an allocation the
+  checkpoint or the window records is not a transmission, and the existing transmission
+  and DUP residuals stated elsewhere are retained.
 - **A destroyed downgrade's durable is unnamed but not unowned from the confirmed save.**
   Between that save and the teardown it is named by neither record nor session, but its
   name stands LIVE, and no orphan sweep (a peer broker's included) deletes a durable whose
@@ -4537,9 +4530,11 @@ guarantee for it.
 durable's *configuration*. Ownership is the ownership write's to establish.
 
 **An unsupported record shape is refused rather than repaired.** A session record whose
-`Cons` maps a subscription to `null` or carries a shared group consumer configuration, or
-whose `shared_subs` values are the pre-transfer numeric QoS, does not decode
-([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235)). The CONNECT is
+`Cons` maps a subscription to `null` or carries a shared group consumer configuration,
+or whose `shared_subs` values are the pre-transfer numeric QoS, or that has a drain
+naming a started delivery, no consumer or a shared group's, does not decode
+([issue #235](https://github.com/nberlee/mqtt-nats-broker/issues/235),
+[issue #340](https://github.com/nberlee/mqtt-nats-broker/issues/340)). The CONNECT is
 refused (before any identifier-collision answer), both expiry paths, the QoS 2 orphan
 sweep's rereads and the verdict executors leave it untouched, and it stays until the
 streams are recreated. The record watch still counts the write by its stream sequence, so
@@ -5061,6 +5056,8 @@ rather than defaulted, so a register from a store written before the exchange li
 existed loads unreadable and reaches this residual: the compatibility boundary working as
 specified, and such a development store must be recreated (mechanism: "An exchange's
 LINEAGE is carried, where its nonce is deliberately re-minted" in `docs/ARCHITECTURE.md`).
+A register that names a source outside a shared group is refused the same way
+([issue #340](https://github.com/nberlee/mqtt-nats-broker/issues/340)).
 
 Since [issue #38](https://github.com/nberlee/mqtt-nats-broker/issues/38), teardown does
 not purge `$MQTT.inflight.` by filter: it enumerates, loads, checks each occupant's

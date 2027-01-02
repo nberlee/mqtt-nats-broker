@@ -385,42 +385,6 @@ func censusManifest() map[string]map[string]censusDisposition {
 				"never rewritten"},
 	}
 
-	m["mqttPersistedDrainRelease"] = map[string]censusDisposition{
-		"Subject": {kind: identityLocal, encoding: encJSON,
-			reason: "the slot's own SUBJECT, which is the identity (issue #38) and not a sequence into " +
-				"any stream. It carries the incarnation, so a request can never be applied across a " +
-				"generation discard"},
-		"Nonce": {kind: identityComposite, compos: "transmission identity", encoding: encJSON,
-			reason: "the ALLOCATION this release targets — see the composite oracle, paired with Acq"},
-		"Acq": {kind: identityComposite, compos: "transmission identity", encoding: encJSON,
-			reason: "the TRANSMISSION within that allocation (C-I). A moved Acq means the target is " +
-				"superseded and the request is RETIRED, never retargeted at the newer counter, which " +
-				"is precisely the discharge C-I refuses"},
-		"Attempt": {kind: notAnIdentity, encoding: encJSON,
-			reason: "how many attempts have been made against this target, for operator visibility. " +
-				"It authorizes nothing and BOUNDS nothing: the work is retried until it is settled, " +
-				"because a bounded budget is what turns a long outage into a permanent obligation"},
-	}
-	m["mqttPersistedDrainSeq"] = map[string]censusDisposition{
-		"Seq":    {kind: identityCrossStream, issuer: mqttStreamName, encoding: encJSON, reason: "the source stream sequence this drained delivery came from; recreating $MQTT_msgs resets that space"},
-		"PubRel": {kind: notAnIdentity, encoding: encJSON, reason: "the QoS 2 second phase's intent, written before the PUBREL is stored so recovery is positive rather than a guess"},
-		"Rel": {kind: embeddedType, embeds: "mqttPersistedDrainRelease", encoding: encJSON,
-			reason: "the POSITIVE record that this drained delivery has release work outstanding " +
-				"against one exact exchange (L4, issue #100). Its ABSENCE means no release is pending and " +
-				"never that one happened, which is the asymmetry the whole field exists for: the " +
-				"finalizer used to release the register and only then open its transaction, and " +
-				"REVERSING that does not help because a persisted claim REMOVAL is an omission — " +
-				"startedSeqs skips unclaimed sequences, so the identifier and exchange metadata " +
-				"vanish with the entry and recovery is back to inferring authority from an absence. " +
-				"It is a REQUEST and not evidence: it confers no release authority, and " +
-				"mqttSlotReleaseAuthority must still authorize the disposition"},
-		"PI":      {kind: identityLocal, encoding: encJSON, reason: "the packet identifier, and since issue #38 also what DERIVES the register subject the release addresses — see the drain release in inflight_register.go"},
-		"Attempt": {kind: notAnIdentity, encoding: encJSON, reason: "the deduplication attempt counter; a dedupe entry outlives its message, so a verified-absent recreate bumps this rather than trusting the window"},
-		"Fast":    {kind: notAnIdentity, encoding: encJSON, reason: "marks a QoS 1 fast-path delivery: no register stands for it, so recovery restores it from this entry at PI under OwnerNonce (the allocation nonce) rather than reading a register"},
-		"OwnerNonce": {kind: identityLocal, encoding: encJSON,
-			reason: "the EXCHANGE identity this drained delivery owns, persisted with the intent and before the PUBREL store. Not redundant with the record's own header: recovery may find the record missing and have to recreate it, and minting a replacement nonce there would create a DIFFERENT exchange that the durable owner slot does not name and could therefore never act"},
-	}
-
 	m["mqttPersistedDrain"] = map[string]censusDisposition{
 		"Cons":    {kind: embeddedType, embeds: "ConsumerConfig", encoding: encJSON, reason: "the surviving durable's config; dispositioned once under ConsumerConfig"},
 		"Subject": {kind: notAnIdentity, encoding: encJSON, reason: "the NATS subject the subscription delivered on, kept because ConsumerConfig carries no MQTT delivery metadata"},
@@ -428,7 +392,7 @@ func censusManifest() map[string]map[string]censusDisposition {
 		"NoLocal": {kind: notAnIdentity, encoding: encJSON, reason: "MQTT delivery metadata"},
 		"RAP":     {kind: notAnIdentity, encoding: encJSON, reason: "MQTT delivery metadata"},
 		"SubID":   {kind: notAnIdentity, encoding: encJSON, reason: "MQTT subscription identifier, client-scoped"},
-		"Started": {kind: container, elems: "mqttPersistedDrainSeq", encoding: encJSON, reason: "one entry per started delivery; the elements carry the identities and are dispositioned under their own type"},
+		"Started": {kind: opaquePayload, encoding: encJSON, reason: "recognized only to be refused, whatever it holds: a drain names no delivery. Never written"},
 	}
 
 	m["mqttQoS2RelClaim"] = map[string]censusDisposition{
@@ -1001,21 +965,19 @@ func censusWalkFields(t reflect.Type) []censusField {
 // directly as its cursor.
 func censusRoots() map[string]any {
 	return map[string]any{
-		"mqttInflightRecord":        mqttInflightRecord{},
-		"mqttInflightMarker":        mqttInflightMarker{},
-		"mqttQoS2Window":            mqttQoS2Window{},
-		"mqttPersistedDrainSeq":     mqttPersistedDrainSeq{},
-		"mqttPersistedDrainRelease": mqttPersistedDrainRelease{},
-		"mqttPersistedDrain":        mqttPersistedDrain{},
-		"mqttQoS2RelClaim":          mqttQoS2RelClaim{},
-		"mqttSessTeardown":          mqttSessTeardown{},
-		"mqttPersistedWill":         mqttPersistedWill{},
-		"mqttWillOutbox":            mqttWillOutbox{},
-		"mqttPersistedSession":      mqttPersistedSession{},
-		"mqttRetainedMsg":           mqttRetainedMsg{},
-		"ConsumerConfig":            ConsumerConfig{},
-		"StreamConfig":              StreamConfig{},
-		"ConsumerInfo":              ConsumerInfo{},
+		"mqttInflightRecord":   mqttInflightRecord{},
+		"mqttInflightMarker":   mqttInflightMarker{},
+		"mqttQoS2Window":       mqttQoS2Window{},
+		"mqttPersistedDrain":   mqttPersistedDrain{},
+		"mqttQoS2RelClaim":     mqttQoS2RelClaim{},
+		"mqttSessTeardown":     mqttSessTeardown{},
+		"mqttPersistedWill":    mqttPersistedWill{},
+		"mqttWillOutbox":       mqttWillOutbox{},
+		"mqttPersistedSession": mqttPersistedSession{},
+		"mqttRetainedMsg":      mqttRetainedMsg{},
+		"ConsumerConfig":       ConsumerConfig{},
+		"StreamConfig":         StreamConfig{},
+		"ConsumerInfo":         ConsumerInfo{},
 		// StreamState is a root in its OWN right. An earlier revision named it in the
 		// prose above while rooting only at StreamConfig and ConsumerInfo — neither of
 		// which reaches it — so the recursive guard passed because the required root had
@@ -1340,8 +1302,8 @@ var censusSample = []censusOracleRow{
 		reason:      "Cons and Drains embed ConsumerConfig, dispositioned once under that type — which is exactly why the manifest is type-keyed",
 	},
 	{
-		holder: mqttSessStreamName, what: "body drain durable, Started[].Seq", issuer: mqttStreamName,
-		satisfiedBy: []string{"ConsumerConfig.Durable", "mqttPersistedDrainSeq.Seq"},
+		holder: mqttSessStreamName, what: "body drain durable", issuer: mqttStreamName,
+		satisfiedBy: []string{"ConsumerConfig.Durable"},
 	},
 	{
 		holder: mqttSessStreamName, what: "QoS 2 window body E[].U, E[].Q", issuer: mqttStreamName,

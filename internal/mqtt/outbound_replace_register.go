@@ -318,9 +318,8 @@ func (jsa *mqttJSA) checkRegisterReplacements(a *mqttTransitionAttempt, extra []
 				"state %q admits no replacement", a.Txn, e.subj, string(cur.State))
 		}
 
-		// THE OCCUPANT'S QoS IS PRESERVED IN BOTH MODES. Taking the admitting caller's QoS
-		// instead destroys the only durable trace of what the client may already hold, and
-		// for 2 -> 1 it licenses the slot deletion that abandons the exactly-once handshake.
+		// THE OCCUPANT'S QoS IS PRESERVED IN BOTH MODES: it is the only durable trace of what
+		// the client may already hold.
 		if rec.QoS != cur.QoS {
 			return fmt.Errorf("transition %q replaces the register on %q at QoS %d while its "+
 				"occupant holds QoS %d: a replacement preserves the occupant's QoS, which is "+

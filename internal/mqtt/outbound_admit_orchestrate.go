@@ -17,11 +17,6 @@ import (
 	"errors"
 )
 
-// errMQTTReplacementNotShared refuses a pair replacement whose occupant is not a shared QoS 1
-// delivery. It is a non-nil write outcome, so the shared ladder re-classifies the occupied slot and,
-// after the bounded retries, abandons and AckWait re-offers — never a fallback.
-var errMQTTReplacementNotShared = errors.New("the occupant of a pair replacement is not a shared QoS 1 delivery")
-
 // The shared-group QoS 1 admission orchestrator (issue #107 cutover, step 5).
 //
 // It makes a freshly allocated identifier durable through the outbound obligation AUTHORITY — the
@@ -162,9 +157,6 @@ func (sess *mqttSession) admitUnderReservation(c *client, gen string, pi uint16,
 			// the op.
 			var repShared *mqttAdmitShared
 			if !registerOnly {
-				if cur.QoS != 1 {
-					return 0, false, errMQTTReplacementNotShared
-				}
 				repShared = shared
 			}
 			// The lineage THIS attempt writes: the occupant's for a register-only replacement

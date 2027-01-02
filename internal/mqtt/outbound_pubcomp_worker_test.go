@@ -698,8 +698,7 @@ func TestBoundaryAdmitsOnlyThePubCompAndDrainPairings(t *testing.T) {
 		}
 		t.Fatal("no member to tamper")
 	}
-	// commit submits the composed acknowledgement as the production op does: an acknowledgement
-	// ending leaves its holds release-owed (outbound_release_holds.go), so it carries no release.
+	// commit submits the composed acknowledgement as the production op does.
 	commit := func(st state, tr *mqttAuthorityTransition) error {
 		_, err := st.w.e.asm.jsa.commitAuthorityTransition(tr)
 		return err

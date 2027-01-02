@@ -65,9 +65,8 @@ func TestIdentifierWalkReadsOnlyUnseenPositions(t *testing.T) {
 	e, done := testNewEnv(t, "dutyid-unseen")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 	for i, pi := range []uint16{7, 8, 9} {
-		testAdmitOn(t, e, "txn-adm-"+string(rune('a'+i)), pi, "inc-src")
+		testAdmitOn(t, e, "txn-adm-"+string(rune('a'+i)), pi)
 	}
 	if got := testWalkHolders(t, e, 8); len(got) != 1 {
 		t.Fatalf("the first walk found %d holder(s) of identifier 8, want 1", len(got))

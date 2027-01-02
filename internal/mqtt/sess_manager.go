@@ -667,15 +667,6 @@ type mqttAccountSessionManager struct {
 	// that watermark.
 	testInflightEnumerateBounded func(filter string) (map[string]uint64, uint64, error)
 
-	// testDrainBeforeRegisterRelease, when non-nil, runs in finalizeDrainDelivery between
-	// the entry capture of (drain, seq) and the critical section that proves the drain is
-	// still current and captures the incarnation identity. It exists for one hazard: a
-	// concurrent clear() in exactly that window re-mints the generation and resets the
-	// packet-identifier allocator, so a stale finalizer could address a FRESH incarnation's
-	// register. No other seam sits in that window, and a fixture that cannot stage it
-	// cannot distinguish the guard from its absence. Nil in production.
-	testDrainBeforeRegisterRelease func()
-
 	// testInflightSourceAck, when non-nil, replaces the CONFIRMED source acknowledgement
 	// on the QoS 2 PUBREC path — the one that licenses deleting the in-flight register.
 	// It exists because that failure is unobservable from outside: a confirmation that

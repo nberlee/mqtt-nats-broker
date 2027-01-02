@@ -62,14 +62,13 @@ func TestStaleRequestsDoNotRetargetTheCurrentOwner(t *testing.T) {
 		t.Fatalf("the refused closure moved the authority: %+v", al.rec)
 	}
 
-	// THE DELAYED ADMISSION MUST NOT BE ADMITTED AS G2's WORK.
+	// THE DELAYED ADMISSION MUST NOT BE ADMITTED AS G2's WORK. Its source is one G2 holds, so the
+	// captured entitlement is the one thing wrong with it.
+	src := e.sharedSource(t, g2.Gen)
 	if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-adm-late", Op: "op-adm",
 		Gen: capturedGen, Tenure: capturedTenure,
-		Register: freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		}),
+		Register: testSourceRegister(7, mqttSharedDurableOf(src.Acq), 1), Shared: src,
 	}); err == nil {
 		t.Fatalf("a delivery decided under %q/%q was admitted under the successor",
 			capturedGen, capturedTenure)
@@ -91,10 +90,7 @@ func TestStaleRequestsDoNotRetargetTheCurrentOwner(t *testing.T) {
 	if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-adm-now", Op: "op-adm",
 		Gen: g2.Gen, Tenure: g2.Tenure,
-		Register: freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 8, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		}),
+		Register: testSourceRegister(8, mqttSharedDurableOf(src.Acq), 1), Shared: src,
 	}); err != nil {
 		t.Fatalf("an admission under the standing entitlement was refused: %v", err)
 	}
@@ -201,17 +197,16 @@ func TestResourcesAreProvisionedThroughTheSurface(t *testing.T) {
 	}
 
 	// IT NEVER REPLACES ONE. A second provisioning of the same incarnation would reset a
-	// live resource's dependents to nothing, and authorize deleting a consumer obligations
-	// still need.
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-1")
+	// live resource's dependents to nothing, and authorize deleting a copy its delivery still needs.
+	nonce, inc := testAdmitStored(t, e, "held", 7, 1)
 	if _, err := jsa.opProvisionResource(e.id, e.epoch, "txn-prov-2", "op-prov",
-		auth.Gen, auth.Tenure, "inc-1", "$MQTT_src", mqttResourceSourceConsumer); err == nil {
+		auth.Gen, auth.Tenure, inc, "pay-held", mqttResourceRetainedPayload); err == nil {
 		t.Fatalf("a second provisioning replaced a resource an obligation depends on")
 	}
 	// AND THE REFUSAL IS THE BOUNDARY'S, at the sequence the store WOULD accept: a
 	// hand-composed provisioning naming the resource's own sequence is refused for being a
 	// replacement at all, not for losing a CAS.
-	cur, curSeq, lerr := jsa.loadOutboundResource(e.id, e.epoch, auth.Gen, "inc-1")
+	cur, curSeq, lerr := jsa.loadOutboundResource(e.id, e.epoch, auth.Gen, inc)
 	if lerr != nil {
 		t.Fatalf("the provisioned resource does not load back: %v", lerr)
 	}
@@ -226,12 +221,12 @@ func TestResourcesAreProvisionedThroughTheSurface(t *testing.T) {
 	hand := testAdmitNothing(e, al2.rec, al2.seq, "txn-prov-hand")
 	hand.Attempt.Kind = mqttTransitionProvisionResource
 	hand.Extra = []mqttTransitionMember{{
-		subj: mqttResourceSubject(getHash(e.id), auth.Gen, "inc-1"), expect: curSeq, body: body,
+		subj: mqttResourceSubject(getHash(e.id), auth.Gen, inc), expect: curSeq, body: body,
 	}}
 	if _, err := jsa.commitAuthorityTransition(hand); err == nil {
 		t.Fatalf("a hand-composed provisioning replaced a live resource at its own sequence")
 	}
-	again, _, _ := jsa.loadOutboundResource(e.id, e.epoch, auth.Gen, "inc-1")
+	again, _, _ := jsa.loadOutboundResource(e.id, e.epoch, auth.Gen, inc)
 	if len(again.Deps) != 1 || again.Deps[0].Nonce != nonce {
 		t.Fatalf("the refused provisioning changed the dependent list to %v", again.Deps)
 	}
@@ -629,22 +624,25 @@ func TestCreatedResourcesOweNothing(t *testing.T) {
 	// pass for a reason that has nothing to do with the resource.
 	for _, c := range []struct {
 		name   string
+		want   string // what the refusal says, where only one rule may be what makes it
 		mutate func(*mqttOutboundResource)
 	}{
-		{"already needed by an obligation", func(r *mqttOutboundResource) {
-			r.Deps = []mqttResourceEdge{{
-				Nonce: mqttNewInflightNonce(), Role: mqttRoleSourceReplay,
-			}}
+		// A copy's owner, the kind that may have dependents, so the creation is what is wrong with it.
+		{"already needed by an obligation", "already needed by", func(r *mqttOutboundResource) {
+			r.Kind, r.Name, r.ProvTenure = mqttResourceRetainedPayload, testPayload, _EMPTY_
+			r.Deps = []mqttResourceEdge{testEdge(mqttNewInflightNonce())}
 		}},
-		{"already authorized for deletion", func(r *mqttOutboundResource) {
+		{"already authorized for deletion", _EMPTY_, func(r *mqttOutboundResource) {
 			r.State, r.AuthTxn = mqttResourceDeleteAuthorized, "txn-invented"
 		}},
-		{"already cleaned up", func(r *mqttOutboundResource) {
+		{"already cleaned up", _EMPTY_, func(r *mqttOutboundResource) {
 			r.State, r.AuthTxn, r.Outcome = mqttResourceCleanupComplete, "txn-invented", mqttCleanupRemoved
 		}},
 	} {
 		if err := provision("txn-bad-"+mqttNewInflightNonce(), mqttTransitionProvisionResource, c.mutate); err == nil {
 			t.Fatalf("a resource %s was provisioned", c.name)
+		} else if !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("a resource %s was refused for another reason than %q: %v", c.name, c.want, err)
 		}
 	}
 
@@ -680,8 +678,7 @@ func TestNewWorkIsCarriedOnlyByTheKindThatAdmitsIt(t *testing.T) {
 
 	jsa := &e.asm.jsa
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	standing, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	standing, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	closure := func(txn string, extra []mqttTransitionMember) error {
 		cur := jsa.loadOutboundAuthority(e.id, e.epoch)
@@ -698,11 +695,11 @@ func TestNewWorkIsCarriedOnlyByTheKindThatAdmitsIt(t *testing.T) {
 	// phase, its admitting transition, its generation and tenure — so only the kind can
 	// refuse it.
 	fresh := mqttNewInflightNonce()
-	x := &mqttOutboundExchange{
+	x := testPaired(&mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: auth.Gen, Nonce: fresh,
 		PI: 9, QoS: 1, Phase: mqttExchangePublish,
 		AdmitTxn: "txn-close-adm", Tenure: auth.Tenure,
-	}
+	})
 	xbody, xerr := json.Marshal(x)
 	if xerr != nil {
 		t.Fatalf("marshalling the exchange failed: %v", xerr)
@@ -767,8 +764,7 @@ func TestAnActionIsAttributedToWhatAcquiredIt(t *testing.T) {
 
 	jsa := &e.asm.jsa
 	first, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	displaced := first.Tenure
 
 	// A RESUME: the same generation, a new tenure.
@@ -1042,10 +1038,7 @@ func TestAnObligationHoldsOneAllocation(t *testing.T) {
 		t.Fatalf("assembling the admission failed: %v", terr)
 	}
 	// A SECOND, INDIVIDUALLY VALID PAIR at another identifier, carrying the SAME lineage.
-	second := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 9, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	second := testSourceRegister(9, testPairDur(), 1)
 	second.Lin = adm.Exchange.Nonce
 	sbody, serr := json.Marshal(second)
 	if serr != nil {
@@ -1104,8 +1097,7 @@ func TestOneAcquisitionPerObligationInABatch(t *testing.T) {
 
 	jsa := &e.asm.jsa
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 
 	action := func(txn string, acq uint64) mqttTransitionMember {
 		act := &mqttOutboundAction{
@@ -1174,11 +1166,11 @@ func TestOneIdentifierPerBatchAdmission(t *testing.T) {
 	// its register), so what the pair reaches is the identifier rule.
 	exchange := func(txn string, pi uint16) []mqttTransitionMember {
 		al := jsa.loadOutboundAuthority(e.id, e.epoch)
-		x := &mqttOutboundExchange{
+		x := testPaired(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: mqttNewInflightNonce(),
 			PI: pi, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: txn, Tenure: al.rec.Tenure,
-		}
+		})
 		body, merr := json.Marshal(x)
 		if merr != nil {
 			t.Fatalf("marshalling the exchange failed: %v", merr)
@@ -1264,14 +1256,12 @@ func TestAnAdmittedPairStartsTogether(t *testing.T) {
 
 		// AND THROUGH THE OPERATION, which derived a publish-phase exchange from whatever
 		// register it was handed.
-		reg := freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		})
+		src := e.sharedSource(t, testGen)
+		reg := testSourceRegister(7, mqttSharedDurableOf(src.Acq), 1)
 		reg.State = st
 		if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 			ID: e.id, Epoch: e.epoch, Txn: "txn-o-" + mqttNewInflightNonce(), Op: "op-adm",
-			Gen: al.rec.Gen, Tenure: al.rec.Tenure, Register: reg,
+			Gen: al.rec.Gen, Tenure: al.rec.Tenure, Register: reg, Shared: src,
 		}); err == nil {
 			t.Fatalf("the admission operation accepted a register in state %q", st)
 		}
@@ -1327,11 +1317,11 @@ func TestAnAdvanceStillHoldsItsIdentifier(t *testing.T) {
 	// register).
 	admission := func(txn string, pi uint16) []mqttTransitionMember {
 		al := jsa.loadOutboundAuthority(e.id, e.epoch)
-		x := &mqttOutboundExchange{
+		x := testPaired(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: mqttNewInflightNonce(),
 			PI: pi, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: txn, Tenure: al.rec.Tenure,
-		}
+		})
 		body, merr := json.Marshal(x)
 		if merr != nil {
 			t.Fatalf("marshalling the exchange failed: %v", merr)
@@ -1443,14 +1433,12 @@ func TestAnIdentifierIsExclusiveAgainstStandingObligations(t *testing.T) {
 	if aerr != nil {
 		t.Fatalf("the registerless admission was refused: %v", aerr)
 	}
+	src := e.sharedSource(t, testGen)
 	al := jsa.loadOutboundAuthority(e.id, e.epoch)
 	if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-registered", Op: "op-adm",
 		Gen: al.rec.Gen, Tenure: al.rec.Tenure,
-		Register: freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 11, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		}),
+		Register: testSourceRegister(11, mqttSharedDurableOf(src.Acq), 1), Shared: src,
 	}); err == nil {
 		t.Fatalf("a REGISTERED admission took identifier 11 while registerless obligation %q "+
 			"still holds it", standing)
@@ -1654,10 +1642,7 @@ func TestAnAllocationIsAdmittedWithItsObligation(t *testing.T) {
 
 	// A PAIR-ONLY ALLOCATION on a free identifier: register and marker, no obligation.
 	al = jsa.loadOutboundAuthority(e.id, e.epoch)
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	reg := testSourceRegister(7, testPairDur(), 1)
 	rbody, merr := json.Marshal(reg)
 	if merr != nil {
 		t.Fatalf("marshalling the register failed: %v", merr)
@@ -1689,10 +1674,7 @@ func TestAnAllocationIsAdmittedWithItsObligation(t *testing.T) {
 	if terr != nil {
 		t.Fatalf("assembling the admission failed: %v", terr)
 	}
-	extra := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 9, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	extra := testSourceRegister(9, testPairDur(), 1)
 	ebody, eerr := json.Marshal(extra)
 	if eerr != nil {
 		t.Fatalf("marshalling the extra register failed: %v", eerr)

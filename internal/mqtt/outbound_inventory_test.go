@@ -552,8 +552,7 @@ func TestSealingForbidsAllocationAndIsNotRevocable(t *testing.T) {
 	// A REAL OBLIGATION, admitted through the surface, because completing its duty at the end
 	// of this test now requires the exchange to have actually ended — a duty's ending is proved
 	// against the thing it is about, not asserted.
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-one", 7, "inc-src")
+	nonce := testAdmitOn(t, e, "txn-one", 7)
 	led, seq := testLoadLedger(t, e)
 	if led.Hi != 1 {
 		t.Fatalf("the admission allocated %d ordinals, want 1", led.Hi)
@@ -609,10 +608,8 @@ func TestSealingForbidsAllocationAndIsNotRevocable(t *testing.T) {
 	}
 
 	// AND COMPLETION STILL RUNS. This is the point of the whole design: the seal fixes the
-	// inventory's SHAPE, and the states of its entries keep moving — the release the ending left
-	// owed included.
+	// inventory's SHAPE, and the states of its entries keep moving.
 	testFinishExchange(t, e, nonce)
-	testReleaseOwed(t, e, nonce)
 	d, dseq := testLoadDuty(t, e, 1)
 	ended := *d
 	ended.State, ended.Outcome = mqttDutyTerminal, "completed"
@@ -633,8 +630,7 @@ func TestDutyContinuationsPreserveIdentityAndTerminality(t *testing.T) {
 	defer done()
 	e.bootstrap(t, "txn-1")
 
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce := testAdmitOn(t, e, "txn-one", 7, "inc-src")
+	nonce := testAdmitOn(t, e, "txn-one", 7)
 	d, dseq := testLoadDuty(t, e, 1)
 
 	// A CONTINUATION OVER NOTHING would invent the duty it claims to advance.
@@ -665,12 +661,6 @@ func TestDutyContinuationsPreserveIdentityAndTerminality(t *testing.T) {
 	d, dseq = testLoadDuty(t, e, 1)
 	ended := *d
 	ended.State, ended.Outcome = mqttDutyTerminal, "completed"
-	// Not while the ending's holds are still owed (outbound_release_holds.go).
-	if err := testSubmitInventory(t, e, "txn-end-owed",
-		testDutyMember(t, e, dseq, &ended)); err == nil || !strings.Contains(err.Error(), "still lists") {
-		t.Fatalf("a duty ended beside its obligation's owed hold: %v", err)
-	}
-	testReleaseOwed(t, e, nonce)
 	if err := testSubmitInventory(t, e, "txn-end",
 		testDutyMember(t, e, dseq, &ended)); err != nil {
 		t.Fatalf("a duty could not reach its ending: %v", err)
@@ -859,11 +849,9 @@ func testAdmitPublishTr(t *testing.T, jsa *mqttJSA, prev *mqttOutboundAuthority,
 	if err != nil {
 		t.Fatalf("reading the ledger of generation %q: %v", x.Gen, err)
 	}
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: x.PI, Dur: "$MQTT_src", Seq: 1, QoS: x.QoS,
-		Nonce: mqttNewInflightNonce(),
-	})
-	reg.Lin = x.Nonce
+	testPaired(x)
+	reg := testSourceRegister(x.PI, testPairDur(), 1)
+	reg.QoS, reg.Lin = x.QoS, x.Nonce
 	return mqttAdmitPublishTransition(&mqttPublishAdmission{
 		Auth: prev, AuthSeq: prevSeq, Txn: txn, Op: op,
 		Ledger: led, LedgerSeq: ledSeq,
@@ -898,10 +886,10 @@ func TestCreationsOweTheirInventoryCoverage(t *testing.T) {
 	// It is admitted WITH its register and marker, so the coverage rule, not the rule that an
 	// exchange is admitted only with its register, is what each case reaches.
 	xchMember := func(txn string) mqttTransitionMember {
-		x := &mqttOutboundExchange{
+		x := testPaired(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 			Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
-		}
+		})
 		xbody, err := json.Marshal(x)
 		if err != nil {
 			t.Fatalf("marshalling the exchange: %v", err)
@@ -911,10 +899,10 @@ func TestCreationsOweTheirInventoryCoverage(t *testing.T) {
 		}
 	}
 	withSlots := func(txn string, ms ...mqttTransitionMember) []mqttTransitionMember {
-		x := &mqttOutboundExchange{
+		x := testPaired(&mqttOutboundExchange{
 			ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 			Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: al.rec.Tenure,
-		}
+		})
 		return append(ms, testSlotMembersFor(t, &e.asm.jsa, al.rec, al.seq, x)...)
 	}
 
@@ -1063,7 +1051,6 @@ func TestADutyEndingMustBeEarned(t *testing.T) {
 	if _, aerr := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); aerr != nil {
 		t.Fatalf("ending the obligation: %v", aerr)
 	}
-	testReleaseOwed(t, e, nonce)
 	d, dseq = testLoadDuty(t, e, ord)
 	ended = *d
 	ended.State, ended.Outcome = mqttDutyTerminal, "completed"
@@ -1113,10 +1100,10 @@ func TestCoverageMustNameTheGenerationItCovers(t *testing.T) {
 
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	nonce := mqttNewInflightNonce()
-	x := &mqttOutboundExchange{
+	x := testPaired(&mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: al.rec.Gen, Nonce: nonce, PI: 7, QoS: 1,
 		Phase: mqttExchangePublish, AdmitTxn: "txn-elsewhere", Tenure: al.rec.Tenure,
-	}
+	})
 	xbody, err := json.Marshal(x)
 	if err != nil {
 		t.Fatalf("marshalling the exchange: %v", err)

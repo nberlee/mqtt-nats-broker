@@ -1584,33 +1584,20 @@ func TestRetirementStopsATerminalSourcesContinuation(t *testing.T) {
 		})
 }
 
-// TestRetirementStopsADrainResolutionRetry: an unclaimed drained offer whose removal is unconfirmed
-// does not start its resolution retry after the flush ahead of it ends the lifecycle.
+// TestRetirementStopsADrainResolutionRetry: a drained offer that meets an unresolved record write
+// does not start that write's resolution after the flush ahead of it ends the lifecycle.
 func TestRetirementStopsADrainResolutionRetry(t *testing.T) {
 	testStoppedContinuation(t, "rs-drain-resolve", "drain-resolve",
-		func(r *testStopRig, sub *subscription, sseq uint64, _ string) {
+		func(r *testStopRig, sub *subscription, _ uint64, _ string) {
 			if r.ss.drainByDur == nil {
 				r.ss.drainByDur = make(map[string]*mqttDrain)
 			}
-			r.ss.drainByDur[sub.mqtt.jsDur] = &mqttDrain{seqs: map[uint64]*drainSeq{sseq: {unclaimUnconfirmed: true}}}
+			r.ss.drainByDur[sub.mqtt.jsDur] = &mqttDrain{staged: true} // its offers are not acknowledged
+			r.ss.seqUncertain = true
 		},
 		func(r *testStopRig, sub *subscription, _ uint64, _ string) {
 			delete(r.ss.drainByDur, sub.mqtt.jsDur)
-		})
-}
-
-// TestRetirementStopsADrainFinalization: a drained offer whose PUBREL is confirmed does not start its
-// finalization after the flush ahead of it ends the lifecycle; the claim stands.
-func TestRetirementStopsADrainFinalization(t *testing.T) {
-	testStoppedContinuation(t, "rs-drain-finalize", "drain-finalize",
-		func(r *testStopRig, sub *subscription, sseq uint64, _ string) {
-			if r.ss.drainByDur == nil {
-				r.ss.drainByDur = make(map[string]*mqttDrain)
-			}
-			r.ss.drainByDur[sub.mqtt.jsDur] = &mqttDrain{seqs: map[uint64]*drainSeq{sseq: {claimed: true, phase: drainPubRelConfirmed}}}
-		},
-		func(r *testStopRig, sub *subscription, _ uint64, _ string) {
-			delete(r.ss.drainByDur, sub.mqtt.jsDur)
+			r.ss.seqUncertain = false
 		})
 }
 
@@ -1630,23 +1617,34 @@ func TestRetirementStopsADeniedReoffersRelease(t *testing.T) {
 		func(*testStopRig, *subscription, uint64, string) { deny.Store(false) })
 }
 
-// TestRetirementStopsARetiredSourcesSettlement: an offer of a source whose exchange already retired it
-// does not start that settlement after the flush ahead of it ends the lifecycle.
-func TestRetirementStopsARetiredSourcesSettlement(t *testing.T) {
-	testStoppedContinuation(t, "rs-retired", "retired",
+// TestRetirementStopsAnEndedSourcesSettlement: an offer of a source whose delivery ended, its
+// acknowledgement route standing, does not start that settlement after the flush ahead of it ends the
+// lifecycle.
+func TestRetirementStopsAnEndedSourcesSettlement(t *testing.T) {
+	route := func(r *testStopRig, sub *subscription, sseq uint64) *mqttAllocationAckBinding {
+		const pi = 65000
+		return &mqttAllocationAckBinding{role: mqttAckRoleAckRoute, sess: r.ss, epoch: r.ss.asm.sessStreamEpoch,
+			name: mqttInflightName{idHash: r.ss.idHash, gen: r.ss.gen, pi: pi, subject: mqttInflightSubject(r.ss.idHash, r.ss.gen, pi)},
+			dur:  sub.mqtt.jsDur, seq: sseq, qos: 1}
+	}
+	testStoppedContinuation(t, "rs-ended", "ended",
 		func(r *testStopRig, sub *subscription, sseq uint64, _ string) {
-			if r.ss.srcAckOwed == nil {
-				r.ss.srcAckOwed = make(map[mqttDeferredKey]*mqttRetiredSource)
+			if r.ss.abandonedAcks == nil {
+				r.ss.abandonedAcks = make(map[mqttAbandonedAckIndex]*mqttAllocationAckBinding)
 			}
-			r.ss.srcAckOwed[mqttDeferredKey{sub.mqtt.jsDur, sseq}] = &mqttRetiredSource{}
+			b := route(r, sub, sseq)
+			r.ss.abandonedAcks[b.index()] = b
+			if !r.ss.sourceEndingHeldLocked(sub.mqtt.jsDur, sseq) {
+				t.Error("fixture: the route does not hold the source")
+			}
 		},
 		func(r *testStopRig, sub *subscription, sseq uint64, _ string) {
-			delete(r.ss.srcAckOwed, mqttDeferredKey{sub.mqtt.jsDur, sseq})
+			delete(r.ss.abandonedAcks, route(r, sub, sseq).index())
 		})
 }
 
 // TestRetirementStopStillSettlesADeclinedDrainOffer: the settlement of a decision already made runs
-// after a stopping flush: an unclaimed offer of a durable that is draining, not staged, is still
+// after a stopping flush: an offer of a durable that is draining, not staged, is still
 // acknowledged, and no resolution retry starts.
 func TestRetirementStopStillSettlesADeclinedDrainOffer(t *testing.T) {
 	var acked sync.Map
@@ -1661,7 +1659,7 @@ func TestRetirementStopStillSettlesADeclinedDrainOffer(t *testing.T) {
 			if r.ss.drainByDur == nil {
 				r.ss.drainByDur = make(map[string]*mqttDrain)
 			}
-			r.ss.drainByDur[sub.mqtt.jsDur] = &mqttDrain{seqs: map[uint64]*drainSeq{}}
+			r.ss.drainByDur[sub.mqtt.jsDur] = &mqttDrain{}
 		},
 		func(sub *subscription, _ uint64, _ string) {
 			delete(r.ss.drainByDur, sub.mqtt.jsDur)

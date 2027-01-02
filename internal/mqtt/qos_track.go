@@ -12,7 +12,7 @@
 // limitations under the License.
 
 // Packet-identifier allocation and in-flight tracking: bumpPI, tracking and untracking QoS 1
-// and QoS 2 deliveries, retired sources, redelivery, PUBREL tracking, and consumer charges.
+// and QoS 2 deliveries, re-offers, redelivery, PUBREL tracking, and consumer charges.
 
 package mqtt
 
@@ -80,8 +80,6 @@ func (sess *mqttSession) bumpPI() uint16 {
 		sess.kickCustodyPassLocked()
 		return 0
 	}
-	// A released delivery nobody live can answer reserves nothing any more.
-	sess.retireReleasedDeliveriesLocked()
 	var avail, custodyHeld bool
 	next := sess.last_pi
 	for i := 0; i < 0xFFFF; i++ {
@@ -302,10 +300,10 @@ type mqttWithheldMarks struct {
 // purgeConsumerPendingLocked).
 //
 // Lock held on entry.
-func (sess *mqttSession) stageDrainKeepingMarksLocked(sid string, cc *ConsumerConfig, sub *subscription,
-	lic mqttDestroyLicence) (staged bool, marks map[mqttDeferredKey]string) {
+func (sess *mqttSession) stageDrainKeepingMarksLocked(sid string, cc *ConsumerConfig,
+	sub *subscription) (staged bool, marks map[mqttDeferredKey]string) {
 	m := sess.withheldMarksLocked(cc.Durable)
-	staged = sess.stageDrain(sid, cc, sub, lic)
+	staged = sess.stageDrain(sid, cc, sub)
 	sess.reinstallWithheldMarksLocked(m)
 	return staged, m.reply
 }
@@ -802,87 +800,25 @@ func (sess *mqttSession) untrackPublishEntry(pi uint16, why mqttUntrackReason) *
 	return ack
 }
 
-// mqttRetiredSource is one source whose delivery is over while its acknowledgement is unproven:
-// its payload must never be sent again, and its next delivery attempt is to be acknowledged rather
-// than delivered.
-//
-// It is in memory only: a restart restores the abandoned register, whose recovery records it again.
-type mqttRetiredSource struct {
-	pi    uint16 // the identifier whose exchange retired this source
-	nonce string // the register's identity
-}
-
-// retireSourceLocked records that a source delivery is over while its acknowledgement is NOT
-// proven: its payload must never be sent again, and the next delivery attempt is to be
-// acknowledged rather than delivered.
-//
-// Keyed by the SOURCE, deliberately, and not by the packet identifier: a fact about the source has
-// to outlive the identifier's bookkeeping.
-//
-// The set is drained by settleRetiredSource, which is why it cannot grow with traffic: an
-// entry costs one map slot until the first delivery attempt whose acknowledgement is
-// CONFIRMED, and it is only ever created when an acknowledgement could not be proven.
-//
-// Idempotent: a same-broker reconnect re-runs the resume barrier while an existing
-// retirement is still in place, and re-recording one keeps the standing entry.
+// sourceEndingHeldLocked reports whether this session still holds the ENDING of a delivery of this
+// source: a terminal exchange whose source work is open, or an abandoned or unanswered one whose
+// acknowledgement route stands. A re-offer of such a source must not be tracked and must not be
+// delivered; the caller settles it with settleOfferOfEndedSource once it has released the lock.
 //
 // Lock held on entry.
-func (sess *mqttSession) retireSourceLocked(jsDur string, sseq uint64, rs *mqttRetiredSource) {
-	if jsDur == _EMPTY_ || sseq == 0 || rs == nil {
-		return
-	}
-	if sess.srcAckOwed == nil {
-		sess.srcAckOwed = make(map[mqttDeferredKey]*mqttRetiredSource)
-	}
-	key := mqttDeferredKey{jsDur, sseq}
-	if sess.srcAckOwed[key] != nil {
-		return
-	}
-	sess.srcAckOwed[key] = rs
+func (sess *mqttSession) sourceEndingHeldLocked(jsDur string, sseq uint64) bool {
+	return sess.terminalSourceHeldLocked(jsDur, sseq) || sess.abandonedSourceHeldLocked(jsDur, sseq)
 }
 
-// sourceRetiredLocked reports whether a delivery attempt belongs to a source that is
-// already past PUBREC with an unproven acknowledgement. Such an attempt must not be
-// tracked and must not be delivered; the caller settles it with settleRetiredSource
-// once it has released the lock.
-//
-// Lock held on entry.
-func (sess *mqttSession) sourceRetiredLocked(jsDur string, sseq uint64) bool {
-	if sess.terminalSourceHeldLocked(jsDur, sseq) || sess.abandonedSourceHeldLocked(jsDur, sseq) {
-		return true
-	}
-	if len(sess.srcAckOwed) == 0 {
-		return false
-	}
-	_, owed := sess.srcAckOwed[mqttDeferredKey{jsDur, sseq}]
-	return owed
-}
-
-// clearRetiredSourceMatching drops a settled SOURCE retirement, if it is still the one the caller
-// settled. The slot is a separate obligation and stays.
-func (sess *mqttSession) clearRetiredSourceMatching(c *client, jsDur string, sseq uint64, expected *mqttRetiredSource) {
-	key := mqttDeferredKey{jsDur, sseq}
-	sess.mu.Lock()
-	if expected == nil || sess.srcAckOwed[key] != expected {
-		sess.mu.Unlock()
-		return
-	}
-	delete(sess.srcAckOwed, key)
-	sess.mu.Unlock()
-	c.Debugf("MQTT: settled retired QoS 2 source %s/%d for client %q", jsDur, sseq, sess.id)
-}
-
-// settleRetiredSource acknowledges a retired source's delivery attempt with
-// CONFIRMATION, using THIS attempt's reply subject — never the stale one whose
-// acknowledgement could not be proven — and releases the entry only once that lands. A
-// failure leaves the entry in place so the next redelivery retries; nothing is
-// delivered either way, which is the whole point.
+// settleOfferOfEndedSource acknowledges a re-offer of a source whose ending this session holds, with
+// CONFIRMATION, using THIS attempt's reply subject - never the stale one whose acknowledgement could
+// not be proven. A failure changes nothing, so the next redelivery retries; nothing is delivered
+// either way, which is the whole point.
 //
 // Lock NOT held on entry: this issues a JetStream request.
-func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint64, reply string) {
+func (sess *mqttSession) settleOfferOfEndedSource(c *client, jsDur string, sseq uint64, reply string) {
 	sess.mu.Lock()
 	terminal := sess.terminalSourceHeldLocked(jsDur, sseq) || sess.disposalSourceLocked(jsDur, sseq)
-	retired := sess.srcAckOwed[mqttDeferredKey{jsDur, sseq}]
 	sess.mu.Unlock()
 	if terminal {
 		return // The terminal continuation owns settlement, including an unresolved ACK advance.
@@ -891,16 +827,14 @@ func (sess *mqttSession) settleRetiredSource(c *client, jsDur string, sseq uint6
 		return
 	}
 	if _, err := sess.submitSourceAck(reply, true, nil); err != nil {
-		c.Warnf("MQTT: discarded a redelivery of retired QoS 2 source %s/%d for client %q, but its acknowledgement is still unproven: %v",
+		c.Warnf("MQTT: discarded a redelivery of source %s/%d for client %q, whose delivery has ended, but its acknowledgement is still unproven: %v",
 			jsDur, sseq, sess.id, err)
 		return
 	}
-	// The source is provably gone, so its suppression can be removed.
 	// The CONFIRMED acknowledgement is exact proof for a recovery record of the same source.
 	sess.mu.Lock()
 	sess.fastRecoveryProveSourceLocked(jsDur, sseq, 0, _EMPTY_)
 	sess.mu.Unlock()
-	sess.clearRetiredSourceMatching(c, jsDur, sseq, retired)
 }
 
 // retrackPublishLocked reinstates an entry removed by untrackPublishEntry, under

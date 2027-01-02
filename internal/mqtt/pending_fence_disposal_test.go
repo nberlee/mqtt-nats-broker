@@ -18,7 +18,7 @@ import "testing"
 // A fence with no store to advance the authority against is KEPT, never disposed of by default.
 func TestPendingFenceDisposalKeepsAFenceWithNoStore(t *testing.T) {
 	sess := &mqttSession{}
-	rec := &mqttInflightRecord{Dur: "ordinary", Nonce: "n"}
+	rec := &mqttInflightRecord{Dur: testSharedSrcDur, Nonce: "n"}
 	if sess.fenceBeforePendingFenceDisposal("$MQTT.inflight.h.g.1", rec, mqttDestroyLicence{}, nil) {
 		t.Fatal("a fence with no store to advance against must be kept")
 	}

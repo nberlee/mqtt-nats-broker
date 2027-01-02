@@ -22,8 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // issue #90 / issue #99 (consult C4, plan rev 20): the pending cancellation fence and its dedicated
@@ -71,7 +69,7 @@ func testColdResume(t *testing.T, e *testInflightEnv) *mqttSession {
 // does not withhold allocation.
 func TestPendingFenceFromTheProducerIsDroppedOnColdResume(t *testing.T) {
 	e := testNewInflightEnv(t, "f088-t33-ordinary")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	e.acceptUnderServingAuthority(t)
 	e.sess.mu.Lock()
 	pi := e.sess.bumpPI()
@@ -406,7 +404,7 @@ func TestUnmarkedCancelledRegisterIsRefused(t *testing.T) {
 	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	unmarked := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: dur, Seq: 4, QoS: 1,
 		Nonce: mqttNewInflightNonce(), Cancelled: true})
 	body, _ := json.Marshal(unmarked)
@@ -489,7 +487,7 @@ func TestPendingFenceDisposalPreservesASuccessor(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "f088-t39")
 	e.acceptUnderServingAuthority(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	e.sess.mu.Lock()
 	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()

@@ -117,7 +117,7 @@ func TestMQTTExclusionReclaimWireSafetyUnderADisplacedWriterCreate(t *testing.T)
 				atomic.AddInt32(&reads, 1)
 				once.Do(func() {
 					displaced := freshRegisterLineage(&mqttInflightRecord{
-						State: mqttInflightPublish, PI: strandedPI, Dur: "$MQTT_displaced",
+						State: mqttInflightPublish, PI: strandedPI, Dur: testSharedSrcDur,
 						Seq: 77, QoS: 1, Nonce: mqttNewInflightNonce(), Cancelled: tc.cancelled,
 					})
 					store := as.storeInflightCAS

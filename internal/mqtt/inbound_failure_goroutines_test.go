@@ -31,8 +31,8 @@ import (
 // untracked goroutine or from a callback would let the reader read "not owed" and close under a
 // DISCONNECT still being written.
 //
-// The pipe's methods are identified by type, not by name (drainPlan.drop and wsConn.fail are other
-// methods). The package is type-checked from source with its imports stubbed out: only the
+// The pipe's methods are identified by type, not by name (wsConn.fail is another
+// method). The package is type-checked from source with its imports stubbed out: only the
 // selectors on the package's own types need resolving.
 func TestMQTTInboundFailureRunsOnJoinedGoroutines(t *testing.T) {
 	names, err := filepath.Glob("*.go")

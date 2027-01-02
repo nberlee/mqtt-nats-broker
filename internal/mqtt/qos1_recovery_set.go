@@ -192,7 +192,7 @@ func (sess *mqttSession) fastSourceOwnedElsewhereLocked(durable string, sseq uin
 	if pi, _ := sess.cpending.lookup(durable, sseq); pi != 0 || sess.windowHoldsSourceLocked(durable, sseq) {
 		return true
 	}
-	return sess.sourceRetiredLocked(durable, sseq) ||
+	return sess.sourceEndingHeldLocked(durable, sseq) ||
 		sess.disposalSourceLocked(durable, sseq) || sess.sourceHandBackHeldLocked(durable, sseq)
 }
 
@@ -350,8 +350,8 @@ func (sess *mqttSession) withholdForFastRecoveryLocked(durable string, sseq uint
 	}
 	sess.maybeCompleteFastRecoveryLocked() // the offer is itself a moment a blocker may have gone
 	if rec := sess.recLocked(durable, sseq); rec != nil && rec.state == mqttRecBlocked && rec.e.P != 0 {
-		if sess.fastRecoveryOwnerDispatchLocked(durable, sseq) || sess.sourceRetiredLocked(durable, sseq) {
-			return false // the offer is its owner's (a retirement settles with its reply)
+		if sess.fastRecoveryOwnerDispatchLocked(durable, sseq) || sess.sourceEndingHeldLocked(durable, sseq) {
+			return false // the offer is its owner's (an ended source settles with its reply)
 		}
 		rec.reply = reply
 		return true

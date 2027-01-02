@@ -403,7 +403,7 @@ func TestResolutionRefusedAdmissionLeavesTheParkedAction(t *testing.T) {
 			},
 		},
 		{
-			// The route a delivery callback or a drain finalizer takes, with a client in hand.
+			// The route a delivery callback takes, with a client in hand.
 			name: "a delivery path's resolution",
 			setup: func(t *testing.T, e *testRejectionEnv, action *mqttDeferredDisconnect) {
 				e.sess.mu.Lock()

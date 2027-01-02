@@ -495,7 +495,7 @@ func TestReceiptScopeShapes(t *testing.T) {
 	if mqttIsBatchReceiptSubject(mqttTransitionOutcomeSubject("h", "L.0000000002", "txn")) {
 		t.Fatalf("a lifecycle receipt subject was taken for a batch receipt")
 	}
-	for _, k := range []mqttTransitionKind{mqttTransitionAdvanceExchange, mqttTransitionReleaseHolds, mqttTransitionAdvanceFloor} {
+	for _, k := range []mqttTransitionKind{mqttTransitionAdvanceExchange, mqttTransitionResolveDuties, mqttTransitionAdvanceFloor} {
 		if mqttKindWritesReceipt(k) {
 			t.Fatalf("%s writes a receipt", k)
 		}

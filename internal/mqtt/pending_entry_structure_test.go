@@ -604,7 +604,7 @@ func pendingStructureProductionConfig() pendingStructureConfig {
 			"mqttPromoteLanded", "mqttRecoveredPending", "mqttReactivate", "mqttNewRetainedAllocation",
 			"mqttPromoteRetainedLanded", "mqttPromoteBodyLanded", "mqttRecoveredRetainedPending", "mqttWithRetainedReplay",
 			"mqttPromoteRetainedPubRelAction", "mqttNewAbandonedRetainedPubRel",
-			"mqttNewPubRelSuccessor", "mqttPromotePubRelAction", "mqttAckSnapshot", "mqttNewReleasedDelivery",
+			"mqttNewPubRelSuccessor", "mqttPromotePubRelAction", "mqttAckSnapshot",
 			"mqttNewFastAllocation", "mqttNewFastHold", "mqttNewRestoredFastAllocation"),
 		producers: set("mqttEvidenceFromRecord", "mqttEvidenceFromLanding", "mqttEvidenceFromAction",
 			"mqttEvidenceFromFastAllocation"),
@@ -612,7 +612,7 @@ func pendingStructureProductionConfig() pendingStructureConfig {
 		expectAny:   "mqttExpectAny",
 		identity:    set("kind", "ev", "regNonce", "slot", "slot.name", "slot.nonce", "allocFence", "demotedKind"),
 		substate: set("regPending", "regCancelled", "regForeign", "markerOpaque", "regRecoveryOpaque",
-			"regRecoveryDemoted", "regRecoveryPlaceholder", "awaitingPubCompOwner"),
+			"regRecoveryDemoted", "regRecoveryPlaceholder"),
 	}
 }
 
@@ -632,8 +632,7 @@ var pendingStructureActs = map[string]int{
 	"mqttPendingRedeliverable":   1,
 	"resendPendingRedelivery":    1, // and the replay hint's validation, which a fast allocation's hint does not take
 	"mqttProcessPublishReceived": 4, // the duplicate-PUBREC NAK (and its retained re-emission), the resident-inferred ACK guard, the retained exchange's ACK (issue #107 7c), and the fast PUBACK route
-	"drainClaimEligibleLocked":   1,
-	"pubRelWriteKindLocked":      2, // the PUBREL callback's exact-kind check at write entry
+	"pubRelWriteKindLocked":      1, // the PUBREL callback's exact-kind check at write entry
 }
 
 func TestPendingEntryStructureIsClosed(t *testing.T) {
@@ -879,8 +878,6 @@ var pendingStructureFieldWrites = map[string]int{
 	"mqttNewPubRelSuccessor|regNonce|CONSTRUCTOR":                   1,
 	"mqttNewPubRelSuccessor|regSeq|CONSTRUCTOR":                     1,
 	"mqttNewPubRelSuccessor|slot|CONSTRUCTOR":                       1,
-	"mqttNewReleasedDelivery|awaitingPubCompOwner|CONSTRUCTOR":      1,
-	"mqttNewReleasedDelivery|kind|CONSTRUCTOR":                      1,
 	"mqttNewTerminalReservation|custody|CONSTRUCTOR":                1,
 	"mqttNewTerminalReservation|ev|CONSTRUCTOR":                     1,
 	"mqttPromoteLanded|ev|CONSTRUCTOR":                              1,
@@ -996,16 +993,11 @@ var pendingStructureEscapes = map[string]int{
 	"continueAbandonedRetainedPubRel|ARG installAbandonedRetainedPubRel": 1,
 	"continueAbandonedRetainedPubRel|DEREFCOPY":                          1,
 	"continueAbandonedRetainedPubRel|INLIT":                              1,
-	"drainClaimDispositionLocked|ARG provenUnsentReleasableLocked":       1,
-	"drainClaimEligibleLocked|RETURN":                                    1,
 	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterFor":             1,
 	"durableRestrictedLocked|ARG unresolvedReservationLocked":            1,
 	"endSendCore|ARG handOffAcknowledgedPublish":                         2,
 	"endSendCore|ARG deleteInflightRegisterFor":                          1,
-	"endSendCore|ARG finalizeDrainSource":                                1,
-	"endSendCore|ARG retireReleasedDeliveryLocked":                       1,
 	"endSendCore|FUNCVALUE onEntry":                                      1,
-	"enrolFloorClaimsLocked|ARG drainClaimDispositionLocked":             1,
 	"cancelRegPendingLocked|ARG admissionNeverOpenedLocked":              1,
 	"forgetVoidedRegLocked|ARG delete":                                   1,
 	"holdCancelledLocked|ARG admissionNeverOpenedLocked":                 1,
@@ -1039,7 +1031,6 @@ var pendingStructureEscapes = map[string]int{
 	"intendPubRelSlot|ARG resolvePubRelIntent":                          4,
 	"mqttAckSnapshot|RETURN":                                            1,
 	"mqttDeliverQoS12Offer|ARG provenUnsentReleasableLocked":            1,
-	"discardUnsentDelivery|ARG finalizeDrainSource":                     1, // a proven-unsent delivery's discard (expiry, at delivery or flush; oversize)
 	"mqttExpectCaptured|ARG mqttExpectExactly":                          1,
 	"mqttExpectExactly|INLIT":                                           1,
 	"mqttNewAbandonedRetainedPubRel|RETURN":                             1,
@@ -1053,8 +1044,6 @@ var pendingStructureEscapes = map[string]int{
 	"mqttNewMarkerOpaque|RETURN":                                        1,
 	"mqttNewPoisoned|RETURN":                                            1,
 	"mqttNewPubRelSuccessor|RETURN":                                     1,
-	"mqttNewReleasedDelivery|DEREFCOPY":                                 1,
-	"mqttNewReleasedDelivery|RETURN":                                    1,
 	"mqttNewRetainedAllocation|RETURN":                                  1,
 	"mqttNewTerminalReservation|RETURN":                                 1,
 	"mqttNewUnmintedHold|RETURN":                                        1,
@@ -1064,13 +1053,11 @@ var pendingStructureEscapes = map[string]int{
 	"mqttProcessPublishReceived|ARG completeAcknowledgedPublish":        3,
 	"mqttProcessPublishReceived|ARG continueAbandonedRetainedPubRel":    1,
 	"mqttProcessPublishReceived|ARG delete":                             1,
-	"mqttProcessPublishReceived|ARG drainOwnsSource":                    1,
-	"mqttProcessPublishReceived|ARG finalizeDrainSource":                1,
 	"mqttProcessPublishReceived|ARG intendPubRelSlot":                   2,
 	"mqttProcessPublishReceived|ARG retrackPublishLocked":               1,
 	"mqttProcessPublishReceived|ARG scheduleIntentResolution":           2,
 	"mqttProcessPublishReceived|DEREFCOPY":                              1,
-	"mqttProcessPublishReceived|FUNCVALUE releaseRegister":              4,
+	"mqttProcessPublishReceived|FUNCVALUE releaseRegister":              3,
 	"mqttPromoteLanded|DEREFCOPY":                                       1,
 	"mqttPromoteLanded|RETURN":                                          1,
 	"mqttPromoteBodyLanded|ARG mqttPromoteRetainedLanded":               1,
@@ -1101,8 +1088,6 @@ var pendingStructureEscapes = map[string]int{
 	"reactivateDemotedLocked|ARG mqttReactivate":                        1,
 	"reactivateDemotedLocked|ARG setPendingLocked":                      1,
 	"receiveMaxOccupancyLocked|ARG ledgerOwnsEntryLocked":               3, // the third charges a recovery barrier entry by identity: only its own uncharged projection stands for it
-	"reclassifyReactivatedDrainsLocked|ARG cancelRegPendingLocked":      1,
-	"reclassifyReactivatedDrainsLocked|ARG drainClaimDispositionLocked": 1,
 	"recoverExchangeRouteLocked|ARG delete":                             1,
 	"recoverExchangeRouteLocked|ARG mqttRecoveryPendingMatches":         2,
 	"recoverExchangeRouteLocked|ARG reactivateDemotedLocked":            2,
@@ -1126,9 +1111,6 @@ var pendingStructureEscapes = map[string]int{
 	"releaseTransmittedIdentifier|ARG settleUnsentRestoredLocked":       1, // deny of a restored fast allocation not sent here: one disposition with the parked case
 	"settleUnsentRestoredLocked|ARG beginDeniedFastSettlementLocked":    1, // deny of a restored fast allocation not sent here: its settlement keeps the entry until the ACK is confirmed
 	"releaseTransmittedIdentifier|ARG deleteInflightRegisterFor":        1,
-	"removeLineageProjectionsLocked|ARG mqttExpectExactly":              1,
-	"removeLineageProjectionsLocked|ARG mqttNewReleasedDelivery":        1,
-	"removeLineageProjectionsLocked|ARG setPendingLocked":               1,
 	"replayAllowanceLocked|ARG countsEntry":                             1,
 	"replayAllowanceLocked|ARG ledgerOwnsEntryLocked":                   1,
 	"replayAllowanceLocked|ARG len":                                     2,
@@ -1142,18 +1124,12 @@ var pendingStructureEscapes = map[string]int{
 	"resolvePubRelIntent|ARG finishAbandonedAckResolution":              1,
 	"resolveUnacquiredPublishAction|ARG handOffAcknowledgedPublish":     3,
 	"releaseUnacquiredPublishAction|ARG handOffAcknowledgedPublish":     1, // a batched acquisition known not to have landed
-	"retireReleasedDeliveryLocked|ARG mqttExpectExactly":                1,
-	"retireReleasedDeliveryLocked|ARG mqttNewTerminalReservation":       1,
-	"retireReleasedDeliveryLocked|ARG setPendingLocked":                 1,
-	"retireReleasedDeliveriesLocked|ARG retireReleasedDeliveryLocked":   1,
 	"retrackPublishLocked|ARG make":                                     1,
 	"retrackPublishLocked|ARG setPendingLocked":                         1,
 	"scheduleIntentResolution|DEREFCOPY":                                1,
 	"scheduleIntentResolution|STORE r.placeholder":                      1,
 	"settleAbandonedDeliveryLocked|ARG delete":                          1,
 	"sourceRestrictedLocked|ARG unresolvedReservationLocked":            1,
-	"stageDrain|ARG cancelRegPendingLocked":                             1,
-	"stageDrain|ARG drainClaimDispositionLocked":                        1,
 	"stepRetainedOwed|ARG installAbandonedRetainedPubRel":               1,
 	"placeLandedBody|ARG mqttExpectExactly":                             1,
 	"placeLandedBody|ARG mqttPromoteBodyLanded":                         1,
@@ -1176,7 +1152,7 @@ var pendingStructureEscapes = map[string]int{
 	"withdrawRetainedUnsent|DEREFCOPY":                                  1,
 	"withdrawRetainedUnsent|INLIT":                                      1,
 	"drainFastEntryLocked|ARG provenUnsentReleasableLocked":             1,
-	"dropProvenUnsentEntryFor|ARG provenUnsentReleasableLocked":         1,
+	"dropProvenUnsentEntryFor|ARG provenUnsentReleasableLocked":         2,
 	"endSendCore|ARG beginFastSettlementLocked":                         1,
 	"endSendCore|ARG fastRecoverySectionEndLocked":                      1,
 	"recoverDrains|ARG mqttRestoredUntransmitted":                       1,
@@ -1259,13 +1235,12 @@ var pendingStructureEscapes = map[string]int{
 	// A discard settling its source (outbound_discard_settlement.go): the removal's result is
 	// returned in a struct, the settlement reads the removed entry under the untrack's lock and
 	// copies its identity, and the register disposal reports to the settlement's sink.
-	"dropProvenUnsentEntryFor|STORE res.removed":                  3,
+	"dropProvenUnsentEntryFor|STORE res.removed":                  2,
 	"dropProvenUnsentEntryFor|ARG deleteInflightRegisterWith":     1,
-	"dropProvenUnsentEntryFor|ARG installDiscardSettlementLocked": 2,
+	"dropProvenUnsentEntryFor|ARG installDiscardSettlementLocked": 1,
 	"dropProvenUnsentEntryFor|ARG mqttDiscardUndecidable":         1, // a predicate read
 	"installDiscardSettlementLocked|ARG mqttDiscardRegisterless":  1, // a predicate read
 	"deleteInflightRegisterFor|ARG deleteInflightRegisterWith":    1, // the wrapper
-	"discardUnsentDelivery|ARG deleteInflightRegisterWith":        1, // a handed-off register whose drain no longer owns the source
 }
 var pendingStructureOtherMapWrites = map[string]int{
 	"resendPendingRedelivery|replay": 1,

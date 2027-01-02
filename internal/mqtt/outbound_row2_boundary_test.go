@@ -230,8 +230,7 @@ func TestRow2StoreContentionRefusesTheWholeLosingBatch(t *testing.T) {
 	e, done := testNewEnv(t, "f105-row2-contention")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	subj := mqttInflightSubject(getHash(e.id), auth.Gen, 7)
 	reqFor := func(txn string, bind uint64) *mqttAcquireActionRequest {
 		return testWithRegister(t, e, 7, &mqttAcquireActionRequest{

@@ -467,15 +467,6 @@ func mqttNewAbandonedRetainedPubRel(ack *mqttPending) *mqttPending {
 		regSeq: ack.slot.seq, regNonce: ack.slot.nonce, custody: true}
 }
 
-// mqttNewReleasedDelivery is what the lineage's release leaves of a delivered PUBREL whose
-// PUBCOMP connection owner still owes: a Hold that acts for nothing, keeping the ACK subject, the
-// slot binding, the evidence and the ledger charge the PUBCOMP handler settles through.
-func mqttNewReleasedDelivery(prev *mqttPending, owner uint64) *mqttPending {
-	next := *prev
-	next.kind, next.awaitingPubCompOwner = mqttPendingHold, owner
-	return &next
-}
-
 // mqttAckSnapshot is an ACK binding's completion evidence as an entry-shaped value: a Hold
 // carrying the binding's evidence, never installed and never scheduling authority. The observed
 // state follows the role: a HandBack's register is delivery_abandoned, an AckRoute's is still
@@ -495,8 +486,8 @@ func mqttAckSnapshot(b *mqttAllocationAckBinding) *mqttPending {
 }
 
 // pubRelWriteKindLocked is the exact kind a PUBREL transmission requires of the entry at the
-// moment of write entry: an acquired action writes through an Ordinary or Retained
-// entry of its own exchange.
+// moment of write entry: an acquired action writes through a Retained entry of its own exchange.
+// Only a self-contained delivery reaches a PUBREL here: a register that names a source is QoS 1.
 //
 // Lock held on entry.
 func (sess *mqttSession) pubRelWriteKindLocked(pi uint16, act *mqttSendAction) bool {
@@ -509,8 +500,7 @@ func (sess *mqttSession) pubRelWriteKindLocked(pi uint16, act *mqttSendAction) b
 	}
 	// An action the client's PUBCOMP answered while it was live writes nothing more: its exchange
 	// is complete, and only its drain is left (answerLocalActionLocked).
-	return (rel.kind == mqttPendingOrdinary || rel.kind == mqttPendingRetained) &&
-		rel.regNonce == act.slot.nonce && !act.pubCompAnswered
+	return rel.kind == mqttPendingRetained && rel.regNonce == act.slot.nonce && !act.pubCompAnswered
 }
 
 // Test seams at the instants the pending-entry closure's schedules need held open.

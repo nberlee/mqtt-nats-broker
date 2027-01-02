@@ -195,27 +195,24 @@ func installLiveControlConsumer(t *testing.T, sess *mqttSession, c *client, sid,
 // DURABLY empty (so retirement is eligible), still owns its sid, and has an actual durable
 // on the stream so a delete has something to name and a sweep something to reclaim.
 //
-// The past-PUBREC intent is retained deliberately: it is what makes the sid HELD, so a test
-// that observes the sid free afterwards has observed a real release rather than a drain that
-// never held anything.
+// Its marked removal is also what makes the sid HELD, so a test that observes the sid free
+// afterwards has observed a real release rather than a drain that never held anything.
 func emptyDrainWithARealConsumer(t *testing.T, sess *mqttSession, sid, dur, filter string) *mqttDrain {
 	t.Helper()
 	cfg := realDrainConsumer(t, sess, dur, filter)
-	d := addTestDrain(sess, sid, dur, filter, 2, map[uint64]*drainSeq{
-		41: {claimed: false, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	d := addTestDrain(sess, sid, dur, filter, 2)
 	sess.mu.Lock()
 	d.cc = cfg
 	// The disposal path's production precondition: an owned retirement transition has
 	// already marked this object and its save carried the omission, so the record no longer
 	// names the durable and the delete is licensed. Without it these fixtures stop at the
 	// unmarked guard and every disposal assertion passes for the wrong reason — the
-	// symmetric trap to the retirable() check below.
+	// symmetric trap to the check below.
 	d.removalMarked = true
-	retirable := d.retirable()
+	needed := sess.durableRestrictedLocked(dur)
 	sess.mu.Unlock()
-	if !retirable {
-		t.Fatal("the fixture must be durably empty, or retirement is refused and every " +
+	if needed {
+		t.Fatal("nothing may still need the fixture's durable, or retirement is refused and every " +
 			"assertion below passes for the wrong reason")
 	}
 	return d
@@ -260,8 +257,8 @@ func TestCompetingRetirementsDisposeOnce(t *testing.T) {
 // A DIRECT UNIT TEST OF A DEFENSIVE GUARD, and labelled as one so it is not mistaken for
 // evidence that the route is live. No production schedule reaches restoreDrainLocked with a
 // retired object today: the fork-repair and record-restore callers mint fresh objects
-// through mqttDrainFromPersisted, and undoPlans restores only for a non-empty sid, which
-// dropDrainLocked returns empty for an already-retired object.
+// through mqttDrainFromPersisted, and recoverDrains restores under the sid dropDrainLocked returned,
+// which is empty for an already-retired object.
 //
 // The guard is kept because this is the package's only re-insertion of an EXISTING drain
 // object into both maps, and a terminal invariant belongs at that one door. The production
@@ -296,7 +293,7 @@ func TestRestoreDrainLockedRefusesARetiredObject(t *testing.T) {
 
 	// Positive control: the same call for a NON-retired object still installs, so the guard
 	// is a refusal of the retired case and not a disabled function.
-	live := addTestDrain(sess, "sid-live", dur+"-live", "bar", 2, nil)
+	live := addTestDrain(sess, "sid-live", dur+"-live", "bar", 2)
 	sess.mu.Lock()
 	delete(sess.drains, "sid-live")
 	delete(sess.drainByDur, dur+"-live")
@@ -495,7 +492,7 @@ func TestRetirementIsTerminalAfterDisposal(t *testing.T) {
 // to the JS API timeout.
 //
 // Driven through the REAL route, which is what makes it cover all three continuation call
-// sites: an ambiguous reconciliation save registers retainOnLanded, and the resolution runs
+// sites: an ambiguous removal save registers retainOnLanded, and the resolution runs
 // the continuation with the fence open. A version that called finishDrainIfEmptyInTx
 // directly proved nothing about the call sites — reverting any of them to the inline form
 // left it passing — and a review round caught that.
@@ -505,15 +502,12 @@ func TestRetirementIsTerminalAfterDisposal(t *testing.T) {
 func TestRetirementDisposalRunsAfterTheRecordTransactionIsReleased(t *testing.T) {
 	_, c, sess, _ := drainTestSession(t, "drain-dispose-after-release")
 
-	// A REAL consumer with a CLAIMED sequence the stream no longer has: recovery prunes the
-	// claim (p.unclaim) rather than dropping the drain (p.drop), so the drain empties and
-	// the continuation hands it to retirement. A consumer-ABSENT drain is dropped instead
-	// and never reaches retirement at all, which is why that shape cannot drive this test.
+	// A REAL consumer and nothing that needs it: the resume's sweep writes the record that omits
+	// the drain, and the continuation hands it to retirement. A consumer-ABSENT drain that is still
+	// needed is dropped instead and never reaches retirement at all.
 	const dur, sid, filter = "dur-dispose-after-release", "sid", "afterrelease.topic"
 	cfg := realDrainConsumer(t, sess, dur, filter)
-	d := addTestDrain(sess, sid, dur, filter, 2, map[uint64]*drainSeq{
-		41: {claimed: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	d := addTestDrain(sess, sid, dur, filter, 2)
 	sess.mu.Lock()
 	d.cc = cfg
 	sess.mu.Unlock()
@@ -549,7 +543,7 @@ func TestRetirementDisposalRunsAfterTheRecordTransactionIsReleased(t *testing.T)
 	})
 	defer restoreDel()
 
-	// A LOST RESPONSE makes the reconciliation save ambiguous, so the teardown is deferred
+	// A LOST RESPONSE makes the removal save ambiguous, so the teardown is deferred
 	// to the retained continuation instead of running in the immediate arm.
 	var ambiguousHits int
 	restoreStore := setMQTTTestSessStoreResultHook(
@@ -565,9 +559,10 @@ func TestRetirementDisposalRunsAfterTheRecordTransactionIsReleased(t *testing.T)
 		})
 	sess.recoverDrains(c)
 	restoreStore()
+	sess.resolveUncertainNow(c)
 
 	if ambiguousHits == 0 {
-		t.Fatal("the reconciliation save was never made ambiguous, so no retained " +
+		t.Fatal("the removal save was never made ambiguous, so no retained " +
 			"continuation was registered and this test exercised the ordinary inline route")
 	}
 
@@ -703,7 +698,7 @@ func TestQueuedDisposalIsDrainedByItsOwnTransactionsRelease(t *testing.T) {
 
 // T6. TestReconciliationDropRefundsOnlyOnALandedSave
 //
-// Reconciliation's consumer-absent arm removes a drain through p.drop without ever reaching
+// Reconciliation's consumer-absent arm drops a drain without ever reaching
 // retirement, so retirement's own refund cannot cover it. That is a LIVE leak: such a drain
 // is charged by stageDrain, survives into a resume, and sess.tmaxack is otherwise reset only
 // by clear(), so the session's consumer budget shrinks until SUBSCRIBEs are refused.
@@ -743,11 +738,11 @@ func TestReconciliationDropRefundsOnlyOnALandedSave(t *testing.T) {
 			sess.mu.Unlock()
 
 			// No real consumer: reconciliation takes its consumer-absent arm, which is the
-			// route with the missing refund.
+			// route with the missing refund. The restored delivery keeps the drain from the
+			// sweep before it, whose retirement has a refund of its own.
 			const dur, sid = "dur-refund-drop", "sid"
-			d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-				41: {claimed: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-			})
+			d := addTestDrain(sess, sid, dur, "foo", 2)
+			testTrackSource(sess, dur, 5, 3, mqttNewRestoredFastAllocation(dur, 5, mqttNewInflightNonce(), sess.gen))
 			sess.mu.Lock()
 			d.charged = true
 			d.cc.MaxAckPending = 11

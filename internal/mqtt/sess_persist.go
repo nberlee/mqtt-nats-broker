@@ -65,19 +65,32 @@ func (ps *mqttPersistedSession) UnmarshalJSON(b []byte) error {
 		return mqttSharedConsRecordErr(id, sid)
 	}
 	for sid, d := range ps.Drains {
-		if d == nil {
-			continue
-		}
-		for _, st := range d.Started {
-			if st.Fast {
-				id := ps.ID
-				*ps = mqttPersistedSession{}
-				return fmt.Errorf("the session record of %q names a QoS 1 fast-path delivery in the drain for %q, "+
-					"a shape this format does not define (a prototype of it wrote one); the session must be recreated", id, sid)
-			}
+		if why := mqttUnsupportedDrainEntry(d); why != _EMPTY_ {
+			id := ps.ID
+			*ps = mqttPersistedSession{}
+			return fmt.Errorf("the session record of %q carries a drain for %q that %s, a shape this format "+
+				"does not define; the session must be recreated", id, sid, why)
 		}
 	}
 	return nil
+}
+
+// mqttUnsupportedDrainEntry says what makes a drain entry one no broker writes, or nothing.
+//
+// A drain is staged and adopted from a plain consumer only (stageDrain, recordSelectionLocked), and it
+// names no delivery: the QoS 1 checkpoint and the QoS 2 window record what a draining consumer started.
+func mqttUnsupportedDrainEntry(d *mqttPersistedDrain) string {
+	switch {
+	case d == nil:
+		return "is null"
+	case d.Cons == nil:
+		return "names no consumer"
+	case d.Cons.DeliverGroup != _EMPTY_ || mqttIsSharedDurable(d.Cons.Durable):
+		return "names a shared group's consumer"
+	case d.Started != nil:
+		return "names a started delivery"
+	}
+	return _EMPTY_
 }
 
 // buildPersistedSessionLocked builds the on-stream persisted form of the session.

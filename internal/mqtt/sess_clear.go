@@ -271,9 +271,6 @@ func (sess *mqttSession) resetForReuseLocked(permit mqttRetirementPermit, freshG
 	// The resume cutoff and its late-NAK bookkeeping name the discarded incarnation's
 	// connections and markers.
 	sess.resumeReadBy, sess.lateNAKed, sess.deferredLate = weak.Pointer[client]{}, nil, nil
-	// Retired sources belonged to the discarded incarnation's consumers, which are being
-	// deleted: nothing can redeliver them, so nothing needs settling.
-	sess.srcAckOwed = nil
 	// A discarded generation's fast settlements go with its consumers, and so does the identifier
 	// each holds by its nonce: the settlement is the only record that releases that hold, and the
 	// hold sweep below keeps a terminal hold, so one left behind would keep its identifier out of

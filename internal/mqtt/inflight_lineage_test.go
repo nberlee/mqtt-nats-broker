@@ -18,8 +18,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // TestMQTTFreshAllocationStartsItsOwnLineage is also this file's POSITIVE CONTROL: it fails
@@ -307,7 +305,7 @@ func TestMQTTCustodyRewritePreservesTheLineage(t *testing.T) {
 func TestMQTTCancellationTombstoneStartsItsOwnLineage(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-tombstone-lineage")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 	const pi = uint16(9)
 	nonce := mqttNewInflightNonce()
 
@@ -550,11 +548,11 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 			// `claim` and `acq` are both mandatory, so both are present in every body
 			// here: without them the decode would be refused for the wrong reason and
 			// the lineage assertion below would never be reached.
-			const rest = `"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"$JS.ACK.$MQTT_msgs.d.1.41.41.0.0","acq":0}`
-			body := `{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
+			rest := `"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"` + testInflightAckSubject(testSharedSrcDur, 41, 1) + `","acq":0}`
+			body := `{"pi":7,"dur":"` + testSharedSrcDur + `","seq":41,"qos":1,"state":"publish",` +
 				`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"` + tc.lin + `",` + rest
 			if tc.lin == _EMPTY_ {
-				body = `{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
+				body = `{"pi":7,"dur":"` + testSharedSrcDur + `","seq":41,"qos":1,"state":"publish",` +
 					`"nonce":"xxxxxxxxxxxxxxxxxxxxxx",` + rest
 			}
 			if r, derr := mqttDecodeInflightRecord([]byte(body)); derr == nil {
@@ -595,9 +593,9 @@ func TestMQTTRegisterWithoutLineageIsRefused(t *testing.T) {
 	if afterCAS := onStream(); afterCAS <= beforeCAS {
 		t.Fatalf("the storage observer did not move on a successful CAS write (%d -> %d)", beforeCAS, afterCAS)
 	}
-	if r, derr := mqttDecodeInflightRecord([]byte(`{"pi":7,"dur":"d","seq":41,"qos":1,"state":"publish",` +
+	if r, derr := mqttDecodeInflightRecord([]byte(`{"pi":7,"dur":"` + testSharedSrcDur + `","seq":41,"qos":1,"state":"publish",` +
 		`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
-		`"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"$JS.ACK.$MQTT_msgs.d.1.41.41.0.0","acq":0}`)); derr != nil || r == nil {
+		`"claim":"yyyyyyyyyyyyyyyyyyyyyy","source_ack_reply":"` + testInflightAckSubject(testSharedSrcDur, 41, 1) + `","acq":0}`)); derr != nil || r == nil {
 		t.Fatalf("the control body must decode, got %v", derr)
 	}
 }

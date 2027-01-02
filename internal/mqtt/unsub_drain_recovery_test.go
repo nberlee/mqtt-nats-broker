@@ -59,7 +59,7 @@ func drainTestSession(t *testing.T, clientID string) (*Server, *client, *mqttSes
 
 // addTestDrain registers a drain directly, which is what a session restored from a
 // record holds before any recovery step runs.
-func addTestDrain(sess *mqttSession, sid, durable, filter string, qos byte, seqs map[uint64]*drainSeq) *mqttDrain {
+func addTestDrain(sess *mqttSession, sid, durable, filter string, qos byte) *mqttDrain {
 	d := &mqttDrain{
 		cc: &ConsumerConfig{
 			Durable:        durable,
@@ -67,8 +67,7 @@ func addTestDrain(sess *mqttSession, sid, durable, filter string, qos byte, seqs
 			FilterSubject:  mqttStreamSubjectPrefix + filter,
 			AckPolicy:      AckExplicit,
 		},
-		qos:  qos,
-		seqs: seqs,
+		qos: qos,
 	}
 	sess.mu.Lock()
 	if sess.drains == nil {
@@ -83,59 +82,48 @@ func addTestDrain(sess *mqttSession, sid, durable, filter string, qos byte, seqs
 	return d
 }
 
-func drainSeqState(sess *mqttSession, d *mqttDrain, seq uint64) drainSeq {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if st := d.seqs[seq]; st != nil {
-		return *st
-	}
-	return drainSeq{}
-}
-
 func drainRegistered(sess *mqttSession, durable string) bool {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	return sess.drainByDur[durable] != nil
 }
 
-// TestDrainRecoveryKeepsIntentBearingClaim pins the rule that separates the two
-// phases: past PUBREC a claim no longer depends on its source message at all.
-//
-// What the client is owed there is a PUBREL, and the persisted intent is the ONLY
-// record of that obligation — so reconciling against consumer state must never
-// prune it, however conclusively the source consumer is gone. A sequence still in
-// the PUBLISH phase is the opposite case: with its consumer gone the message can
-// neither be delivered nor acked, so it is reported as LOSS and dropped.
-//
-// Regression: recoverDrains dropped the whole drain whenever its consumer had
-// disappeared, discarding the intent with it. The client kept its packet
-// identifier pending and the exchange could never complete — a silently abandoned
-// QoS 2 message rather than a reported loss.
-func TestDrainRecoveryKeepsIntentBearingClaim(t *testing.T) {
+// TestRecoveryDropsADrainOnlyWhenNothingNeedsItsGoneConsumer separates what a consumer's
+// authoritative absence settles from what it does not. It ends a restored delivery no frame on this
+// binding carried, which can never be offered again. It says nothing about a delivery this binding
+// sent, whose PUBACK is still to come, nor about a reservation recovery could not classify: each
+// keeps its identifier, and with it the drain.
+func TestRecoveryDropsADrainOnlyWhenNothingNeedsItsGoneConsumer(t *testing.T) {
 	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-intent")
+	_, c, sess, _ := drainTestSession(t, "drain-gone-consumer")
 
-	// Neither durable exists as a consumer, so both lookups say "gone".
-	owing := addTestDrain(sess, "sid-owing", "dur-owing", "foo", 2, map[uint64]*drainSeq{
-		7: {claimed: true, intent: true, pi: 42},
-	})
-	plain := addTestDrain(sess, "sid-plain", "dur-plain", "bar", 1, map[uint64]*drainSeq{
-		9: {claimed: true},
-	})
+	// No durable exists as a consumer, so every lookup says "gone".
+	restored := func(dur string) *mqttPending {
+		return mqttNewRestoredFastAllocation(dur, 7, mqttNewInflightNonce(), sess.gen)
+	}
+	addTestDrain(sess, "sid-unsent", "dur-unsent", "foo", 1)
+	testTrackSource(sess, "dur-unsent", 7, 41, restored("dur-unsent"))
+	addTestDrain(sess, "sid-sent", "dur-sent", "bar", 1)
+	sent := restored("dur-sent")
+	sent.fast.bound.Store(true)
+	testTrackSource(sess, "dur-sent", 7, 42, sent)
+	addTestDrain(sess, "sid-opaque", "dur-opaque", "baz", 1)
+	opaque := &mqttPending{jsDur: "dur-opaque", sseq: 7, markerOpaque: true}
+	sess.mu.Lock()
+	sess.inflightApplyCompletedWalk, sess.inflightWalks = 1, 1
+	sess.pendingPublish[43] = opaque
+	sess.mu.Unlock()
 
 	sess.recoverDrains(c)
 
-	if !drainRegistered(sess, "dur-owing") {
-		t.Fatal("a drain owing a PUBREL must survive its consumer's disappearance: the client is owed the second phase, not the payload")
+	if drainRegistered(sess, "dur-unsent") || testDeliveryStands(sess, 41) {
+		t.Fatal("a delivery that was never sent here ends with its consumer, and the drain with it")
 	}
-	if st := drainSeqState(sess, owing, 7); !st.claimed || !st.intent || st.pi != 42 {
-		t.Fatalf("the intent-bearing claim must be untouched, got %+v", st)
+	if !drainRegistered(sess, "dur-sent") || !testDeliveryStands(sess, 42) {
+		t.Fatal("a delivery the client may hold keeps its identifier and its drain: its PUBACK is still to come")
 	}
-	if drainRegistered(sess, "dur-plain") {
-		t.Fatal("a drain with only PUBLISH-phase claims must be dropped once its consumer is gone")
-	}
-	if st := drainSeqState(sess, plain, 9); st.claimed {
-		t.Fatal("a PUBLISH-phase claim whose consumer is gone is lost, and must not stay claimed")
+	if !drainRegistered(sess, "dur-opaque") || !testDeliveryStands(sess, 43) {
+		t.Fatal("an unclassified reservation naming the durable keeps the drain: nothing says what it owes")
 	}
 }
 
@@ -143,14 +131,13 @@ func TestDrainRecoveryKeepsIntentBearingClaim(t *testing.T) {
 // become durable does not linger in memory as if it had.
 //
 // Regression: recoverDrains mutated first and saved afterwards with no rollback,
-// so a failed save left the session believing claims were released and drains
+// so a failed save left the session believing drains
 // dropped while the record still carried them.
 func TestDrainRecoveryUndoesAFailedSave(t *testing.T) {
 	_, c, sess, _ := drainTestSession(t, "drain-rollback")
 
-	d := addTestDrain(sess, "sid", "dur-gone", "foo", 1, map[uint64]*drainSeq{
-		5: {claimed: true},
-	})
+	addTestDrain(sess, "sid", "dur-gone", "foo", 1)
+	testTrackSource(sess, "dur-gone", 5, 3, mqttNewRestoredFastAllocation("dur-gone", 5, mqttNewInflightNonce(), sess.gen))
 
 	restore := setMQTTTestSessSaveHook(func(*mqttSession) error { return errDrainTestSaveFailed })
 	sess.recoverDrains(c)
@@ -158,9 +145,6 @@ func TestDrainRecoveryUndoesAFailedSave(t *testing.T) {
 
 	if !drainRegistered(sess, "dur-gone") {
 		t.Fatal("a drop that was not persisted must be undone: the record still carries the drain")
-	}
-	if st := drainSeqState(sess, d, 5); !st.claimed {
-		t.Fatal("a claim released by a save that failed must be restored")
 	}
 
 	// And with the save working, the same reconciliation applies.
@@ -179,9 +163,8 @@ func TestDrainRecoveryOpensTheFenceBeforeMutating(t *testing.T) {
 	t.Parallel()
 	_, c, sess, _ := drainTestSession(t, "drain-fence")
 
-	d := addTestDrain(sess, "sid", "dur-gone", "foo", 1, map[uint64]*drainSeq{
-		5: {claimed: true},
-	})
+	addTestDrain(sess, "sid", "dur-gone", "foo", 1)
+	testTrackSource(sess, "dur-gone", 5, 3, mqttNewRestoredFastAllocation("dur-gone", 5, mqttNewInflightNonce(), sess.gen))
 
 	// Hold the fence as another writer would.
 	held := sess.beginRecordTx()
@@ -196,8 +179,8 @@ func TestDrainRecoveryOpensTheFenceBeforeMutating(t *testing.T) {
 	// its JetStream lookups, but it may not touch the drain.
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if st := drainSeqState(sess, d, 5); !st.claimed {
-			t.Fatal("the claim was released while another transaction held the fence: the mutation happened outside the transaction")
+		if !testDeliveryStands(sess, 3) {
+			t.Fatal("the delivery was ended while another transaction held the fence: the mutation happened outside the transaction")
 		}
 		if !drainRegistered(sess, "dur-gone") {
 			t.Fatal("the drain was dropped while another transaction held the fence")
@@ -215,87 +198,6 @@ func TestDrainRecoveryOpensTheFenceBeforeMutating(t *testing.T) {
 	}
 	if drainRegistered(sess, "dur-gone") {
 		t.Fatal("expected the reconciliation to apply once it could open a transaction")
-	}
-}
-
-// TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq pins the exact-message
-// lookup. Per-message expiry deletes individual sequences, leaving holes ABOVE the
-// stream's first sequence, so "below FirstSeq" is not the only way a claimed
-// message can be gone. A claim for a message that no longer exists can neither be
-// delivered nor acked, and would otherwise hold its drain open forever.
-func TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq(t *testing.T) {
-	t.Parallel()
-	_, c, sess, nc := drainTestSession(t, "drain-hole")
-
-	const filter = "holefilter"
-	durable := "dur-hole"
-	inbox := mqttSubPrefix + durable
-
-	// A subscriber that never acks, so the consumer keeps its deliveries pending.
-	if _, err := nc.Subscribe(inbox, func(*nats.Msg) {}); err != nil {
-		t.Fatalf("subscribe: %v", err)
-	}
-	if err := nc.Flush(); err != nil {
-		t.Fatalf("flush: %v", err)
-	}
-	if _, err := sess.jsa.createDurableConsumer(&CreateConsumerRequest{
-		Stream: mqttStreamName,
-		Config: ConsumerConfig{
-			Durable:        durable,
-			DeliverSubject: inbox,
-			FilterSubject:  mqttStreamSubjectPrefix + filter,
-			AckPolicy:      AckExplicit,
-			AckWait:        time.Minute,
-			MaxAckPending:  1024,
-		},
-	}); err != nil {
-		t.Fatalf("createDurableConsumer: %v", err)
-	}
-
-	var seqs []uint64
-	for i := 0; i < 2; i++ {
-		resp, err := sess.jsa.storeMsg(mqttStreamSubjectPrefix+filter, 0, []byte("m"))
-		if err != nil {
-			t.Fatalf("storeMsg: %v", err)
-		}
-		seqs = append(seqs, resp.Sequence)
-	}
-	drainCheckFor(t, 5*time.Second, 25*time.Millisecond, func() error {
-		ci, err := sess.jsa.lookupConsumer(mqttStreamName, durable)
-		if err != nil {
-			return err
-		}
-		if ci.NumAckPending != 2 {
-			return errDrainTestNotYet
-		}
-		return nil
-	})
-
-	// Punch a hole at the HIGHER sequence, so the lower one keeps FirstSeq below it
-	// and only an exact lookup can tell that it is gone.
-	if err := sess.jsa.deleteMsg(mqttStreamName, seqs[1], true); err != nil {
-		t.Fatalf("deleteMsg: %v", err)
-	}
-	si, err := sess.jsa.lookupStream(mqttStreamName)
-	if err != nil {
-		t.Fatalf("lookupStream: %v", err)
-	}
-	if si.State.FirstSeq > seqs[1] {
-		t.Fatalf("this test needs the hole ABOVE the first sequence, got first=%v hole=%v", si.State.FirstSeq, seqs[1])
-	}
-
-	d := addTestDrain(sess, "sid", durable, filter, 1, map[uint64]*drainSeq{
-		seqs[0]: {claimed: true},
-		seqs[1]: {claimed: true},
-	})
-
-	sess.recoverDrains(c)
-
-	if st := drainSeqState(sess, d, seqs[0]); !st.claimed {
-		t.Fatal("a claim whose message is still in the stream must be kept")
-	}
-	if st := drainSeqState(sess, d, seqs[1]); st.claimed {
-		t.Fatalf("a claim whose message was deleted above FirstSeq must be pruned by the exact lookup (first=%v)", si.State.FirstSeq)
 	}
 }
 
@@ -321,24 +223,25 @@ func TestDrainRecoveryPrunesAMessageAbsentAboveFirstSeq(t *testing.T) {
 // the record may not have — and the next save overwrites what did land.
 //
 // Regression: every drain caller restored unconditionally, so an ambiguous write
-// could resurrect a claim the record had already released, or drop a drain the
+// could restore a drain the record had already dropped, or drop a drain the
 // record still carried.
 func TestDrainAmbiguousSaveKeepsTheAttemptedState(t *testing.T) {
 	_, c, sess, _ := drainTestSession(t, "ambiguous-save")
 
-	d := addTestDrain(sess, "sid", "dur-gone", "foo", 1, map[uint64]*drainSeq{
-		5: {claimed: true},
-	})
+	addTestDrain(sess, "sid", "dur-gone", "foo", 1)
+	testTrackSource(sess, "dur-gone", 5, 3, mqttNewRestoredFastAllocation("dur-gone", 5, mqttNewInflightNonce(), sess.gen))
 
 	// A DEFINITE failure: nothing was stored, so the reconciliation is undone.
 	restore := setMQTTTestSessSaveHook(func(*mqttSession) error { return errDrainTestSaveFailed })
 	sess.recoverDrains(c)
 	restore()
-	if !drainRegistered(sess, "dur-gone") || !drainSeqState(sess, d, 5).claimed {
+	if !drainRegistered(sess, "dur-gone") {
 		t.Fatal("a definite failure must be rolled back")
 	}
 
-	// An AMBIGUOUS failure: the write may have landed, so the reconciliation stays.
+	// An AMBIGUOUS failure: the write may have landed, so the reconciliation stays. The delivery the
+	// first pass ended is planted again, or the sweep would retire the drain before the drop.
+	testTrackSource(sess, "dur-gone", 5, 3, mqttNewRestoredFastAllocation("dur-gone", 5, mqttNewInflightNonce(), sess.gen))
 	restoreAmb := setMQTTTestSessStoreResultHook(func(_ *mqttSession, resp *JSPubAckResponse, err error) (*JSPubAckResponse, error) {
 		if err == nil {
 			return nil, errors.New("test: session record response lost")
@@ -364,56 +267,6 @@ func TestDrainAmbiguousSaveKeepsTheAttemptedState(t *testing.T) {
 	}
 	if drainRegistered(sess, "dur-gone") {
 		t.Fatal("an ambiguous write must KEEP the drop: the record may already carry it, and restoring here makes the next save overwrite what landed")
-	}
-	if drainSeqState(sess, d, 5).claimed {
-		t.Fatal("an ambiguous write must KEEP the released claim")
-	}
-}
-
-// TestDrainDefiniteRollbackHappensInsideTheTransaction pins that the undo of a
-// definite failure is not visible to another writer.
-//
-// Rolling back after releasing the fence leaves a window in which another writer
-// can acquire it and persist exactly the temporary state this transaction is
-// undoing — which is the same hazard the fence exists to prevent, reintroduced at
-// the end of the transaction instead of the start.
-func TestDrainDefiniteRollbackHappensInsideTheTransaction(t *testing.T) {
-	_, c, sess, _ := drainTestSession(t, "rollback-window")
-
-	d := addTestDrain(sess, "sid", "dur-window", "foo", 1, map[uint64]*drainSeq{
-		5: {claimed: true, ack: "$JS.ACK.fake"},
-	})
-
-	// Observed at the instant the fence is released, with the session lock held:
-	// this is exactly what the next holder of the fence will see, so the assertion
-	// is about ordering rather than about which goroutine the scheduler favours.
-	var claimedAtRelease, observed atomic.Bool
-	restoreRelease := setMQTTTestRecordTxReleaseHook(func(s *mqttSession) {
-		if s != sess {
-			return
-		}
-		// sess.mu is held by the releasing frame, so this reads the same memory the
-		// next writer would, without taking the lock again.
-		if st := d.seqs[5]; st != nil && observed.CompareAndSwap(false, true) {
-			claimedAtRelease.Store(st.claimed)
-		}
-	})
-	defer restoreRelease()
-
-	restore := setMQTTTestSessSaveHook(func(*mqttSession) error { return errDrainTestSaveFailed })
-	sess.finalizeDrainDelivery(c, "dur-window", 5, "$JS.ACK.fake")
-	restore()
-	restoreRelease()
-
-	if !observed.Load() {
-		t.Fatal("the transaction was never released, so this test proves nothing")
-	}
-	if !drainSeqState(sess, d, 5).claimed {
-		t.Fatal("a definite failure must restore the claim")
-	}
-	if !claimedAtRelease.Load() {
-		t.Fatal("the claim was still removed when the transaction was released: the rollback happens after the fence is free, " +
-			"so another writer can acquire it and persist the state this transaction is undoing")
 	}
 }
 
@@ -592,115 +445,6 @@ func TestSharedSubRollbackClassifiesItsOwnSave(t *testing.T) {
 	})
 }
 
-// TestDrainAmbiguousCompletionIsSettledForward is plan test 5(b) for the completion
-// path: an ambiguous removal is settled by RE-ATTEMPTING it, and only then acked.
-//
-// This is the case that makes "keep the mutation when it may have landed"
-// insufficient on its own. The claim is released in memory while the record may
-// still hold it, and nothing else writes while the session is unresolved — so
-// what is IRREVERSIBLE waits for proof: a redelivery must not be acked away (I1). What
-// supplies that proof is the re-attempt,
-// not a read: a record found at the base sequence is silent about a proposal that may
-// still commit, and undoing there is what let a late landing be read as foreign.
-func TestDrainAmbiguousCompletionIsSettledForward(t *testing.T) {
-	_, c, sess, _ := drainTestSession(t, "amb-notland")
-
-	d := addTestDrain(sess, "sid", "dur-notland", "foo", 2, map[uint64]*drainSeq{
-		5: {claimed: true, ack: "$JS.ACK.fake"},
-	})
-	if err := testSessSave(t, sess); err != nil {
-		t.Fatalf("persisting the drain: %v", err)
-	}
-
-	// The completion's write is SUPPRESSED before it is issued, and reported as an
-	// ambiguous failure: the record keeps the claim, but this broker cannot tell.
-	// Suppress the write so it genuinely does not land, and make the READBACK
-	// unavailable too, so the unresolved window stays open long enough to assert
-	// what is barred inside it. Without the second half the path now resolves
-	// immediately (see resolveUncertainNow) and the window cannot be observed.
-	restoreRead := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if testSessionFamily(stream, subject) {
-			return errors.New("test: readback unavailable")
-		}
-		return nil
-	})
-	mqttTestSessStoreSuppressV.Store(true)
-	sess.finalizeDrainDelivery(c, "dur-notland", 5, "$JS.ACK.fake")
-	mqttTestSessStoreSuppressV.Store(false)
-
-	if !sess.isSeqUncertain() {
-		t.Fatal("an ambiguous completion whose readback is unavailable must leave the session unresolved")
-	}
-	st := drainSeqState(sess, d, 5)
-	if st.claimed {
-		t.Fatal("an ambiguous completion keeps the removal: the record may already carry it")
-	}
-	if !st.unclaimUnconfirmed {
-		t.Fatal("an unconfirmed removal must be marked as such, or an ack will treat it as durable")
-	}
-
-	// While unconfirmed, a redelivery must NOT be acked: the removal may not exist
-	// in any record, and acking would destroy the message.
-	sess.finalizeDrainDelivery(c, "dur-notland", 5, "$JS.ACK.fake2")
-	if drainSeqState(sess, d, 5).claimed {
-		t.Fatal("the redelivery must not have re-claimed the sequence")
-	}
-
-	// Readback available again: the record is still at the base sequence, which
-	// settles nothing — so the resolver re-attempts the completion's own bytes.
-	restoreRead()
-	res, err := sess.resolveUncertainWrite()
-	if err != nil {
-		t.Fatalf("resolveUncertainWrite: %v", err)
-	}
-	if res != mqttUncertainOurs {
-		t.Fatalf("resolution = %v, want ours", res)
-	}
-	if sess.isSeqUncertain() {
-		t.Fatal("the session must be resolved")
-	}
-
-	st = drainSeqState(sess, d, 5)
-	if st.claimed {
-		t.Fatal("the re-attempt made the removal durable, so the claim must stay released")
-	}
-	if st.unclaimUnconfirmed {
-		t.Fatal("the guard must come off once the removal is PROVEN durable: that is what authorizes the ack")
-	}
-	// The decisive observable: the record the re-attempt stored no longer claims the
-	// sequence. It was the drain's last claim, so the landed continuation tore the
-	// drain down as well — exactly what a landed original would have done. Under the
-	// old at-base arm nothing was stored at all and the record still owed the
-	// delivery.
-	ps := testLoadDrainRecord(t, sess)
-	if pd := ps.Drains["sid"]; pd != nil {
-		for _, ds := range pd.Started {
-			if ds.Seq == 5 {
-				t.Fatalf("the settled record still claims sequence 5: the removal was never made durable, got %+v", pd.Started)
-			}
-		}
-	}
-	if drainRegistered(sess, "dur-notland") {
-		t.Fatal("the drain claimed nothing once the removal was PROVEN durable, so it must have been torn down")
-	}
-}
-
-// testLoadDrainRecord returns the session's STORED record, for a drain assertion that
-// must read what is durable rather than what memory says.
-func testLoadDrainRecord(t *testing.T, sess *mqttSession) *mqttPersistedSession {
-	t.Helper()
-	subject := mqttSessStreamSubjectPrefix + sess.domainTk + sess.idHash
-	smsg, err := sess.jsa.loadLastMsgFor(mqttSessStreamName, subject)
-	if err != nil || smsg == nil {
-		t.Fatalf("loading the persisted session record: %v", err)
-	}
-	ps := &mqttPersistedSession{}
-	if err := json.Unmarshal(smsg.Data, ps); err != nil {
-		t.Fatalf("unmarshal the persisted session record: %v", err)
-	}
-	return ps
-}
-
 // TestSharedSubRollbackRefusedAtEntry covers rollbackSharedSub's already-uncertain
 // case: an EARLIER ambiguous write in the same packet means its own compensating
 // save is refused at entry.
@@ -743,34 +487,22 @@ func TestSharedSubRollbackRefusedAtEntry(t *testing.T) {
 // TestPersistedRecordOmitsOnlyAMarkedDrain pins which fact authorizes the builder to leave a
 // drain out of the record, and it is deliberately BOTH directions.
 //
-// Emptiness alone must NOT: an unresolved reservation can still name a durable whose known
-// claim set has emptied, and once a save has omitted the entry a sibling broker's orphan
+// Emptiness alone must NOT: an unresolved reservation can still name a durable no known delivery
+// needs, and once a save has omitted the entry a sibling broker's orphan
 // sweep deletes the consumer — which no local decision to postpone retirement reaches. So
 // the authority is the owned retirement transition's mark, set before its own save.
 //
 // I3 is unchanged by that, and this test is what says so: the save that omits the entry is
 // still the one the retirement rides on, so the durable is unreferenced BEFORE it is
-// deleted. What moved is only WHO decides, from the claim count to the transition.
+// deleted.
 func TestPersistedRecordOmitsOnlyAMarkedDrain(t *testing.T) {
 	t.Parallel()
 	_, _, sess, _ := drainTestSession(t, "empty-drain")
 
-	d := addTestDrain(sess, "sid", "dur-empty", "foo", 1, map[uint64]*drainSeq{
-		7: {claimed: true},
-	})
+	d := addTestDrain(sess, "sid", "dur-empty", "foo", 1)
 
-	if err := testSessSave(t, sess); err != nil {
-		t.Fatalf("persisting the claimed drain: %v", err)
-	}
-	if n := testPersistedDrainCount(t, sess); n != 1 {
-		t.Fatalf("a drain with a claimed sequence must be persisted, got %d", n)
-	}
-
-	// The last claim goes, but through nothing that owns the retirement: no mark, so the
+	// Nothing needs it, but nothing that owns the retirement has decided: no mark, so the
 	// reference must SURVIVE. This is the direction that keeps the sweep out.
-	sess.mu.Lock()
-	d.seqs[7].claimed = false
-	sess.mu.Unlock()
 	if err := testSessSave(t, sess); err != nil {
 		t.Fatalf("persisting the emptied drain: %v", err)
 	}
@@ -781,7 +513,7 @@ func TestPersistedRecordOmitsOnlyAMarkedDrain(t *testing.T) {
 
 	// Now the owned transition's mark, which is what the omitting save is allowed to act on.
 	sess.mu.Lock()
-	marked := sess.markRemovalIfEligibleLocked(d, nil, mqttOutboundEntitlement{})
+	marked := sess.markRemovalIfEligibleLocked(d, mqttOutboundEntitlement{})
 	sess.mu.Unlock()
 	if !marked {
 		t.Fatal("the fixture must reach an ELIGIBLE mark, or the omission below proves nothing")
@@ -808,75 +540,6 @@ func testPersistedDrainCount(t *testing.T, sess *mqttSession) int {
 		t.Fatalf("decoding the persisted session record: %v", err)
 	}
 	return len(ps.Drains)
-}
-
-// TestDrainAmbiguousLandedCompletionDischargesTheAck is the other half of the
-// reconciliation: the ambiguous completion DID land.
-//
-// Keeping the removal is then correct, but the ack and the teardown were withheld
-// only because durability could not be proven — so once the readback proves it, they
-// are owed. Registering just the undo leaves a landed removal permanently unacked:
-// the message sits in the consumer until AckWait re-offers it forever, and the drain
-// is never torn down, so its durable and its record entry outlive the obligation.
-func TestDrainAmbiguousLandedCompletionDischargesTheAck(t *testing.T) {
-	_, c, sess, _ := drainTestSession(t, "amb-landed")
-
-	d := addTestDrain(sess, "sid", "dur-landed", "foo", 1, map[uint64]*drainSeq{
-		9: {claimed: true, ack: "$JS.ACK.landed"},
-	})
-	if err := testSessSave(t, sess); err != nil {
-		t.Fatalf("persisting the drain: %v", err)
-	}
-
-	// The write LANDS; only the response is lost, and the readback is held off so
-	// the unconfirmed window is observable.
-	var suppressing atomicOnceBool
-	restoreRead := setMQTTTestLoadLastMsgHook(func(stream, subject string) error {
-		if testSessionFamily(stream, subject) && suppressing.get() {
-			return errors.New("test: readback unavailable")
-		}
-		return nil
-	})
-	suppressing.set(true)
-	restoreStore := setMQTTTestSessStoreResultHook(func(_ *mqttSession, resp *JSPubAckResponse, err error) (*JSPubAckResponse, error) {
-		if err == nil {
-			return nil, errors.New("test: session record response lost")
-		}
-		return resp, err
-	})
-	sess.finalizeDrainDelivery(c, "dur-landed", 9, "$JS.ACK.landed")
-	restoreStore()
-
-	if !sess.isSeqUncertain() {
-		t.Fatal("an ambiguous completion whose readback is unavailable must leave the session unresolved")
-	}
-	if st := drainSeqState(sess, d, 9); st.claimed || !st.unclaimUnconfirmed {
-		t.Fatalf("expected a kept-but-unconfirmed removal, got %+v", st)
-	}
-
-	// Resolve: the stored record is byte-identical to what was attempted, so the
-	// write landed.
-	suppressing.set(false)
-	restoreRead()
-	res, err := sess.resolveUncertainWrite()
-	if err != nil {
-		t.Fatalf("resolveUncertainWrite: %v", err)
-	}
-	if res != mqttUncertainOurs {
-		t.Fatalf("resolution = %v, want ours", res)
-	}
-
-	st := drainSeqState(sess, d, 9)
-	if st.claimed {
-		t.Fatal("a landed removal must stay removed")
-	}
-	if st.unclaimUnconfirmed {
-		t.Fatal("the readback proved the removal durable, so the marker must be cleared: " +
-			"left set, the source is never acked and the drain is never torn down")
-	}
-	if drainRegistered(sess, "dur-landed") {
-		t.Fatal("the drain claimed nothing once the removal was confirmed, so it must have been torn down")
-	}
 }
 
 // atomicOnceBool is a mutex-free flag for hooks that run on other goroutines.
@@ -1197,58 +860,6 @@ func TestUncertainRetrySkipsAnOpenRecordTransaction(t *testing.T) {
 		t.Fatal("with no transaction open the resolver must settle the session")
 	}
 	_ = c
-}
-
-// TestDrainRemovalIsGuardedBeforeTheSave is finding 2: the guard must be installed
-// WITH the mutation, not after the save returns.
-//
-// A delivery or duplicate-PUBREL callback can run at any moment during the save. If
-// the guard is only applied afterwards, such a callback observes claimed=false with
-// no guard and treats the removal as durable — acking the message, or forwarding a
-// PUBREL — while the save is still in flight and may not land at all.
-func TestDrainRemovalIsGuardedBeforeTheSave(t *testing.T) {
-	_, c, sess, _ := drainTestSession(t, "guard-order")
-
-	d := addTestDrain(sess, "sid", "dur-guard", "foo", 2, map[uint64]*drainSeq{
-		3: {claimed: true, ack: "$JS.ACK.guard"},
-	})
-	if err := testSessSave(t, sess); err != nil {
-		t.Fatalf("persisting the drain: %v", err)
-	}
-
-	// Observed from INSIDE the save, which is exactly when a concurrent callback
-	// would look: the removal must already be guarded there.
-	var sawClaimed, sawGuard, observed atomicOnceBool
-	restore := setMQTTTestSessSaveHook(func(sp *mqttSession) error {
-		if sp == sess && !observed.get() {
-			observed.set(true)
-			sp.mu.Lock()
-			if st := d.seqs[3]; st != nil {
-				sawClaimed.set(st.claimed)
-				sawGuard.set(st.unclaimUnconfirmed)
-			}
-			sp.mu.Unlock()
-		}
-		return nil
-	})
-	sess.finalizeDrainDelivery(c, "dur-guard", 3, "$JS.ACK.guard")
-	restore()
-
-	if !observed.get() {
-		t.Fatal("the save was never reached, so this test proves nothing")
-	}
-	if sawClaimed.get() {
-		t.Fatal("the claim should already be released while the save is in flight")
-	}
-	if !sawGuard.get() {
-		t.Fatal("the removal was UNGUARDED while its save was in flight: a delivery arriving then reads it as durable " +
-			"and acks the message, or forwards a PUBREL, for a write that may never land")
-	}
-
-	// A confirmed save takes the guard off again.
-	if st := drainSeqState(sess, d, 3); st.claimed || st.unclaimUnconfirmed {
-		t.Fatalf("a confirmed removal must be unclaimed and unguarded, got %+v", st)
-	}
 }
 
 // TestResolutionIsOneRecordTransaction pins the protocol the resolver now follows:
@@ -1672,73 +1283,5 @@ func TestStaleDispositionSparesAReplacementExpiryTimer(t *testing.T) {
 	}
 	if testMQTTResidentSessionOrNil(asm, sess.id) != replacement {
 		t.Fatal("the replacement must remain resident")
-	}
-}
-
-// TestDrainIntentPastPubRecWithNoIdentifierIsQuarantined is round 17's first HIGH finding.
-//
-// `owesPubRel` was `PubRel && PI != 0`, which folded "past PUBREC with no identifier" into
-// "not past PUBREC". A record explicitly saying the exchange had passed PUBREC was
-// therefore restored as an ORDINARY CLAIMED SOURCE: not quarantined, and invisible to
-// PUBREL recovery, so source interest could be restored for it and the payload of an
-// exchange the client has already answered redelivered.
-//
-// The phase is `PubRel` alone. Whether the intent can be ACTED ON is a separate question,
-// and the answer to it is the quarantine — never an adjustment to the phase.
-func TestDrainIntentPastPubRecWithNoIdentifierIsQuarantined(t *testing.T) {
-	t.Parallel()
-	const sid = "1"
-	const dur = "$MQTT_plain_no_pi"
-	for _, tc := range []struct {
-		name string
-		seq  mqttPersistedDrainSeq
-	}{
-		{"no identifier", mqttPersistedDrainSeq{Seq: 41, PubRel: true, PI: 0,
-			OwnerNonce: "xxxxxxxxxxxxxxxxxxxxxx"}},
-		{"no owner nonce", mqttPersistedDrainSeq{Seq: 41, PubRel: true, PI: 7}},
-		{"neither", mqttPersistedDrainSeq{Seq: 41, PubRel: true}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			d := mqttDrainFromPersisted(&mqttPersistedDrain{
-				Cons: &ConsumerConfig{Durable: dur}, QoS: 2,
-				Started: []mqttPersistedDrainSeq{tc.seq},
-			})
-			if d == nil {
-				t.Fatal("the drain must be RESTORED: dropping it accepts the session without a " +
-					"drain whose consumer and pending exchange are still stranded")
-			}
-			st := d.seqs[41]
-			if st == nil {
-				t.Fatal("the sequence must be restored")
-			}
-			// THE phase fact, and the assertion the defect failed: the record says past
-			// PUBREC, so the restored state must say past PUBREC.
-			if !st.intent {
-				t.Error("a record saying PubRel is PAST PUBREC: reading it as a PUBLISH-phase " +
-					"delivery permits redelivering a payload the client has already answered")
-			}
-			if !st.ownerUnusable {
-				t.Error("an intent nothing can attribute must be QUARANTINED")
-			}
-			if !st.claimed {
-				t.Error("the source claim must stand: acknowledging it would lose the message")
-			}
-			// And the quarantine is visible through the property every subscription path
-			// asks, which is what keeps the drain from being adopted or staged over.
-			sess := &mqttSession{drains: map[string]*mqttDrain{sid: d}}
-			sess.mu.Lock()
-			hold := sess.drainSidHoldLocked(sid)
-			sess.mu.Unlock()
-			// The REASON matters, not just that it is held: issue #96 widened the predicate so
-			// every past-PUBREC intent holds its sid, and an unattributable one must still
-			// report the stronger condition — it is the one that needs an operator, and the
-			// refusal message says so.
-			if hold != mqttDrainHeldUnusableIdentity {
-				t.Errorf("the sid must report an unusable identity, got %v: otherwise a "+
-					"re-SUBSCRIBE can take the drain away, or the operator is told the wrong "+
-					"thing about why it cannot", hold)
-			}
-		})
 	}
 }

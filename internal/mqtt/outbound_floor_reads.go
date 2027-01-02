@@ -21,7 +21,7 @@ package mqtt
 // THE REQUESTS ARE MADE IN THE ORDER THE SINGLE READS WERE, which is what the verdicts rest on: a
 // register or a resource is read after the exchange that names it, and an exchange after its duty.
 // A resource is answered from ONE read however many positions name it. That read is after every
-// duty of the run, and a hold edge is written only by the batch that admits its exchange, so an
+// duty of the run, and an edge is written only by the batch that admits its exchange, so an
 // edge it does not list never appears for any of them.
 //
 // THE RESPONSES DECIDE NOTHING HERE. They name what the next request asks for, and are handed to
@@ -106,9 +106,6 @@ func (jsa *mqttJSA) withFloorPrefetch(id, epoch, gen string, from, to uint64) *m
 			return
 		}
 		name(&rest, mqttInflightSubject(idHash, gen, x.PI))
-		for _, h := range x.Holds {
-			resource(h.Inc)
-		}
 		if x.RetainedOwner != _EMPTY_ {
 			resource(x.RetainedOwner)
 		}

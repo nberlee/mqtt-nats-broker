@@ -581,3 +581,42 @@ func TestMQTTReleaseSelectsByLineageNotIdentifier(t *testing.T) {
 		t.Fatal("the projection continuing L2 must be removed when L2 ends")
 	}
 }
+
+// TestLineageRemovalKeepsATerminalHold: an exchange ends before its register is cleaned up, and the
+// reservation that stands for that cleanup holds the identifier until the cleanup itself releases it.
+// The lineage's removal takes every other projection of the exchange and leaves that one: without it the
+// identifier could be allocated while its register still stands.
+//
+// Mutation: the removal drops a terminal-phase hold too -> the reservation goes with the exchange.
+func TestLineageRemovalKeepsATerminalHold(t *testing.T) {
+	t.Parallel()
+	e := testNewInflightEnv(t, "lifetime-terminal-hold")
+	gen, lin, nonce := e.sess.gen, mqttNewInflightNonce(), mqttNewInflightNonce()
+	const terminal, acting = uint16(7), uint16(8)
+	ref := mqttInflightSlotRef{seq: 90, nonce: nonce, state: mqttInflightPubRelTerminal,
+		name: mqttInflightName{idHash: e.sess.idHash, gen: gen, pi: terminal, subject: mqttInflightSubject(e.sess.idHash, gen, terminal)}}
+	hold := mqttNewTerminalReservation(ref, &mqttPending{ev: testPendingEv(gen, lin)})
+	e.sess.mu.Lock()
+	defer e.sess.mu.Unlock()
+	e.sess.pendingPubRel = map[uint16]*mqttPending{
+		terminal: hold,
+		acting:   {kind: mqttPendingOrdinary, regNonce: nonce, ev: testPendingEv(gen, lin)},
+	}
+	e.sess.removeLineageProjectionsLocked(gen, lin)
+	if e.sess.pendingPubRel[acting] != nil {
+		t.Fatal("fixture: the removal left an acting projection of the ended exchange, so it was not asked about this lineage")
+	}
+	if e.sess.pendingPubRel[terminal] != hold {
+		t.Fatalf("the terminal reservation went with the exchange: %+v", e.sess.pendingPubRel[terminal])
+	}
+	e.sess.last_pi = terminal - 1
+	if got := e.sess.bumpPI(); got == terminal || got == 0 {
+		t.Fatalf("the allocator returned %d while the cleanup of %d is owed", got, terminal)
+	}
+	e.sess.mu.Unlock()
+	e.sess.releaseTerminalReservation(ref)
+	e.sess.mu.Lock()
+	if e.sess.pendingPubRel[terminal] != nil {
+		t.Fatal("the register's own cleanup did not release the reservation")
+	}
+}

@@ -60,7 +60,7 @@ func testUnitCRecoverySuccessor(t *testing.T, f *testAbandonFix, deny bool) stri
 // are process-wide. Every cut observes the exact restriction independently of
 // the CONNECT restore gate, and failures exercise real classified record saves.
 func TestUnitCRecoveryHandoff(t *testing.T) {
-	for _, route := range []string{"allow", "deny", "drain"} {
+	for _, route := range []string{"allow", "deny"} {
 		for _, result := range []string{"landed", "definite", "ambiguous"} {
 			t.Run(route+"/"+result, func(t *testing.T) {
 				f, old := testUnitCOfferedDisposal(t, 1)
@@ -73,10 +73,6 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 				sess.pendingPublish[f.pi].transmitted = true
 				sess.mu.Unlock()
 				tenure := testUnitCRecoverySuccessor(t, f, route == "deny")
-				var d *mqttDrain
-				if route == "drain" {
-					d = addTestDrain(sess, "f092.source", old.key.dur, "f092.source", 1, nil)
-				}
 				testUnitCFailedRecovery(t, f, "successor inventory unavailable")
 				old.step()
 				testUnitCDisposalOwned(t, old)
@@ -130,10 +126,7 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 				if route == "deny" && (next.evidence.Tenure != tenure || next.evidence == evidence) {
 					t.Fatal("successor denial borrowed predecessor evidence")
 				}
-				if d != nil && (d.seqs[f.sseq] == nil || !d.seqs[f.sseq].claimed) {
-					t.Fatal("old disposal still blocked floor enrollment")
-				}
-				// A normal callback must stop at the new owner before drain
+				// A normal callback must stop at the new owner before
 				// dispatch. A local worker cannot submit even the fresh deny yet.
 				notified, dispatched, submitted := 0, 0, 0
 				sess.mu.Lock()
@@ -181,9 +174,6 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 					}
 					sess.commitDisposalRecovery(e.c)
 					testUnitCDisposalOwned(t, next)
-					if d != nil && ((d.seqs[f.sseq] == nil) != (result == "definite")) {
-						t.Fatal("classified floor rollback/retention is wrong")
-					}
 					if result == "ambiguous" {
 						if !sess.isSeqUncertain() {
 							t.Fatal("ambiguous save lost its existing resolver ownership")
@@ -208,17 +198,7 @@ func TestUnitCRecoveryHandoff(t *testing.T) {
 					err = testSessRecordTx(t, sess, func(tok recordTx) error { return sess.saveDisposalRecovery(e.c, tok) })
 				}
 				if err != nil || next == nil || next.recovery == nil || !next.recovery.saved {
-					t.Fatalf("successful floor/disposition save: %v", err)
-				}
-				// A fresh restore reads the floor from the actual record before
-				// this object's owner is allowed to activate it.
-				if d != nil {
-					cold, _, err := e.asm.createOrRestoreSession(sess.id, e.s.getOpts())
-					if err != nil || cold == sess || cold.drainByDur[old.key.dur] == nil ||
-						cold.drainByDur[old.key.dur].seqs[f.sseq] == nil ||
-						!cold.drainByDur[old.key.dur].seqs[f.sseq].claimed {
-						t.Fatalf("floor was not durable before activation: %v", err)
-					}
+					t.Fatalf("successful disposition save: %v", err)
 				}
 				sess.commitDisposalRecovery(e.c)
 				if route == "deny" {

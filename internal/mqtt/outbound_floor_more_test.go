@@ -666,7 +666,7 @@ func testFloorDrive(t *testing.T, cid string) *testFloorDriven {
 	t.Helper()
 	d := &testFloorDriven{f: testWithdrawAdmitted(t, cid, 1), pi: 1000}
 	note := func(tr *mqttAuthorityTransition) {
-		if tr.Attempt.Kind != mqttTransitionReleaseHolds {
+		if tr.Attempt.Kind != mqttTransitionResolveDuties {
 			return
 		}
 		n := 0

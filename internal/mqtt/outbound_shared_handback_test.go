@@ -162,15 +162,6 @@ func TestSharedDenyNeverAcksTheGroupSource(t *testing.T) {
 	if !f.held(sess) {
 		t.Fatal("no HandBack is held for the abandoned shared source")
 	}
-	// NO RETIREMENT WAS WRITTEN: retireSourceLocked is the suppression that acknowledges every
-	// re-offer away. (sourceRetiredLocked also answers true for a held binding by design; what it
-	// then does with the offer is the gate's, asserted below.)
-	sess.mu.Lock()
-	_, retired := sess.srcAckOwed[mqttDeferredKey{f.dur, f.sseq}]
-	sess.mu.Unlock()
-	if retired {
-		t.Fatal("the shared source was RETIRED: retirement acknowledges every re-offer away")
-	}
 	if pos, nak := log.counts(); pos != 0 || nak != 1 {
 		t.Fatalf("the deny submitted %d positive acknowledgement(s) and %d hand-back(s), want 0 and 1", pos, nak)
 	}
@@ -483,16 +474,15 @@ func TestSharedProvenUnsentPurgeWithdrawsTheExchange(t *testing.T) {
 }
 
 // T12c. The action-acquisition ENTRANCE refuses a contradictory pair before any transition is
-// composed: an ordinary exchange (no shared acquisition) presented with a register on a shared
-// durable acquires nothing, and no action record exists afterwards.
+// composed: an exchange of one shared acquisition presented with a register on another's durable
+// acquires nothing, and no action record exists afterwards.
 //
 // Mutation M19: opAcquireAction skips the pair rule -> the action record is written.
 func TestAcquireActionRefusesAnInconsistentSharedPair(t *testing.T) {
 	e, done := testNewEnv(t, "f105-acq-pair")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	forged := *reg
 	forged.Dur = mqttSharedDurableOf(testValidSharedAcq())
 	_, act, err := e.asm.jsa.opAcquireAction(&mqttAcquireActionRequest{

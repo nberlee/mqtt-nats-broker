@@ -29,17 +29,17 @@ import (
 // WRITE BOUNDARY, by the member's own generation (requireDiscardingClosure), never by a caller's
 // read; the reads here only compose.
 //
-//	discard-exchange     an obligation that has not released its holds -> Discarded, its holds
-//	                     released in the same batch; an ENDED obligation keeps its own ending
+//	discard-exchange     an obligation that has not ended -> Discarded; an ENDED obligation keeps
+//	                     its own ending
 //	generation-discarded the disposal decision on a source consumer of that generation,
 //	                     after which the ordinary retirement (authorize, delete, complete) applies
 
-// errMQTTExchangeAlreadyReleased reports that the obligation already released its holds — an
-// ending, or a discard that landed first — so there is nothing for a discard to end.
-var errMQTTExchangeAlreadyReleased = errors.New("the exchange already released its holds")
+// errMQTTExchangeAlreadyEnded reports that the obligation already ended, or that a discard landed
+// first, so there is nothing for a discard to end.
+var errMQTTExchangeAlreadyEnded = errors.New("the exchange already ended")
 
 // mqttDiscardExchangeTransition composes the discard of one exchange: its phase, and nothing else
-// about it, moves to Discarded. The caller appends its hold releases.
+// about it, moves to Discarded.
 func mqttDiscardExchangeTransition(prev *mqttOutboundAuthority, prevSeq uint64, txn, op string,
 	cur *mqttOutboundExchange, curSeq uint64) (*mqttAuthorityTransition, error) {
 
@@ -52,10 +52,10 @@ func mqttDiscardExchangeTransition(prev *mqttOutboundAuthority, prevSeq uint64, 
 	if verr := mqttValidateOutboundExchange(cur, prev.ID, prev.Epoch, cur.Gen, cur.Nonce); verr != nil {
 		return nil, fmt.Errorf("refusing to discard an unsupported exchange: %w", verr)
 	}
-	if mqttExchangeReleasesHolds(cur.Phase) {
+	if mqttExchangeEndedOrDiscarded(cur.Phase) {
 		// AN ENDING IS PRESERVED. A completion or refusal that won the race is the evidence the
 		// exchange already carries; rewriting it to Discarded would erase a client's answer.
-		return nil, fmt.Errorf("exchange %q stands at phase %d: %w", cur.Nonce, cur.Phase, errMQTTExchangeAlreadyReleased)
+		return nil, fmt.Errorf("exchange %q stands at phase %d: %w", cur.Nonce, cur.Phase, errMQTTExchangeAlreadyEnded)
 	}
 	next := *cur
 	next.Phase = mqttExchangeDiscarded
@@ -85,10 +85,10 @@ func mqttDiscardExchangeTransition(prev *mqttOutboundAuthority, prevSeq uint64, 
 	}, nil
 }
 
-// opDiscardExchange ends one obligation of a discarded generation and releases its holds.
+// opDiscardExchange ends one obligation of a discarded generation.
 //
-// errMQTTExchangeAlreadyReleased is returned, without composing anything, for an exchange that
-// already released its holds; the caller treats that as this step's work being done.
+// errMQTTExchangeAlreadyEnded is returned, without composing anything, for an exchange that already
+// ended; the caller treats that as this step's work being done.
 func (jsa *mqttJSA) opDiscardExchange(id, epoch, txn, gen, nonce string) (mqttOpOutcome, error) {
 	auth, authSeq, err := jsa.requireAuthority(id, epoch)
 	if err != nil {
@@ -108,9 +108,6 @@ func (jsa *mqttJSA) opDiscardExchange(id, epoch, txn, gen, nonce string) (mqttOp
 	tr, terr := mqttDiscardExchangeTransition(auth, authSeq, txn, "op-discard-exchange", cur, curSeq)
 	if terr != nil {
 		return mqttOpOutcome{}, terr
-	}
-	if herr := jsa.appendHoldReleases(tr, cur, mqttExchangeDiscarded); herr != nil {
-		return mqttOpOutcome{}, herr
 	}
 	return jsa.commitOp(tr)
 }

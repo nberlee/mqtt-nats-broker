@@ -220,17 +220,6 @@ func testConsumerCount(sess *mqttSession) int {
 	return len(sess.cons)
 }
 
-// testDrainClaims reports how many sequences are still claimed across all drains.
-func testDrainClaims(sess *mqttSession) int {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	n := 0
-	for _, d := range sess.drainByDur {
-		n += d.claimedCount()
-	}
-	return n
-}
-
 // testDrainCount reports how many consumers are currently draining.
 func testDrainCount(sess *mqttSession) int {
 	sess.mu.Lock()
@@ -742,7 +731,7 @@ func TestMQTTDrainDurablesDeletedOnCleanStart(t *testing.T) {
 	conn, sess, pi := testDrainSetup(t, s, o, "cleanstart", "cleanstart/topic", 1)
 
 	// The started delivery stays unacknowledged in the drain, so its redelivery may arrive
-	// during any wait from here to the close (see TestMQTTDrainRestoredClaimRedeliveredAfterRestart).
+	// during any wait from here to the close (see TestMQTTDrainedDeliveryRedeliveredAfterRestart).
 	redelivery := testDrainRedelivery{pi: pi, topic: "cleanstart/topic", payload: "payload"}
 	testDrainUnsubAmidRedeliveries(t, conn, 1, "cleanstart/topic", redelivery)
 	testDrainPingAmidRedeliveries(t, conn, redelivery)
@@ -847,7 +836,7 @@ func TestMQTTDrainDiscardsOfflineBacklog(t *testing.T) {
 	conn, sess, pi := testDrainSetup(t, s, o, "backlog", "backlog/topic", 1)
 
 	// The started delivery stays unacknowledged in the drain, so its redelivery may arrive
-	// during any wait from here to the close (see TestMQTTDrainRestoredClaimRedeliveredAfterRestart).
+	// during any wait from here to the close (see TestMQTTDrainedDeliveryRedeliveredAfterRestart).
 	redelivery := testDrainRedelivery{pi: pi, topic: "backlog/topic", payload: "payload"}
 	testDrainUnsubAmidRedeliveries(t, conn, 1, "backlog/topic", redelivery)
 	testDrainPingAmidRedeliveries(t, conn, redelivery)
@@ -1006,7 +995,7 @@ func TestMQTTDrainSurvivesConsumerInactivityThreshold(t *testing.T) {
 	}
 
 	// The started delivery stays unacknowledged in the drain, so its redelivery may arrive
-	// during any wait from here to the close (see TestMQTTDrainRestoredClaimRedeliveredAfterRestart).
+	// during any wait from here to the close (see TestMQTTDrainedDeliveryRedeliveredAfterRestart).
 	redelivery := testDrainRedelivery{pi: pi, topic: "inact/topic", payload: "payload"}
 	testDrainUnsubAmidRedeliveries(t, conn, 1, "inact/topic", redelivery)
 	testDrainPingAmidRedeliveries(t, conn, redelivery)
@@ -1169,7 +1158,7 @@ func TestMQTTDrainCompletionSaveFailureLosesNothing(t *testing.T) {
 	testMQTTFlush(t, conn.c, nil, conn.r)
 }
 
-// TestMQTTDrainRestoredClaimRedeliveredAfterRestart is the QoS 1 half of test 16:
+// TestMQTTDrainedDeliveryRedeliveredAfterRestart is the QoS 1 half of test 16:
 // across a broker restart the drain is rebuilt from the record alone, and the
 // claim it carries is redelivered with DUP rather than treated as a fresh message
 // (which the committed drain would discard).
@@ -1367,7 +1356,7 @@ func testDrainDisconnectAmidRedeliveriesWithin(t testing.TB, conn *mqttTestConn,
 	testDrainParseRedeliveries(t, testDrainCollect(t, conn.r, deadline, true), d)
 }
 
-func TestMQTTDrainRestoredClaimRedeliveredAfterRestart(t *testing.T) {
+func TestMQTTDrainedDeliveryRedeliveredAfterRestart(t *testing.T) {
 	t.Parallel()
 	o := testMQTTDefaultOptions()
 	o.MQTT.AckWait = 250 * time.Millisecond
@@ -1450,7 +1439,7 @@ func TestMQTTDrainDurablesDeletedOnSessionExpiry(t *testing.T) {
 	conn, sess, pi := testDrainSetup(t, s, o, "expiredrain", "expiredrain/topic", 1)
 
 	// The started delivery stays unacknowledged in the drain, so its redelivery may arrive
-	// during any wait from here to the close (see TestMQTTDrainRestoredClaimRedeliveredAfterRestart).
+	// during any wait from here to the close (see TestMQTTDrainedDeliveryRedeliveredAfterRestart).
 	redelivery := testDrainRedelivery{pi: pi, topic: "expiredrain/topic", payload: "payload"}
 	testDrainUnsubAmidRedeliveries(t, conn, 1, "expiredrain/topic", redelivery)
 	testDrainPingAmidRedeliveries(t, conn, redelivery)
@@ -1536,8 +1525,7 @@ func TestMQTTDrainAdoptionRolledBackOnFailedSave(t *testing.T) {
 	// The save must fail AFTER the adoption, or the packet never reaches the
 	// rollback and this test proves nothing. Adoption is observable: it is the
 	// moment the drain leaves drainByDur.
-	// Only THIS session's saves: another session's save, a drain finalization on its own
-	// goroutine among them, does not hold this drain, and reading its absence there as the
+	// Only THIS session's saves: another session's save does not hold this drain, and reading its absence there as the
 	// adoption would fail a save the test never meant to.
 	var adopted atomic.Bool
 	restore := setMQTTTestSessSaveHook(func(sp *mqttSession) error {
@@ -2103,195 +2091,4 @@ func testDrainNewDurables(t *testing.T, sess *mqttSession, before map[string]boo
 		}
 	}
 	return extra
-}
-
-// TestQuarantinedCompanionDrainRefusesTheWholeFilterOverSubscribe is the same property as
-// TestQuarantineRefusesEverySidOfAWildcardFilter, driven through a real SUBSCRIBE so it
-// reaches processSubs, the adoption site and the session save.
-//
-// A wildcard filter owns a main sid AND a level-up companion, each with its own consumer
-// and, after an UNSUBSCRIBE, its own drain. A per-sid refusal ADOPTED the usable main drain
-// into sess.cons and only then failed on the companion. Per-filter failure cleanup removes
-// subscriptions and returned consumers but does not put an adopted drain back, and the
-// persisted record omits a consumer with no sess.subs membership — so the next SUCCESSFUL
-// save dropped the main drain's durable identity outright, and with it the consumer its
-// started exchange completes on.
-//
-// The quarantined claim is planted in the RECORD, between a restart and the reconnect, because
-// this broker writes none: the window owns what a drained consumer started, and its drain
-// records no claim. Restore is what turns the claim into a quarantine, so the fixture reaches
-// the same route a real recovery would.
-//
-// The final unrelated SUBSCRIBE is what makes the loss observable: without a successful
-// save afterwards the dropped drain stays latent in memory.
-func TestQuarantinedCompanionDrainRefusesTheWholeFilterOverSubscribe(t *testing.T) {
-	// The window sends each started exchange once at the reconnect. No other redelivery may race the
-	// assertions: neither AckWait's nor a restored drain's replay hint (replay_hint.go).
-	testHoldRestoredHints(t)
-	o := testMQTTDefaultOptions()
-	o.MQTT.AckWait = 30 * time.Second
-	s := testMQTTRunServer(t, o)
-	defer func() { testMQTTShutdownServer(s) }()
-
-	const filter = "pairsid/#"
-	const mainSid = "pairsid.>"
-	companionSid := mainSid[:len(mainSid)-2] + mqttMultiLevelSidSuffix
-
-	c, r := testMQTTConnect(t, &mqttConnInfo{clientID: "pairsid"}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTCheckConnAck(t, r, mqttConnAckRCConnectionAccepted, false)
-	testMQTTSub(t, 1, c, r, []*mqttFilter{{filter: filter, qos: 2}}, []byte{2})
-	testMQTTFlush(t, c, nil, r)
-
-	pc, pr := testMQTTConnect(t, &mqttConnInfo{clientID: "pairsidpub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	testMQTTCheckConnAck(t, pr, mqttConnAckRCConnectionAccepted, false)
-
-	// One unacknowledged QoS 2 delivery on EACH sid: `pairsid/x` reaches the main consumer
-	// and `pairsid` reaches the level-up companion. Both are still in the PUBLISH phase, so
-	// the UNSUBSCRIBE keeps the consumer of each and BOTH sids get a drain.
-	for _, topic := range []string{"pairsid/x", "pairsid"} {
-		testMQTTPublish(t, pc, pr, 2, false, false, topic, 1, []byte("payload"))
-		testMQTTCheckPubMsgNoAck(t, c, r, topic, mqttPubQoS2, []byte("payload"))
-	}
-	testMQTTUnsub(t, 2, c, r, []*mqttFilter{{filter: filter}})
-	testMQTTFlush(t, c, nil, r)
-	if n := testDrainCount(testMQTTResidentSession(t, s, "pairsid")); n != 2 {
-		t.Fatalf("the wildcard must leave TWO drains, one per sid, got %d", n)
-	}
-	pc.Close()
-	testMQTTDisconnect(t, c, nil)
-	c.Close()
-
-	s = testDrainQoS2Restart(t, s, o)
-
-	// A throwaway client materializes the account session manager the record is
-	// rewritten through; the restarted broker has none until something connects.
-	probe, probeR := testMQTTConnect(t, &mqttConnInfo{clientID: "pairsidprobe", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
-	defer probe.Close()
-	testMQTTCheckConnAck(t, probeR, mqttConnAckRCConnectionAccepted, false)
-	asm := testMQTTGetGlobalASM(t, s)
-
-	idHash := string(getHash("pairsid"))
-	smsg, err := asm.jsa.loadSessionMsg(asm.domainTk, idHash)
-	if err != nil || smsg == nil {
-		t.Fatalf("loading the persisted record: %v", err)
-	}
-	ps := &mqttPersistedSession{}
-	if err := json.Unmarshal(smsg.Data, ps); err != nil {
-		t.Fatalf("decoding the persisted record: %v", err)
-	}
-	main, comp := ps.Drains[mainSid], ps.Drains[companionSid]
-	if main == nil || comp == nil || main.Cons == nil || comp.Cons == nil || len(main.Started)+len(comp.Started) != 0 {
-		t.Fatalf("the record must carry one drain per sid and no claim, got main=%+v comp=%+v", main, comp)
-	}
-	window, err := asm.jsa.loadQoS2Window(idHash, ps.Gen)
-	if err != nil {
-		t.Fatalf("loading the persisted window: %v", err)
-	}
-	var compSeq uint64
-	for _, e := range window.Body.E {
-		if e.U == comp.Cons.Durable {
-			compSeq = e.Q
-		}
-	}
-	if len(window.Body.E) != 2 || compSeq == 0 {
-		t.Fatalf("the window must hold one exchange per sid, got %+v", window.Body.E)
-	}
-	// Give the companion's drain a claim past PUBREC with NO exchange identity — the shape
-	// restore quarantines. The main sid's drain keeps none, so it stays usable and adoptable,
-	// which is the precondition for the partial adoption.
-	comp.Started = []mqttPersistedDrainSeq{{Seq: compSeq, PubRel: true, PI: 7}}
-	body, err := json.Marshal(ps)
-	if err != nil {
-		t.Fatalf("re-encoding the record: %v", err)
-	}
-	if _, err := asm.jsa.storeSessionMsg(asm.domainTk, idHash, 0, body); err != nil {
-		t.Fatalf("planting the quarantined record: %v", err)
-	}
-
-	c2, r2 := testMQTTConnect(t, &mqttConnInfo{clientID: "pairsid", cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
-	defer c2.Close()
-	testMQTTCheckConnAck(t, r2, mqttConnAckRCConnectionAccepted, true)
-	sess := testMQTTResidentSession(t, s, "pairsid")
-	// The window sends both started exchanges once on this connection, and nothing more.
-	for range 2 {
-		if _, flags, _ := testMQTTReadAnyPubMsgNoAck(t, r2); flags != mqttPubQoS2|mqttPubFlagDup {
-			t.Fatalf("the resume must send the started exchanges with DUP at QoS 2, got flags 0x%x", flags)
-		}
-	}
-
-	var mainDur, compDur string
-	sess.mu.Lock()
-	mainD, compD := sess.drains[mainSid], sess.drains[companionSid]
-	if mainD != nil && mainD.cc != nil {
-		mainDur = mainD.cc.Durable
-	}
-	quarantined := false
-	if compD != nil && compD.cc != nil {
-		compDur = compD.cc.Durable
-		if st := compD.seqs[compSeq]; st != nil {
-			quarantined = st.ownerUnusable
-		}
-	}
-	// The main sid's drain records no claim, so it is UNHELD — which is the precondition for the
-	// partial adoption this test exists to prevent.
-	usable := sess.drainSidHoldLocked(mainSid) == mqttDrainNotHeld
-	sess.mu.Unlock()
-	if mainD == nil || compD == nil || mainDur == _EMPTY_ || compDur == _EMPTY_ {
-		t.Fatalf("restore must keep BOTH drains, got main=%v comp=%v", mainD, compD)
-	}
-	if !quarantined {
-		t.Fatal("the planted companion claim has no exchange identity and must restore QUARANTINED; " +
-			"without that the refusal below proves nothing")
-	}
-	if !usable {
-		t.Fatal("the main drain must restore USABLE: a refusal driven by the main sid alone " +
-			"would not exercise the companion at all")
-	}
-
-	// The re-SUBSCRIBE must fail as a WHOLE FILTER, even though its main sid is fine.
-	testMQTTSub(t, 3, c2, r2, []*mqttFilter{{filter: filter, qos: 2}}, []byte{mqttSubAckFailure})
-	testMQTTFlush(t, c2, nil, r2)
-
-	sess.mu.Lock()
-	stillMain, stillComp := sess.drains[mainSid], sess.drains[companionSid]
-	nCons := len(sess.cons)
-	byDurMain, byDurComp := sess.drainByDur[mainDur], sess.drainByDur[compDur]
-	sess.mu.Unlock()
-	if stillMain != mainD {
-		t.Errorf("the refused filter took the main drain away: %v", stillMain)
-	}
-	if stillComp != compD {
-		t.Errorf("the refused filter took the companion drain away: %v", stillComp)
-	}
-	if byDurMain != mainD || byDurComp != compD {
-		t.Errorf("both durables must still resolve to their drain, got %v and %v", byDurMain, byDurComp)
-	}
-	if nCons != 0 {
-		t.Errorf("a refused filter must install NO consumer, got %d", nCons)
-	}
-
-	// Now force a SUCCESSFUL save with an unrelated filter: this is the save that used to
-	// drop the adopted drain. Both drains, both durable identities and the companion's claim
-	// must survive it in the record, and both exchanges in the window.
-	testMQTTSub(t, 4, c2, r2, []*mqttFilter{{filter: "pairsid-other", qos: 1}}, []byte{1})
-	testMQTTFlush(t, c2, nil, r2)
-
-	saved := testLoadDrainRecord(t, sess)
-	for sid, dur := range map[string]string{mainSid: mainDur, companionSid: compDur} {
-		pd := saved.Drains[sid]
-		if pd == nil {
-			t.Fatalf("the save dropped the drain on %q: %+v", sid, saved.Drains)
-		}
-		if pd.Cons == nil || pd.Cons.Durable != dur {
-			t.Errorf("the save dropped %q's durable identity %q: %+v", sid, dur, pd)
-		}
-		held := func(e mqttQoS2WindowEntry) bool { return e.U == dur && e.S == mqttQoS2WinPublish }
-		if e := testStoredWindow(t, sess).E; len(e) != 2 || !slices.ContainsFunc(e, held) {
-			t.Errorf("the started exchange of %q does not stand: %+v", dur, e)
-		}
-	}
-	claims := saved.Drains[companionSid].Started
-	if !slices.ContainsFunc(claims, func(ds mqttPersistedDrainSeq) bool { return ds.Seq == compSeq }) {
-		t.Errorf("the save dropped the companion's claim on sequence %d: %+v", compSeq, claims)
-	}
 }

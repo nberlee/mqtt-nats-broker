@@ -19,10 +19,10 @@ import "testing"
 // (it also builds placeholders and reservations), and the install arms only an acting PUBLISH entry
 // whose recorded reply binds its source.
 func TestReplayHintEligibilityIsSetOnlyByTheInstall(t *testing.T) {
-	const dur = "dur"
+	dur := testSharedSrcDur
 	reply := "$JS.ACK." + mqttStreamName + "." + dur + ".1.7.3.1.0"
 	rec := func(st mqttInflightState) *mqttInflightRecord {
-		return &mqttInflightRecord{PI: 5, Dur: dur, Seq: 7, QoS: 2, Nonce: "n", Lin: "l",
+		return &mqttInflightRecord{PI: 5, Dur: dur, Seq: 7, QoS: 1, Nonce: "n", Lin: "l",
 			SourceAckReply: reply, State: st}
 	}
 	decided := mqttRecoveredSend{decided: true, transmitted: true}

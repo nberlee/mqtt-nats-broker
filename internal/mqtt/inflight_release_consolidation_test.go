@@ -373,7 +373,7 @@ func TestEvidenceForRefusesAStagedVerdict(t *testing.T) {
 	nonce := mqttNewInflightNonce()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: "SRC", Seq: 7, QoS: 1, Nonce: nonce,
+		PI: pi, Dur: testSharedSrcDur, Seq: 7, QoS: 1, Nonce: nonce,
 		State: mqttInflightPublish,
 		Claim: e.sess.regClaim, ClaimSeq: 1,
 	})
@@ -425,7 +425,7 @@ func TestVerdictSurvivesADeleteThatRemovedNothing(t *testing.T) {
 	nonce := mqttNewInflightNonce()
 	subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, pi)
 	rec := freshRegisterLineage(&mqttInflightRecord{
-		PI: pi, Dur: "SRC", Seq: 9, QoS: 1, Nonce: nonce,
+		PI: pi, Dur: testSharedSrcDur, Seq: 9, QoS: 1, Nonce: nonce,
 		State: mqttInflightPublish,
 		Claim: e.sess.regClaim, ClaimSeq: 1,
 	})
@@ -708,7 +708,7 @@ func TestConfirmSlotReleasedNeverReadsAFailedReadAsAnAbsence(t *testing.T) {
 	t.Parallel()
 	const subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
 	ours := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
+		State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 		Nonce: mqttNewInflightNonce(),
 	})
 	other := freshRegisterLineage(&mqttInflightRecord{
@@ -1119,7 +1119,7 @@ func TestMQTTExpiryOfARecoveredEntryReservesUntilItsDeleteIsProven(t *testing.T)
 				e.asm.mu.Unlock()
 			}
 
-			if e.sess.dropProvenUnsentEntryFor(pi, nil, mqttTestLicence(e.sess, nil), false, nil).removed == nil {
+			if e.sess.dropProvenUnsentEntryFor(pi, nil, mqttTestLicence(e.sess, nil), nil).removed == nil {
 				t.Fatal("the expired entry must be removed: expiry drops a PUBLISH proven " +
 					"never transmitted")
 			}

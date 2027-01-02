@@ -23,14 +23,14 @@ import (
 	"testing"
 )
 
-// testEdge is the ordinary source-replay edge for one obligation.
+// testEdge is the retained-material edge for one obligation, the one role an admission takes.
 func testEdge(nonce string) mqttResourceEdge {
-	return mqttResourceEdge{Nonce: nonce, Role: mqttRoleSourceReplay}
+	return mqttResourceEdge{Nonce: nonce, Role: mqttRoleRetainedMaterial}
 }
 
 // testEdgeFor is the edge an admission took on THIS resource: the one the record lists for the
-// obligation, so a call site never guesses the role it discharges, and source-replay where the
-// record lists none.
+// obligation, so a call site never guesses the role it discharges, and testEdge where the record
+// lists none.
 func testEdgeFor(r *mqttOutboundResource, nonce string) mqttResourceEdge {
 	if r != nil {
 		for _, d := range r.Deps {
@@ -42,9 +42,8 @@ func testEdgeFor(r *mqttOutboundResource, nonce string) mqttResourceEdge {
 	return testEdge(nonce)
 }
 
-// testResource builds a resource whose dependents are named by nonce alone, each in the
-// SOURCE-REPLAY role. Most fixtures do not care which role they hold, and spelling one out
-// everywhere would bury the cases that do; testResourceEdges is for those.
+// testResource builds a retained copy's resource, the one kind with dependents, whose dependents are
+// named by nonce alone; testResourceEdges takes the edges themselves.
 func testResource(state mqttResourceState, nonces []string) *mqttOutboundResource {
 	// A NIL LIST IS PASSED THROUGH AS NIL. The validator refuses a null dependent list, and a
 	// helper that quietly turned nil into [] would make that rule untestable.
@@ -53,7 +52,7 @@ func testResource(state mqttResourceState, nonces []string) *mqttOutboundResourc
 	}
 	deps := make([]mqttResourceEdge, 0, len(nonces))
 	for _, n := range nonces {
-		deps = append(deps, mqttResourceEdge{Nonce: n, Role: mqttRoleSourceReplay})
+		deps = append(deps, testEdge(n))
 	}
 	return testResourceEdges(state, deps)
 }
@@ -61,11 +60,11 @@ func testResource(state mqttResourceState, nonces []string) *mqttOutboundResourc
 func testResourceEdges(state mqttResourceState, deps []mqttResourceEdge) *mqttOutboundResource {
 	r := &mqttOutboundResource{
 		ID: testID, Epoch: testEpoch, Gen: testGen, Inc: "inc-1",
-		Kind: mqttResourceSourceConsumer, Name: "$MQTT_src_x", State: state,
+		Kind: mqttResourceRetainedPayload, Name: testPayload, State: state,
 		// SEALED, for the same reason the planting fixture is: these stand for resources that
 		// already exist, and deletion authorization requires the seal. A test about the window
 		// BEFORE the seal sets Prov itself.
-		Prov: mqttProvisioningSealed, Deps: deps, ProvTenure: "prov-t0",
+		Prov: mqttProvisioningSealed, Deps: deps,
 	}
 	if state != mqttResourceLive {
 		r.AuthTxn = "txn-auth"
@@ -140,26 +139,31 @@ func TestAuthorizationContendsWithDependencyAddition(t *testing.T) {
 	e, done := testNewEnv(t, "f105-retire")
 	defer done()
 
-	e.bootstrap(t, "txn-1")
-	// A SEALABLE kind: the generic contention between an authorization and a dependency addition.
-	// For a source consumer the same contention runs through its disposal decision
-	// (TestDisposalRequestFencesAdmission).
-	res, resSeq := testPlantResource(t, e, "inc-1", mqttResourceRetainedPayload)
+	entitled, _ := e.bootstrap(t, "txn-1")
+	// The dependency is a retained delivery's on its copy, the one an admission takes. A source
+	// consumer has none and is retired on its disposal decision (TestDisposalDecisionEndsAConsumersUse).
+	m, mSeq := testRetainedMaterialize(t, e, entitled, "pay-1", "inc-1", []byte("stored"), 1)
+	res, resSeq := testBoundaryLoadResource(t, e, "inc-1")
 
 	// An admission takes a dependency, at that sequence.
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-1")
+	nonce := testRetainedAdmit(t, e, entitled, 7, m, mSeq).Lin
 
 	// THE AUTHORIZATION COMPUTED AGAINST THE STALE READ must now lose, and must leave the
 	// resource live. If it won, a deletion would proceed over a dependency taken after the
-	// resource was observed — which is the whole hazard.
+	// resource was observed, which is the whole hazard. It is composed as if the resource it read
+	// were sealed, so the moved sequence is the one thing against it.
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-	auth, err := mqttAuthorizeDeletionTransition(al.rec, al.seq, "txn-auth", "op-auth", res, resSeq)
+	sealedView := *res
+	sealedView.Prov = mqttProvisioningSealed
+	auth, err := mqttAuthorizeDeletionTransition(al.rec, al.seq, "txn-auth", "op-auth", &sealedView, resSeq)
 	if err != nil {
 		t.Fatalf("assembling the authorization failed: %v", err)
 	}
 	if _, err := e.asm.jsa.commitAuthorityTransition(auth); err == nil {
 		t.Fatalf("a deletion authorization won against a resource an obligation had come to " +
 			"depend on since it was read")
+	} else if !mqttIsStaleExpectation(err) {
+		t.Fatalf("the authorization was refused, but not for the sequence it was decided at: %v", err)
 	}
 	got, _ := testBoundaryLoadResource(t, e, "inc-1")
 	if got.State != mqttResourceLive || len(got.Deps) != 1 || got.Deps[0].Nonce != nonce {
@@ -175,6 +179,7 @@ func TestAuthorizationContendsWithDependencyAddition(t *testing.T) {
 	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
 		t.Fatalf("ending the obligation was refused: %v", err)
 	}
+	testSealCopy(t, e, "inc-1")
 	got, gotSeq := testBoundaryLoadResource(t, e, "inc-1")
 	cleared, cerr := mqttResourceReleaseDependency(got, testEdgeFor(got, nonce))
 	if cerr != nil {
@@ -264,10 +269,9 @@ func TestCleanupSurvivesClosure(t *testing.T) {
 	// Plant a resource of that closed generation with no dependencies.
 	res := testResource(mqttResourceLive, []string{})
 	res.ID, res.Epoch = e.id, e.epoch
-	// A SEALABLE kind: this is the generic resource state machine, and a source
-	// consumer is retired only on a route's disposal decision with its name in the same batch
-	// (issue #107 7c-lc), which TestDisposalPairIsEnforced and the disposal tests cover.
-	res.Kind, res.Name, res.ProvTenure = mqttResourceRetainedPayload, testPayload, _EMPTY_
+	// This is the generic resource state machine. A source consumer is retired only on a route's
+	// disposal decision with its name in the same batch (issue #107 7c-lc), which
+	// TestDisposalPairIsEnforced and the disposal tests cover.
 	body, _ := json.Marshal(res)
 	msg, hdr := mqttFrameBatchWrite(0, body, _EMPTY_, 0, false)
 	resp, err := e.asm.jsa.storeMsg(mqttResourceSubject(getHash(e.id), testGen, "inc-1"), hdr, msg)
@@ -378,10 +382,9 @@ func TestCleanupOfAnOldGenerationWhileANewOneServes(t *testing.T) {
 	auth, seq := e.bootstrap(t, "txn-1")
 	res := testResource(mqttResourceLive, []string{})
 	res.ID, res.Epoch = e.id, e.epoch
-	// A SEALABLE kind: this is the generic resource state machine, and a source
-	// consumer is retired only on a route's disposal decision with its name in the same batch
-	// (issue #107 7c-lc), which TestDisposalPairIsEnforced and the disposal tests cover.
-	res.Kind, res.Name, res.ProvTenure = mqttResourceRetainedPayload, testPayload, _EMPTY_
+	// This is the generic resource state machine. A source consumer is retired only on a route's
+	// disposal decision with its name in the same batch (issue #107 7c-lc), which
+	// TestDisposalPairIsEnforced and the disposal tests cover.
 	body, _ := json.Marshal(res)
 	msg, hdr := mqttFrameBatchWrite(0, body, _EMPTY_, 0, false)
 	resp, err := e.asm.jsa.storeMsg(mqttResourceSubject(getHash(e.id), testGen, "inc-1"), hdr, msg)
@@ -429,19 +432,17 @@ func TestCleanupOfAnOldGenerationWhileANewOneServes(t *testing.T) {
 	// taking a dependency on something a closed generation owns would be a dependency
 	// nothing can discharge.
 	adm := testAdmission(e, al.rec, al.seq, "txn-bad", 7, []mqttResourceDependency{
-		{Resource: res, Seq: fmsg.Sequence, Role: mqttRoleSourceReplay},
+		{Resource: res, Seq: fmsg.Sequence, Role: mqttRoleRetainedMaterial},
 	})
 	// The fixture builds its exchange in G1, so correct it to G2 first: the point being
 	// tested is the DEPENDENCY reaching across generations, not the exchange doing so.
 	adm.Exchange.Gen, adm.Exchange.Tenure = testGen2, al.rec.Tenure
-	adm.Register = freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
 	adm.RegSubj = mqttInflightSubject(getHash(e.id), testGen2, 7)
 	if _, err := mqttAdmitPublishTransition(adm); err == nil {
 		t.Fatalf("an admission in G2 took a dependency on a G1 resource: that dependency " +
 			"could never be discharged, because G1's obligations are not G2's to complete")
+	} else if !strings.Contains(err.Error(), "not this exchange's") {
+		t.Fatalf("the admission was refused, but not for the dependency's generation: %v", err)
 	}
 
 	// And an exchange admitted into a generation its authority does not serve is refused
@@ -484,72 +485,6 @@ func TestResourceDependentListIsNeverNull(t *testing.T) {
 	}
 }
 
-// TestOneResourceHeldInTwoRolesReleasesThemSeparately is the defect the ROLE exists for.
-//
-// Consult 5's finding, restated as a fixture: under a bare-nonce edge, one obligation needing one
-// resource for two reasons was ONE edge, so discharging either need discharged both, and the
-// resource became authorizable for deletion while the other need still stood.
-//
-// A PURE-FUNCTION PROPERTY of mqttResourceTakeDependency, mqttResourceReleaseDependency and
-// mqttResourceEdgeChanges (the write boundary's edge diff), which key on (nonce, role) and do not consult the resource's kind.
-// Production pairs each live role with one kind (source consumer / source-replay, retained
-// payload / retained-material), so the two-role record
-// below is not a reachable state; what it pins is that the key is the pair and not the nonce.
-//
-// So the property is: two needs, two edges, two discharges, and releasing one leaves the other
-// standing and the resource undeletable.
-func TestOneResourceHeldInTwoRolesReleasesThemSeparately(t *testing.T) {
-	const nonce = "xch-two-roles"
-	carry := mqttResourceEdge{Nonce: nonce, Role: mqttRoleSourceReplay}
-	emit := mqttResourceEdge{Nonce: nonce, Role: mqttRoleRetainedMaterial}
-
-	held := testResourceEdges(mqttResourceLive, nil)
-	held.Deps = []mqttResourceEdge{}
-	withCarry, err := mqttResourceTakeDependency(held, carry)
-	if err != nil {
-		t.Fatalf("taking the source-replay need failed: %v", err)
-	}
-	// THE SECOND NEED IS NOT A DUPLICATE. A version keyed on the nonce refuses this, which is
-	// exactly how the two collapsed into one.
-	both, err := mqttResourceTakeDependency(withCarry, emit)
-	if err != nil {
-		t.Fatalf("taking a second role on the same resource was refused as a duplicate: %v", err)
-	}
-	if len(both.Deps) != 2 {
-		t.Fatalf("one obligation's two needs did not produce two edges: %v", both.Deps)
-	}
-
-	// Releasing the retained-material need leaves the source-replay need standing.
-	left, err := mqttResourceReleaseDependency(both, emit)
-	if err != nil {
-		t.Fatalf("releasing the retained-material need failed: %v", err)
-	}
-	if len(left.Deps) != 1 || left.Deps[0] != carry {
-		t.Fatalf("releasing one role did not leave exactly the other: %v", left.Deps)
-	}
-	if mqttResourceDeletable(left) {
-		t.Fatalf("the resource became deletable while its source-replay need still stands")
-	}
-	// And the same release a second time is refused: a need is discharged once.
-	if _, err := mqttResourceReleaseDependency(left, emit); err == nil {
-		t.Fatalf("the retained-material need was released twice")
-	}
-
-	// THE DELTA SEES ONE EDGE CHANGE, not "no change". A version keyed on the nonce would call
-	// this no change at all, because the nonce is still there — and a mutation that dropped the
-	// role from the key would pass every assertion above and fail only here.
-	added, removed, derr := mqttResourceEdgeChanges(both, left)
-	if derr != nil {
-		t.Fatalf("the delta refused a single-role release: %v", derr)
-	}
-	if len(added) != 0 {
-		t.Fatalf("a release added an edge: %v", added)
-	}
-	if len(removed) != 1 || removed[0] != emit {
-		t.Fatalf("the delta did not name the exact edge released: %v", removed)
-	}
-}
-
 // TestResourceEdgeShapesAreRefused pins the closed role set and the constituent-free edge.
 //
 // Every supported role is ONE aggregate need for the (exchange, resource) pair, so an edge's
@@ -568,9 +503,8 @@ func TestResourceEdgeShapesAreRefused(t *testing.T) {
 		ok   bool
 		want string // a substring the refusal must carry; empty when any refusal will do
 	}{
-		// The positive controls, one per live role, without which a validator that refused
-		// everything would satisfy every row below.
-		"source-replay":     {`{"nonce":"xch-a","role":"source-replay"}`, true, ""},
+		// The positive control, without which a validator that refused everything would satisfy every
+		// row below.
 		"retained-material": {`{"nonce":"xch-a","role":"retained-material"}`, true, ""},
 
 		// The former roles, one row each, otherwise-valid edges WITHOUT a Ref.
@@ -579,6 +513,7 @@ func TestResourceEdgeShapesAreRefused(t *testing.T) {
 		"the former source-settlement role": {`{"nonce":"xch-a","role":"source-settlement"}`, false, unsupportedRole},
 		"the former shared-affine role":     {`{"nonce":"xch-a","role":"shared-affine"}`, false, unsupportedRole},
 		"the former canonical-pubrel role":  {`{"nonce":"xch-a","role":"canonical-pubrel"}`, false, unsupportedRole},
+		"the former source-replay role":     {`{"nonce":"xch-a","role":"source-replay"}`, false, unsupportedRole},
 		// A former role in its former constituent-carrying shape is still the unsupported role.
 		"the former output-action role with its constituent": {
 			`{"nonce":"xch-a","role":"output-action","ref":"acq-1"}`, false, unsupportedRole},
@@ -587,7 +522,7 @@ func TestResourceEdgeShapesAreRefused(t *testing.T) {
 			`{"nonce":"xch-a","role":"retained-material","ref":"acq-1"}`, false, "carries a constituent"},
 		"no role at all":                   {`{"nonce":"xch-a"}`, false, unsupportedRole},
 		"a role this broker does not know": {`{"nonce":"xch-a","role":"whatever"}`, false, unsupportedRole},
-		"a malformed obligation":           {`{"nonce":"not a token","role":"source-replay"}`, false, "malformed dependent obligation"},
+		"a malformed obligation":           {`{"nonce":"not a token","role":"retained-material"}`, false, "malformed dependent obligation"},
 	} {
 		var edge mqttResourceEdge
 		if err := json.Unmarshal([]byte(tc.raw), &edge); err != nil {
@@ -760,19 +695,17 @@ func TestProvisioningSealIsForwardOnlyAndAlone(t *testing.T) {
 	// And a SEAL beside an edge change. It has to be a RELEASE rather than an addition: an
 	// added edge is refused earlier, by the rule that a dependency is taken only by the
 	// admission creating its obligation, and a fixture that tripped that would prove nothing
-	// about this rule. So the resource is planted unsealed, an obligation is admitted on it and
-	// finished, and the batch then tries to seal and release in one act.
+	// about this rule. So a stored delivery is admitted on its unsealed copy and finished, and the
+	// batch then tries to seal and release in one act.
 	e2, done2 := testNewEnv(t, "f105-seal-alone")
 	defer done2()
 	e2.bootstrap(t, "txn-1")
-	// A SEALABLE kind, deliberately: a source consumer is never sealed, and its hold is
-	// released by its obligation's ending rather than by a later act (issue #107 7c-lc), so it could not
-	// offer the edge this rule needs to see beside a seal.
-	testPlantUnsealedResource(t, e2, "inc-2", mqttResourceRetainedPayload)
-	nonce, _, _, _ := testAdmitQoS(t, e2, "txn-adm", 7, 1, "inc-2")
+	// The copy is closed, so its own seal would land and only the edge beside it is refused.
+	nonce, _ := testAdmitStored(t, e2, "2", 7, 1)
 	if _, err := testAdvanceLive(t, &e2.asm.jsa, e2.id, e2.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
 		t.Fatalf("ending the obligation was refused: %v", err)
 	}
+	testCloseCopy(t, e2, "inc-2")
 	cur, curSeq, lerr := e2.asm.jsa.loadOutboundResource(e2.id, e2.epoch, testGen, "inc-2")
 	if lerr != nil {
 		t.Fatalf("reading the unsealed resource: %v", lerr)
@@ -823,8 +756,8 @@ func TestProvisioningSealIsForwardOnlyAndAlone(t *testing.T) {
 //
 // Round I-2's finding was that four roles (output-action, ack-handler, source-settlement,
 // shared-affine) had discharge evidence this broker could not produce, so their edges were held
-// unreleasable; canonical-pubrel named the PUBREL consumer, which this format has none of. The
-// roles are gone and a persisted record carrying one is an UNSUPPORTED SHAPE: refused, never
+// unreleasable; canonical-pubrel named the PUBREL consumer, which this format has none of, and
+// source-replay named a source consumer, which no delivery depends on. The roles are gone and a persisted record carrying one is an UNSUPPORTED SHAPE: refused, never
 // migrated or reinterpreted.
 //
 // REFUSAL NEVER LICENSES DROPPING THE EDGE OR DELETING THE RESOURCE. A record this broker cannot
@@ -843,7 +776,9 @@ func TestFormerRoleRecordIsRefusedAndStands(t *testing.T) {
 	}
 
 	idHash := getHash(e.id)
-	formerRoles := []string{"output-action", "ack-handler", "source-settlement", "shared-affine", "canonical-pubrel"}
+	// Every row stands on a RETAINED PAYLOAD, the kind that may have a dependent, so its role is the one
+	// thing wrong with the record.
+	formerRoles := []string{"output-action", "ack-handler", "source-settlement", "shared-affine", "canonical-pubrel", "source-replay"}
 	type planted struct {
 		inc  string
 		seq  uint64
@@ -853,7 +788,7 @@ func TestFormerRoleRecordIsRefusedAndStands(t *testing.T) {
 	var all []planted
 	for i, role := range formerRoles {
 		inc := fmt.Sprintf("inc-former-%d", i)
-		pre, preSeq := testPlantResource(t, e, inc, mqttResourceSourceConsumer)
+		pre, preSeq := testPlantResource(t, e, inc, mqttResourceRetainedPayload)
 		clean, merr := json.Marshal(pre)
 		if merr != nil {
 			t.Fatalf("marshalling: %v", merr)

@@ -226,7 +226,7 @@ func TestQueuedReofferOfAcknowledgedSourceIsDeclined(t *testing.T) {
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
 		rig.sess.mu.Lock()
 		defer rig.sess.mu.Unlock()
-		if !rig.sess.ackedSources.has(dur, seq) || rig.sess.sourceRetiredLocked(dur, seq) ||
+		if !rig.sess.ackedSources.has(dur, seq) || rig.sess.sourceEndingHeldLocked(dur, seq) ||
 			len(rig.sess.pendingPublish) != 0 {
 			return fmt.Errorf("the PUBACK of sequence %d has not settled its source and ended its exchange", seq)
 		}

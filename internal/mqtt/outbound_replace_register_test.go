@@ -177,11 +177,11 @@ func (r *testReplEnv) exchangeMember(t *testing.T, nonce string, phase mqttExcha
 	// AN ADMITTED EXCHANGE NAMES THE TRANSITION ADMITTING IT. An advance keeps whatever its
 	// admission wrote, which is why the caller supplies this rather than the fixture assuming
 	// one: an obligation nothing authorized is an obligation nobody owes.
-	x := &mqttOutboundExchange{
+	x := testPaired(&mqttOutboundExchange{
 		ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: nonce,
 		PI: r.pi, QoS: r.occ.QoS, Phase: phase,
 		AdmitTxn: admitTxn, Tenure: r.auth.Tenure,
-	}
+	})
 	body, err := json.Marshal(x)
 	if err != nil {
 		t.Fatalf("marshalling the exchange failed: %v", err)
@@ -849,11 +849,11 @@ func TestPairSupersedesProvenUnsentPredecessor(t *testing.T) {
 	defer done()
 
 	adm := r.replacingFor(t, mqttReplacePair, "txn-superseded")
-	adm.Exchange = &mqttOutboundExchange{
+	adm.Exchange = testPaired(&mqttOutboundExchange{
 		ID: r.id, Epoch: r.epoch, Gen: testGen, Nonce: adm.Register.Lin,
 		PI: r.pi, QoS: r.occ.QoS, Phase: mqttExchangePublish,
 		AdmitTxn: "txn-superseded", Tenure: adm.Auth.Tenure,
-	}
+	})
 	pred := *r.occExchange(t)
 	pred.Phase = mqttExchangeSupersededUnsent
 	adm.Predecessor, adm.PredecessorSeq = &pred, r.exchangeSeq(t, r.occLin)

@@ -519,7 +519,7 @@ func TestForkRepairSnapshotsComeFromTheRecord(t *testing.T) {
 // snapshot would carry that drain anyway, and the reclaim would then re-assert a reference
 // to a durable whose deletion was already licensed.
 //
-// The mark, not the claim count: an empty but unmarked drain is still named by the record,
+// The mark, not emptiness: an empty but unmarked drain is still named by the record,
 // so a snapshot carrying it agrees with the record and is correct. What must never be
 // snapshotted is the state the record has already stopped naming.
 func TestForkRepairMarkedDrainIsNeverSnapshotted(t *testing.T) {
@@ -528,7 +528,7 @@ func TestForkRepairMarkedDrainIsNeverSnapshotted(t *testing.T) {
 	e.sess.mu.Lock()
 	// Empty AND marked, exactly as the owned transition leaves it for the save that omits it.
 	e.sess.restoreDrainLocked("zc/a", &mqttDrain{
-		cc: testConsumerConfig("zc-dur"), seqs: map[uint64]*drainSeq{}, removalMarked: true,
+		cc: testConsumerConfig("zc-dur"), removalMarked: true,
 	})
 	inMemory := len(e.sess.drains)
 	e.sess.mu.Unlock()
@@ -703,12 +703,10 @@ func TestForkRepairConsumerIdentityIsNotAConflict(t *testing.T) {
 // 9-10i: the per-sid transition table
 // ---------------------------------------------------------------------------
 
-// testPersistedDrain is one drained consumer as the record holds it: the surviving durable
-// plus the started deliveries [MQTT-3.10.4-3] still owes.
-func testPersistedDrain(durable string, started ...mqttPersistedDrainSeq) *mqttPersistedDrain {
-	return &mqttPersistedDrain{
-		Cons: testConsumerConfig(durable), Subject: "$MQTT.msgs.drained", QoS: 1, Started: started,
-	}
+// testPersistedDrain is one drained consumer as the record holds it: the surviving durable and the
+// terms it was drained under.
+func testPersistedDrain(durable string) *mqttPersistedDrain {
+	return &mqttPersistedDrain{Cons: testConsumerConfig(durable), Subject: "$MQTT.msgs.drained", QoS: 1}
 }
 
 // testInstallDrain puts a drain in memory the way a resume does, which is the shape
@@ -746,12 +744,10 @@ func TestForkRepairReassertedRemovalKeepsItsDrain(t *testing.T) {
 			s.cons = map[string]*ConsumerConfig{"d/a": testConsumerConfig("d-a-dur")}
 		},
 		func(s *mqttSession) {
-			// The UNSUBSCRIBE: membership gone, the consumer moved into a drain that still
-			// claims one started delivery.
+			// The UNSUBSCRIBE: membership gone, the consumer moved into a drain.
 			s.subs = nil
 			delete(s.cons, "d/a")
-			testInstallDrain(s, "d/a", testPersistedDrain("d-a-dur",
-				mqttPersistedDrainSeq{Seq: 11, PI: 3}))
+			testInstallDrain(s, "d/a", testPersistedDrain("d-a-dur"))
 		}, nil)
 
 	sess := e.reconnect(t)
@@ -771,10 +767,7 @@ func TestForkRepairReassertedRemovalKeepsItsDrain(t *testing.T) {
 	if d.cc.Durable != "d-a-dur" {
 		t.Fatalf("the drain must keep its own durable, got %q", d.cc.Durable)
 	}
-	if st := d.seqs[11]; st == nil || !st.claimed || st.pi != 3 {
-		t.Fatalf("the started delivery and its packet identifier must survive, got %+v", st)
-	}
-	// buildPersistedSessionLocked persists a claiming drain regardless of membership, so the
+	// buildPersistedSessionLocked persists an unmarked drain regardless of membership, so the
 	// accept save keeps the durable referenced.
 	sess.mu.Lock()
 	ps := sess.buildPersistedSessionLocked()
@@ -794,8 +787,7 @@ func TestForkRepairAdoptsASurvivorDrain(t *testing.T) {
 	e := testStageForkedGrant(t, "drain-adopt",
 		func(s *mqttSession) {
 			s.subs = nil
-			testInstallDrain(s, "d/b", testPersistedDrain("d-b-dur",
-				mqttPersistedDrainSeq{Seq: 21, PI: 4}))
+			testInstallDrain(s, "d/b", testPersistedDrain("d-b-dur"))
 		},
 		func(s *mqttSession) {
 			// Our re-SUBSCRIBE adopted the drain: live again, same durable.
@@ -820,35 +812,30 @@ func TestForkRepairAdoptsASurvivorDrain(t *testing.T) {
 
 // TestForkRepairRefusesTwoDifferingDrains is test 10d (M7c, M9d).
 //
-// Two drains for one sid whose persisted content differs are two acknowledgements with no
+// Two drains for one sid whose persisted terms differ are two acknowledgements with no
 // ordering between them, so the survivor — the record that is actually durable — wins.
-// Refusing loses nothing: under the outer predicate the base was already draining, a
-// committed drain adds no fresh claims, and completion only removes them.
 func TestForkRepairRefusesTwoDifferingDrains(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		ours mqttPersistedDrainSeq
+		ours func(pd *mqttPersistedDrain)
 	}{
-		// A PubRel intent carries a mandatory exchange identity, so the fixture builds a
-		// SUPPORTED shape: the restore path refuses an intent without one, and this test is
-		// about fork repair refusing to merge two differing drains, not about that refusal.
-		{"the PUBREL intent", mqttPersistedDrainSeq{Seq: 31, PubRel: true, PI: 5,
-			OwnerNonce: "xxxxxxxxxxxxxxxxxxxxxx"}},
-		{"the packet identifier", mqttPersistedDrainSeq{Seq: 31, PI: 6}},
-		{"the store attempt", mqttPersistedDrainSeq{Seq: 31, PI: 5, Attempt: 2}},
+		{"the subscription identifier", func(pd *mqttPersistedDrain) { pd.SubID = 7 }},
+		{"the granted QoS", func(pd *mqttPersistedDrain) { pd.QoS = 2 }},
+		{"the filter subject", func(pd *mqttPersistedDrain) { pd.Subject = "$MQTT.msgs.other" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			base := mqttPersistedDrainSeq{Seq: 31, PI: 5}
+			base, ours := testPersistedDrain("d-c-dur"), testPersistedDrain("d-c-dur")
+			tc.ours(ours)
 			e := testStageForkedGrant(t, "drain-differ-"+strings.ReplaceAll(tc.name, " ", "-"),
 				func(s *mqttSession) {
 					s.subs = nil
-					testInstallDrain(s, "d/c", testPersistedDrain("d-c-dur", base))
+					testInstallDrain(s, "d/c", base)
 				},
 				func(s *mqttSession) {
 					s.drains, s.drainByDur = nil, nil
-					testInstallDrain(s, "d/c", testPersistedDrain("d-c-dur", tc.ours))
+					testInstallDrain(s, "d/c", ours)
 				}, nil)
 
 			sess := e.reconnect(t)
@@ -856,40 +843,30 @@ func TestForkRepairRefusesTwoDifferingDrains(t *testing.T) {
 			if d == nil {
 				t.Fatal("the survivor's drain must be left in place")
 			}
-			st := d.seqs[31]
-			if st == nil {
-				t.Fatal("the survivor's started delivery must be untouched")
-			}
-			if st.intent != base.owesPubRel() || st.pi != base.PI ||
-				st.attempt != base.Attempt {
-				t.Fatalf("comparing drains by sequence MEMBERSHIP alone would merge two "+
-					"different drains: got intent=%v pi=%d attempt=%d",
-					st.intent, st.pi, st.attempt)
+			if d.subID != base.SubID || d.qos != base.QoS || d.subject != base.Subject {
+				t.Fatalf("comparing drains by their durable alone would merge two different "+
+					"drains: got subID=%d qos=%d subject=%q", d.subID, d.qos, d.subject)
 			}
 		})
 	}
 }
 
-// TestForkRepairReassertsALastClaimCompletion is test 10e: the draining -> absent row, which
+// TestForkRepairReassertsADrainsRetirement is test 10e: the draining -> absent row, which
 // revision 4 of the plan wrongly called unreachable.
 //
-// With the base holding a one-claim drain, our branch finalizing that last claim makes
-// buildPersistedSessionLocked OMIT the now-empty drain — that omission IS the acknowledged
-// completion — while a sibling survivor still equals the base. Kills M9g and M9h.
-func TestForkRepairReassertsALastClaimCompletion(t *testing.T) {
+// With the base holding a drain, our branch retiring it makes buildPersistedSessionLocked OMIT
+// it — that omission IS the retirement — while a sibling survivor still equals the base. Kills M9g
+// and M9h.
+func TestForkRepairReassertsADrainsRetirement(t *testing.T) {
 	t.Parallel()
 	e := testStageForkedGrant(t, "drain-completed",
 		func(s *mqttSession) {
 			s.subs = nil
-			testInstallDrain(s, "d/e", testPersistedDrain("d-e-dur",
-				mqttPersistedDrainSeq{Seq: 41, PI: 8}))
+			testInstallDrain(s, "d/e", testPersistedDrain("d-e-dur"))
 		},
 		func(s *mqttSession) {
-			// The last claim finalized AND its owned retirement transition marked the
-			// object, which is what makes the record omit it. The mark is the authority
-			// for omission — an empty but unmarked drain stays named — so without it this
-			// fixture describes a record it never produces.
-			s.drains["d/e"].seqs[41].claimed = false
+			// Its owned retirement transition marked the object, which is what makes the
+			// record omit it: an unmarked drain stays named.
 			s.drains["d/e"].removalMarked = true
 		}, nil)
 
@@ -911,7 +888,7 @@ func TestForkRepairReassertsALastClaimCompletion(t *testing.T) {
 		t.Fatalf("the reclaim deletes no durable on ANY row, this one included: %v", err)
 	}
 	if d != nil || byDur != nil {
-		t.Fatalf("the acknowledged completion must be re-asserted in BOTH maps: drains=%v byDur=%v", d, byDur)
+		t.Fatalf("the retirement must be re-asserted in BOTH maps: drains=%v byDur=%v", d, byDur)
 	}
 	// The durable is not this reclaim's business either way: on our branch
 	// finishDrainIfEmpty already deleted it after proving its own save.
@@ -919,16 +896,16 @@ func TestForkRepairReassertsALastClaimCompletion(t *testing.T) {
 	ps := sess.buildPersistedSessionLocked()
 	sess.mu.Unlock()
 	if len(ps.Drains) != 0 {
-		t.Fatalf("the record must no longer name the completed drain, got %v", ps.Drains)
+		t.Fatalf("the record must no longer name the retired drain, got %v", ps.Drains)
 	}
 }
 
 // TestForkRepairDrainPresenceAloneRefusesAChange is test 10h, and it is M7a's discriminator.
 //
-// Every side is a shape the ordinary writer authors. The base holds a one-claim drain for a
+// Every side is a shape the ordinary writer authors. The base holds a drain for a
 // removed filter (an acknowledged UNSUBSCRIBE with a started delivery); OURS re-SUBSCRIBEs
-// it, so our record has the filter live; the SURVIVOR instead completed that last claim, so
-// its record omits the drain. Membership and options are equal on base and survivor — both
+// it, so our record has the filter live; the SURVIVOR instead retired that drain, so
+// its record omits it. Membership and options are equal on base and survivor — both
 // absent for that filter — so drain presence is the ONLY discriminator, and the correct code
 // refuses because the survivor made its own grant consequence.
 //
@@ -939,15 +916,14 @@ func TestForkRepairDrainPresenceAloneRefusesAChange(t *testing.T) {
 	e := testStageForkedGrant(t, "drain-shape-only",
 		func(s *mqttSession) {
 			s.subs = nil
-			testInstallDrain(s, "d/h", testPersistedDrain("d-h-dur",
-				mqttPersistedDrainSeq{Seq: 51, PI: 9}))
+			testInstallDrain(s, "d/h", testPersistedDrain("d-h-dur"))
 		},
 		func(s *mqttSession) {
 			s.adoptDrainLocked("d/h")
 			s.subs = map[string]byte{"d/h": 1}
 		},
 		func(ps, parent *mqttPersistedSession) {
-			// The survivor completed the last claim, so its record omits the drain. Its
+			// The survivor retired the drain, so its record omits it. Its
 			// membership and options are identical to the parent's: both absent.
 			ps.Drains = nil
 		})
@@ -967,19 +943,18 @@ func TestForkRepairDrainPresenceAloneRefusesAChange(t *testing.T) {
 	}
 }
 
-// TestForkRepairADifferingStartedSetDoesNotBlockAnAdopt is test 10g, and it is M7b's
+// TestForkRepairADifferingDrainDoesNotBlockAnAdopt is test 10g, and it is M7b's
 // discriminator: putting the persisted drain in the CONFLICT predicate would refuse a repair
 // that is correct.
 //
 // 10a cannot kill M7b, because there the base and the survivor are both live and no drain is
 // ever compared.
-func TestForkRepairADifferingStartedSetDoesNotBlockAnAdopt(t *testing.T) {
+func TestForkRepairADifferingDrainDoesNotBlockAnAdopt(t *testing.T) {
 	t.Parallel()
 	e := testStageForkedGrant(t, "drain-shape-equal",
 		func(s *mqttSession) {
 			s.subs = nil
-			testInstallDrain(s, "d/g", testPersistedDrain("d-g-dur",
-				mqttPersistedDrainSeq{Seq: 61, PI: 1}))
+			testInstallDrain(s, "d/g", testPersistedDrain("d-g-dur"))
 		},
 		func(s *mqttSession) {
 			s.adoptDrainLocked("d/g")
@@ -987,16 +962,15 @@ func TestForkRepairADifferingStartedSetDoesNotBlockAnAdopt(t *testing.T) {
 		},
 		func(ps, parent *mqttPersistedSession) {
 			// Still DRAINING, so the shape is equal to the parent's and no grant decision was
-			// made — but the started set has moved on, which is in-flight accounting both
-			// sides advance independently.
-			ps.Drains = map[string]*mqttPersistedDrain{
-				"d/g": testPersistedDrain("d-g-dur", mqttPersistedDrainSeq{Seq: 62, PI: 2}),
-			}
+			// made — but the drain's own terms differ.
+			moved := testPersistedDrain("d-g-dur")
+			moved.SubID = 7
+			ps.Drains = map[string]*mqttPersistedDrain{"d/g": moved}
 		})
 
 	sess := e.reconnect(t)
 	if _, ok := testSubsOf(t, sess)["d/g"]; !ok {
-		t.Fatal("a started set that differs is not a grant decision, so the re-SUBSCRIBE applies")
+		t.Fatal("drain terms that differ are not a grant decision, so the re-SUBSCRIBE applies")
 	}
 	sess.mu.Lock()
 	cc, stillDraining := sess.cons["d/g"], sess.drains["d/g"]
@@ -1011,9 +985,8 @@ func TestForkRepairADifferingStartedSetDoesNotBlockAnAdopt(t *testing.T) {
 //
 // A drain's durable is not interchangeable with another's: drainByDur is keyed by it,
 // in-flight registers correlate through the durable they were created under, drain recovery
-// queries that durable's consumer state, and completion deletes it. Re-pointing would
-// evaluate our started sequences against another consumer's ack state and eventually delete
-// the wrong durable.
+// queries that durable's consumer state, and retirement deletes it. Re-pointing would
+// eventually delete the wrong durable.
 //
 // 10a cannot expose this, because there the survivor equals the base in identity too.
 func TestForkRepairAReassertedDrainKeepsItsOwnDurable(t *testing.T) {
@@ -1026,8 +999,7 @@ func TestForkRepairAReassertedDrainKeepsItsOwnDurable(t *testing.T) {
 		func(s *mqttSession) {
 			s.subs = nil
 			delete(s.cons, "d/i")
-			testInstallDrain(s, "d/i", testPersistedDrain("d-i-A",
-				mqttPersistedDrainSeq{Seq: 71, PI: 2}))
+			testInstallDrain(s, "d/i", testPersistedDrain("d-i-A"))
 		},
 		func(ps, parent *mqttPersistedSession) {
 			// The survivor holds a LIVE consumer for the same sid, on a different durable.
@@ -1045,9 +1017,6 @@ func TestForkRepairAReassertedDrainKeepsItsOwnDurable(t *testing.T) {
 	}
 	if !indexed {
 		t.Fatal("drainByDur must be keyed by the drain's own durable")
-	}
-	if st := d.seqs[71]; st == nil || st.pi != 2 {
-		t.Fatalf("the started sequences belong to that durable, got %+v", st)
 	}
 	sess.mu.Lock()
 	byB, liveB := sess.drainByDur["d-i-B"], sess.cons["d/i"]
@@ -1815,8 +1784,8 @@ func TestForkRepairRepairSaveLandedRotates(t *testing.T) {
 // discriminator for M7c and M9d.
 //
 // A "foo/#" filter drains BOTH sids, and each completes on its own. The refusal is therefore
-// per sid: the main sid's drains differ, so it is refused, while the companion's acknowledged
-// completion is still re-asserted. Comparing drains by sequence MEMBERSHIP alone (M7c), or
+// per sid: the main sid's drains differ, so it is refused, while the companion's
+// retirement is still re-asserted. Comparing drains by durable alone (M7c), or
 // applying the differing row instead of refusing it (M9d), both make the main sid's drain
 // change hands — which 10d cannot see, because there "equal so do nothing" and "differing so
 // refuse" leave the survivor's drain identical either way.
@@ -1829,19 +1798,13 @@ func TestForkRepairMultiLevelDrainsTransitionIndependently(t *testing.T) {
 	e := testStageForkedGrant(t, "ml-drains",
 		func(s *mqttSession) {
 			s.subs = nil
-			testInstallDrain(s, main, testPersistedDrain("mld-main",
-				mqttPersistedDrainSeq{Seq: 91, PI: 7}))
-			testInstallDrain(s, companion, testPersistedDrain("mld-fwc",
-				mqttPersistedDrainSeq{Seq: 92, PI: 8}))
+			testInstallDrain(s, main, testPersistedDrain("mld-main"))
+			testInstallDrain(s, companion, testPersistedDrain("mld-fwc"))
 		},
 		func(s *mqttSession) {
-			// The main sid's exchange reached PUBREC here; the companion's last claim
-			// completed AND its owned retirement transition marked it, which is what makes
-			// our record omit that drain entirely. The mark is the authority for omission,
-			// so clearing the claim alone would leave the companion still named and this
-			// fixture would never reach the state it is describing.
-			s.drains[main].seqs[91].intent = true
-			s.drains[companion].seqs[92].claimed = false
+			// The main sid drains under other terms here; the companion's owned retirement
+			// transition marked it, which is what makes our record omit that drain entirely.
+			s.drains[main].subID = 7
 			s.drains[companion].removalMarked = true
 		}, nil)
 
@@ -1850,14 +1813,14 @@ func TestForkRepairMultiLevelDrainsTransitionIndependently(t *testing.T) {
 	if mainDrain == nil || !indexed {
 		t.Fatal("the main sid's drain differs, so it is refused and the survivor's stays")
 	}
-	if st := mainDrain.seqs[91]; st == nil || st.intent {
-		t.Fatalf("a differing drain is left to the survivor VERBATIM, not merged: got %+v", st)
+	if mainDrain.subID != 0 {
+		t.Fatalf("a differing drain is left to the survivor VERBATIM, not merged: got %d", mainDrain.subID)
 	}
 	sess.mu.Lock()
 	companionDrain := sess.drains[companion]
 	sess.mu.Unlock()
 	if companionDrain != nil {
-		t.Fatal("the refusal is PER SID: the companion's acknowledged completion must still " +
+		t.Fatal("the refusal is PER SID: the companion's retirement must still " +
 			"be re-asserted, because a multi-level filter's two sids complete independently")
 	}
 }
@@ -2024,108 +1987,6 @@ func TestForkRepairRefusesToMergeOverAnUnreadableSurvivor(t *testing.T) {
 	if got := testSubsOf(t, second)["u/a"]; !got.present || got.qos != 1 {
 		t.Fatalf("the re-driven pass against a readable sibling must merge the retained "+
 			"capsule: got %+v", got)
-	}
-}
-
-// TestForkRepairRefusesAFilterWithAQuarantinedSid is round 18's second HIGH finding, and it
-// is the SAME property as the processSubs preflight at the OTHER caller of
-// adoptDrainLocked.
-//
-// Repair mutated sess.subs and the option maps first, then adopted per sid and DISCARDED
-// adoptDrainLocked's refusal. For a wildcard with a usable main drain and a quarantined
-// companion that reported the filter applied, having adopted the main drain while the
-// companion refused — and the accept save then persists the live membership and consumer
-// but no longer the adopted drain's Started obligations. Exactly the partial adoption the
-// processSubs preflight exists to prevent, reached through the other door.
-//
-// The whole change is refused, which is the right disposition because a half-applied filter
-// loses obligations PERMANENTLY while a refused one loses only the candidate change. It is
-// NOT a convergence, and saying so was wrong: mergeForkedGrantLocked records the filter as a
-// conflict and completes, so after the accept save the capsule no longer authorizes that
-// merge and no resume retries it. See
-// TestForkRepairRefusedFilterIsCountedAsAConflictAndTheMergeCompletes.
-func TestForkRepairRefusesAFilterWithAQuarantinedSid(t *testing.T) {
-	t.Parallel()
-	const filter = "q.>"
-	companion := filter[:len(filter)-2] + mqttMultiLevelSidSuffix
-
-	// Built by hand rather than through the fork fixture, because the state under test is
-	// one the fixture's own reconnect cannot leave behind: our record has to describe the
-	// filter as LIVE (the adopt row) while the session still HOLDS both drains in memory.
-	// A PUBLISH-phase claim, deliberately: issue #96's widened hold makes every past-PUBREC
-	// intent hold its sid, so the valid claimed intent this fixture used to carry would now
-	// be held for its OWN reason and the companion would prove nothing. The subject is
-	// wildcard atomicity, so the main drain must be genuinely unheld.
-	usable := mqttDrainFromPersisted(testPersistedDrain("q-main-dur",
-		mqttPersistedDrainSeq{Seq: 21, PI: 4}))
-	quarantined := mqttDrainFromPersisted(testPersistedDrain("q-comp-dur",
-		// Past PUBREC with NO identifier: quarantined on restore.
-		mqttPersistedDrainSeq{Seq: 22, PubRel: true, PI: 0,
-			OwnerNonce: "xxxxxxxxxxxxxxxxxxxxxx"}))
-	if usable == nil || quarantined == nil {
-		t.Fatal("both drains must restore")
-	}
-	sess := &mqttSession{
-		drains:     map[string]*mqttDrain{filter: usable, companion: quarantined},
-		drainByDur: map[string]*mqttDrain{"q-main-dur": usable, "q-comp-dur": quarantined},
-		subs:       map[string]byte{},
-	}
-
-	// The premise both ways: the main sid is usable and adoptable, the companion is not.
-	// Without this a refusal proves nothing about which sid caused it.
-	sess.mu.Lock()
-	mainUsable := sess.drainSidHoldLocked(filter) == mqttDrainNotHeld
-	compQuarantined := sess.drainSidHoldLocked(companion) == mqttDrainHeldUnusableIdentity
-	sess.mu.Unlock()
-	if !mainUsable {
-		t.Fatal("the main drain must be USABLE, or a refusal proves nothing about the companion")
-	}
-	if !compQuarantined {
-		t.Fatal("the companion must be QUARANTINED")
-	}
-
-	// Our side says the filter is LIVE on both sids — the re-SUBSCRIBE-over-a-drain row
-	// that adopts.
-	ours := &mqttGrantEntry{
-		mqttGrantTerms: mqttGrantTerms{present: true, qos: 1},
-		sids: map[string]mqttSidState{
-			filter:    {con: testConsumerConfig("q-main-dur")},
-			companion: {con: testConsumerConfig("q-comp-dur")},
-		},
-	}
-	survivor := &mqttGrantEntry{
-		sids: map[string]mqttSidState{
-			filter:    {drain: testPersistedDrain("q-main-dur")},
-			companion: {drain: testPersistedDrain("q-comp-dur")},
-		},
-	}
-
-	sess.mu.Lock()
-	applied := sess.applyGrantChangeLocked(mqttGrantChange{filter: filter, ours: ours}, survivor)
-	// Nothing moved: both drains still own their sids, no consumer was installed for
-	// either, and the filter is not in the membership map. That last one is the assertion
-	// the defect failed — repair mutated membership FIRST, so the accept save would then
-	// persist a live filter whose drain obligations it no longer carries.
-	stillMain, stillComp := sess.drains[filter], sess.drains[companion]
-	_, mainLive := sess.cons[filter]
-	_, compLive := sess.cons[companion]
-	_, inSubs := sess.subs[filter]
-	sess.mu.Unlock()
-
-	if applied {
-		t.Error("a filter with a quarantined sid must be REFUSED as a whole")
-	}
-	if stillMain != usable {
-		t.Errorf("the refused repair adopted the main drain away: %v", stillMain)
-	}
-	if stillComp != quarantined {
-		t.Errorf("the refused repair moved the companion drain: %v", stillComp)
-	}
-	if mainLive || compLive {
-		t.Errorf("a refused repair must install NO consumer, got main=%v comp=%v", mainLive, compLive)
-	}
-	if inSubs {
-		t.Error("a refused repair must not leave the filter in the membership map")
 	}
 }
 
@@ -2372,13 +2233,15 @@ func TestForkRepairChecksTheRouteAfterAPartlyRefusedChange(t *testing.T) {
 		func(s *mqttSession) {
 			s.subs = map[string]byte{filter: 1}
 			s.cons = map[string]*ConsumerConfig{main: testConsumerConfig("ml-ck-main")}
-			testInstallDrain(s, companion, testPersistedDrain("ml-ck-fwc", mqttPersistedDrainSeq{Seq: 31, PI: 5}))
+			testInstallDrain(s, companion, testPersistedDrain("ml-ck-fwc"))
 		},
 		func(s *mqttSession) {
 			s.subs = nil
 			delete(s.cons, main)
 			s.drains, s.drainByDur = nil, nil
-			testInstallDrain(s, companion, testPersistedDrain("ml-ck-fwc", mqttPersistedDrainSeq{Seq: 31, PI: 6}))
+			moved := testPersistedDrain("ml-ck-fwc")
+			moved.SubID = 7
+			testInstallDrain(s, companion, moved)
 		}, nil)
 	e.sess.mu.Lock()
 	gen := e.sess.gen

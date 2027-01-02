@@ -12,8 +12,6 @@ type mqttDisposalRecoveryHold struct {
 	walk     uint64
 	seq      uint64
 	entry    *mqttPending
-	drain    *mqttDrain
-	floor    *drainSeq // only a claim this apply added; definite failure undoes it
 	deny     bool
 	saved    bool
 }
@@ -50,7 +48,6 @@ func (sess *mqttSession) prepareDisposalRecovery(c *client, rv mqttRecoveredInfl
 		return nil, needed
 	}
 	old.busy = true
-	d := sess.drainByDur[key.dur]
 	sess.mu.Unlock()
 	keep := false
 	defer func() {
@@ -69,36 +66,34 @@ func (sess *mqttSession) prepareDisposalRecovery(c *client, rv mqttRecoveredInfl
 		rerr == nil && xerr == nil && msg != nil && msg.Sequence == rv.seq) {
 		return nil, needed
 	}
-	h := &mqttDisposalRecoveryHold{previous: old, c: c, walk: walk, seq: rv.seq, drain: d}
+	h := &mqttDisposalRecoveryHold{previous: old, c: c, walk: walk, seq: rv.seq}
 	next = &mqttDisposal{sess: sess, srv: old.srv, key: key, recovery: h}
-	if d == nil {
-		// The ordinary delivery guard's fresh decision, from B's snapshot and
-		// the exact stored payload. Neither A's reason nor A's tenure is copied.
-		source, err := sess.jsa.loadMsg(mqttStreamName, key.seq)
-		if err != nil || source == nil || !strings.HasPrefix(source.Subject, mqttStreamSubjectPrefix) {
+	// The ordinary delivery guard's fresh decision, from B's snapshot and
+	// the exact stored payload. Neither A's reason nor A's tenure is copied.
+	source, err := sess.jsa.loadMsg(mqttStreamName, key.seq)
+	if err != nil || source == nil || !strings.HasPrefix(source.Subject, mqttStreamSubjectPrefix) {
+		return nil, needed
+	}
+	// THE QUEUE IS THE DELIVERY'S (7a). The authorization decision skips queue-scoped denies
+	// for an empty queue, so a shared source must be judged under its group's queue, derived
+	// from the validated durable; an unparseable shared durable decides nothing.
+	queue, qok := mqttDeliveryQueueOf(key.dur)
+	if !qok {
+		return nil, needed
+	}
+	switch c.checkSubDeliveryVerdict(strings.TrimPrefix(source.Subject, mqttStreamSubjectPrefix), queue) {
+	case mqttSubDeliverAllow:
+	case mqttSubDeliverDenied:
+		h.deny = true
+		next.evidence = mqttDenyEvidence{Gen: ent.Gen, Tenure: ent.Tenure,
+			Subject: key.subject, Nonce: key.nonce, Lin: key.lin, PI: key.pi,
+			Dur: key.dur, Seq: key.seq, Reason: mqttAbandonReasonACLDeny, Reply: r.SourceAckReply}
+		if !next.evidence.complete() {
 			return nil, needed
 		}
-		// THE QUEUE IS THE DELIVERY'S (7a). The authorization decision skips queue-scoped denies
-		// for an empty queue, so a shared source must be judged under its group's queue, derived
-		// from the validated durable; an unparseable shared durable decides nothing.
-		queue, qok := mqttDeliveryQueueOf(key.dur)
-		if !qok {
-			return nil, needed
-		}
-		switch c.checkSubDeliveryVerdict(strings.TrimPrefix(source.Subject, mqttStreamSubjectPrefix), queue) {
-		case mqttSubDeliverAllow:
-		case mqttSubDeliverDenied:
-			h.deny = true
-			next.evidence = mqttDenyEvidence{Gen: ent.Gen, Tenure: ent.Tenure,
-				Subject: key.subject, Nonce: key.nonce, Lin: key.lin, PI: key.pi,
-				Dur: key.dur, Seq: key.seq, Reason: mqttAbandonReasonACLDeny, Reply: r.SourceAckReply}
-			if !next.evidence.complete() {
-				return nil, needed
-			}
-			next.reply = r.SourceAckReply
-		default:
-			return nil, needed
-		}
+		next.reply = r.SourceAckReply
+	default:
+		return nil, needed
 	}
 	keep = true
 	return next, needed
@@ -126,27 +121,11 @@ func (sess *mqttSession) applyDisposalRecoveryLocked(w *mqttDisposal) bool {
 		p.jsDur != w.key.dur || p.sseq != w.key.seq || p.qos != w.key.qos ||
 		p.regSeq != h.seq || p.regForeign || p.markerOpaque || p.regPending || p.regCancelled ||
 		p.sendNonce != _EMPTY_ || sess.sendTransmissionOpenLocked(w.key.pi) ||
-		sess.pendingPubRel[w.key.pi] != nil || !sess.cpending.records(w.key.dur, w.key.seq, w.key.pi) ||
-		sess.drainByDur[w.key.dur] != h.drain {
+		sess.pendingPubRel[w.key.pi] != nil || !sess.cpending.records(w.key.dur, w.key.seq, w.key.pi) {
 		return false
 	}
 	h.entry = p
 	return sess.installDisposalInstanceLocked(w) == w
-}
-
-// Only enrolFloorClaimsLocked receives this explicit, frame-local capability.
-// Ordinary callbacks and other claim callers never receive an exemption.
-func (sess *mqttSession) disposalRecoveryFloorLocked(pi uint16, candidates []*mqttDisposal) bool {
-	for _, w := range candidates {
-		h := w.recovery
-		if h != nil && !h.deny && h.drain != nil && w.key.pi == pi &&
-			sess.disposalCurrentLocked(w) && len(sess.disposalsByPI[pi]) == 1 &&
-			h.c == sess.c && h.walk == sess.inflightApplyCompletedWalk &&
-			h.walk == sess.inflightWalks && h.entry == sess.pendingPublish[pi] {
-			return true
-		}
-	}
-	return false
 }
 
 func (sess *mqttSession) disposalRecoveryPauseLocked(stage string, old, next *mqttDisposal) {
@@ -178,12 +157,7 @@ func (sess *mqttSession) saveDisposalRecovery(c *client, tok recordTx) error {
 		if !sess.disposalCurrentLocked(w) {
 			continue
 		}
-		h := w.recovery
-		if outcome == saveDefinitelyFailed && h.floor != nil && h.drain.seqs[w.key.seq] == h.floor {
-			delete(h.drain.seqs, w.key.seq)
-			h.floor = nil
-		}
-		h.saved = outcome == saveLanded
+		w.recovery.saved = outcome == saveLanded
 	}
 	sess.mu.Unlock()
 	if outcome != saveLanded {

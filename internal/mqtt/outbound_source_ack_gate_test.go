@@ -244,7 +244,7 @@ func TestExchangeDecoderRefusesAMalformedSharedAcq(t *testing.T) {
 func TestSharedRegisterExchangePairRequiresTheExactAcq(t *testing.T) {
 	ref := testValidSharedAcq()
 	sharedReg := &mqttInflightRecord{Dur: mqttSharedDurableOf(ref), Seq: 9, PI: 7, QoS: 1}
-	plainReg := &mqttInflightRecord{Dur: "abc_def", Seq: 9, PI: 7, QoS: 1}
+	retainedReg := &mqttInflightRecord{Payload: mqttNewInflightNonce(), Digest: "digest", PI: 7, QoS: 1}
 	other := ref
 	other.Inc = 5
 	for _, tc := range []struct {
@@ -256,8 +256,8 @@ func TestSharedRegisterExchangePairRequiresTheExactAcq(t *testing.T) {
 		{"shared register, its exact acquisition", sharedReg, &ref, true},
 		{"shared register, no acquisition", sharedReg, nil, false},
 		{"shared register, another incarnation", sharedReg, &other, false},
-		{"plain register, no acquisition", plainReg, nil, true},
-		{"plain register, an acquisition", plainReg, &ref, false},
+		{"retained register, no acquisition", retainedReg, nil, true},
+		{"retained register, an acquisition", retainedReg, &ref, false},
 	} {
 		err := mqttCheckSharedAcqPair(tc.reg, testSharedPairExchange(tc.ref))
 		if (err == nil) != tc.ok {

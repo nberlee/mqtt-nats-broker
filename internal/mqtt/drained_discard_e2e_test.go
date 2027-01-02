@@ -224,7 +224,12 @@ func (rig *testDrainedDiscardRig) requireConverged() {
 func (sess *mqttSession) drainOf(dur string) *mqttDrain {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	return sess.drainForDurableLocked(dur)
+	for _, d := range sess.drains {
+		if d.cc.Durable == dur {
+			return d
+		}
+	}
+	return nil
 }
 
 // The end of the discarded delivery cannot be recorded, and its source is offered again at every AckWait

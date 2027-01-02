@@ -135,21 +135,18 @@ func TestAnAbortIsFencedByItsGenerationsPhase(t *testing.T) {
 	}
 }
 
-// The authority-free hold release is fenced by terminal state (issue #133): over a resource that
-// lists no hold of an ended exchange and a duty already terminal — the state retirement's
-// prerequisites leave — the composer emits no batch at all. Composer-level, isolated from the
-// boundary: the transition seam counts what reaches the writer.
-func TestNoHoldReleaseIsComposedFromRetiredState(t *testing.T) {
-	e, done := testNewEnv(t, "terminal-fence-holds")
+// The authority-free duty resolution is fenced by terminal state (issue #133): over an ended exchange
+// whose duty is already terminal, the state retirement's prerequisites leave, the composer emits no batch
+// at all. Composer-level, isolated from the boundary: the transition seam counts what reaches the writer.
+func TestNoDutyResolutionIsComposedFromRetiredState(t *testing.T) {
+	e, done := testNewEnv(t, "terminal-fence-duties")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 	nonce := mqttNewInflightNonce()
-	x := &mqttOutboundExchange{
+	x := testPaired(&mqttOutboundExchange{
 		ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: nonce, PI: 7, QoS: 1,
 		Phase: mqttExchangeTerminal, AdmitTxn: "txn-adm", Tenure: auth.Tenure,
-		Holds: []mqttExchangeHold{{Inc: "inc-src", Role: mqttRoleSourceReplay}},
-	}
+	})
 	resolved := testDuty(e, 1, mqttDutyExchange, nonce, mqttDutyTerminal)
 	testPlantNewDuty(t, e, resolved)
 	sent := 0
@@ -157,11 +154,11 @@ func TestNoHoldReleaseIsComposedFromRetiredState(t *testing.T) {
 		sent++
 		return send()
 	})
-	_, err := e.asm.jsa.releaseHoldsOnce(e.id, e.epoch, testGen, auth,
-		map[string]*mqttOutboundExchange{nonce: x}, []string{nonce},
+	err := e.asm.jsa.resolveExchangeDutiesOnce(e.id, e.epoch, testGen, auth,
+		map[string]*mqttOutboundExchange{nonce: x},
 		[]mqttSweptDuty{{Ord: 1, Entry: resolved}}, mqttNewInflightNonce())
 	if sent != 0 {
-		t.Fatalf("a hold release was composed from retired state (%d batch(es) sent, err %v)", sent, err)
+		t.Fatalf("a duty resolution was composed from retired state (%d batch(es) sent, err %v)", sent, err)
 	}
 }
 

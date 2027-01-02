@@ -153,7 +153,7 @@ func absentLoad(string) (*mqttInflightRecord, *StoredMsg, error) { return nil, n
 
 func presentRecord(pi uint16, nonce string) *mqttInflightRecord {
 	return freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_abc", Seq: 41, QoS: 2, Nonce: nonce,
+		State: mqttInflightPublish, PI: pi, Dur: testSharedSrcDur, Seq: 41, QoS: 1, Nonce: nonce,
 	})
 }
 
@@ -743,7 +743,7 @@ func TestMQTTMarkInflightRegisterCancelledClassifiesEveryArm(t *testing.T) {
 			name: "an already-cancelled record of ours is ALREADY SET",
 			load: func(sub string) (*mqttInflightRecord, *StoredMsg, error) {
 				r := presentRecord(pi, ourNonce)
-				r.Dur, r.Seq, r.Cancelled = "$MQTT_abc", 500, true
+				r.Dur, r.Seq, r.Cancelled = testSharedSrcDur, 500, true
 				testRegisterSourceReply(r)
 				return r, &StoredMsg{Sequence: 6, Subject: sub}, nil
 			},
@@ -754,7 +754,7 @@ func TestMQTTMarkInflightRegisterCancelledClassifiesEveryArm(t *testing.T) {
 			name: "a readable foreign exchange is SUPERSEDED",
 			load: func(sub string) (*mqttInflightRecord, *StoredMsg, error) {
 				r := presentRecord(pi, mqttNewInflightNonce())
-				r.Dur, r.Seq = "$MQTT_abc", 500
+				r.Dur, r.Seq = testSharedSrcDur, 500
 				testRegisterSourceReply(r)
 				return r, &StoredMsg{Sequence: 7, Subject: sub}, nil
 			},
@@ -765,7 +765,7 @@ func TestMQTTMarkInflightRegisterCancelledClassifiesEveryArm(t *testing.T) {
 			name: "a landed CAS is STORED",
 			load: func(sub string) (*mqttInflightRecord, *StoredMsg, error) {
 				r := presentRecord(pi, ourNonce)
-				r.Dur, r.Seq = "$MQTT_abc", 500
+				r.Dur, r.Seq = testSharedSrcDur, 500
 				testRegisterSourceReply(r)
 				return r, &StoredMsg{Sequence: 8, Subject: sub}, nil
 			},
@@ -797,7 +797,7 @@ func TestMQTTMarkInflightRegisterCancelledClassifiesEveryArm(t *testing.T) {
 			// TestWithdrawCancellationTombstoneEndsTheObligation (evidence standing) and
 			// TestCancellationWithoutEvidenceStoresTheStandaloneTombstone (none).
 			rig.sess.jsa = nil
-			got, _ := rig.sess.markInflightRegisterCancelled(nil, pi, "$MQTT_abc", 500, 8, ourNonce, mqttTestLicence(rig.sess, nil))
+			got, _ := rig.sess.markInflightRegisterCancelled(nil, pi, testSharedSrcDur, 500, 8, ourNonce, mqttTestLicence(rig.sess, nil))
 			if got != tc.want {
 				t.Fatalf("outcome = %v, want %v: %s", got, tc.want, tc.why)
 			}

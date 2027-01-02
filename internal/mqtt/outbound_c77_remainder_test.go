@@ -84,10 +84,10 @@ func TestConsult77DisplacedWindow(t *testing.T) {
 			testUnitCFailedRecovery(t, f, "C77 displaced inventory failure")
 			beforeSubmissions := submissions.Load()
 
-			d := addTestDrain(sess, "c77-source", old.key.dur, "f092.source", 1, nil)
+			d := addTestDrain(sess, "c77-source", old.key.dur, "f092.source", 1)
 			otherDur := sess.idHash + "_c77_other"
 			otherSeq, otherReply := e.publishOfferedSource(t, otherDur)
-			otherDrain := addTestDrain(sess, "c77-other", otherDur, "f092.source", 1, nil)
+			otherDrain := addTestDrain(sess, "c77-other", otherDur, "f092.source", 1)
 			notified, dispatched := 0, 0
 			sess.mu.Lock()
 			sess.testDisposalNotify = func(w *mqttDisposal) {
@@ -122,7 +122,7 @@ func TestConsult77DisplacedWindow(t *testing.T) {
 			}
 			testUnitCNoSourceAck(t, f, func() { sess.finishDrainIfEmpty(e.c, d) })
 			sess.mu.Lock()
-			retained := sess.drains["c77-source"] == d && !d.removalMarked && !d.retired && len(d.seqs) == 0
+			retained := sess.drains["c77-source"] == d && !d.removalMarked && !d.retired
 			d.staged, otherDrain.staged = true, true
 			sess.rollbackStagedDrains()
 			rolledBack := sess.drainByDur[old.key.dur] == nil && sess.cons["c77-source"] == d.cc

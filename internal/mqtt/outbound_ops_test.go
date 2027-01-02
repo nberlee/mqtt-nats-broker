@@ -28,7 +28,7 @@ import (
 // member of its own.
 
 // TestOperationsCarryOneObligationEndToEnd walks a whole obligation through the surface
-// and nothing else: claim, finalize, admit, advance, release, authorize, complete.
+// and nothing else: claim, finalize, admit, advance, resolve, authorize, complete.
 //
 // If any step needed a hand-composed transition the surface would be incomplete, and the
 // first converted caller would reach for the transition struct — which is the escape hatch
@@ -42,23 +42,19 @@ func TestOperationsCarryOneObligationEndToEnd(t *testing.T) {
 	// (1)-(2) ACCEPT AND BIND, the one route to a serving authority (issue #133).
 	e.claim(t, nil, 0, "txn-claim", testGen, "tenure-1")
 
-	// (3) PROVISION the backing resource and ADMIT against it, both through the surface.
-	// The fixture plants nothing: a lifecycle test that wrote the resource itself would be
-	// demonstrating a surface that cannot actually carry one.
+	// (3) PROVISION a consumer resource and ADMIT a shared delivery, both through the surface.
+	// The fixture plants no record of either: a lifecycle test that wrote one itself would be
+	// demonstrating a surface that cannot actually carry it.
 	if _, err := jsa.opProvisionResource(e.id, e.epoch, "txn-prov", "op-prov",
 		testGen, "tenure-1", "inc-src", "$MQTT_src", mqttResourceSourceConsumer); err != nil {
 		t.Fatalf("provisioning the backing resource was refused: %v", err)
 	}
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	src := e.sharedSource(t, testGen)
+	reg := testSourceRegister(7, mqttSharedDurableOf(src.Acq), 1)
 	if _, err := jsa.opAdmitPublish(&mqttAdmitPublishRequest{
 		ID: e.id, Epoch: e.epoch, Txn: "txn-adm", Op: "op-adm",
 		Gen: testGen, Tenure: "tenure-1",
-		Register: reg, Deps: []mqttAdmitDependency{
-			{Inc: "inc-src", Role: mqttRoleSourceReplay},
-		},
+		Register: reg, Shared: src,
 	}); err != nil {
 		t.Fatalf("admitting the publish was refused: %v", err)
 	}
@@ -75,37 +71,16 @@ func TestOperationsCarryOneObligationEndToEnd(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("the resource does not load back: %v", rerr)
 	}
-	if len(res.Deps) != 1 || res.Deps[0].Nonce != reg.Lin {
-		t.Fatalf("the admission did not take its named edge: %v", res.Deps)
+	if len(res.Deps) != 0 {
+		t.Fatalf("a shared admission took an edge on a consumer resource: %v", res.Deps)
 	}
 
-	// While the obligation stands, its hold refuses the authorization.
-	if _, err := jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-early-auth", "op-auth",
-		testGen, "inc-src"); err == nil {
-		t.Fatalf("a deletion was authorized while an obligation still named the resource")
-	}
-
-	// (4) ADVANCE, reading the exchange as it stands. The PUBACK's terminal advance is the ending, and
-	// it leaves the hold release-owed (issue #107 7c-lc).
+	// (4) ADVANCE, reading the exchange as it stands: the PUBACK's terminal advance is the ending, and
+	// (5) RESOLVE the delivery duty it leaves pending. Then (6) AUTHORIZE, (7) COMPLETE.
 	if _, err := testAdvanceLive(t, jsa, e.id, e.epoch, testGen, reg.Lin, mqttExchangeTerminal); err != nil {
 		t.Fatalf("advancing to the ending was refused: %v", err)
 	}
-
-	// (5) THE RELEASE-HOLDS BATCH RELEASES THE OWED HOLD, so nothing names the resource; and no
-	// other release door exists for it. Then (6) AUTHORIZE, (7) COMPLETE.
-	if res, _, _ := jsa.loadOutboundResource(e.id, e.epoch, testGen, "inc-src"); res == nil || len(res.Deps) != 1 {
-		t.Fatalf("the terminal advance did not leave its hold owed: %+v", res)
-	}
-	testReleaseOwed(t, e, reg.Lin)
-	if res, _, _ := jsa.loadOutboundResource(e.id, e.epoch, testGen, "inc-src"); res == nil || len(res.Deps) != 0 {
-		t.Fatalf("the release did not release the owed hold: %+v", res)
-	}
-	if _, err := jsa.opReleaseDependency(e.id, e.epoch, "txn-rel", "op-rel",
-		testGen, "inc-src", mqttResourceEdge{
-			Nonce: reg.Lin, Role: mqttRoleSourceReplay,
-		}); err == nil {
-		t.Fatalf("a hold was released again after the ending had released it")
-	}
+	testResolve(t, e, reg.Lin)
 	// SEAL BEFORE DISPOSING. The resource was provisioned through the surface, so its record
 	// says nothing yet about whether the durable exists; the authorization below requires that
 	// settled, and this is the act that settles it.

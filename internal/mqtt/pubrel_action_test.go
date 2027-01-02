@@ -466,7 +466,6 @@ func TestCompletedExchangeLeavesNoPublishEntry(t *testing.T) {
 	_, pubLeft := e.sess.pendingPublish[pi]
 	_, relLeft := e.sess.pendingPubRel[pi]
 	mapsLeft := len(e.sess.cpending)
-	retirementsLeft := len(e.sess.srcAckOwed)
 	e.sess.mu.Unlock()
 	// The custody dispatcher releases the identifier after the exchange ends, off this thread.
 	waitFor(t, "the custody ledger to release the identifier", func() bool {
@@ -487,9 +486,6 @@ func TestCompletedExchangeLeavesNoPublishEntry(t *testing.T) {
 	}
 	if mapsLeft != 0 {
 		t.Errorf("the completed exchange left %d source mapping(s) behind", mapsLeft)
-	}
-	if retirementsLeft != 0 {
-		t.Errorf("the completed exchange left %d source retirement(s) behind", retirementsLeft)
 	}
 	if after != 0 {
 		t.Errorf("the completed exchange still charges %d against Receive Maximum", after)

@@ -334,8 +334,8 @@ func (sess *mqttSession) releaseFastFence(durs []string) {
 
 // wakeFastHeldDrains is the retirement trigger of a drain fast state kept alive: once nothing of
 // the fast path names its durable any more (the last settlement ended, the last Fast Hold or
-// restored allocation went), an empty committed drain over it is finished like any drain whose last
-// claim completed (finishDrainIfEmpty), so its reference and consumer do not outlive the obligation.
+// restored allocation went), a committed drain over it is finished (finishDrainIfEmpty), so its
+// reference and consumer do not outlive the obligation.
 //
 // Session lock NOT held on entry.
 func (sess *mqttSession) wakeFastHeldDrains() {
@@ -348,7 +348,7 @@ func (sess *mqttSession) wakeFastHeldDrains() {
 		// first one's unconfirmed omission mark as a landed one (finishDrainIfEmpty).
 		for _, d := range sess.drains {
 			if d == nil || d.cc == nil || d.staged || d.retired || d.removalMarked || d.fastWaking ||
-				!d.retirable() || sess.durableRestrictedLocked(d.cc.Durable) {
+				sess.durableRestrictedLocked(d.cc.Durable) {
 				continue
 			}
 			d.fastWaking = true
