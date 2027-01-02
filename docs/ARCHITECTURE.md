@@ -4428,7 +4428,8 @@ and the source would be acknowledged on a proof that is not atomic.
   351 instead of 5514 on three. With one write, which a floor could not fence, it was 786
   and 600. At QoS 1 the difference did not exceed the spread between runs.
 - **What one member reaches.** A shared QoS 2 backlog of 200 was delivered at 5.1
-  messages per second on one replica and 32 on three.
+  messages per second on one replica and 32 on three
+  ([issue #350](https://github.com/nberlee/mqtt-nats-broker/issues/350)).
 
 | Deliveries per second | One at a time | Eight at a time |
 |---|---|---|

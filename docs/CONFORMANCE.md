@@ -2041,6 +2041,17 @@ a local NVMe disk, removing only that sync (the open fix PR
 one subscriber from 47.7 to 212.2 msg/s and shared-subscription QoS 1 from 120.8 to
 424.1 msg/s.
 
+Shared QoS 2 reaches one member at 6.2 msg/s standalone and 45.7 on R3 for a burst of 200,
+and at 6.3 and 38.2 for 1,000, with 98 to 127 JetStream requests per delivery
+([issue #350](https://github.com/nberlee/mqtt-nats-broker/issues/350)).
+Measured 2027-01-02 at e2d29ea4 (one machine, embedded JetStream on local disk at the
+server's default `sync_interval`; medians of three, every message delivered once and in
+publish order). The member is away while the burst is published, and the clock runs from
+before its CONNECT until every exchange is settled. One message at a time to a connected
+member, stored in JetStream directly and so without the publisher's side of MQTT, took
+74 ms standalone and 19 ms on R3 from that publish to the member's PUBLISH, and 168 and
+53 ms to its PUBCOMP (medians).
+
 The measurements that follow, unless they name a shared subscription, drove ordinary
 deliveries while those were register-backed too. They stand for the register-backed path,
 not for the fast path or the window.
@@ -2123,8 +2134,9 @@ QoS levels. This broker **intends** that per-(Topic, QoS) order on every path: e
 topic-filter+QoS stream rides a single ordered carrier (one core-NATS subscription for QoS
 0, one JetStream push consumer for QoS 1 and 2) on a single dispatch goroutine. That
 carrier is ordered only while no delivery is abandoned and re-offered: later messages wait
-for the re-offer, for at most an AckWait ("Publish order across withheld offers holds for
-an AckWait"), but those already allocated when the delivery was abandoned (the rest of its
+for the re-offer, for at most an AckWait and not on a shared subscription ("Publish order
+across withheld offers holds for an AckWait"), but those already allocated when the
+delivery was abandoned (the rest of its
 batch) reach the client first. So does every later message when a delivery was admitted
 and its send then gave up (a store failure, a lost response): nothing waits for that one,
 and it is sent an AckWait later. An admission or a send defeated only by stale
@@ -2607,6 +2619,17 @@ Residuals:
   meanwhile. A resume's restored delivery asks for its own re-offer at once (the
   redelivery hint), so later offers wait an AckWait behind it only when its checkpoint
   entry recorded no delivery sequence or the hint goes unanswered.
+
+  **On a shared subscription nothing waits for a withheld offer**, because its re-offer
+  can go to another member. A member at its Receive Maximum, or with 1,024 PUBLISHes
+  unanswered, can be sent later messages of its group ahead of a withheld one that comes
+  back to it. Nothing is lost or sent twice by it. Measured at QoS 2 with a Receive
+  Maximum of 16 and a backlog of 200 for the only member (2027-01-02, one run each): 41
+  messages came after a later one standalone and 54 on R3, by up to 32 places. QoS 1
+  withholds the same way and was not measured. MQTT 5.0 requires the order of an Ordered
+  Topic for non-shared subscriptions only ([MQTT-4.6.0-6]). For QoS 2 the gap is part of
+  [issue #350](https://github.com/nberlee/mqtt-nats-broker/issues/350); for QoS 1 it is
+  accepted.
 - **Retained-message deliveries are covered across a restart, and so is the identifier**
   ([issue #107](https://github.com/nberlee/mqtt-nats-broker/issues/107) 7c): restored from
   their own copy (DUP when possibly sent) under the ledger's identifier. What
