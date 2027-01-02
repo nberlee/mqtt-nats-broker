@@ -17,7 +17,6 @@ package mqtt
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 )
 
@@ -35,28 +34,24 @@ import (
 //
 // A COUNT CAN BE DRAINED BY TRANSITIONS THAT ENDED NOTHING. "One fewer" is an assertion; a
 // caller stepping it down one at a time reaches zero with every obligation still outstanding,
-// and then authorizes deleting the consumer those obligations would be redelivered from. A NAMED edge can be removed only by proving THAT
-// obligation reached its end, and only once, because the second attempt names something the
-// list no longer holds.
+// and then authorizes deleting the copy those obligations would be replayed from. A NAMED edge can be
+// removed only by proving THAT obligation reached its end, and only once, because the second attempt
+// names something the list no longer holds.
 func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	e, done := testNewEnv(t, "f105-res-boundary")
 	defer done()
 
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-
-	// TWO obligations depend on the source consumer.
-	a := testAdmitOn(t, e, "txn-adm-1", 7, "inc-src")
-	b := testAdmitOn(t, e, "txn-adm-2", 8, "inc-src")
-	held, heldSeq := testBoundaryLoadResource(t, e, "inc-src")
-	if len(held.Deps) != 2 {
-		t.Fatalf("the source consumer is needed by %v, want both obligations", held.Deps)
+	// TWO obligations, each depending on the copy it replays.
+	a, incA := testAdmitStored(t, e, "a", 7, 1)
+	b, incB := testAdmitStored(t, e, "b", 8, 1)
+	held, heldSeq := testBoundaryLoadResource(t, e, incA)
+	if len(held.Deps) != 1 || held.Deps[0].Nonce != a {
+		t.Fatalf("the copy's resource is needed by %v, want its obligation %q", held.Deps, a)
 	}
 
-	// (1) A PREMATURE RELEASE IS REFUSED. Neither exchange has ended.
-	if err := testReleaseDependency(t, e, "inc-src", a, "txn-early"); err == nil {
-		t.Fatalf("a dependency was released while its obligation was still outstanding")
-	}
+	// (1) A PREMATURE RELEASE IS REFUSED. The exchange has not ended.
+	testRequireRefusal(t, testReleaseDependency(t, e, incA, a, "txn-early"), "has not ended")
 
 	// (2) AN ASSERTED ZERO IS REFUSED — the shape the count-only version admitted, and the
 	// shape a caller reaches by writing the body directly rather than through a helper.
@@ -82,12 +77,12 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 			Life: mqttLifeOf(al.rec),
 		},
 		Extra: []mqttTransitionMember{{
-			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
+			subj:   mqttResourceSubject(getHash(e.id), testGen, incA),
 			expect: heldSeq, body: body,
 		}},
 	}
 	if _, cerr := e.asm.jsa.commitAuthorityTransition(sneak); cerr == nil {
-		t.Fatalf("a deletion was authorized by dropping two live obligations from the list")
+		t.Fatalf("a deletion was authorized by dropping a live obligation from the list")
 	}
 
 	// (3) AN EDGE MAY NOT BE ASSERTED EITHER. Adding a name this transition does not admit
@@ -95,7 +90,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	al = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	inflated := *held
 	inflated.Deps = append(append([]mqttResourceEdge{}, held.Deps...),
-		mqttResourceEdge{Nonce: mqttNewInflightNonce(), Role: mqttRoleSourceReplay})
+		mqttResourceEdge{Nonce: mqttNewInflightNonce(), Role: mqttRoleRetainedMaterial})
 	ibody, _ := json.Marshal(&inflated)
 	pin := &mqttAuthorityTransition{
 		Attempt: &mqttTransitionAttempt{
@@ -110,7 +105,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 			Life: mqttLifeOf(al.rec),
 		},
 		Extra: []mqttTransitionMember{{
-			subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
+			subj:   mqttResourceSubject(getHash(e.id), testGen, incA),
 			expect: heldSeq, body: ibody,
 		}},
 	}
@@ -118,56 +113,36 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 		t.Fatalf("a dependency was asserted for an obligation this transition does not admit")
 	}
 
-	// (4) FINISH ONE OBLIGATION, and only its edge goes (issue #107 7c-lc): the terminal advance leaves
-	// a's hold release-owed, and a release-holds batch over a's stored ending releases it and
-	// nothing else.
+	// (4) FINISH ONE OBLIGATION, and only its edge may go. The other one's ending is nobody's to assert.
 	testFinishExchange(t, e, a)
-	if err := testReleaseDependency(t, e, "inc-src", b, "txn-wrong"); err == nil {
-		t.Fatalf("finishing one obligation released another obligation's dependency")
-	}
-	// NO OTHER RELEASE DOOR. A standalone dependency release of a hold edge is refused whatever
-	// the stored phase says: only release-holds releases an acknowledgement ending's holds.
-	if err := testReleaseDependency(t, e, "inc-src", a, "txn-rel-a2"); err == nil {
-		t.Fatalf("a finished obligation's hold was released by a dependency release, after its ending")
-	}
-	if _, err := e.asm.jsa.opReleaseHolds(e.id, e.epoch, testGen, []string{a, b}, nil,
-		mqttNewInflightNonce(), nil); err != nil {
-		t.Fatalf("releasing the finished obligation's hold: %v", err)
-	}
+	testRequireRefusal(t, testReleaseDependency(t, e, incB, b, "txn-wrong"), "has not ended")
 
-	// (5) The resource is still not authorizable: the second obligation stands.
-	cur, curSeq0 := testBoundaryLoadResource(t, e, "inc-src")
-	if len(cur.Deps) != 1 || cur.Deps[0].Nonce != b {
-		t.Fatalf("the source consumer is needed by %v, want only the outstanding obligation", cur.Deps)
+	// (5) The ending alone released nothing, and the resource is not authorizable while its edge stands.
+	testSealCopy(t, e, incA)
+	cur, curSeq := testBoundaryLoadResource(t, e, incA)
+	if len(cur.Deps) != 1 || cur.Deps[0].Nonce != a {
+		t.Fatalf("the copy's resource is needed by %v, want the ended obligation until it is released", cur.Deps)
 	}
 	al = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if _, aerr := mqttAuthorizeDeletionTransition(al.rec, al.seq, "txn-auth-early", "op-auth",
-		cur, curSeq0); aerr == nil {
-		t.Fatalf("a deletion was authorized while an obligation still needs the resource")
+		cur, curSeq); aerr == nil {
+		t.Fatalf("a deletion was authorized while the resource still lists an obligation")
 	}
 
-	// (6) Finish the second: its ending leaves the last edge release-owed, the release-holds batch
-	// releases it (issue #107 7c-lc), and only then does the authorization win.
-	testFinishExchange(t, e, b)
-	testReleaseOwed(t, e, b)
-	last, curSeq := testBoundaryLoadResource(t, e, "inc-src")
-	if len(last.Deps) != 0 {
-		t.Fatalf("the second obligation's ending did not release the last edge: %v", last.Deps)
+	// (6) The ended obligation's edge is released ONCE, and only then does the authorization win.
+	if err := testReleaseDependency(t, e, incA, a, "txn-rel-a"); err != nil {
+		t.Fatalf("releasing the finished obligation's dependency: %v", err)
 	}
-	_ = curSeq
-	// A source consumer is retired on a route's disposal decision, and its authorization retires
-	// its name in the same batch: through the paired production operation (issue #107 7c-lc).
-	al = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-	if _, derr := e.asm.jsa.opRequestDisposal(&mqttRequestDisposalRequest{
-		ID: e.id, Epoch: e.epoch, Txn: "txn-disp", Gen: testGen, Inc: "inc-src",
-		Reason: mqttDisposalUnsubscribed, Entitlement: mqttOutboundEntitlement{Gen: al.rec.Gen, Tenure: al.rec.Tenure},
-	}); derr != nil {
-		t.Fatalf("disposing of the released consumer was refused: %v", derr)
+	if err := testReleaseDependency(t, e, incA, a, "txn-rel-a2"); err == nil {
+		t.Fatalf("one obligation's dependency was released twice")
 	}
-	if _, cerr := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-auth", testGen, "inc-src"); cerr != nil {
-		t.Fatalf("authorizing the disposed, released consumer was refused: %v", cerr)
+	if last, _ := testBoundaryLoadResource(t, e, incA); len(last.Deps) != 0 {
+		t.Fatalf("the release did not remove the last edge: %v", last.Deps)
 	}
-	done2, doneSeq := testBoundaryLoadResource(t, e, "inc-src")
+	if _, cerr := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-auth", testGen, incA); cerr != nil {
+		t.Fatalf("authorizing the sealed, released copy was refused: %v", cerr)
+	}
+	done2, doneSeq := testBoundaryLoadResource(t, e, incA)
 	if !mqttResourceDeletable(done2) {
 		t.Fatalf("the resource is not deletable after a won authorization: state %d", done2.State)
 	}
@@ -176,7 +151,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 	for name, mutate := range map[string]func(r *mqttOutboundResource){
 		"adding a dependency after authorization": func(r *mqttOutboundResource) {
 			r.Deps = []mqttResourceEdge{{
-				Nonce: mqttNewInflightNonce(), Role: mqttRoleSourceReplay,
+				Nonce: mqttNewInflightNonce(), Role: mqttRoleRetainedMaterial,
 			}}
 		},
 		"dropping the dependent list entirely": func(r *mqttOutboundResource) {
@@ -206,7 +181,7 @@ func TestResourceReleaseMustProveTheObligationEnded(t *testing.T) {
 				Life: mqttLifeOf(al.rec),
 			},
 			Extra: []mqttTransitionMember{{
-				subj:   mqttResourceSubject(getHash(e.id), testGen, "inc-src"),
+				subj:   mqttResourceSubject(getHash(e.id), testGen, incA),
 				expect: doneSeq, body: mbody,
 			}},
 		}
@@ -229,99 +204,4 @@ func testBoundaryLoadResource(t *testing.T, e *testOutboundEnv, inc string) (*mq
 		t.Fatalf("decoding resource %q: %v", inc, derr)
 	}
 	return r, msg.Sequence
-}
-
-// TestAdmissionRequiresLiveOwnedName is the step-1 illegal boundary (issue #107 §5.1 point 3,
-// Codex consult 11): admitting a dependency on a name-governed consumer (source/PUBREL)
-// requires its name-ownership record to stand LIVE and be owned by exactly this incarnation.
-// A missing, RETIRED, or foreign-owned name refuses the admission. The dependency edge alone
-// must never license depending on a consumer a retirement may already have spent — otherwise a
-// teardown could delete the consumer that carries this obligation's PUBREC evidence.
-func TestAdmissionRequiresLiveOwnedName(t *testing.T) {
-	plantSource := func(t *testing.T, e *testOutboundEnv, inc string) {
-		t.Helper()
-		r := &mqttOutboundResource{
-			ID: e.id, Epoch: e.epoch, Gen: testGen, Inc: inc,
-			Kind: mqttResourceSourceConsumer, Name: "$MQTT_" + inc, State: mqttResourceLive,
-			Prov: mqttProvisioningSealed, Deps: []mqttResourceEdge{}, ProvTenure: "prov-t0",
-		}
-		b, _ := json.Marshal(r)
-		msg, hdr := mqttFrameBatchWrite(0, b, _EMPTY_, 0, false)
-		if _, err := e.asm.jsa.storeMsg(mqttResourceSubject(getHash(e.id), testGen, inc), hdr, msg); err != nil {
-			t.Fatalf("planting source resource %q: %v", inc, err)
-		}
-	}
-	plantOwn := func(t *testing.T, e *testOutboundEnv, name string, state mqttNameOwnState, ownerInc string) {
-		t.Helper()
-		o := &mqttNameOwnership{
-			ID: e.id, Epoch: e.epoch, Stream: mqttOwnedStreamMsgs, Name: name, State: state,
-			OwnerGen: testGen, OwnerInc: ownerInc,
-		}
-		b, _ := json.Marshal(o)
-		msg, hdr := mqttFrameBatchWrite(0, b, _EMPTY_, 0, false)
-		if _, err := e.asm.jsa.storeMsg(mqttNameOwnershipSubject(mqttOwnedStreamMsgs, name), hdr, msg); err != nil {
-			t.Fatalf("planting ownership for %q: %v", name, err)
-		}
-	}
-	admit := func(t *testing.T, e *testOutboundEnv, inc string) error {
-		t.Helper()
-		reg := freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		})
-		al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-		if al.status != mqttOutboundValid {
-			t.Fatalf("the authority does not load back: status %v", al.status)
-		}
-		_, err := e.asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
-			ID: e.id, Epoch: e.epoch, Txn: "txn-adm", Op: "op-adm",
-			Gen: al.rec.Gen, Tenure: al.rec.Tenure, Register: reg,
-			Deps: []mqttAdmitDependency{{Inc: inc, Role: mqttRoleSourceReplay}},
-		})
-		return err
-	}
-
-	t.Run("a missing owner refuses the admission", func(t *testing.T) {
-		e, done := testNewEnv(t, "f105-own-missing")
-		defer done()
-		e.bootstrap(t, "txn-1")
-		plantSource(t, e, "inc-src") // resource only; NO ownership record
-		err := admit(t, e, "inc-src")
-		if err == nil {
-			t.Fatal("an admission against a consumer with no name-ownership record was accepted")
-		}
-		if !strings.Contains(err.Error(), "no name-ownership record stands") {
-			t.Fatalf("refused for the wrong reason: %v", err)
-		}
-	})
-
-	t.Run("a retired owner refuses the admission", func(t *testing.T) {
-		e, done := testNewEnv(t, "f105-own-retired")
-		defer done()
-		e.bootstrap(t, "txn-1")
-		plantSource(t, e, "inc-src")
-		plantOwn(t, e, "$MQTT_inc-src", mqttNameOwnRetired, "inc-src") // spent name
-		err := admit(t, e, "inc-src")
-		if err == nil {
-			t.Fatal("an admission against a RETIRED name was accepted")
-		}
-		if !strings.Contains(err.Error(), "not LIVE") {
-			t.Fatalf("refused for the wrong reason: %v", err)
-		}
-	})
-
-	t.Run("a foreign-owned name refuses the admission", func(t *testing.T) {
-		e, done := testNewEnv(t, "f105-own-foreign")
-		defer done()
-		e.bootstrap(t, "txn-1")
-		plantSource(t, e, "inc-src")
-		plantOwn(t, e, "$MQTT_inc-src", mqttNameOwnLive, "other-inc") // LIVE but a different owner
-		err := admit(t, e, "inc-src")
-		if err == nil {
-			t.Fatal("an admission against a name owned by another incarnation was accepted")
-		}
-		if !strings.Contains(err.Error(), "owned by incarnation") {
-			t.Fatalf("refused for the wrong reason: %v", err)
-		}
-	})
 }

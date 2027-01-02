@@ -173,7 +173,7 @@ func TestWithdrawProvenUnsentDisposalEndsTheObligation(t *testing.T) {
 	t.Parallel()
 	// An ordinary obligation is QoS 2 (an ordinary QoS 1 delivery takes no register).
 	f := testWithdrawAdmitted(t, "withdraw-drop-q2", 1)
-	if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), false, nil).removed == nil {
+	if f.e.sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(f.e.sess, nil), nil).removed == nil {
 		t.Fatal("the disposal found no entry to remove")
 	}
 	f.requireWithdrawnAndGone(t)
@@ -193,7 +193,7 @@ func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 	}
 	s.e.sess.drainPublishAction(s.e.c, s.tok)
 	s.tok.actionHeld = false
-	if s.e.sess.dropProvenUnsentEntryFor(s.pi, nil, mqttTestLicence(s.e.sess, nil), false, nil).removed == nil {
+	if s.e.sess.dropProvenUnsentEntryFor(s.pi, nil, mqttTestLicence(s.e.sess, nil), nil).removed == nil {
 		t.Fatal("the oversize disposal found no entry")
 	}
 	f.requireWithdrawnAndGone(t)
@@ -201,8 +201,8 @@ func TestWithdrawOversizeAfterTheDrainEndsTheObligation(t *testing.T) {
 
 // T3 (both door entrances). The gated entrance (reapRegisterWithVerdictGated, used by the
 // teardown's verdict reap and deleteInflightRegisterFor) and the loaded entrance
-// (reapObservedRegister / reapLoadedRegister, used by admission's reaps and directly by the drain
-// finalizer's releaseBoundInflightRegister) both end the obligation first.
+// (reapObservedRegister / reapLoadedRegister, used by admission's reaps) both end the obligation
+// first.
 //
 // Mutation M3: the step present only in reapRegisterGatedOutcome -> the loaded case fails.
 func TestWithdrawAtBothDoorEntrances(t *testing.T) {

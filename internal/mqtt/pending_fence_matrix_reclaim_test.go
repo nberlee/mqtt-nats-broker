@@ -22,8 +22,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // T36 rows 18, 18b, 18c and 18d (issue #90 plan rev 20, WP3 rule 6): the exclusion-reclaim
@@ -122,7 +120,7 @@ func newT36Reclaim(t *testing.T, clientID string) *t36Reclaim {
 	// SERVED, on its connection: the pass disposes of a serving-generation fence only behind an
 	// authority advance under that connection's licence (issue #121), and a connectionless object keeps it.
 	e.sess.c = e.c
-	r := &t36Reclaim{t: t, e: e, dur: e.sess.idHash + "_" + nuid.Next(), sseq: 10,
+	r := &t36Reclaim{t: t, e: e, dur: testSharedSrcDur, sseq: 10,
 		failSeq: map[uint64]bool{}, failOnce: map[uint64]int{}, failLoad: map[string]bool{}, names: map[string]string{},
 		loadsOf: map[string]int{}}
 	r.installSeams(e.sess)
@@ -316,7 +314,7 @@ func (r *t36Reclaim) present(subject string) bool {
 func t36Row18FiniteFailureFenceRetry(t *testing.T) {
 	e := testNewInflightEnv(t, "f088-t36-18")
 	e.acceptUnderServingAuthority(t)
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := testSharedSrcDur
 	e.sess.mu.Lock()
 	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()

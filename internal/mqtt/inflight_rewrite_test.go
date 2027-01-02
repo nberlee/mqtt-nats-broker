@@ -743,12 +743,6 @@ func TestMQTTInflightSendHoldsAreReadThroughOneAPI(t *testing.T) {
 		// Which action's turn a PUBCOMP takes: the live one on its own exchange. It orders two writers
 		// and answers nothing about the identifier's reservation.
 		"mqttSession.localActionOnExchangeLocked": {},
-		// The owner of a live PUBCOMP debt for a PUBREL POSSIBLY EMITTED (issue #118): the lineage
-		// release's question, which discounts an open attempt that has not entered its write. It
-		// is not "is this identifier reserved" — the open unit still reserves it.
-		"mqttSession.pubCompEmittableOwnerLocked": {},
-		// The open PUBREL attempt's write-entry fact, set behind the exact token (issue #118).
-		"mqttSession.markPubRelEnteredLocked": {},
 		// The acknowledged exchange's IDENTIFIER hold (issue #100, holistic review round 1, finding
 		// 5): one opener, installed in the untrack's own critical section, and one nonce-guarded
 		// release, called when the terminal cleanup is confirmed. Both MUTATE a hold; neither

@@ -199,7 +199,7 @@ func TestUnitCRecoveryRouting(t *testing.T) {
 					}
 				}
 				incomplete := e.sess.piSpaceIncomplete
-				suppressed := e.sess.sourceRetiredLocked(r.Dur, r.Seq) ||
+				suppressed := e.sess.sourceEndingHeldLocked(r.Dur, r.Seq) ||
 					e.sess.terminalSourceHeldLocked(r.Dur, r.Seq) || e.sess.disposalSourceLocked(r.Dur, r.Seq)
 				holds, charges := e.sess.custody.holdsPI(f.pi), e.sess.custody.chargesPI(f.pi)
 				e.sess.mu.Unlock()

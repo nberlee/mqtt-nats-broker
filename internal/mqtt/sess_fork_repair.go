@@ -232,8 +232,8 @@ func mqttFilterForSid(sid string) string {
 // kept here is copied and every consumer config cloned.
 //
 // Sourcing from the record also gets one rule for free: buildPersistedSessionLocked omits a
-// drain that claims NOTHING, deliberately, so finishDrainIfEmpty can delete its durable
-// with no further write. A record-sourced snapshot therefore never carries a zero-claim
+// drain whose retirement marked it, deliberately, so finishDrainIfEmpty can delete its durable
+// with no further write. A record-sourced snapshot therefore never carries a retiring
 // drain, and no reclaim can re-assert a reference to a durable whose deletion was already
 // licensed. A memory-sourced one would.
 func mqttGrantFromRecord(ps *mqttPersistedSession) *mqttGrantSnap {
@@ -335,33 +335,21 @@ func mqttCloneConsumerConfig(cc *ConsumerConfig) *ConsumerConfig {
 	return &out
 }
 
-// mqttClonePersistedDrain deep-copies a persisted drain, its consumer config and its
-// started set included.
+// mqttClonePersistedDrain deep-copies a persisted drain, its consumer config included.
 func mqttClonePersistedDrain(pd *mqttPersistedDrain) *mqttPersistedDrain {
 	if pd == nil {
 		return nil
 	}
 	out := *pd
 	out.Cons = mqttCloneConsumerConfig(pd.Cons)
-	if pd.Started != nil {
-		out.Started = append([]mqttPersistedDrainSeq(nil), pd.Started...)
-	}
 	return &out
 }
 
 // mqttPersistedDrainsEqual compares two persisted drains.
 //
-// The started set is compared ORDER-INDEPENDENTLY, keyed by Seq, over every
-// mqttPersistedDrainSeq field: startedSeqs builds its slice by ranging a map
-// (unsub_drain.go), so slice order carries no meaning and a positional comparison would
-// report differences that do not exist. Every field of an entry is persisted protocol state
-// — PubRel/PI are the QoS 2 second phase's intent, Attempt its store generation, OwnerNonce
-// the exchange the intent names — so "same sequences" is not "same drain".
-//
 // The consumer config is compared by DURABLE only, which is the same line the grant
-// predicate draws: the durable is the drain's identity, inseparable from its started
-// sequences, while the rest of the config is implementation state a reconciliation may have
-// rewritten with no MQTT decision behind it.
+// predicate draws: the durable is the drain's identity, while the rest of the config is
+// implementation state a reconciliation may have rewritten with no MQTT decision behind it.
 func mqttPersistedDrainsEqual(a, b *mqttPersistedDrain) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
@@ -370,26 +358,7 @@ func mqttPersistedDrainsEqual(a, b *mqttPersistedDrain) bool {
 		a.RAP != b.RAP || a.SubID != b.SubID {
 		return false
 	}
-	if mqttDrainDurable(a) != mqttDrainDurable(b) {
-		return false
-	}
-	if len(a.Started) != len(b.Started) {
-		return false
-	}
-	if len(a.Started) == 0 {
-		return true
-	}
-	bySeq := make(map[uint64]mqttPersistedDrainSeq, len(b.Started))
-	for _, s := range b.Started {
-		bySeq[s.Seq] = s
-	}
-	for _, s := range a.Started {
-		o, ok := bySeq[s.Seq]
-		if !ok || o != s {
-			return false
-		}
-	}
-	return true
+	return mqttDrainDurable(a) == mqttDrainDurable(b)
 }
 
 // mqttForkConDurable is the durable of a sid's live consumer, or empty.
@@ -1102,11 +1071,11 @@ func (sess *mqttSession) mergeForkedGrantLocked(g *mqttForkedGrant, survivor *mq
 // drained sid has no membership on either side" is false: a drained sid can carry a QoS 0
 // membership, which is what a downgrade that converts its consumer leaves. Scoping that to
 // the refused row is also false, and a review round supplied the counterexample — a base
-// with a QoS 0 membership and a drain holding two claims, our branch unsubscribing (dropping
-// membership, keeping the drain) while the survivor completes one claim and keeps
+// with a QoS 0 membership and a drain, our branch unsubscribing (dropping
+// membership, keeping the drain) while the survivor re-stages the drain under other terms and keeps
 // membership. mqttSurvivorDecidedGrant permits the repair, because membership, options and
 // drain PRESENCE all still equal the base; this function then applies the membership change
-// before the per-sid step refuses the differing started sets. So that row really can
+// before the per-sid step refuses the differing drains. So that row really can
 // accompany a membership change, and the reason refusing one sid is safe is the granularity
 // above rather than an absence of membership.
 //
@@ -1123,11 +1092,10 @@ func (sess *mqttSession) mergeForkedGrantLocked(g *mqttForkedGrant, survivor *mq
 // from whichever config the session holds.
 //
 // A resulting DRAIN always keeps its OWN persisted Cons. A drain's durable is not
-// interchangeable with another's: drainByDur is keyed by it, in-flight registers correlate
-// through the durable they were created under, drain recovery queries that durable's
-// consumer state, and restoration subscribes to — and completion deletes — that same
-// durable. Re-pointing our drain's Cons at a survivor's live durable would evaluate our
-// started sequences against another consumer's ack state, orphan our registers and
+// interchangeable with another's: drainByDur is keyed by it, the deliveries that still need the
+// consumer name it, drain recovery queries that durable's consumer state, and restoration
+// subscribes to — and completion deletes — that same durable. Re-pointing our drain's Cons at a
+// survivor's live durable would ask another consumer whether our deliveries are settled and
 // eventually delete the wrong durable.
 //
 // Nothing here deletes a DURABLE, on any row. An unreferenced consumer is the orphan
@@ -1136,52 +1104,6 @@ func (sess *mqttSession) mergeForkedGrantLocked(g *mqttForkedGrant, survivor *mq
 // sess.mu must be held.
 func (sess *mqttSession) applyGrantChangeLocked(ch mqttGrantChange, survivor *mqttGrantEntry) bool {
 	sids := mqttSidsOf(survivor, ch.ours)
-
-	// A HELD drain refuses the WHOLE FILTER, checked BEFORE any membership, option,
-	// consumer or drain is touched — the same property processSubs applies, at the second
-	// caller of it.
-	//
-	// This was a fail-open path a review round found, and the shape is worth naming: the
-	// quarantine was enforced where the FIRST caller of adoptDrainLocked lives, and this is
-	// the second. Repair mutated sess.subs and the option maps first, then adopted per sid
-	// and DISCARDED adoptDrainLocked's refusal — so for a wildcard with a usable main drain
-	// and a quarantined companion it reported the filter applied, having adopted the main
-	// drain while the companion refused. The accept save then persists the live membership
-	// and consumer but no longer the adopted drain's Started obligations. That is exactly
-	// the partial adoption the processSubs preflight exists to prevent, reached through the
-	// other door.
-	//
-	// THE TWO HOLDS REFUSE DIFFERENT ROWS, and issue #96's review rounds cost two revisions to
-	// get this right. An unusable identity refuses EVERY row, unchanged: nothing may act on
-	// it and nothing may take its place, so even a drop is refused. A past-PUBREC intent
-	// refuses only the rows that DESTROY the drain, which against the transition table below
-	// is exactly `live` (adoption erases it) and `absent` (the drop erases it); the two
-	// draining->draining rows preserve the survivor's drain either way and are left alone.
-	// An outstanding register release (a restored release request) refuses the same two
-	// rows: adoption or the drop would take the claim its release is recorded against.
-	//
-	// The `absent` row is NOT exempt, and an earlier revision's reasoning that it is — "our
-	// record's omission IS the acknowledged completion" — is refuted by this file's own
-	// terms. mqttSurvivorDecidedGrant compares drain PRESENCE via shape(), never the
-	// sequences or their intents; the header above disclaims that the survivor descended
-	// from our baseline at all; and our omission can equally come from recoverDrains pruning
-	// a source it proved absent rather than from any completion. So the omission proves
-	// nothing about the survivor's obligations, and dropping its maps destroys evidence.
-	//
-	// Refusing the whole change is the conservative direction, and its cost is stated in
-	// docs/CONFORMANCE.md rather than claimed away: the merge counts this filter as a
-	// conflict and completes, so the refusal is NOT retried once the accept save lands.
-	for sid := range sids {
-		switch sess.drainSidHoldLocked(sid) {
-		case mqttDrainHeldUnusableIdentity:
-			return false
-		case mqttDrainHeldPastPubRecIntent, mqttDrainHeldReleaseOutstanding:
-			switch ch.ours.sidState(sid).kind() {
-			case mqttSidLive, mqttSidAbsent:
-				return false
-			}
-		}
-	}
 
 	terms := ch.ours.terms()
 	if terms.present {
@@ -1271,40 +1193,24 @@ func (sess *mqttSession) applyGrantSidLocked(sid string, survivor, ours mqttSidS
 		case mqttSidLive:
 			// The re-SUBSCRIBE-over-a-drain case. adoptDrainLocked is a pure sess.mu
 			// transition that moves drains[sid] to cons[sid] keeping the durable; written
-			// by hand, cons and drains end up both populated. It does not transfer the
-			// started obligations, which the later durable scans re-establish.
+			// by hand, cons and drains end up both populated.
 			//
-			// Its return is deliberately NOT treated as a refusal, and getting that wrong
-			// is instructive. adoptDrainLocked returns false for TWO different facts:
-			// "quarantined" and "there is no drain here to adopt". The second is benign and
-			// reachable on this row — the SURVIVOR's record says draining, which says
-			// nothing about whether our own resume restored a drain for that sid — so
-			// refusing the whole change on it would abandon a repair for a state that is
-			// merely absent. The quarantine is handled by the filter-wide preflight above,
-			// before anything is mutated, which is where a refusal can still be honoured
-			// atomically. A mutation confirmed the check here was unreachable.
+			// Its return is deliberately NOT treated as a refusal: false here means there is no drain to
+			// adopt. The SURVIVOR's record says draining, which says nothing about whether our own resume
+			// restored a drain for that sid, and refusing the whole change on it would abandon a repair
+			// for a state that is merely absent.
 			sess.adoptDrainLocked(sid)
 		case mqttSidAbsent:
-			// Our record's omission is the acknowledged completion of the last claim on OUR
-			// branch, and this drops only the two map entries, never a durable.
-			//
-			// It is NOT evidence about the SURVIVOR's obligations, which is why a HELD sid
-			// refuses this row in the preflight above: mqttSurvivorDecidedGrant compares
-			// drain PRESENCE only, and our own omission can come from recoverDrains pruning
-			// a source it proved absent rather than from any completion. Nor does reaching
-			// here establish that our branch's durable was disposed of: retirement now
-			// CONFIRMS its delete, but this row is not retirement — it drops the two map
-			// entries and issues nothing — so the durable is left for the orphan sweep.
+			// Our record's omission is OUR branch's retirement of the drain, and this drops only the two
+			// map entries, never a durable. Reaching here does not establish that our branch's durable
+			// was disposed of, so the durable is left for the orphan sweep.
 			if d := sess.drains[sid]; d != nil {
 				sess.dropDrainLocked(d)
 			}
 		case mqttSidDrainingKind:
 			if !mqttPersistedDrainsEqual(survivor.drain, ours.drain) {
-				// REFUSED, and the residual is stated in docs/CONFORMANCE.md: the CLAIMS are
-				// safe either way — the base was already draining, a committed drain adds no
-				// fresh claims and completion only removes them, so the survivor still names
-				// everything it says is owed — but a per-sequence PROGRESSION our branch
-				// acknowledged and the survivor's did not is not repaired.
+				// REFUSED, and the residual is stated in docs/CONFORMANCE.md: two branches that
+				// state different terms for one drain are not reconciled, and the survivor's stand.
 				return false
 			}
 		}

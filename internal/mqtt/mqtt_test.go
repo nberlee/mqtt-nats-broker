@@ -6386,10 +6386,8 @@ func testMQTTSendSubOnly(t testing.TB, pi uint16, c net.Conn, filters []*mqttFil
 // PUBLISH that arrives first.
 //
 // Whether a delivery started inside the packet reaches the wire at all is NOT determined:
-// a re-staged downgrade withdraws a registration that is still pending, so the same
-// message is transmitted on one run and cancelled before transmission on another. Both are
-// correct, and both leave the assertion this test makes — the nonce in the packet's own
-// membership-removal write — unchanged, so the reader must not demand either.
+// the same message is transmitted on one run and withdrawn before transmission on another. Both
+// are correct, so the reader must not demand either.
 func testMQTTReadSubAckTolerantOfPubs(t testing.TB, c net.Conn, r *mqttReader, pi uint16) []byte {
 	t.Helper()
 	var codes []byte

@@ -38,8 +38,8 @@
 // outgoing DUP flag is derived from the marker's absence and nothing else (issue #76). From
 // allocation until confirmation the pending entry carries regPending, and a regPending
 // entry is not sendable by anyone: a concurrent redelivery of the same sequence returns
-// identifier 0 (AckWait re-offers it), resendPendingRedelivery does not NAK it, and
-// stageDrain does not enrol it. A definite store failure untracks the identifier and
+// identifier 0 (AckWait re-offers it), and resendPendingRedelivery does not NAK
+// it. A definite store failure untracks the identifier and
 // sends nothing, which is safe precisely because nothing else could have sent it. An
 // ambiguous store is resolved by RE-READING the subject and matching the nonce,
 // never by the shape of the response.
@@ -220,7 +220,7 @@ type mqttInflightRecord struct {
 	// release, deletion and capacity free CASes on the whole triple. Nothing else in the
 	// record can play this role: Nonce is per-ALLOCATION, Lin is per-OBLIGATION,
 	// beginSendLocked's send nonce is process-local, ActionToken is erased by a drain, and
-	// the slot's stream sequence also moves for custody writes and retirement marks, so
+	// the slot's stream sequence also moves for custody writes, so
 	// evidence keyed on it goes stale spuriously.
 	//
 	// THE BINDING RULE IS WHAT MAKES IT SOUND, and omitting it reopens the hole: an
@@ -395,12 +395,11 @@ type mqttRecoveredInflightReg struct {
 	// cleanup — a routing decision, NOT a restatement of what the source cache says.
 	//
 	// The distinction is the whole point and it is load-bearing. The classify loop assigns
-	// this only at a site every exclusion has already had its chance to divert the record:
-	// a pure cancellation, a drain-AMBIGUOUS source, a drain-OWNED record and a retirement each continue BEFORE
-	// the assignment. So the zero value means "not routed to source cleanup", and a
-	// drain-owned register carries it even over a source the cache calls complete. Reading
-	// the cache directly at the consume arm instead would delete every one of those
-	// exclusions silently, which is exactly the defect this field was reshaped to prevent
+	// this, and a pending fence, an unsupported shape, a self-contained record and a terminal
+	// slot are each diverted BEFORE that loop. So the zero value means "not routed to source
+	// cleanup", and a record assembled on any other path carries it even over a source the
+	// cache calls complete. Reading the cache directly at the consume arm instead would lose
+	// that silently, which is exactly the defect this field was reshaped to prevent
 	// (issue #104 plan review).
 	//
 	// Which of the two routed values it holds still matters downstream. Source
@@ -1122,90 +1121,6 @@ func (as *mqttAccountSessionManager) deleteInflightRegister(seq uint64) {
 	_ = as.jsa.deleteMsg(mqttSessStreamName, seq, false)
 }
 
-// mqttDrainRegObservation is one claimed drain entry a scan found AMBIGUOUS: the entry it is
-// about, by identity, so apply installs the flag only on the entry the scan saw.
-type mqttDrainRegObservation struct {
-	dur string
-	seq uint64
-	st  *drainSeq
-}
-
-// computeDrainRegisterStateLocked is the recomputation's READ half: which keys come out owned and
-// which ambiguous, and the observations applyDrainRegisterStateLocked would install. It writes
-// NOTHING (issue #107 7b): the resume walk classifies with it before apply and installs only once
-// apply has proven the walk still serves, because regAmbiguous gates drain finalization.
-//
-// sess.mu must be held.
-func (sess *mqttSession) computeDrainRegisterStateLocked(
-	drainRegs map[string][]mqttRecoveredInflightReg) (owned, ambiguous map[string]bool, obs []mqttDrainRegObservation) {
-
-	owned, ambiguous = make(map[string]bool), make(map[string]bool)
-	for key, group := range drainRegs {
-		fr := group[0]
-		if mqttRefuseSourcelessRecordAtOrdinarySink(fr.rec) {
-			continue
-		}
-		d := sess.drainByDur[fr.rec.Dur]
-		if d == nil {
-			continue
-		}
-		st := d.seqs[fr.rec.Seq]
-		if st == nil || !st.claimed {
-			continue
-		}
-		o := mqttDrainRegObservation{dur: fr.rec.Dur, seq: fr.rec.Seq, st: st}
-		if len(group) > 1 {
-			// More than one register names this delivery, on different identifiers. Record
-			// the AMBIGUITY explicitly: an absent register sequence used to be the whole
-			// signal, and the drain's release then read that absence as "nothing to do" and
-			// finalized anyway.
-			ambiguous[key] = true
-			obs = append(obs, o)
-			continue
-		}
-		// A SINGLETON is only unambiguous if it is the identifier this drain entry
-		// addresses. Review of issue #38 found the gap: with duplicates on PI A and PI B, if A
-		// vanishes the next scan sees a singleton B and would clear ambiguity — while the
-		// release still addresses A, finds it absent, reads AlreadyGone, and lets the claim
-		// and the consumer go while B survives as a phantom holding a Receive Maximum slot.
-		//
-		// So a singleton on a DIFFERENT identifier stays ambiguous. It is not that the
-		// register is unknown; it is that this entry cannot say which identifier the client
-		// holds, which is the same fact the duplicate case records.
-		if fr.rec.PI != st.pi {
-			ambiguous[key] = true
-			obs = append(obs, o)
-			continue
-		}
-		owned[key] = true
-	}
-	return owned, ambiguous, obs
-}
-
-// applyDrainRegisterStateLocked is the recomputation's WRITE half. It resets first, over every
-// claimed entry, and that ordering is the whole point: an earlier revision only cleared the flag
-// for groups the scan still found, so when BOTH duplicates of a pair disappeared the loop visited
-// nothing for that key and the old flag stood — leaving the drain unfinalizable, and outbound
-// allocation withheld, while no ambiguous register remained. A flag that only ever sets is a
-// latch, not an observation. Review of issue #38 caught it. An observation whose entry was replaced
-// since it was computed is not installed.
-//
-// sess.mu must be held.
-func (sess *mqttSession) applyDrainRegisterStateLocked(obs []mqttDrainRegObservation) {
-	for _, d := range sess.drains {
-		for _, st := range d.seqs {
-			st.regAmbiguous = false
-		}
-	}
-	for _, o := range obs {
-		d := sess.drainByDur[o.dur]
-		if d == nil || d.seqs[o.seq] != o.st {
-			continue
-		}
-		o.st.regAmbiguous = true
-	}
-}
-
 // mqttInflightRecordMatchesSubject reports whether a decoded register's body agrees with
 // the subject it was addressed by — specifically that its PI is the identifier that
 // subject names.
@@ -1238,337 +1153,6 @@ func mqttInflightRecordMatchesSubject(rec *mqttInflightRecord, subject string) b
 		return false
 	}
 	return rec.PI == name.pi
-}
-
-// mqttInflightIdentityOutcome is how an identity-conditioned release ended. The three
-// values are distinct because their CALLERS differ: two authorize the caller to record
-// its own progress, and the third must withhold it.
-type mqttInflightIdentityOutcome int
-
-const (
-	// mqttInflightReleased: our register was found at this subject and deleted at the
-	// exact sequence it was found at.
-	mqttInflightReleased mqttInflightIdentityOutcome = iota
-	// mqttInflightAlreadyGone: the subject is empty, or it holds a register that is
-	// NOT ours. Either way this caller has nothing to release, so it may record its
-	// progress — but nothing was destroyed.
-	mqttInflightAlreadyGone
-	// mqttInflightUndecided: the occupant could not be read, or the read itself was
-	// indeterminate. Nothing was deleted and the caller must WITHHOLD its progress.
-	mqttInflightUndecided
-)
-
-// releaseInflightRegisterByIdentity releases a register the caller can NAME, addressing
-// it by SUBJECT and deleting only the exact sequence the subject currently holds — and
-// only when the occupant's identity matches.
-//
-// # Why a subject and not a sequence
-//
-// R4 says sequences are not identities, and every delete in this file already targets an
-// exact sequence. What R4 does not say, and what issue #38 found, is that WHICH sequence to
-// read is itself a question with a right answer. A caller holding a sequence it recorded
-// EARLIER is holding a guess: the store path's replacement branch rewrites a register for
-// the same (Dur, Seq) at a new sequence, and after the stream is recreated the
-// recorded sequence names an unrelated register entirely. Deleting there destroys another
-// session's register — the defect issue #38 owns, which issue #70's table had already assigned to
-// "that mechanism's owner".
-//
-// A subject is an identity. Addressing by subject and matching the occupant makes the two
-// failure modes asymmetric in the safe direction: a stale subject finds nothing or finds
-// someone else and skips, where a stale sequence finds a victim and deletes it.
-//
-// # The contract
-//
-// Six outcomes, and each one is a caller obligation rather than an implementation detail:
-//
-//	absent                  -> AlreadyGone. Our record is not here; nothing to do.
-//	readable, identity match -> Released, at the sequence the load returned.
-//	readable, mismatch       -> AlreadyGone. The occupant belongs to another exchange and
-//	                            is PRESERVED. This is the common legitimate case: a later
-//	                            exchange on the same identifier.
-//	unreadable               -> Undecided. Fail closed: an unattributable record may not be
-//	                            deleted, and may not be assumed absent either.
-//	indeterminate read       -> Undecided. Never guessed into an absence.
-//	ambiguous delete         -> resolved inside the confirmed delete, which retries and
-//	                            reads an already-absent sequence as success.
-//
-// The exact-sequence delete is the linearization point. A rewrite between the load and
-// the delete moves the record to a new sequence, so the delete removes nothing and the
-// next pass sees the replacement — which is why no fence is needed here beyond the
-// identity match. A concurrent LIVE stream recreation between the two is outside the
-// supported all-brokers-stopped recovery procedure.
-//
-// wantDur and wantSeq are the caller's authority. For a drain that is
-// (Cons.Durable, Started.Seq), the register's own source-delivery key, which the record
-// already persists — so this needs no new persisted field. It is deliberately not
-// interchangeable with a nonce: recreating the SOURCE stream that issues wantSeq is
-// issue #70's coupling problem, not this contract's.
-// sess is threaded so both deletes below can route through the verdict property: this
-// path reads a full record, so it HOLDS the exchange nonce, and a fire-and-forget or
-// verdict-blind delete here would strand a void verdict naming the register it
-// removes. Its own unconditional-confirmation semantics are preserved (issue #89 WP3).
-func (as *mqttAccountSessionManager) releaseInflightRegisterByIdentity(c *client, sess *mqttSession,
-	subject, wantDur string, wantSeq uint64) mqttInflightIdentityOutcome {
-
-	// THE RELEASE IS BOUND TO ONE IDENTITY, ONCE, AND EVERY RETRY IS COMPARED TO IT (issue #100 L4,
-	// holistic review round 1, finding 1).
-	//
-	// The authority is the persisted Rel when one exists — the request an earlier attempt of
-	// THIS finalize confirmed durably, possibly before a restart — and otherwise the triple
-	// this first load captured. It is NEVER rebuilt from whatever occupies the subject later:
-	// a retry that loaded the current record and deleted it would discharge a successor
-	// transmission on evidence about ours, which is exactly the retargeting C-I refuses. The
-	// client's acknowledgement is evidence about OUR transmission and nothing else.
-	rel := sess.drainReleaseRequestFor(wantDur, wantSeq)
-	if rel != nil && rel.valid() && rel.Subject != subject {
-		// A VALID REQUEST FOR A DIFFERENT TARGET — the drained delivery was re-offered under
-		// a new identifier after an earlier attempt recorded it. It is an obligation to that
-		// OTHER register: never ignored (its target could survive un-released) and never
-		// re-aimed at the current subject (that is the retargeting the request exists to
-		// forbid).
-		//
-		// SETTLED BEFORE ANYTHING AT THE CURRENT SUBJECT IS READ (holistic review round 2,
-		// finding 1). Every answer the current subject gives — empty, another exchange, a
-		// successor — is evidence about THAT subject only, and returning on it let the
-		// caller consume this request while its own target survived. And settled through
-		// the SAME bound release, rewrite loop included (finding 2): an exact-sequence
-		// delete that finds its sequence already gone is exactly what a same-identity
-		// rewrite looks like from here.
-		if as.releaseBoundInflightRegister(c, sess, rel.Subject, wantDur, wantSeq, rel) == mqttInflightUndecided {
-			mqttWarnf(c, "MQTT: withholding the release of the in-flight register on %q: an "+
-				"earlier release request for %q is not yet settled", subject, rel.Subject)
-			return mqttInflightUndecided
-		}
-		sess.retireDrainReleaseRequest(wantDur, wantSeq, rel)
-		rel = nil
-	}
-	return as.releaseBoundInflightRegister(c, sess, subject, wantDur, wantSeq, rel)
-}
-
-// releaseBoundInflightRegister is the release itself, bound to rel when one is given — rel
-// then names subject — and otherwise to the triple its first load captures. It serves both
-// the current target and the settlement of a request for another one, so the two cannot
-// disagree about what releases a register.
-//
-// Session lock NOT held on entry.
-func (as *mqttAccountSessionManager) releaseBoundInflightRegister(c *client, sess *mqttSession,
-	subject, wantDur string, wantSeq uint64, rel *mqttPersistedDrainRelease) mqttInflightIdentityOutcome {
-
-	cur, smsg, err := as.loadInflightRecord(subject)
-	switch {
-	case err != nil:
-		// Indeterminate. Not an absence, and not a licence to delete.
-		mqttWarnf(c, "MQTT: cannot release the in-flight register on %q: the read was indeterminate: %v",
-			subject, err)
-		return mqttInflightUndecided
-	case smsg == nil:
-		// Empty subject: our register is already gone.
-		return mqttInflightAlreadyGone
-	case cur == nil:
-		// Present but unattributable. Fail closed: it cannot be proven ours, so it
-		// cannot be deleted, and it cannot be proven foreign either.
-		mqttWarnf(c, "MQTT: cannot release the in-flight register on %q at sequence %d: "+
-			"the record is unreadable", subject, smsg.Sequence)
-		return mqttInflightUndecided
-	case !mqttInflightRecordMatchesSubject(cur, subject):
-		// The body disagrees with the subject that addressed it. Recovery already treats
-		// rec.PI != subject.PI as UNREADABLE, and a destructive path must not be more
-		// permissive than the reader: deleting here would remove evidence for an
-		// identifier the client may still hold, on a record the rest of the tree refuses
-		// to interpret.
-		mqttWarnf(c, "MQTT: cannot release the in-flight register on %q at sequence %d: its body "+
-			"names packet identifier %d, which that subject does not", subject, smsg.Sequence, cur.PI)
-		return mqttInflightUndecided
-	case cur.Dur != wantDur || cur.Seq != wantSeq:
-		// Someone else's exchange holds this identifier. PRESERVE it. Under sequence
-		// addressing this is the case that destroyed a victim.
-		if c != nil {
-			c.Debugf("MQTT: leaving the in-flight register on %q at sequence %d alone: it names "+
-				"delivery %s/%d, not %s/%d", subject, smsg.Sequence, cur.Dur, cur.Seq, wantDur, wantSeq)
-		}
-		return mqttInflightAlreadyGone
-	}
-	var id mqttInflightIdentity
-	switch {
-	case rel == nil:
-		id = mqttInflightIdentity{subject: subject, nonce: cur.Nonce, acq: cur.Acq}
-	case !rel.valid():
-		// A persisted request this broker cannot interpret. It must not fall back to the
-		// occupant: that fallback is the retargeting the request exists to forbid.
-		mqttWarnf(c, "MQTT: cannot release the in-flight register on %q: its persisted release "+
-			"request is not one this broker can apply", subject)
-		return mqttInflightUndecided
-	default:
-		id = mqttInflightIdentity{subject: rel.Subject, nonce: rel.Nonce, acq: rel.Acq}
-	}
-	// IDENTITY BEFORE EVERY SHORTCUT. A successor — a new allocation for the same source, or
-	// the same allocation transmitted again — is preserved whatever phase it is in, and only
-	// the exact old request retires.
-	if cur.Nonce != id.nonce || cur.Acq != id.acq {
-		// PRESERVED, and the request is NOT retired here (holistic review round 4, finding 1).
-		// Its consumption belongs to the same save that removes the claim: retired now, a
-		// caller whose claim removal is then refused by the fence — or rolled back by a
-		// definitely-failed save — retries with no request at all, binds to whatever occupies
-		// the subject, and deletes the very successor this arm just preserved.
-		return mqttInflightAlreadyGone
-	}
-	if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) {
-		// NOT THIS PATH'S TO RELEASE, and NOT undecided — reporting UNDECIDED here stalls
-		// the drain for the life of the session.
-		//
-		// Three shapes, one reading: the slot has an owner that will release it, so this
-		// drain's obligation is discharged. Past PUBREC it is PUBCOMP's terminal path.
-		// `publish_terminal` is the same statement for the PUBLISH side (issue #100): the
-		// acknowledgement recorded the exchange terminal and owes only the delete, which
-		// its own continuation performs.
-		return mqttInflightReleased
-	}
-	if !mqttSlotAdmitsDisposition(cur, mqttSlotRefFromRecord(subject, smsg.Sequence, cur),
-		mqttSlotDeleteComplete) {
-		// The phase gate, on the record this function has ALREADY loaded and matched.
-		mqttWarnf(c, "MQTT: leaving the in-flight slot on %q at sequence %d alone: its state does "+
-			"not permit this release", subject, smsg.Sequence)
-		return mqttInflightUndecided
-	}
-	// D3, AND IT IS THIS ITEM'S HEADLINE BEHAVIOUR. The authority is interpreted HERE, at the
-	// decision, not only at the door: a RESERVED slot is possibly-attempted — the marker is
-	// gone, nothing cancels it, no terminal phase was written — so the client may hold this
-	// identifier and the register is the only durable evidence of that.
-	//
-	// PRESERVED, and the drain's obligation is nonetheless DISCHARGED. That is the reading
-	// this function already gives past-PUBREC and terminal slots directly above:
-	// the slot has an owner that will release it, so the drain's source-side progress —
-	// claim removal, source acknowledgement, consumer delete — proceeds. Reporting Undecided
-	// instead would stall this drain for the life of the session (see the comment above),
-	// which is the fail-closed placeholder attempt 2 recorded as NOT strictly safer.
-	//
-	// BEFORE recordDrainReleaseRequest, deliberately: there is no release to request, so a
-	// first reserved pass records no `Rel` at all. An existing request from an earlier
-	// attempt is left untouched and is consumed by the finalize's own transaction.
-	//
-	// WITHHOLD is different and keeps its meaning: the evidence is unusable, which is a
-	// transient fact, where Reserved is a durable one.
-	switch sess.mintSlotRelease(subject, cur, smsg.Sequence).auth {
-	case mqttSlotReservedAuthority:
-		if c != nil {
-			c.Debugf("MQTT: preserving the in-flight register on %q: its exchange is "+
-				"possibly-attempted, so the identifier stays with the client while this "+
-				"drain completes", subject)
-		}
-		return mqttInflightReleased
-	case mqttSlotWithhold:
-		mqttWarnf(c, "MQTT: withholding the release of the in-flight register on %q: its "+
-			"release authority could not be established", subject)
-		return mqttInflightUndecided
-	}
-	// THE POSITIVE RELEASE REQUEST, PERSISTED AND CONFIRMED BEFORE THE DELETE (L4), captured
-	// from the record this function has ALREADY loaded and matched — so there is no window
-	// between naming the target and acting on it. When a request already exists this is a
-	// no-op, and the identity above was taken from it rather than from this load.
-	if !sess.recordDrainReleaseRequest(c, wantDur, wantSeq, subject, cur) {
-		mqttWarnf(c, "MQTT: withholding the release of the in-flight register on %q: its "+
-			"release request could not be recorded, so nothing is deleted", subject)
-		return mqttInflightUndecided
-	}
-	// THROUGH THE ONE ADMISSION RULE, so a live action on OUR allocation — our own token
-	// included — refuses the delete, at the exact sequence this load returned.
-	deleted := false
-	if sess.reapLoadedRegister(subject, smsg.Sequence, cur, mqttSlotDeleteComplete, mqttLicenceOf(c), nil) != mqttReapDeleted {
-		mqttWarnf(c, "MQTT: unable to release the in-flight register on %q at sequence %d",
-			subject, smsg.Sequence)
-		return mqttInflightUndecided
-	}
-	deleted = true
-	// "Deleted" or "already absent" is exactly what a REWRITE of the same delivery looks like
-	// from here: S vanishes and S2 appears. Returning Released on that reading would let the
-	// caller clear its progress, persist its claim removal, acknowledge the source and delete
-	// the consumer while S2 survives. So the loop re-reads and re-classifies through the SAME
-	// states — and against the SAME bound identity — rather than trusting one round. It
-	// terminates: each iteration either deletes a strictly newer sequence of that identity
-	// or reaches absent / a successor / undecided, and the attempt bound stops a pathological
-	// rewrite-per-iteration from spinning.
-	for attempt := 1; attempt < mqttInflightStoreAttempts; attempt++ {
-		cur, smsg, err := as.loadInflightRecord(subject)
-		switch {
-		case err != nil:
-			mqttWarnf(c, "MQTT: released the in-flight register on %q but could not confirm the "+
-				"subject is clear: %v", subject, err)
-			return mqttInflightUndecided
-		case smsg == nil:
-			if deleted {
-				return mqttInflightReleased // genuinely clear, and ours went
-			}
-			return mqttInflightAlreadyGone
-		case cur == nil:
-			mqttWarnf(c, "MQTT: an unreadable in-flight register occupies %q at sequence %d after "+
-				"the release", subject, smsg.Sequence)
-			return mqttInflightUndecided
-		case !mqttInflightRecordMatchesSubject(cur, subject):
-			mqttWarnf(c, "MQTT: an in-flight register whose body names packet identifier %d occupies "+
-				"%q at sequence %d after the release", cur.PI, subject, smsg.Sequence)
-			return mqttInflightUndecided
-		case cur.Dur != wantDur || cur.Seq != wantSeq:
-			// A different exchange took the subject. Not ours.
-			if deleted {
-				return mqttInflightReleased
-			}
-			return mqttInflightAlreadyGone
-		case cur.Nonce != id.nonce || cur.Acq != id.acq:
-			// A SUCCESSOR for the same source — even after sequence 100 was ours and went.
-			// Preserved. AlreadyGone completes THIS request's source-side progress and says
-			// nothing about the successor's slot, token or identifier — and the request
-			// itself stands until the claim removal that consumes it is durable (round 4,
-			// finding 1).
-			return mqttInflightAlreadyGone
-		}
-		// The SAME identity at a new sequence: a rewrite of our own record — a mark, a custody
-		// write. Follow it through the same property.
-		if mqttInflightPastPubRec(cur.State) || mqttInflightTerminalPhase(cur.State) {
-			// NOT THIS PATH'S TO RELEASE, for the reason given on the first edge above. A
-			// pre-check at the caller cannot substitute: the slot can be advanced by the
-			// PUBREC handler between that check and this reread.
-			return mqttInflightReleased
-		}
-		if !mqttSlotAdmitsDisposition(cur, mqttSlotRefFromRecord(subject, smsg.Sequence, cur),
-			mqttSlotDeleteComplete) {
-			mqttWarnf(c, "MQTT: leaving the rewritten in-flight slot on %q at sequence %d alone: "+
-				"its state does not permit this release", subject, smsg.Sequence)
-			return mqttInflightUndecided
-		}
-		// D3 ON THE REWRITE TOO. A rewrite can have made the exchange possibly-attempted
-		// since the first observation — a consumed marker is exactly that — so the decision
-		// is re-taken against what is there now rather than inherited from the earlier loop
-		// iteration.
-		switch sess.mintSlotRelease(subject, cur, smsg.Sequence).auth {
-		case mqttSlotReservedAuthority:
-			if deleted {
-				return mqttInflightReleased // ours went; the successor is not ours to free
-			}
-			return mqttInflightReleased
-		case mqttSlotWithhold:
-			mqttWarnf(c, "MQTT: withholding the release of the rewritten in-flight register "+
-				"on %q: its release authority could not be established", subject)
-			return mqttInflightUndecided
-		}
-		if sess.reapLoadedRegister(subject, smsg.Sequence, cur, mqttSlotDeleteComplete, mqttLicenceOf(c), nil) != mqttReapDeleted {
-			mqttWarnf(c, "MQTT: unable to release a rewritten in-flight register on %q at sequence %d",
-				subject, smsg.Sequence)
-			return mqttInflightUndecided
-		}
-		deleted = true
-	}
-	// Rewritten faster than it could be released. Not a licence to record progress.
-	mqttWarnf(c, "MQTT: the in-flight register on %q is being rewritten faster than it can be "+
-		"released; withholding", subject)
-	return mqttInflightUndecided
-}
-
-// mqttInflightIdentity is the transmission identity a destructive continuation is bound to:
-// the slot's subject, the allocation's nonce and the transmission counter (C-I).
-type mqttInflightIdentity struct {
-	subject string
-	nonce   string
-	acq     uint64
 }
 
 // reapIncarnationRegisters removes one retiring incarnation's registers by ENUMERATING
@@ -1925,8 +1509,7 @@ func (as *mqttAccountSessionManager) deleteInflightRegisterConfirmed(seq uint64,
 }
 
 // cancelRegPendingLocked records, durably, that an allocation whose register store is still
-// in flight has been withdrawn — a staged drain, or a consumer teardown that purges its
-// pending deliveries.
+// in flight has been withdrawn by a teardown that purges its consumer's pending deliveries.
 //
 // The in-memory handoff already covers the ordinary case: confirmInflightRegister finds no
 // entry, refuses the send and removes the register it just wrote. What it cannot cover is a
@@ -1941,10 +1524,8 @@ func (as *mqttAccountSessionManager) deleteInflightRegisterConfirmed(seq uint64,
 // Maximum slot for the life of the session.
 //
 // Recording the nonce is what closes that window, and it is durable at the right moment for
-// free on the path that matters: stageDrain runs inside its packet's own record
-// transaction — the UNSUBSCRIBE's, whose save is confirmed before commitUnsub deletes the
-// consumer, or a SUBSCRIBE's, where the QoS 0 downgrade's conversion runs at the
-// final-update boundary and the same save carries both facts.
+// free on the path that matters: an UNSUBSCRIBE's staging runs inside its packet's own record
+// transaction, whose save is confirmed before commitUnsub releases the consumer.
 //
 // sess.mu must be held.
 //
@@ -1970,8 +1551,7 @@ func (sess *mqttSession) cancelRegPendingLocked(ack *mqttPending, lic mqttDestro
 // holdCancelledLocked replaces ack, which a teardown has just cancelled at pi, by the
 // reservation that stands until its store settles. An allocation whose admission never opened has no
 // store to settle one: its delivery may end without entering an admission at all (a discard), so the
-// entry goes at once and the identifier is excluded until its subject is read absent, as a drain
-// leaves it.
+// entry goes at once and the identifier is excluded until its subject is read absent.
 //
 // sess.mu must be held.
 func (sess *mqttSession) holdCancelledLocked(pi uint16, ack *mqttPending) {
@@ -2225,7 +1805,7 @@ func (sess *mqttSession) recoveredResidentEligibleLocked(ack *mqttPending, rv mq
 // This is a PROPERTY, not a site list: every exact-sequence register delete whose caller
 // HOLDS OR CAN RECOVER the exchange nonce routes through here. Three separate reviews
 // each found one more delete site that stranded a verdict — a sweep, the
-// store's stale-record reap, recovery's second retirement drop — which is the signal
+// store's stale-record reap, one of recovery's drops — which is the signal
 // that enumerating sites is itself the defect. The boundary is a decision procedure: a
 // caller that can name the nonce owes the verdict a proof, and an AST guard over every
 // production file in the package fails on any delete outside the allow-list.
@@ -2359,9 +1939,6 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 		return false
 	}
 	if mqttTerminalSourceCarrier(rec) {
-		// The terminal pair owns the slot, so the drain finalizer preserves it.
-		// Persist claim removal BEFORE settling the source; a failed or unknown
-		// save must leave both the source and its suppression carrier intact.
 		if !sess.terminalSourcePair(*ref, rec) {
 			return false
 		}
@@ -2374,21 +1951,8 @@ func (sess *mqttSession) recoverPublishTerminalSlot(c *client, subject string, s
 			return false
 		}
 		w.record = *rec
-		if d := sess.drainForDurableLocked(rec.Dur); d != nil && d.staged {
-			sess.mu.Unlock()
-			return false
-		}
 		sess.mu.Unlock()
-		sess.finalizeDrainDelivery(c, rec.Dur, rec.Seq, rec.SourceAckReply)
-		sess.mu.Lock()
-		drainPending := false
-		if d := sess.drainForDurableLocked(rec.Dur); d != nil {
-			st := d.seqs[rec.Seq]
-			drainPending = d.staged || (st != nil &&
-				(st.claimed || st.unclaimUnconfirmed || st.rel.valid()))
-		}
-		sess.mu.Unlock()
-		if drainPending || !sess.settleTerminalSource(subject, seq, rec) {
+		if !sess.settleTerminalSource(subject, seq, rec) {
 			return false
 		}
 	}
@@ -2616,7 +2180,7 @@ func (sess *mqttSession) attemptTerminalRegisterRelease(c *client, pi uint16, re
 	// sequences its read captured (exchange, register, resources; it is authority-free), so a
 	// writer committing one of them in between refuses it although nothing contradicted it; with
 	// no re-attempt the release waited out the
-	// continuation's delay (a restored drain's claim stood ~2 s after its PUBACK). Each re-attempt
+	// continuation's delay. Each re-attempt
 	// re-runs EVERYTHING — the deferral, generation, epoch and ACK-owner checks, the fresh read and
 	// every premise on it — so a batch that landed behind a lost response is adopted through the
 	// publish_terminal arm, never advanced twice. The budget outlasts this broker's admitted
@@ -2836,7 +2400,7 @@ func mqttSlotAdmitsDisposition(cur *mqttInflightRecord, ref *mqttInflightSlotRef
 //
 // An absent subject reports mqttReapAbsent — there is nothing to delete and nothing can read
 // an absent register as an owed delivery. A mismatched occupant reports mqttReapPreservedOther
-// and is PRESERVED, the same reading releaseInflightRegisterByIdentity gives, and a record
+// and is PRESERVED, and a record
 // that moved since ref observed it reports mqttReapPreservedMoved. An indeterminate read fails
 // closed with mqttReapRefused: it is not an absence and not a licence to delete.
 //
@@ -3698,7 +3262,6 @@ func (sess *mqttSession) deleteInflightRegisterWith(ack *mqttPending, d mqttInfl
 
 // releaseTransmittedIdentifier installs ordinary disposal ownership before returning
 // to the callback. Store I/O, retries and source completion belong to that owner.
-// Shared and drain-owned deliveries retain their existing disposal.
 func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply string) mqttAbandonResult {
 	if jsDur == _EMPTY_ || reply == _EMPTY_ {
 		return mqttAbandonNone
@@ -3721,9 +3284,7 @@ func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply st
 	pi, _ := sess.cpending.lookup(jsDur, sseq)
 	if cur := sess.pendingPublish[pi]; pi != 0 && cur != nil && sess.pendingPubRel[pi] == nil &&
 		!cur.regPending && !cur.regForeign && !cur.markerOpaque {
-		st := sess.drainSeqLocked(jsDur, sseq)
-		drainOwned := st != nil && (st.claimed || st.unclaimUnconfirmed)
-		if !drainOwned && cur.ev.lin != _EMPTY_ {
+		if cur.ev.lin != _EMPTY_ {
 			if c == nil {
 				sess.mu.Unlock()
 				return mqttAbandonPending
@@ -3769,9 +3330,8 @@ func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply st
 		}
 		if !sess.condemnSendLocked(pi, mqttSendSettleDenyRelease) {
 			sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), cur.regNonce)
-			// UNANSWERED (issue #90 WP2): a TRANSMITTED drain-owned entry gets its AckRoute here, so the
-			// client's late acknowledgement completes the exchange; the door below preserves its
-			// register (it is possibly-attempted, so no destruction is licensed).
+			// AN ENTRY WITH NO LINEAGE names no exchange a disposal could abandon: a reservation, which
+			// acts for nothing. It goes as an unanswered one does.
 			removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 		}
 	}
@@ -3782,10 +3342,9 @@ func (sess *mqttSession) releaseTransmittedIdentifier(c *client, jsDur, reply st
 
 // settleAbandonedDeliveryLocked applies a durable abandonment to memory: the EXACT resident
 // entry and mapping go (same identifier AND same allocation — a successor's entry is left
-// untouched), and the source is suppressed so every re-offer of it is acknowledged away rather
-// than delivered, whatever a later authorization says. The suppression carries no register
-// sequence: source settlement cannot reap an unanswered abandoned register. A later bound
-// MQTT ACK can advance it; C4 owns source settlement and terminal suppression retention.
+// untouched), and the held binding takes their place: a shared source is handed back to its group
+// on every re-offer (7a, outbound_source_ack_gate.go), and a self-contained delivery has no source.
+// A later bound MQTT ACK can advance the abandoned register; C4 owns the terminal one.
 //
 // Lock held on entry.
 func (sess *mqttSession) settleAbandonedDeliveryLocked(ev mqttDenyEvidence, rec *mqttInflightRecord) bool {
@@ -3812,13 +3371,6 @@ func (sess *mqttSession) settleAbandonedDeliveryLocked(ev mqttDenyEvidence, rec 
 		cur.ev.lin == ev.Lin && cur.jsDur == ev.Dur && cur.sseq == ev.Seq && cur.qos == rec.QoS {
 		delete(sess.pendingPublish, ev.PI)
 		sess.cpending.deleteIf(ev.Dur, ev.Seq, ev.PI)
-	}
-	// A SHARED source is handed back, never retired (7a): retirement is the suppression that
-	// ACKs every re-offer away, which for a group message consumes it on behalf of the members who
-	// are allowed it. The held binding is what stands in its place (outbound_source_ack_gate.go).
-	// A SELF-CONTAINED delivery has no source to retire (issue #107 7c).
-	if !ev.selfContained() && !mqttIsSharedDurable(ev.Dur) {
-		sess.retireSourceLocked(ev.Dur, ev.Seq, &mqttRetiredSource{pi: ev.PI, nonce: ev.Nonce})
 	}
 	return true
 }
@@ -4097,26 +3649,6 @@ func (sess *mqttSession) sharedRecordUnsupported(as *mqttAccountSessionManager, 
 	return xerr != nil || x == nil || mqttCheckSharedAcqPair(rec, x) != nil
 }
 
-// recoveredPublishPairRefused applies the pair rule to one recovered PUBLISH-phase register about to
-// be installed as a delivery. A shared register's exchange is read fresh; any other register is
-// judged against the census observation, if one was taken.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) recoveredPublishPairRefused(as *mqttAccountSessionManager, gen string,
-	rec *mqttInflightRecord, exchanges map[string]*mqttOutboundExchange) bool {
-
-	if rec == nil || rec.State != mqttInflightPublish {
-		return false
-	}
-	if mqttIsSharedDurable(rec.Dur) {
-		// Refused before the walk interprets it (sharedRecordUnsupported): a shared register that
-		// reaches here was already read beside its exact exchange.
-		return false
-	}
-	x := exchanges[rec.Lin]
-	return x != nil && mqttCheckSharedAcqPair(rec, x) != nil
-}
-
 // mqttVoidedReg is one register a consumer teardown gave up, in the form the cleanup ladder
 // needs: the exact sequence to delete, the nonce that names the verdict, and the identity
 // fields a tombstone rewrite requires.
@@ -4240,10 +3772,7 @@ func (sess *mqttSession) voidRegistersOnStream(c *client, voided []mqttVoidedReg
 
 // voidRegistrationsLocked marks every in-flight register of one consumer durable VOID, because
 // this session is abandoning that consumer, and reports the withdrawn allocations for securing.
-//
-// ABANDONING is the precondition, and it is why a QoS 0 downgrade that will DRAIN its
-// consumer instead takes cancelPendingRegistrationsLocked alone: those exchanges are not
-// abandoned, they are still owed.
+// Only a shared group's consumer has registers of its deliveries.
 //
 // This is the STAGING half of a consumer teardown, and where it is called from is the whole
 // point: inside the transaction that removes the consumer's membership from the record, so
@@ -4263,8 +3792,8 @@ func (sess *mqttSession) voidRegistersOnStream(c *client, voided []mqttVoidedReg
 // durable "never transmitted" claim that recovery acts on by freeing the identifier.
 //
 // Two kinds of register are voided here and the difference is only in what else has to
-// happen. An allocation whose store is still IN FLIGHT is withdrawn exactly as stageDrain
-// withdraws one — the tracking goes, a reservation holds the identifier until the store
+// happen. An allocation whose store is still IN FLIGHT is withdrawn
+// (cancelPendingRegistrationsLocked) — the tracking goes, a reservation holds the identifier until the store
 // settles, and a withheld marker lets a freed slot NAK the delivery forward if this packet
 // rolls back — and its cancellation is returned so a tombstone can be written
 // promptly. A TRANSMITTED delivery's register needs none of that: its entry is left for the
@@ -4288,11 +3817,6 @@ func (sess *mqttSession) voidRegistersOnStream(c *client, voided []mqttVoidedReg
 // A CANCELLED allocation is never reinstated (the source is simply re-offered under a fresh
 // one), so its verdict stands either way.
 //
-// It is the CANCEL arm plus the VOID arm, in that order, and the two are separable:
-// cancelPendingRegistrationsLocked below is the cancel arm on its own, for the one caller
-// that must withdraw the not-yet-transmitted allocations WITHOUT abandoning the confirmed
-// ones, which a drain still owes. Nothing else may take that half alone.
-//
 // sess.mu must be held.
 func (sess *mqttSession) voidRegistrationsLocked(durable string, lic mqttDestroyLicence) ([]mqttRegCancellation, []string) {
 	out := sess.cancelPendingRegistrationsLocked(durable, lic)
@@ -4300,12 +3824,6 @@ func (sess *mqttSession) voidRegistrationsLocked(durable string, lic mqttDestroy
 	// before issue #103 it was called `transmitted` and carried exactly the entries whose
 	// verdict it had no right to record.
 	var abandoned []string
-	// Sources whose acknowledgement is owed (srcAckOwed) are deliberately NOT voided here: the
-	// client answered them, so a void verdict would falsely say the delivery was never
-	// transmitted and license identifier reuse. purgeConsumerPendingLocked removes the
-	// source-side suppression when this consumer goes, but deliberately leaves the slot for
-	// phase-aware recovery or terminal cleanup.
-	//
 	// The cancel arm above already removed every regPending entry from cpending, so what is
 	// left here is every CONFIRMED allocation of this durable — proven-unsent and
 	// possibly-attempted alike, which is why the arm has to classify rather than assume.
@@ -4342,23 +3860,15 @@ func (sess *mqttSession) voidRegistrationsLocked(durable string, lic mqttDestroy
 }
 
 // cancelPendingRegistrationsLocked withdraws the allocations of one durable that are not yet
-// transmitted, and NOTHING else: it records no verdict on a transmitted register.
-//
-// It exists because a QoS 0 downgrade that will convert its consumer into a drain owes
-// exactly this half. It must cancel now, because the delivery barrier does not stop a
-// callback that is already past it: beginSendLocked tests regPending/regCancelled/regForeign
-// and never sub.mqtt.closed, so an allocation whose register store is still in flight would
-// otherwise confirm and transmit under a membership the packet has removed. And it must NOT
-// void, because the transmitted deliveries are about to be DRAINED — a never-transmitted
-// verdict on one of them is a lie that any save in this packet would make durable, and
-// unvoiding afterwards cannot retract what a save already stored.
+// transmitted, and NOTHING else: it records no verdict on a transmitted register. It is the cancel
+// arm of voidRegistrationsLocked. The delivery barrier does not stop a callback that is already past
+// it: beginSendLocked tests regPending/regCancelled/regForeign and never sub.mqtt.closed, so an
+// allocation whose register store is still in flight would otherwise confirm and transmit under a
+// membership the packet has removed.
 //
 // The withheld marker each cancellation leaves in sess.deferred is what lets a freed slot NAK
 // the delivery forward if the staging is rolled back (DUP needs no marker: since issue #76 it is
-// the entry's transmitted bit). Those markers are the caller's to preserve across a
-// conversion — see convertDowngradeCandidatesLocked, which transfers the durable's LIVE
-// marker set around stageDrain because stageDrain owns that map and drops what it cannot
-// itself discover.
+// the entry's transmitted bit).
 //
 // sess.mu must be held.
 func (sess *mqttSession) cancelPendingRegistrationsLocked(durable string, lic mqttDestroyLicence) []mqttRegCancellation {
@@ -4470,42 +3980,15 @@ func (sess *mqttSession) reopenTeardownDelivery(subs []*subscription) {
 	sess.mu.Unlock()
 }
 
-// stageDeferredDeleteLocked prepares a consumer whose deletion a SUBSCRIBE packet has
-// deferred to its confirmed save: the delivery barrier goes down and the pending
-// registrations are withdrawn, both inside that packet's transaction.
-//
-// One helper for BOTH halves of a multi-level filter. The level-up companion of a "foo/#"
-// filter is a consumer in its own right — its own durable, its own deliveries — and it owes
-// exactly what the main one does; the two once differed here, and the companion's
-// registrations could miss the membership-removal write entirely.
-//
-// sess.mu must be held.
-// convert says the caller will try to turn this consumer into a DRAIN at its final-update
-// boundary rather than destroy it. Then only the cancel arm runs: the transmitted registers
-// keep their identifiers, because their exchanges are the ones being preserved, and a
-// never-transmitted verdict recorded here would be made durable by any save this packet
-// still issues. See cancelPendingRegistrationsLocked.
-func (sess *mqttSession) stageDeferredDeleteLocked(c *client, cc *ConsumerConfig, convert bool) ([]mqttRegCancellation, *subscription, []string) {
-	if cc == nil {
-		return nil, nil, nil
-	}
-	sub := sess.closeTeardownDeliveryLocked(c, cc)
-	if convert {
-		return sess.cancelPendingRegistrationsLocked(cc.Durable, mqttLicenceOf(c)), sub, nil
-	}
-	cancels, transmitted := sess.voidRegistrationsLocked(cc.Durable, mqttLicenceOf(c))
-	return cancels, sub, transmitted
-}
-
-// stageUnsubCancellationsLocked withdraws the in-flight registrations of every consumer an
-// UNSUBSCRIBE is about to tear down, so the packet's own record write carries them.
+// stageUnsubCancellationsLocked closes the delivery of every consumer an UNSUBSCRIBE is about to
+// tear down, and withdraws the in-flight registrations of those that have them, a shared group's, so
+// the packet's own record write carries them.
 //
 // The delivery subscription of each such consumer is CLOSED first, in this same critical
 // section, so nothing can allocate a further identifier behind the snapshot; the closed subs
 // are returned for a rollback to reopen.
 //
-// A DRAINED sid is skipped: it keeps its consumer, and stageDrain has already withdrawn its
-// pending registrations. What is left is the plain consumers this packet destroys (including
+// A DRAINED sid is skipped: it keeps its consumer. What is left is the plain consumers this packet destroys (including
 // the case where draining is not permitted at all) and the shared group durables, whose
 // membership the same write removes. A shared filter's durables are derived from the session
 // key rather than from cons, exactly as releaseUnsubSharedTargets derives them: a persisted
@@ -4517,11 +4000,6 @@ func (sess *mqttSession) stageUnsubCancellationsLocked(c *client, filters []*mqt
 	var out []mqttRegCancellation
 	var closed []*subscription
 	var transmitted []string
-	void := func(dur string) {
-		cancels, sent := sess.voidRegistrationsLocked(dur, mqttLicenceOf(c))
-		out = append(out, cancels...)
-		transmitted = append(transmitted, sent...)
-	}
 	// Every shared key this packet leaves. The removals have NOT been applied yet, so the
 	// membership that survives is the live map minus this whole set — not minus the one key
 	// in hand: a single packet can leave BOTH overlapping filters, and excluding only the
@@ -4559,7 +4037,6 @@ func (sess *mqttSession) stageUnsubCancellationsLocked(c *client, filters []*mqt
 			if sub := sess.closeTeardownDeliveryLocked(c, cc); sub != nil {
 				closed = append(closed, sub)
 			}
-			void(cc.Durable)
 		}
 	}
 	// A shared filter's targets come from its KEY, and the barrier is lowered by DELIVER
@@ -4574,7 +4051,9 @@ func (sess *mqttSession) stageUnsubCancellationsLocked(c *client, filters []*mqt
 			if sub := sess.closeSharedDeliveryLocked(c, t.deliver); sub != nil {
 				closed = append(closed, sub)
 			}
-			void(t.durable)
+			cancels, sent := sess.voidRegistrationsLocked(t.durable, mqttLicenceOf(c))
+			out = append(out, cancels...)
+			transmitted = append(transmitted, sent...)
 		}
 	}
 	return out, closed, transmitted
@@ -4780,14 +4259,6 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 	delete(sess.fastSources, durable)
 	// Fast settlements of this durable stay: the consumer's retirement waits for them
 	// (fastSourceHeldLocked), and one whose consumer is proven gone ends in the settlement driver.
-	for key := range sess.srcAckOwed {
-		if key.jsDur != durable {
-			continue
-		}
-		// Only the source-side suppression goes with its consumer; the slot remains the packet
-		// identifier's durable owner.
-		delete(sess.srcAckOwed, key)
-	}
 	// last_pi stays monotonic (see untrackPublishEntry); do not reset here.
 	return regs, cancels
 }
@@ -4810,9 +4281,7 @@ func (sess *mqttSession) purgeConsumerPendingModeLocked(durable string, mode mqt
 // weaker but still durable tier.
 //
 // It is CLEANUP, not the guarantee: on every path that removes a membership the cancellation
-// is already in that packet's own record — staged by voidRegistrationsLocked, or by its
-// cancel arm alone where the consumer is being converted into a drain rather than
-// abandoned. What
+// is already in that packet's own record, staged by voidRegistrationsLocked. What
 // this adds is promptness — a tombstone lets the register go now rather than at the next
 // resume — plus a durable home for a cancellation the staging did not carry.
 //
@@ -5047,9 +4516,8 @@ const (
 // the source cache would answer if asked again.
 //
 // The ZERO value is what makes the type worth having. "Not routed" covers both a record
-// diverted before the routing site — cancelled, drain-ambiguous,
-// drain-OWNED, retired — and one whose source can still be re-offered, and neither may be
-// consumed. mqttInflightSourceState is deliberately NOT reused here: its own zero is
+// diverted before the classify loop and one whose source can still be re-offered, and neither
+// may be consumed. mqttInflightSourceState is deliberately NOT reused here: its own zero is
 // mqttInflightSourceLive, which would read an EXCLUDED record as a classified live source
 // and make the two indistinguishable. The excluded case has to be representable, and
 // distinct, or a later reader repeats the issue #104 plan review's P1.
@@ -5650,7 +5118,7 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
 		case mqttSlotDispRefuse:
-			// THREE SHAPES, ONE OUTCOME: withdraw this allocation and touch nothing. They
+			// TWO SHAPES, ONE OUTCOME: withdraw this allocation and touch nothing. They
 			// are one disposition because they agree on what may be DONE — nothing — and
 			// they keep separate log lines because they do not agree on what was OBSERVED,
 			// and an operator reading a refusal needs to know which.
@@ -5671,11 +5139,6 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				c.Warnf("MQTT: refusing packet identifier %d for client %q: the record on %q at "+
 					"sequence %d names packet identifier %d, which that subject does not",
 					pi, sess.id, subject, smsg.Sequence, cur.PI)
-			default:
-				// A past-PUBREC slot carrying a retirement. Not a stale PUBLISH retirement
-				// to adopt: the slot is already the authoritative owner of a PUBREL
-				// exchange, so neither rewriting it nor installing a PUBLISH-side
-				// retirement is legal. Withdraw and leave it untouched.
 			}
 			sess.abandonAdmissionOwingWithdrawal(mqttLicenceOf(c), gen, subject, pi, jsDur, sseq, nonce)
 			return false
@@ -5819,8 +5282,8 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				rec.Lin, _ = mqttLineageForWrite(mqttLineageWritePair, cur, rec.Nonce)
 				regExpect, markerExpect, registerOnly = smsg.Sequence, occupantMarker.seq, false
 			case mqttMarkerReplaceRegisterOnly:
-				// INHERITED, for the reason the QoS preservation below states: the occupant
-				// is evidence about what the client may already be holding. Lin only: the
+				// INHERITED: the occupant is evidence about what the client may already be
+				// holding, so its exchange continues. Lin only: the
 				// replacement composer applies the occupant's Acq itself (mqttLineageForWrite).
 				rec.Lin, _ = mqttLineageForWrite(mqttLineageWriteRegisterOnly, cur, rec.Nonce)
 				regExpect, markerExpect, registerOnly = smsg.Sequence, 0, true
@@ -5844,24 +5307,8 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 				return false
 			}
 			c.Debugf("MQTT: replacing an in-flight register for the same delivery on %q written elsewhere", subject)
-			// The occupant's QoS is PRESERVED, not overwritten with ours. This writer
-			// cannot prove the occupant was never transmitted -- Cancelled is not
-			// exhaustive evidence, since a cancellation may live only as a nonce in the
-			// session record's VoidedRegs -- so a live PUBLISH-phase occupant for this
-			// exact delivery is evidence about what the CLIENT may already be holding,
-			// and its QoS is the only durable trace of it. Taking ours instead destroys
-			// that trace, and for 2 -> 1 it licenses the slot deletion that abandons the
-			// exactly-once handshake.
-			//
-			// The cost, accepted deliberately: if the occupant genuinely was never
-			// transmitted, this first transmission carries a QoS the current grant no
-			// longer matches, deviating from [MQTT-3.8.4-6]. A graded-QoS inaccuracy on
-			// one message is preferred to an abandoned handshake, i.e. duplication or
-			// loss. Recorded in docs/CONFORMANCE.md.
-			//
-			// Assigned HERE rather than at the qos argument because rec was built once
-			// before this retry loop: mutating the argument would not change the record
-			// that is about to be written at the occupant's exact sequence.
+			// The occupant names the same source, so it is a QoS 1 delivery as this one is
+			// (mqttValidateInflightShape) and no exchange changes its QoS here.
 			//
 			// What the arm's two exits do with the inherited exchange: a concurrent
 			// cancellation does NOT destroy it — a register-only replacement that landed
@@ -5869,7 +5316,6 @@ func (sess *mqttSession) runInflightAdmission(c *client, pi uint16, qos byte, js
 			// (confirmInflightRegister's cancelled arm). A store that definitively fails
 			// still abandons this attempt's in-memory entry (abandonInflightRegister): the
 			// occupant's record is not touched and its identifier stays excluded.
-			rec.QoS = cur.QoS
 		case mqttSlotDispAbandon, mqttSlotDispReapCompleteThenRetry:
 			// AN OCCUPANT NAMING ANOTHER DELIVERY, and the two proofs this arm — and only
 			// this arm — pays for. Source completion authorizes NOTHING on its own: the
@@ -6481,9 +5927,9 @@ func (sess *mqttSession) ownAllocationCancelled(pi uint16, nonce string) bool {
 // mqttLicenceOf(c), read before the session lock): a continuity record's withdrawal carries it.
 //
 // It reports whether THIS allocation's cancellation is known, decided under the same lock as the
-// abandonment: its own cancelled reservation is here, or no live entry of its nonce remains and its
-// void verdict stands (a drain's staging records the verdict and removes the entry). A caller that
-// knows its write landed owes such an allocation a withdrawal retry; every other caller ignores it.
+// abandonment: its own cancelled reservation is here, which a cancellation leaves until this store
+// settles. A caller that knows its write landed owes such an allocation a withdrawal retry; every
+// other caller ignores it.
 func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint16, jsDur string, sseq uint64, nonce string) (cancelled bool) {
 	// A late NAK the withholding owes is published after the unlock (registered first, so it
 	// runs after the deferred unlock below).
@@ -6518,10 +5964,6 @@ func (sess *mqttSession) abandonInflightRegister(lic mqttDestroyLicence, pi uint
 				sess.parkSettledVoidReservationLocked(nonce, pi)
 			}
 			return true
-		}
-		if ack == nil || ack.regNonce != nonce {
-			_, voided := sess.voidedRegNonces[nonce]
-			return voided
 		}
 		return false
 	}
@@ -6660,8 +6102,7 @@ func (sess *mqttSession) oversizeDisposalAllowed(c *client, pi uint16, tok mqttS
 // phases.
 //
 // The distinction is the whole of the restriction rule below: a KNOWN phase restricts nothing and must be allowed to complete
-// on its own evidence. Only an entry recovery could not classify can hide an obligation the
-// claim floor therefore failed to reconstruct.
+// on its own evidence. Only an entry recovery could not classify can hide an obligation.
 //
 // sess.mu must be held.
 func unresolvedReservationLocked(ack *mqttPending) bool {
@@ -6706,11 +6147,11 @@ func (sess *mqttSession) applyProvenanceCompleteLocked() bool {
 }
 
 // sourceRestrictedLocked reports whether an unresolved reservation may be hiding an
-// obligation for THIS delivery, so a reader that would act on the claim's absence must
+// obligation for THIS delivery, so a reader that would act on the absence of an exchange for it must
 // decline.
 //
-// It is deliberately per source. An opaque reservation loses its cpending mapping, so the
-// claim floor cannot enrol its sequence — but it keeps its jsDur and sseq, so the sequence
+// It is deliberately per source. An opaque reservation loses its cpending mapping but keeps its
+// jsDur and sseq, so the sequence
 // at risk is exactly its own. One durable's opacity therefore says nothing about a different
 // durable, or about a different sequence on the same one, and treating it as if it did
 // withheld unrelated messages and blocked unrelated retirement.
@@ -6718,8 +6159,8 @@ func (sess *mqttSession) applyProvenanceCompleteLocked() bool {
 // Two things do fall back to the whole session: an attempt that did not apply, and an
 // unresolved entry carrying no source identity to attribute it to.
 //
-// Fast state naming the source restricts it too (fastHeldSourceLocked): the QoS 1 checkpoint, not
-// any drain, owns a fast delivery, so no drain may act on its absence from the drain's claims.
+// Fast state naming the source restricts it too (fastHeldSourceLocked): the QoS 1 checkpoint owns
+// it, and a drain's acknowledgement would take it away.
 //
 // sess.mu must be held.
 func (sess *mqttSession) sourceRestrictedLocked(dur string, sseq uint64) bool {
@@ -7965,7 +7406,6 @@ func (sess *mqttSession) beginPubRelSendLocked(cc *client, pi uint16) (string, b
 	h.token = token
 	h.owner = cc.cid
 	h.pubCompOwed++
-	h.relEntered = false
 	return token, true
 }
 
@@ -8128,43 +7568,6 @@ func (sess *mqttSession) pubCompHeldLocked(h *mqttSendHold) bool {
 	return h != nil && h.pubCompOwed > 0 && sess.holdOwnerLiveLocked(h.owner)
 }
 
-// pubCompEmittableOwnerLocked is the connection that owes the client's PUBCOMP for a PUBREL
-// POSSIBLY EMITTED under pi; zero when none is. It is the live debt of pubCompHeldLocked less
-// the open attempt's unit while that attempt has not entered its write (issue #118).
-//
-// Exact for the one reader that needs it, the lineage release: release and write entry both
-// run under sess.mu, and once the release has converted or untracked the entry, write entry
-// refuses it — so an attempt not entered at the release never emits, and a released delivery
-// built on its unit would await a PUBCOMP nobody will send. Liveness is NOT this: the open
-// unit still reserves the identifier until the section ends.
-//
-// Session lock held on entry.
-func (sess *mqttSession) pubCompEmittableOwnerLocked(pi uint16) uint64 {
-	h := sess.sendsInFlight[pi]
-	if !sess.pubCompHeldLocked(h) {
-		return 0
-	}
-	owed := h.pubCompOwed
-	if h.token != _EMPTY_ && h.pubIdent == _EMPTY_ && !h.relEntered {
-		owed--
-	}
-	if owed <= 0 {
-		return 0
-	}
-	return h.owner
-}
-
-// markPubRelEnteredLocked records that the PUBREL attempt holding token has entered its write.
-// Called in the critical section in which write entry succeeded; a token that is no longer the
-// hold's marks nothing, so the fact can never describe another attempt.
-//
-// Session lock held on entry.
-func (sess *mqttSession) markPubRelEnteredLocked(pi uint16, token string) {
-	if h := sess.sendsInFlight[pi]; h != nil && token != _EMPTY_ && h.token == token {
-		h.relEntered = true
-	}
-}
-
 // retainedHeldLocked reports whether this hold still reserves its identifier for a retained
 // snapshot that has not yet been handed to its send section or abandoned.
 //
@@ -8207,15 +7610,13 @@ type mqttEntryIdentity struct {
 }
 
 // mqttDropResult is what dropProvenUnsentEntryFor did: the entry it removed (nil if none), whether
-// it KEPT the entry instead, whether it handed the register to a claiming drain, and, for a discard
-// settling its source, the settlement installed with the untrack and what the register's disposal
-// established for it.
+// it KEPT the entry instead, and, for a discard settling its source, the settlement installed with the
+// untrack and what the register's disposal established for it.
 type mqttDropResult struct {
-	removed   *mqttPending
-	kept      bool
-	handedOff bool
-	settle    *mqttDiscardSettlement
-	sink      mqttWithdrawSink
+	removed *mqttPending
+	kept    bool
+	settle  *mqttDiscardSettlement
+	sink    mqttWithdrawSink
 }
 
 // mqttDiscardSource is a discard's source settlement request: the reply its source was offered
@@ -8236,18 +7637,12 @@ type mqttDiscardSource struct {
 // sampled allocation itself once a PUBLISH of it may have gone out since: the client may hold it, and
 // its removal would leave its next offer acknowledged instead of sent.
 //
-// With handOff the caller settles a claimed source through its drain: an entry whose source a drain claims keeps its register, its
-// identifier excluded, and is marked on the claim as a disposal the drain finalizer completes
-// (drainSeq.disposing). The finalizer releases the register through its release request, which
-// survives a failed claim-removal save and a restart; deleting the register here first would
-// leave a claim with no entry, no register and no request to finish it. handedOff reports that.
-//
 // src, when set, is a discard settling its source: an entry whose admission was opened and has not
 // landed is KEPT (whether a register exists is not known yet), and a register-backed one gets its
-// settlement in the untrack's own critical section, on both exits (outbound_discard_settlement.go).
+// settlement in the untrack's own critical section (outbound_discard_settlement.go).
 //
 // Session lock NOT held on entry.
-func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, handOff bool,
+func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence,
 	src *mqttDiscardSource) (res mqttDropResult) {
 	sess.mu.Lock()
 	if want != nil {
@@ -8287,20 +7682,6 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 			sess.excludeIdentifierLocked(pi, subject, ack.regNonce)
 		}
 	}
-	if handOff {
-		if ack := sess.pendingPublish[pi]; ack != nil && ack.regNonce != _EMPTY_ {
-			if st := sess.drainSeqLocked(ack.jsDur, ack.sseq); st != nil && st.claimed && st.pi == pi {
-				st.disposing = true
-				res.removed = sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
-				res.handedOff = true
-				if src != nil {
-					res.settle = sess.installDiscardSettlementLocked(res.removed, lic, src.reply)
-				}
-				sess.mu.Unlock()
-				return res
-			}
-		}
-	}
 	removed := sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 	res.removed = removed
 	if src != nil {
@@ -8328,46 +7709,27 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 }
 
 // discardUnsentDelivery is a source delivery's discard of its proven-unsent entry (Message
-// Expiry, a Maximum Packet Size refusal): the entry goes, then its source is settled, by the drain
-// that claims it or by this discard. An entry the removal KEPT (a frame consumed since the caller
-// decided, or an admission not yet landed) is still a delivery owed to the client, so its source is
-// left outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
+// Expiry, a Maximum Packet Size refusal): the entry goes, then its source is settled. An entry the
+// removal KEPT (a frame consumed since the caller decided, or an admission not yet landed) is still a
+// delivery owed to the client, so its source is left outstanding: acknowledging it would leave a tracked delivery over a source JetStream forgot.
 //
 // A registerless entry's source is acknowledged at once. A register-backed one's is acknowledged
 // only by the discard's own landed withdrawal of that allocation, never by the delete
 // (outbound_discard_settlement.go): a holder displaced since its decision acknowledges nothing, and
 // the source re-offers to the connection that serves it.
 //
-// A CLAIMED source's register is the drain finalizer's to release (dropProvenUnsentEntryFor's
-// hand-off), and the adoption of that drain waits for it (drainSidHoldLocked). Where the
-// finalizer nevertheless finds no drain owning the source, the register it was handed is deleted
-// here, through the same gated delete an unclaimed discard uses, and the source is settled by the
-// same rule.
-//
 // Session lock NOT held on entry.
-func (sess *mqttSession) discardUnsentDelivery(cc *client, pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, reply string) {
+func (sess *mqttSession) discardUnsentDelivery(pi uint16, want *mqttEntryIdentity, lic mqttDestroyLicence, reply string) {
 	if h := mqttTestDiscardDecidedHook.Get(); h != nil {
 		h(sess, pi)
 	}
-	r := sess.dropProvenUnsentEntryFor(pi, want, lic, true, &mqttDiscardSource{reply: reply})
+	r := sess.dropProvenUnsentEntryFor(pi, want, lic, &mqttDiscardSource{reply: reply})
 	if r.kept || r.removed == nil {
-		return
-	}
-	if sess.finalizeDrainSource(cc, r.removed) {
-		sess.endDiscardSettlement(r.settle) // the drain settles the source
 		return
 	}
 	if r.settle == nil {
 		_, _ = sess.submitSourceAck(reply, false, nil) // registerless: nothing can serve it elsewhere
 		return
-	}
-	if r.handedOff {
-		r.sink.settle = r.settle
-		sess.deleteInflightRegisterWith(r.removed, mqttSlotDeleteComplete, lic, &r.sink)
-		if r.removed.slot.slotOK() {
-			slot := r.removed.slot
-			sess.settleRecoveryDropExclusion(&slot, r.removed.regNonce, r.removed.jsDur, r.removed.sseq)
-		}
 	}
 	sess.concludeDiscard(r.settle, lic, &r.sink)
 }
@@ -8803,7 +8165,6 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 	// clears neither, or it would tell PUBREL admission that a PUBLISH still on the wire
 	// had finished. A PUBREL opener never sets it, so this is always this section's own.
 	h.pubIdent, h.pubOut = _EMPTY_, nil
-	h.relEntered = false
 	// THE UNEMITTED ATTEMPT'S UNIT, cancelled ONCE and only behind the exact-token match: the
 	// token was cleared just above, so a second closer for it stops at the match. Only this
 	// attempt's unit goes — a debt still standing for an earlier written copy is the PUBCOMP
@@ -8811,15 +8172,6 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 	// the owner is still this attempt's connection; the comparison is a defensive agreement.
 	if unemitted && c != nil && h.owner == c.cid && h.pubCompOwed > 0 {
 		h.pubCompOwed--
-		// A lineage release while this attempt had ENTERED its write converted its entry into
-		// a released delivery awaiting this owner's PUBCOMP. With nothing left owed, no PUBCOMP
-		// will ever answer it, and owner liveness — the bulk retirement's predicate — would keep
-		// it for the connection's life. Retired here, by the same disposition, and only at zero.
-		if h.pubCompOwed == 0 {
-			if p := sess.pendingPubRel[pi]; p != nil && p.awaitingPubCompOwner == h.owner {
-				sess.retireReleasedDeliveryLocked(pi, p)
-			}
-		}
 	}
 	// The hold goes only when it reserves nothing more. A PUBREL transmitted under this
 	// identifier and not yet answered keeps it, because the write returning is not the
@@ -8998,12 +8350,6 @@ func (sess *mqttSession) endSendCore(c *client, pi uint16, token string,
 			sess.handOffAcknowledgedPublish(c, pi, removed)
 		case ackRun:
 			sess.handOffAcknowledgedPublish(c, ackPI, &mqttPending{slot: ackBound})
-		}
-		// AND THE DRAIN'S FINALIZE, which the PUBACK path parked with this settlement for a
-		// drained source: now that the section has closed, the drain may complete its source.
-		// A no-op for a source no drain owns — the handler acknowledged that one already.
-		if removed == nil || !removed.slot.slotOK() {
-			sess.finalizeDrainSource(c, removed)
 		}
 	case mqttSendSettleDenyRelease:
 		// A DENIAL, not an acknowledgement: nothing was accepted by the client, so there
@@ -9207,7 +8553,7 @@ func (sess *mqttSession) recoverInflightRegisters(c *client) (staged []mqttStage
 	// THE CUSTODY LEDGER IS REBUILT FROM THE EXCHANGES FIRST (issue #107 row 5), before any
 	// register is routed and before delivery or allocation opens: an outstanding exchange
 	// whose register is gone — a destruction without whole-exchange evidence, a
-	// cancellation, an occupancy-only retirement — still holds its charge and its
+	// cancellation — still holds its charge and its
 	// identifier, and a census of REGISTERS would not see it. An incomplete census leaves
 	// the ledger withholding. The pending entries this walk installs for a charged lineage
 	// are marked as the ledger's once it returns, whatever it returns.
@@ -9545,8 +8891,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 
 	// The pending cancellation fences the walk diverts before any classification (issue #90).
 	var pendingFences []mqttRecoveredInflightReg
-	// Every source-naming register the walk reads, for the drain grouping (see where it is taken).
-	var drainCensus []mqttRecoveredInflightReg
 	// (2) Classification.
 	for _, smsg := range loaded {
 		name, perr := mqttParseInflightSubject(smsg.Subject)
@@ -9619,28 +8963,15 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			pendingFences = append(pendingFences, mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence})
 			continue
 		}
-		// THE DRAIN CENSUS is taken HERE, once per slot, before any later route can divert a
-		// record out of sight: every readable, shape-valid register naming a source counts toward
-		// that source's drain grouping, whatever happens to it next — refused, quarantined,
-		// handed off to its PUBREL, or already past PUBREC. A grouping assembled from the routes'
-		// own lists missed each route nobody listed, and a missed duplicate let a drain finalize
-		// over a register it cannot release (issue #71). Only three are not exchanges a drained
-		// delivery could be duplicated by: the fence above, a self-contained register (no ordinary
-		// source coordinates; issue #107 7c), and a terminal PUBLISH, an ended exchange whose
-		// own continuation owns its delete — counting it would withhold the very finalize that
-		// cleanup is waiting for.
-		if !rec.selfContained() && rec.State != mqttInflightPublishTerminal {
-			drainCensus = append(drainCensus, mqttRecoveredInflightReg{rec: rec, seq: smsg.Sequence})
-		}
 		// AN UNSUPPORTED SHARED SHAPE IS REFUSED BEFORE ANYTHING INTERPRETS IT (7a). A shared
 		// register exists only as a QoS 1 delivery admitted beside an exchange naming its exact
-		// acquisition; a shared register at another QoS, a retired one (retirement is a PUBREC fact),
+		// acquisition; a shared register at another QoS,
 		// or one whose exchange is missing, unreadable or names another dependency is a shape this
-		// broker does not write. It is refused HERE — before the retirement
-		// classification and every source-settlement route — so no reading of it installs source-ACK
+		// broker does not write. It is refused HERE — before every
+		// source-settlement route — so no reading of it installs source-ACK
 		// authority: its identifier is reserved and nothing acts on the record.
 		// It still names its source, so it joins the source grouping as a member this pass may not
-		// install: a duplicate of it fails closed exactly as an unclaimed member's does.
+		// install: a duplicate of it fails closed exactly as any other member's does.
 		if mqttIsSharedDurable(rec.Dur) && sess.sharedRecordUnsupported(as, gen, rec) {
 			c.Warnf("MQTT: reserving packet identifier %d for client %q: the shared in-flight register on %q at "+
 				"sequence %d is a shape this broker does not write, so nothing acts on the record",
@@ -9849,8 +9180,8 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// rewrite mqttSlotDeleteNeverTransmitted refuses — a marker-proven drop must not
 		// act on a record that has moved under it, and must not initiate cleanup of that
 		// register's marker either — while mqttSlotDeleteComplete treats the rewrite as
-		// another owner taking responsibility and reports success. Marker-proven drops take
-		// the former; a close decision and a proven-complete retirement take the latter.
+		// another owner taking responsibility and reports success. Drops proven by the marker
+		// over a source nothing can re-offer take the former; a cancellation takes the latter.
 		disp mqttInflightDisposition
 	}
 	var drop []regDrop
@@ -9871,11 +9202,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// entry that exchange backed, and it must be retired with the register or it counts
 	// against Receive Maximum forever.
 	//
-	// TWO member classes, and the name is deliberately not "complete" because only one of
-	// them is: a RETIREMENT whose source is proven complete, added before the marker phase
-	// runs at all; and a PUBLISH-phase register whose source can never be re-offered AND
-	// whose marker proves the PUBLISH never went out. The second class is the one that may
-	// carry a merely LOST source, so no member's presence here asserts the exchange
+	// The name is deliberately not "complete": a member is a PUBLISH-phase register whose
+	// source can never be re-offered AND whose marker proves the PUBLISH never went out. Its
+	// source may be merely LOST, so no member's presence here asserts the exchange
 	// completed.
 	var sourceConsumed []mqttRecoveredInflightReg
 	// Registers dropped on the strength of a cancellation NONCE, kept apart because their
@@ -9889,37 +9218,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	}
 	var dropByNonce []cancelledDrop
 
-	// A register a DRAIN claims is the drain's, and recovery must not touch the record. The
-	// identifier is still reserved, by the ordinary live-register path.
-	// A drain entry names ONE register per claimed delivery, the one its packet identifier
-	// addresses, so more than one register naming a drained source cannot be represented:
-	// releasing the addressed one would leave the others surviving its consumer as phantoms.
-	// That state means a superseded broker wrote a second register, and it is the same
-	// ambiguity the duplicate-source rule already fails closed on — so these are routed
-	// there instead: every identifier reserved, every record kept, nothing deleted, and
-	// allocation withheld. The drain entry is marked ambiguous so it cannot finalize over
-	// one of them and orphan the rest.
-	// Grouped by source from the census the scan took (see drainCensus), one member per slot.
-	drainRegs := make(map[string][]mqttRecoveredInflightReg)
-	for _, fr := range drainCensus {
-		key := mqttPubRelSourceKey(fr.rec.Dur, fr.rec.Seq)
-		drainRegs[key] = append(drainRegs[key], fr)
-	}
-	sess.mu.Lock()
-	// READ ONLY here (issue #107 7b): the observations are installed by apply, after the walk has
-	// proven it still serves, so a refused walk leaves the drains exactly as they stood.
-	drainOwned, drainAmbiguous, drainObs := sess.computeDrainRegisterStateLocked(drainRegs)
-	sess.mu.Unlock()
-	for key := range drainAmbiguous {
-		group := drainRegs[key]
-		c.Errorf("MQTT: %d in-flight registers of client %q name one DRAINED delivery %s/%d on different packet identifiers; "+
-			"all are reserved, none is released, and new outbound QoS 1/2 allocation is withheld for this session",
-			len(group), sess.id, group[0].rec.Dur, group[0].rec.Seq)
-		for _, fr := range group {
-			opaque = append(opaque, mqttRecoveredInflightReg{rec: &mqttInflightRecord{PI: fr.rec.PI}, seq: fr.seq})
-		}
-	}
-
 	live := make([]mqttRecoveredInflightReg, 0, len(regs))
 	for _, fr := range regs {
 		// A CANCELLATION IS NOT DECIDED HERE (issue #90, WP3 edit 4). A cancellation — the tombstone
@@ -9932,15 +9230,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 		// disposition there (the GENUINE CANCELLATION arm after the marker phase); an absent marker makes it
 		// possibly-attempted, served exactly like an uncancelled marker-absent register; an
 		// unreadable marker reserves it opaque.
-		if drainAmbiguous[mqttPubRelSourceKey(fr.rec.Dur, fr.rec.Seq)] {
-			continue // already routed to opaque above: reserved, kept, never released
-		}
-		if drainOwned[mqttPubRelSourceKey(fr.rec.Dur, fr.rec.Seq)] {
-			// The drain owns this record (see above): neither rewritten nor deleted here.
-			// Its identifier is reserved by the live path.
-			live = append(live, fr)
-			continue
-		}
 		if st := srcCache.state(fr.rec); !mqttInflightSourceMayReoffer(st) {
 			// THE SOURCE CAN NEVER BE RE-OFFERED, and this is the one site that says so.
 			// Two states qualify and mqttInflightSourceMayReoffer is their one definition:
@@ -10032,21 +9321,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			continue
 		}
 		if len(group) == 1 {
-			// THE PAIR RULE ON THE ONE REGISTER ABOUT TO BE INSTALLED AS A DELIVERY (7a). A shared
-			// register is admitted only beside an exchange naming its exact acquisition, so one
-			// whose exchange is missing, unreadable, or names another dependency is a shape this
-			// broker does not write: its identifier is reserved and nothing acts on it — never
-			// re-admitted, never given output. A non-shared register whose census exchange names an
-			// acquisition is the same contradiction. Duplicate and unowned groups are already
-			// reserved above, whatever their pairs say.
-			if fr := group[0].fr; sess.recoveredPublishPairRefused(as, gen, fr.rec, exchanges) {
-				c.Warnf("MQTT: reserving packet identifier %d for client %q: the in-flight register at sequence %d "+
-					"and its exchange do not state one shared dependency, so nothing acts on the record",
-					fr.rec.PI, sess.id, fr.seq)
-				opaque = append(opaque, mqttRecoveredInflightReg{rec: &mqttInflightRecord{PI: fr.rec.PI}, seq: fr.seq})
-				quarantinedPairs[fr.rec.PI] = true
-				continue
-			}
 			reserve = append(reserve, group[0].fr)
 			continue
 		}
@@ -10362,7 +9636,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	for nonce := range unwritable {
 		sess.forgetVoidedRegLocked(nonce)
 	}
-	sess.applyDrainRegisterStateLocked(drainObs)
 	if sess.pendingPublish == nil {
 		sess.pendingPublish = make(map[uint16]*mqttPending)
 	}
@@ -10405,7 +9678,7 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 	// that identifier straight out while a peer may still be transmitting under it.
 	//
 	// The exclusion is therefore installed for the WHOLE candidate population before
-	// allocation opens, not only for the retired records above, and it is the drop loop's
+	// allocation opens, and it is the drop loop's
 	// CONFIRMED ABSENCE that lifts it again. Installing optimistically and lifting on proof
 	// is the only ordering that is safe in both directions: the opposite — installing only
 	// where the delete failed — would have to observe the failure before it could react,
@@ -10450,10 +9723,6 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			}
 		}
 		sess.cpending.deleteIf(fr.rec.Dur, fr.rec.Seq, fr.rec.PI)
-		key := mqttDeferredKey{fr.rec.Dur, fr.rec.Seq}
-		if rs := sess.srcAckOwed[key]; rs != nil && rs.nonce == fr.rec.Nonce {
-			delete(sess.srcAckOwed, key)
-		}
 	}
 	for _, fr := range poisoned {
 		sess.cpending.deleteIf(fr.rec.Dur, fr.rec.Seq, fr.rec.PI)
@@ -10688,15 +9957,9 @@ func (sess *mqttSession) recoverInflightRegistersOnce(c *client, census *mqttCus
 			}
 		}
 	}
-	// The claim FLOOR, applied here because this is the first point at which the installed
-	// source mappings are final and the last point before any drain can deliver: a
-	// record-restored drain has no delivery subscription until restoreDrains installs one.
-	// It runs before recoverDrains too, so a claim it adds is visible to that pass's
-	// pruning rather than being pruned behind its back. See unsub_drain.go.
 	for _, w := range disposalHandoffs {
 		sess.applyDisposalRecoveryLocked(w)
 	}
-	sess.enrolFloorClaimsLocked(disposalHandoffs...)
 	sess.mu.Unlock()
 
 	if len(opaque) > 0 {

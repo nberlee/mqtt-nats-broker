@@ -32,13 +32,3 @@ func testOpenStoreCustody(t *testing.T, sess *mqttSession, pi uint16) {
 		t.Fatalf("fixture: the allocation at %d could not open its admission custody", pi)
 	}
 }
-
-// testConfirmLanded is a fixture's "the register landed and the PUBLISH was sent": production's
-// confirmation PROMOTES the allocation (mqttPromoteLanded), which is what makes it an acting
-// entry, so a fixture standing for that state promotes too rather than clearing regPending in
-// place (which would leave the allocation's Hold). Planted directly: such fixtures have no ledger.
-func testConfirmLanded(sess *mqttSession, pi uint16, transmitted bool) {
-	p := sess.pendingPublish[pi]
-	sess.pendingPublish[pi] = mqttPromoteLanded(p, mqttLandedRegister{gen: sess.gen, pi: pi, jsDur: p.jsDur,
-		sseq: p.sseq, regSeq: 1, nonce: p.regNonce, lin: p.regNonce, qos: 1}, 0, transmitted, mqttInflightSlotRef{}, false)
-}

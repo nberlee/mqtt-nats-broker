@@ -31,9 +31,8 @@ import (
 	"time"
 )
 
-// A resource step that adds several dependencies at once is accepted only as holds of a name-owned
-// consumer, each added edge judged exactly as a single one is; every other shape keeps the
-// single-edge rule.
+// A resource step adds one dependency or releases one, never several and never both, however many
+// deliveries one admission batch carries.
 
 func testBatchStepResource(kind mqttResourceKind, deps ...mqttResourceEdge) *mqttOutboundResource {
 	return &mqttOutboundResource{ID: "c", Epoch: "e", Gen: "g", Inc: "inc-1", Kind: kind, Name: "$MQTT_dur",
@@ -47,53 +46,10 @@ func testBatchStep(cur *mqttOutboundResource, add []mqttResourceEdge, created ..
 	for _, n := range created {
 		createdHere[n] = struct{}{}
 	}
-	ownedLive := func(*mqttOutboundResource) error { return nil }
-	return mqttCheckResourceStep(&mqttTransitionAttempt{Txn: "txn-b"}, cur, &next, createdHere, nil, nil, nil, ownedLive, nil)
+	return mqttCheckResourceStep(&mqttTransitionAttempt{Txn: "txn-b"}, cur, &next, createdHere, nil, nil, nil)
 }
 
-func TestAdmissionBatchResourceStepAddsSeveralHolds(t *testing.T) {
-	holds := []mqttResourceEdge{
-		{Nonce: "x1", Role: mqttRoleSourceReplay},
-		{Nonce: "x2", Role: mqttRoleSourceReplay},
-		{Nonce: "x3", Role: mqttRoleSourceReplay},
-	}
-	src := testBatchStepResource(mqttResourceSourceConsumer)
-	if err := testBatchStep(src, holds, "x1", "x2", "x3"); err != nil {
-		t.Fatalf("three source-replay holds, each of an exchange this batch creates: %v", err)
-	}
-	// ONE INVALID EDGE AMONG VALID ONES is refused, wherever it stands.
-	for i := range holds {
-		created := []string{}
-		for j, h := range holds {
-			if j != i {
-				created = append(created, h.Nonce)
-			}
-		}
-		if err := testBatchStep(src, holds, created...); err == nil ||
-			!strings.Contains(err.Error(), "does not admit") {
-			t.Fatalf("edge %d names an exchange the batch does not create, but the step was not refused: %v", i, err)
-		}
-	}
-	disposed := testBatchStepResource(mqttResourceSourceConsumer)
-	disposed.Disposal = &mqttResourceDisposal{Txn: "txn-d", Reason: "test"}
-	if err := testBatchStep(disposed, holds, "x1", "x2", "x3"); err == nil ||
-		!strings.Contains(err.Error(), "was disposed") {
-		t.Fatalf("several holds on a disposed consumer must be refused, got %v", err)
-	}
-	// THE NAME MUST BE LIVE AND OWNED, judged for the batch's edges as for one.
-	next := *src
-	next.Deps = append([]mqttResourceEdge{}, holds...)
-	notOwned := errors.New("the name is retired")
-	err := mqttCheckResourceStep(&mqttTransitionAttempt{Txn: "txn-b"}, src, &next,
-		map[string]struct{}{"x1": {}, "x2": {}, "x3": {}}, nil, nil, nil,
-		func(*mqttOutboundResource) error { return notOwned }, nil)
-	if !errors.Is(err, notOwned) {
-		t.Fatalf("several holds on a name that is not live and owned must be refused, got %v", err)
-	}
-}
-
-func TestAdmissionBatchResourceStepKeepsTheSingleEdgeRuleElsewhere(t *testing.T) {
-	// A NON-HOLD ROLE never adds two edges in one act.
+func TestAdmissionBatchResourceStepAddsOneDependency(t *testing.T) {
 	payload := testBatchStepResource(mqttResourceRetainedPayload)
 	material := []mqttResourceEdge{
 		{Nonce: "x1", Role: mqttRoleRetainedMaterial},
@@ -103,31 +59,24 @@ func TestAdmissionBatchResourceStepKeepsTheSingleEdgeRuleElsewhere(t *testing.T)
 		!strings.Contains(err.Error(), "more than one dependency admitted at once") {
 		t.Fatalf("two retained-material edges in one act must be refused, got %v", err)
 	}
-	// AND A RESOURCE THAT IS NOT LOGICAL-USE takes no two holds in one act either.
-	holdsOnPayload := []mqttResourceEdge{
-		{Nonce: "x1", Role: mqttRoleSourceReplay},
-		{Nonce: "x2", Role: mqttRoleSourceReplay},
+	// POSITIVE CONTROL, and its edge is an admission's: one is taken by the batch that creates its exchange.
+	if err := testBatchStep(payload, material[:1], "x1"); err != nil {
+		t.Fatalf("one retained-material edge of an exchange the batch creates: %v", err)
 	}
-	if err := testBatchStep(payload, holdsOnPayload, "x1", "x2"); err == nil ||
-		!strings.Contains(err.Error(), "more than one dependency admitted at once") {
-		t.Fatalf("two holds on a resource that is not a name-owned consumer must be refused, got %v", err)
+	if err := testBatchStep(payload, material[:1]); err == nil || !strings.Contains(err.Error(), "does not admit") {
+		t.Fatalf("an edge naming an exchange the batch does not create must be refused, got %v", err)
 	}
 }
 
-// TestAdmissionBatchResourceStepRefusesAReleaseBesideAdditions: a non-hold release changes nothing
-// else in its act, however many dependencies the act would add beside it.
-func TestAdmissionBatchResourceStepRefusesAReleaseBesideAdditions(t *testing.T) {
-	cur := testBatchStepResource(mqttResourceSourceConsumer, mqttResourceEdge{Nonce: "old", Role: mqttRoleRetainedMaterial})
+// TestAdmissionBatchResourceStepRefusesAReleaseBesideAnAddition: a release changes nothing else in its act.
+func TestAdmissionBatchResourceStepRefusesAReleaseBesideAnAddition(t *testing.T) {
+	cur := testBatchStepResource(mqttResourceRetainedPayload, mqttResourceEdge{Nonce: "old", Role: mqttRoleRetainedMaterial})
 	next := *cur
-	next.Deps = []mqttResourceEdge{
-		{Nonce: "x1", Role: mqttRoleSourceReplay},
-		{Nonce: "x2", Role: mqttRoleSourceReplay},
-	}
+	next.Deps = []mqttResourceEdge{{Nonce: "x1", Role: mqttRoleRetainedMaterial}}
 	err := mqttCheckResourceStep(&mqttTransitionAttempt{Txn: "txn-b"}, cur, &next,
-		map[string]struct{}{"x1": {}, "x2": {}}, nil, func(string, string) error { return nil }, nil,
-		func(*mqttOutboundResource) error { return nil }, nil)
+		map[string]struct{}{"x1": {}}, func(string, string) error { return nil }, nil, nil)
 	if err == nil {
-		t.Fatalf("a non-hold release beside two added holds must be refused")
+		t.Fatalf("a release beside an added dependency must be refused")
 	}
 	if !strings.Contains(err.Error(), "both released") {
 		t.Fatalf("refused for the wrong reason: %v", err)
@@ -977,8 +926,7 @@ func TestAdmissionBatchHeldOffersKeepTheirOwnHeaders(t *testing.T) {
 
 // TestAdmissionBatchSharedSubscriptionBatchesItsBacklog: a shared-group QoS 1 subscription under a
 // backlog holds its offers and admits them in multi-delivery batches (issue #244 stage 2), each
-// delivery still carrying its exact acquisition and no ordinary resource edge, and still delivers
-// every message once.
+// delivery still carrying its exact acquisition, and still delivers every message once.
 func TestAdmissionBatchSharedSubscriptionBatchesItsBacklog(t *testing.T) {
 	o := testMQTTDefaultOptionsV5()
 	s := testMQTTRunServer(t, o)
@@ -1019,8 +967,7 @@ func TestAdmissionBatchSharedSubscriptionBatchesItsBacklog(t *testing.T) {
 		mu.Lock()
 		check := append([]string(nil), batched...)
 		mu.Unlock()
-		// Before the PUBACK, while every batched exchange still stands: each names its acquisition
-		// and holds no resource edge.
+		// Before the PUBACK, while every batched exchange still stands: each names its acquisition.
 		sess.mu.Lock()
 		gen, epoch := sess.gen, sess.asm.sessStreamEpoch
 		sess.mu.Unlock()
@@ -1031,9 +978,6 @@ func TestAdmissionBatchSharedSubscriptionBatchesItsBacklog(t *testing.T) {
 			}
 			if x.SharedAcq == nil {
 				t.Fatalf("batched shared exchange %q carries no acquisition: %+v", nonce, x)
-			}
-			if len(x.Holds) != 0 {
-				t.Fatalf("batched shared exchange %q holds an ordinary resource edge: %+v", nonce, x.Holds)
 			}
 		}
 		testMQTTSendPIPacket(mqttPacketPubAck, t, sc, pi)
@@ -2088,7 +2032,7 @@ func TestAdmissionBatchFlushesBeforeADrainedOffer(t *testing.T) {
 		if sess.drainByDur == nil {
 			sess.drainByDur = map[string]*mqttDrain{}
 		}
-		sess.drainByDur[dur] = &mqttDrain{seqs: map[uint64]*drainSeq{}}
+		sess.drainByDur[dur] = &mqttDrain{}
 		sess.mu.Unlock()
 	})
 	checkFor(t, 10*time.Second, 10*time.Millisecond, func() error {
@@ -2126,14 +2070,14 @@ func TestAdmissionBatchIdentifierIsExclusiveForEveryParticipant(t *testing.T) {
 	if _, err := jsa.commitAuthorityTransition(tr); err != nil {
 		t.Fatalf("admitting the standing obligation: %v", err)
 	}
+	src := e.sharedSource(t, testGen)
 	batch := func(txn string, pis ...uint16) error {
 		al := jsa.loadOutboundAuthority(e.id, e.epoch)
 		var entries []mqttAdmitPublishesEntry
 		for i, pi := range pis {
-			entries = append(entries, mqttAdmitPublishesEntry{Register: freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: uint64(100 + i), QoS: 1,
-				Nonce: mqttNewInflightNonce(),
-			})})
+			entries = append(entries, mqttAdmitPublishesEntry{
+				Register: testSourceRegister(pi, mqttSharedDurableOf(src.Acq), uint64(100+i)), Shared: src,
+			})
 		}
 		_, err := jsa.opAdmitPublishes(&mqttAdmitPublishesRequest{
 			ID: e.id, Epoch: e.epoch, Txn: txn, Op: "op-" + txn, Gen: al.rec.Gen, Tenure: al.rec.Tenure,

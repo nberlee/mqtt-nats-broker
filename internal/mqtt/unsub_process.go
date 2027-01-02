@@ -175,7 +175,7 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 			c.mu.Lock()
 			sub := c.subs[cc.DeliverSubject]
 			c.mu.Unlock()
-			staged, marks := sess.stageDrainKeepingMarksLocked(sid, cc, sub, mqttLicenceOf(c))
+			staged, marks := sess.stageDrainKeepingMarksLocked(sid, cc, sub)
 			if staged {
 				drainedSids[sid] = true
 				if d := sess.drains[sid]; d != nil {
@@ -235,15 +235,11 @@ func (c *client) mqttProcessUnsubs(filters []*mqttFilter) (*mqttUnsubAckRestore,
 		// filters become ack-discards rather than being left to AckWait.
 		// Spec5 [4.8.2].
 		sess.mu.Lock()
-		withdrawn := sess.commitDrains()
+		sess.commitDrains()
 		sess.mu.Unlock()
 		// A drain staged over a durable whose last fast owner left while it was staged is finished
 		// now that it is committed (qos1_drain_view.go).
 		defer sess.wakeFastHeldDrains()
-		// The confirmed-but-never-transmitted entries the staging withdrew (N-7.7): their
-		// register and unsent marker go as never transmitted, the verdicts naming them
-		// being durable in this packet's record.
-		sess.voidRegistersOnStream(c, withdrawn, mqttLicenceOf(c))
 
 		sess.releaseUnsubSharedTargets(c, tok, removedShared)
 		for _, f := range filters {

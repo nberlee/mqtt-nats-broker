@@ -378,16 +378,6 @@ type mqttSession struct {
 	// existing PIs.
 	cpending mqttConsumerPending // composite key: jsDur, sseq; see qos_consumer_pending.go
 
-	// srcAckOwed names QoS 2 source deliveries that are past PUBREC but whose
-	// acknowledgement could not be proven. Their payload must never be sent again — the
-	// client already answered it — so the next delivery attempt of each is acknowledged
-	// instead of delivered, and the entry is released once that acknowledgement is
-	// confirmed. Keyed by the SOURCE rather than the packet identifier on purpose: the
-	// guard in trackPublish tests pendingPubRel, which PUBCOMP removes, so an
-	// identifier-keyed suppression stops working exactly when the exchange completes.
-	// Created on first use; bounded by unproven acknowledgements, not by traffic. See
-	// retireSourceLocked.
-	srcAckOwed      map[mqttDeferredKey]*mqttRetiredSource
 	terminalSources map[mqttTerminalSourceKey]*mqttTerminalSource
 	// ackedSources is every source this session submitted a positive acknowledgement for,
 	// bounded (outbound_acked_sources.go): a re-offer of one is declined at the allocation point.
@@ -657,13 +647,6 @@ type mqttSession struct {
 	floorDelay   time.Duration
 	floorAwaits  uint64
 	floorHorizon *mqttFloorHorizon
-	// The releaser's state (outbound_release_holds.go), protected by mu and replaced with the
-	// generation: releaseOwed is the generation's acknowledgement endings whose holds a
-	// release-holds batch is still to release (a pacing hint; the pending duty is the record),
-	// releaseDueAt when the next batch is due and releaseDelay its failure backoff.
-	releaseOwed  map[string]struct{}
-	releaseDueAt time.Time
-	releaseDelay time.Duration
 	// testCustodyDriver instruments the dispatcher (issue #99 T2*); nil in production, read under mu.
 	testCustodyDriver *mqttCustodyDriverSeams
 	// deferred records QoS 1/2 delivery ATTEMPTS that reached a callback and were
@@ -1023,7 +1006,6 @@ func (sess *mqttSession) deriveGenerationLocked(gen string) {
 	sess.custodyRetry, sess.custodyPassQueue, sess.custodyRR = nil, nil, 0
 	sess.custodyTickAt, sess.custodyTickKey = time.Time{}, _EMPTY_ // custodyTickArm keeps increasing
 	sess.floorWanted, sess.floorDueAt, sess.floorDelay, sess.floorHorizon, sess.floorAwaits = false, time.Time{}, 0, nil, 0
-	sess.releaseOwed, sess.releaseDueAt, sess.releaseDelay = nil, time.Time{}, 0
 	// Owed withdrawals name the retiring generation's obligations; its successor's recovery
 	// reconstructs any it still owes (issue #90).
 	sess.withdrawOwed = nil

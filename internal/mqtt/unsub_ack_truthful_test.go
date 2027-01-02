@@ -3,6 +3,7 @@
 package mqtt
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -471,4 +472,20 @@ func testSuppressNextUnsubWrite(t *testing.T, sess *mqttSession, sid string) fun
 		restoreResult()
 		restoreSave()
 	}
+}
+
+// testLoadDrainRecord returns the session's STORED record, for a drain assertion that
+// must read what is durable rather than what memory says.
+func testLoadDrainRecord(t *testing.T, sess *mqttSession) *mqttPersistedSession {
+	t.Helper()
+	subject := mqttSessStreamSubjectPrefix + sess.domainTk + sess.idHash
+	smsg, err := sess.jsa.loadLastMsgFor(mqttSessStreamName, subject)
+	if err != nil || smsg == nil {
+		t.Fatalf("loading the persisted session record: %v", err)
+	}
+	ps := &mqttPersistedSession{}
+	if err := json.Unmarshal(smsg.Data, ps); err != nil {
+		t.Fatalf("unmarshal the persisted session record: %v", err)
+	}
+	return ps
 }

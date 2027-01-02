@@ -1221,50 +1221,6 @@ func TestMQTTInflightRecoveredEntryOversizeRefusalRetainsTheIdentifier(t *testin
 // Mutation M11: enrol every non-regPending entry again.
 // ---------------------------------------------------------------------------
 
-func TestMQTTInflightDrainWithdrawsConfirmedUnsentEntry(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-drain-withdraw")
-	dur := e.sharedDur(t)
-	const sid = "foo"
-	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
-	sent := e.track(t, dur, 600, 1)
-	e.transmit(t, sent, dur, 600, true)
-	e.waitMarkerAbsent(t, sent)
-	unsent := e.track(t, dur, 601, 1)
-
-	e.sess.mu.Lock()
-	e.sess.cons = map[string]*ConsumerConfig{sid: cc}
-	staged := e.sess.stageDrain(sid, cc, nil, mqttTestLicence(e.sess, nil))
-	d := e.sess.drains[sid]
-	_, unsentTracked := e.sess.pendingPublish[unsent]
-	var enrolled []uint16
-	if d != nil {
-		for _, st := range d.seqs {
-			enrolled = append(enrolled, st.pi)
-		}
-	}
-	withdrawn := e.sess.commitDrains()
-	e.sess.mu.Unlock()
-	if !staged || d == nil || len(enrolled) != 1 || enrolled[0] != sent {
-		t.Fatalf("the drain must enrol exactly the transmitted delivery %d, got staged=%v enrolled=%v", sent, staged, enrolled)
-	}
-	if unsentTracked {
-		t.Fatalf("a confirmed never-transmitted entry must be withdrawn, not enrolled")
-	}
-	if len(withdrawn) != 1 || withdrawn[0].pi != unsent {
-		t.Fatalf("the commit must hand back the withdrawn pair, got %+v", withdrawn)
-	}
-	e.sess.voidRegistersOnStream(e.c, withdrawn, mqttTestLicence(e.sess, nil))
-	e.waitMarkerAbsent(t, unsent)
-	waitFor(t, "the withdrawn register to go", func() bool {
-		_, smsg := e.loadRegister(t, unsent)
-		return smsg == nil
-	})
-	if cur, _ := e.loadRegister(t, sent); cur == nil {
-		t.Fatalf("the enrolled delivery's register is the drain's to release, not the withdrawal's")
-	}
-}
-
 // ---------------------------------------------------------------------------
 // T25 / T21c (N-5.11): the generation teardown reaps registers, then markers, both under
 // one watermark. Mutations M25 (registers only), M27b (markers first).
@@ -1841,7 +1797,7 @@ func TestMQTTInflightMarkerOpaqueEntryIsDeclinedEverywhere(t *testing.T) {
 func TestMQTTInflightSendHooksAbortAndRestore(t *testing.T) {
 	// NOT parallel: installs the process-global pre-send and send-window hooks.
 	e := testNewInflightEnv(t, "client-send-hooks")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// The pre-send hook declines before tracking: no register is written and the source
 	// is left for AckWait.
@@ -1976,16 +1932,13 @@ func TestMQTTInflightTerminalCleanupWithUnprovableRegisterDeleteReapsNoMarker(t 
 // The release gate (contract S-4): only a PROVEN-UNSENT entry may be discarded as never
 // transmitted, by Message Expiry or an UNSUBSCRIBE drain's withdrawal. A possibly-attempted
 // entry (marker gone) and an UNRESOLVED-intent entry (marker may be gone) are neither
-// expirable nor withdrawn: the drain ENROLS them like a transmitted delivery. Mutation
-// M64: gate on !transmitted alone — the unresolved case then leaks; M11: enrol nothing.
+// expirable nor withdrawn. Mutation M64: gate on !transmitted alone — the unresolved case then leaks.
 // ---------------------------------------------------------------------------
 
 func TestMQTTInflightPossiblyAttemptedEntryIsNeitherExpirableNorWithdrawn(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-release-gate")
 	dur := e.sharedDur(t)
-	const sid = "foo"
-	cc := &ConsumerConfig{Durable: dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
 
 	// Three shapes: proven-unsent, possibly-attempted (intent confirmed, nothing written),
 	// unresolved intent.
@@ -2010,30 +1963,6 @@ func TestMQTTInflightPossiblyAttemptedEntryIsNeitherExpirableNorWithdrawn(t *tes
 	e.sess.mu.Unlock()
 	if !rel["proven-unsent"] || rel["possibly-attempted"] || rel["unresolved intent"] {
 		t.Fatalf("release gate: want only proven-unsent releasable, got %v", rel)
-	}
-
-	// The drain WITHDRAWS the proven-unsent entry and ENROLS the other two.
-	e.sess.mu.Lock()
-	e.sess.cons = map[string]*ConsumerConfig{sid: cc}
-	staged := e.sess.stageDrain(sid, cc, nil, mqttTestLicence(e.sess, nil))
-	d := e.sess.drains[sid]
-	enrolled := map[uint16]bool{}
-	if d != nil {
-		for _, st := range d.seqs {
-			enrolled[st.pi] = true
-		}
-	}
-	_, unsentTracked := e.sess.pendingPublish[unsent]
-	withdrawn := e.sess.commitDrains()
-	e.sess.mu.Unlock()
-	if !staged || d == nil {
-		t.Fatalf("the drain must stage")
-	}
-	if unsentTracked || len(withdrawn) != 1 || withdrawn[0].pi != unsent {
-		t.Fatalf("exactly the proven-unsent entry is withdrawn, got tracked=%v withdrawn=%+v", unsentTracked, withdrawn)
-	}
-	if !enrolled[attempted] || !enrolled[unresolved] || len(enrolled) != 2 {
-		t.Fatalf("the possibly-attempted and unresolved entries must be ENROLLED, got %v", enrolled)
 	}
 }
 

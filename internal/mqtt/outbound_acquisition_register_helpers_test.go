@@ -29,10 +29,7 @@ func testPrepareTokenBase(t *testing.T, e *testOutboundEnv, gen string, act *mqt
 		seq = smsg.Sequence
 	}
 	if cur == nil {
-		cur = freshRegisterLineage(&mqttInflightRecord{
-			State: mqttInflightPublish, PI: act.PI, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-			Nonce: mqttNewInflightNonce(),
-		})
+		cur = testSourceRegister(act.PI, testPairDur(), 1)
 		cur.Lin = act.Nonce
 	}
 	next := *cur

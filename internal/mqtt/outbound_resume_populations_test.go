@@ -233,48 +233,6 @@ func TestOwnerIndependentAckLandsAfterATakeover(t *testing.T) {
 	})
 }
 
-// T13 (M30): a refused resume leaves the drains exactly as they stood. The drain recomputation is
-// COMPUTED during the walk and APPLIED only after apply's authority and binding checks, so a
-// resume superseded before apply installs no drain observation.
-func TestRefusedResumeInstallsNoDrainObservation(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "t13-drain")
-	testReadyForRealPubRelDelivery(t, e)
-	const sid, pi = "foo", uint16(3)
-	e.landAdmission(t, pi, 1, testSharedSrcDur, testSharedSrcSeq, mqttNewInflightNonce())
-	cc := &ConsumerConfig{Durable: testSharedSrcDur, DeliverSubject: mqttSubPrefix + "t13.drain"}
-	e.sess.mu.Lock()
-	e.sess.drains = map[string]*mqttDrain{sid: {
-		cc: cc, qos: 1,
-		// A SENTINEL the scan would never install: one register on the entry's own identifier
-		// is unambiguous, so an apply that ran for this refused walk would RESET the flag.
-		seqs: map[uint64]*drainSeq{testSharedSrcSeq: {claimed: true, pi: pi, regAmbiguous: true}},
-	}}
-	e.sess.drainByDur = map[string]*mqttDrain{testSharedSrcDur: e.sess.drains[sid]}
-	e.sess.mu.Unlock()
-	lostSourceHook(e, mqttInflightSourceLive)
-	e.forgetInMemory()
-	var loads atomic.Int32
-	e.asm.mu.Lock()
-	e.asm.testResumeAuthorityLoad = func(id string) mqttAuthorityLoad {
-		if loads.Add(1) == 2 {
-			testSupersedeTenure(t, e)
-		}
-		return e.asm.jsa.loadOutboundAuthority(id, e.asm.sessStreamEpoch)
-	}
-	e.asm.mu.Unlock()
-	t.Cleanup(func() { e.asm.mu.Lock(); e.asm.testResumeAuthorityLoad = nil; e.asm.mu.Unlock() })
-	if _, err := e.sess.recoverInflightRegisters(e.c); err == nil {
-		t.Fatal("fixture: the superseded resume must be refused")
-	}
-	e.sess.mu.Lock()
-	ambiguous := e.sess.drains[sid].seqs[testSharedSrcSeq].regAmbiguous
-	e.sess.mu.Unlock()
-	if !ambiguous {
-		t.Fatal("a refused resume must not install its drain observation: the preset ambiguity was reset")
-	}
-}
-
 // T9. A DELAYED ADMISSION and the successor's finalize (its accept, which moves the serving
 // tenure), in every reachable order. The admission batch carries its authority CAS, so it lands
 // either BEFORE the finalize — below the ledger's Hi, where the successor's inventory reaches it —

@@ -194,7 +194,7 @@ func (sess *mqttSession) beginRecordTx() recordTx {
 
 // tryBeginRecordTx opens a record transaction without ever waiting, reporting
 // false when another writer holds the fence OR a blocking writer has announced
-// itself for it. This is the form for off-readLoop writers (drain finalizers):
+// itself for it. This is the form for off-readLoop writers (an eviction, a verdict flush):
 // failing to get the fence must leave their work pending and retryable, never
 // blocked, and it is what makes such a writer unable to observe or persist a
 // half-applied readLoop transaction.

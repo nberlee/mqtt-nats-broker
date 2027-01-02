@@ -82,9 +82,6 @@ type mqttCustodyDriverSeams struct {
 	// nothing and is due again later, its latch kept (issue #114 T14: a process that crashes between a
 	// completion and its resolution).
 	floorHeld func(gen string) bool
-	// releaseHeld, when it reports true, holds this session's releaser back the same way: the
-	// owed completions stay owed and the unit is due again later.
-	releaseHeld func(gen string) bool
 }
 
 // custodyExitSettledLocked reports an exit that ended its run to the exited seam.
@@ -218,9 +215,6 @@ const (
 	mqttCustodyUnitContinuity
 	// mqttCustodyUnitFloor: ONE bounded step of the inventory floor (issue #114, outbound_floor_unit.go).
 	mqttCustodyUnitFloor
-	// mqttCustodyUnitRelease: ONE release-holds batch over the owed completions
-	// (outbound_release_holds.go).
-	mqttCustodyUnitRelease
 	// mqttCustodyUnitAcquireSettle: ONE settlement of an owed batched acquisition attempt
 	// (outbound_acquisition_batch.go).
 	mqttCustodyUnitAcquireSettle
@@ -236,9 +230,8 @@ const (
 	mqttCustodyQueueWithdraw
 	mqttCustodyQueueContinuity
 	mqttCustodyQueueFloor
-	mqttCustodyQueueRelease
 	mqttCustodyQueueAcquireSettle
-	mqttCustodyQueues = 8
+	mqttCustodyQueues = 7
 )
 
 type mqttCustodyUnit struct {
@@ -331,7 +324,7 @@ func (sess *mqttSession) rearmCustodyAfterReopen() {
 		sess.custodyDemand || len(sess.custodyRetry) > 0 || len(sess.withdrawOwed) > 0 ||
 		len(sess.admissionContinuity) > 0 || len(sess.acquireSettleOwed) > 0 ||
 		(sess.custody != nil && sess.custody.censusWanted) ||
-		sess.floorWanted || len(sess.releaseOwed) > 0
+		sess.floorWanted
 	sess.mu.Unlock()
 	if owed {
 		sess.startCustodyDispatcher()
@@ -451,7 +444,7 @@ func (sess *mqttSession) custodyItemDueLocked(now time.Time) bool {
 			return true
 		}
 	}
-	return sess.floorDueLocked(now) || sess.releaseDueLocked(now)
+	return sess.floorDueLocked(now)
 }
 
 // nextCustodyUnits takes the next iteration's units: at most mqttCustodyDispatchUnits, round-robin
@@ -532,7 +525,6 @@ func (sess *mqttSession) nextCustodyUnits(gen, epoch string) ([]mqttCustodyUnit,
 		}
 	}
 	floorDue := sess.floorDueLocked(now)
-	releaseDue := sess.releaseDueLocked(now)
 	queues := mqttCustodyQueues
 	var units []mqttCustodyUnit
 	idx := [mqttCustodyQueues]int{}
@@ -542,9 +534,9 @@ func (sess *mqttSession) nextCustodyUnits(gen, epoch string) ([]mqttCustodyUnit,
 			q := mqttCustodyQueue((sess.custodyRR + k) % queues)
 			switch q {
 			case mqttCustodyQueueHints:
-				if idx[0] < len(hints) {
-					lin := hints[idx[0]]
-					idx[0]++
+				if idx[q] < len(hints) {
+					lin := hints[idx[q]]
+					idx[q]++
 					delete(sess.custodyHints, lin)
 					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitTarget,
 						target: mqttCustodyTarget{kind: mqttCustodyTargetExchange, key: lin}, queue: q})
@@ -558,9 +550,9 @@ func (sess *mqttSession) nextCustodyUnits(gen, epoch string) ([]mqttCustodyUnit,
 					progressed = true
 				}
 			case mqttCustodyQueueRetry:
-				if idx[2] < len(retries) {
-					lin := retries[idx[2]]
-					idx[2]++
+				if idx[q] < len(retries) {
+					lin := retries[idx[q]]
+					idx[q]++
 					// Not re-picked until its read decides: the read's outcome reschedules it.
 					if r := sess.custodyRetry[lin]; r != nil {
 						r.nextEligibleAt = now.Add(capd)
@@ -570,17 +562,17 @@ func (sess *mqttSession) nextCustodyUnits(gen, epoch string) ([]mqttCustodyUnit,
 					progressed = true
 				}
 			case mqttCustodyQueueWithdraw:
-				if idx[3] < len(items) {
-					w := items[idx[3]]
-					idx[3]++
+				if idx[q] < len(items) {
+					w := items[idx[q]]
+					idx[q]++
 					w.nextEligibleAt = now.Add(capd) // decided by the unit's outcome
 					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitWithdraw, w: w, queue: q})
 					progressed = true
 				}
 			case mqttCustodyQueueContinuity:
-				if idx[4] < len(conts) {
-					c := conts[idx[4]]
-					idx[4]++
+				if idx[q] < len(conts) {
+					c := conts[idx[q]]
+					idx[q]++
 					c.nextEligibleAt = now.Add(capd) // decided by the unit's outcome
 					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitContinuity, cont: c, queue: q})
 					progressed = true
@@ -593,18 +585,10 @@ func (sess *mqttSession) nextCustodyUnits(gen, epoch string) ([]mqttCustodyUnit,
 					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitFloor, queue: q})
 					progressed = true
 				}
-			case mqttCustodyQueueRelease:
-				if releaseDue {
-					releaseDue = false
-					// Not re-picked until the unit decides: its outcome reschedules it.
-					sess.releaseDueAt = now.Add(capd)
-					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitRelease, queue: q})
-					progressed = true
-				}
 			case mqttCustodyQueueAcquireSettle:
-				if idx[7] < len(settles) {
-					o := settles[idx[7]]
-					idx[7]++
+				if idx[q] < len(settles) {
+					o := settles[idx[q]]
+					idx[q]++
 					o.nextEligibleAt = now.Add(capd) // decided by the unit's outcome
 					units = append(units, mqttCustodyUnit{kind: mqttCustodyUnitAcquireSettle, acq: o, queue: q})
 					progressed = true
@@ -662,10 +646,6 @@ func (sess *mqttSession) requeueCustodyUnits(gen string, units []mqttCustodyUnit
 			if sess.floorWanted {
 				sess.floorDueAt = now
 			}
-		case mqttCustodyQueueRelease:
-			if len(sess.releaseOwed) > 0 {
-				sess.releaseDueAt = now
-			}
 		case mqttCustodyQueueAcquireSettle:
 			if _, ok := sess.acquireSettleOwed[u.acq]; ok {
 				u.acq.nextEligibleAt = now
@@ -698,8 +678,6 @@ func (sess *mqttSession) runCustodyUnit(gen, epoch string, ledger *mqttCustodyLe
 		sess.runAdmissionContinuityUnit(gen, u.cont)
 	case mqttCustodyUnitFloor:
 		sess.runFloorUnit(gen, epoch)
-	case mqttCustodyUnitRelease:
-		sess.runReleaseUnit(gen, epoch)
 	case mqttCustodyUnitAcquireSettle:
 		sess.runAcquireSettleOwedUnit(gen, u.acq)
 	}
@@ -1011,9 +989,6 @@ func (sess *mqttSession) exitCustodyDispatcher(srv *Server, gen string, mayConti
 	}
 	if sess.floorWanted {
 		earliest(sess.floorDueAt)
-	}
-	if len(sess.releaseOwed) > 0 {
-		earliest(sess.releaseDueAt)
 	}
 	// Hints and pass work have no eligibility of their own: queued, they are due now. A run that
 	// may not continue — its epoch moved, or it quit — leaves them to the tick (a closing

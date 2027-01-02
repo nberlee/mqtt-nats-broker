@@ -158,7 +158,7 @@ func TestUnitCRecoveryQuarantineTwoPass(t *testing.T) {
 			}
 			binding := restored.abandonedAcks[mqttAbandonedAckIndex{gen: f.gen, pi: f.pi}]
 			if kind == "publish" {
-				if !restored.disposalSourceLocked(r.Dur, r.Seq) || !restored.sourceRetiredLocked(r.Dur, r.Seq) {
+				if !restored.disposalSourceLocked(r.Dur, r.Seq) || !restored.sourceEndingHeldLocked(r.Dur, r.Seq) {
 					t.Fatal("healthy second pass did not restore source ownership")
 				}
 				if !binding.matchesRecord(r) || restored.pendingPubRel[f.pi] != nil {

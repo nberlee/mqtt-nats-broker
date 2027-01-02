@@ -17,6 +17,7 @@ package mqtt
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -87,14 +88,11 @@ func testPlantResourceProv(t *testing.T, e *testOutboundEnv, inc string, kind mq
 	return r, resp.Sequence
 }
 
-// testAdmission composes the admission of one QoS 1 delivery that names its source. A QoS 2 exchange
-// stores its own message and names no source (testAdmitQoS).
+// testAdmission composes the admission of one shared group's QoS 1 delivery, the delivery that names its
+// source. A QoS 2 exchange stores its own message and names no source (testAdmitQoS).
 func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint64,
 	txn string, pi uint16, deps []mqttResourceDependency) *mqttPublishAdmission {
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	reg := testSourceRegister(pi, testPairDur(), 1)
 	// THE STANDING LEDGER. An admission allocates its obligation's duty ordinal from it, so a
 	// fixture that always passed nil would create the ledger create-only and lose the moment a
 	// second admission ran in the same generation — which is a fixture defect wearing the
@@ -103,13 +101,13 @@ func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint
 	return &mqttPublishAdmission{
 		Auth: auth, AuthSeq: authSeq, Txn: txn, Op: "op-" + txn,
 		Ledger: led, LedgerSeq: ledSeq,
-		Exchange: &mqttOutboundExchange{
+		Exchange: testPaired(&mqttOutboundExchange{
 			// THE EXCHANGE NONCE IS THE REGISTER'S LINEAGE, not an independent mint: Lin is
 			// per-obligation where the register's own Nonce is per-allocation.
 			ID: e.id, Epoch: e.epoch, Gen: testGen, Nonce: reg.Lin,
 			PI: pi, QoS: 1, Phase: mqttExchangePublish,
 			AdmitTxn: txn, Tenure: auth.Tenure,
-		},
+		}),
 		Register: reg,
 		RegSubj:  mqttInflightSubject(getHash(e.id), testGen, pi),
 		Deps:     deps,
@@ -117,119 +115,125 @@ func testAdmission(e *testOutboundEnv, auth *mqttOutboundAuthority, authSeq uint
 }
 
 // TestPublishAdmissionIsOneTransaction: an admission carries its register, its marker, its exchange
-// and every dependency increment in ONE transition.
+// and its dependency on the retained copy it replays in ONE transition.
 //
-// A register landing on its own would let a teardown delete a consumer the obligation needs without
-// ever knowing it depended on it. The dependencies are incremented in the batch that admits the
-// obligation, so there is no interval in which one exists without the other.
+// A register landing on its own would let a teardown delete the copy the obligation needs without
+// ever knowing it depended on it. The dependency is taken in the batch that admits the obligation,
+// so there is no interval in which one exists without the other.
 func TestPublishAdmissionIsOneTransaction(t *testing.T) {
 	e, done := testNewEnv(t, "f105-admitpub")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	other, otherSeq := testPlantResource(t, e, "inc-other", mqttResourceSourceConsumer)
+	auth, _ := e.bootstrap(t, "txn-1")
+	m, mSeq := testRetainedMaterialize(t, e, auth, "pay-1", "inc-1", []byte("stored"), 1)
 
-	adm := testAdmission(e, auth, authSeq, "txn-p1", 7, []mqttResourceDependency{
-		{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay},
-		{Resource: other, Seq: otherSeq, Role: mqttRoleSourceReplay},
-	})
-	tr, err := mqttAdmitPublishTransition(adm)
-	if err != nil {
-		t.Fatalf("assembling the admission failed: %v", err)
+	// Every record of the admission is a member of the one batch that is sent.
+	var batches [][]string
+	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		var subjects []string
+		for _, x := range tr.Extra {
+			subjects = append(subjects, x.subj)
+		}
+		batches = append(batches, subjects)
+		return send()
 	}
-	if _, err := e.asm.jsa.commitAuthorityTransition(tr); err != nil {
-		t.Fatalf("the publish admission was refused: %v", err)
-	}
+	e.asm.jsa.testTransitionCommit.Store(&hook)
+	reg := testRetainedAdmit(t, e, auth, 7, m, mSeq)
+	e.asm.jsa.testTransitionCommit.Store(nil)
 
-	// All four landed: register, marker, exchange, and both dependency counts.
 	regSubj := mqttInflightSubject(getHash(e.id), testGen, 7)
-	if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, regSubj); err != nil {
-		t.Fatalf("the register does not load back: %v", err)
+	exchSubj := mqttExchangeSubject(getHash(e.id), testGen, reg.Lin)
+	resSubj := mqttResourceSubject(getHash(e.id), testGen, "inc-1")
+	if len(batches) != 1 {
+		t.Fatalf("the admission was sent as %d batches, want one", len(batches))
 	}
-	if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, regSubj+"."+mqttInflightMarkerSuffix); err != nil {
-		t.Fatalf("the unsent marker does not load back: %v", err)
+	for _, subj := range []string{regSubj, regSubj + "." + mqttInflightMarkerSuffix, exchSubj, resSubj} {
+		if !slices.Contains(batches[0], subj) {
+			t.Fatalf("the admission's batch carries %v, without %q", batches[0], subj)
+		}
+		if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj); err != nil {
+			t.Fatalf("%q does not load back: %v", subj, err)
+		}
 	}
-	xmsg, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-		mqttExchangeSubject(getHash(e.id), testGen, adm.Exchange.Nonce))
+	xmsg, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, exchSubj)
 	if err != nil {
 		t.Fatalf("the exchange does not load back: %v", err)
 	}
-	if _, derr := mqttDecodeOutboundExchange(xmsg.Data, e.id, e.epoch, testGen, adm.Exchange.Nonce); derr != nil {
+	if _, derr := mqttDecodeOutboundExchange(xmsg.Data, e.id, e.epoch, testGen, reg.Lin); derr != nil {
 		t.Fatalf("the exchange does not decode: %v", derr)
 	}
-	for _, inc := range []string{"inc-src", "inc-other"} {
-		rmsg, rerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-			mqttResourceSubject(getHash(e.id), testGen, inc))
-		if rerr != nil {
-			t.Fatalf("resource %q does not load back: %v", inc, rerr)
-		}
-		got, derr := mqttDecodeOutboundResource(rmsg.Data, e.id, e.epoch, testGen, inc)
-		if derr != nil {
-			t.Fatalf("resource %q does not decode: %v", inc, derr)
-		}
-		if len(got.Deps) != 1 {
-			t.Fatalf("resource %q is needed by %v after one admission, want exactly one", inc, got.Deps)
-		}
-		if mqttResourceDeletable(got) {
-			t.Fatalf("resource %q is deletable while an obligation depends on it", inc)
-		}
+	got, _ := testBoundaryLoadResource(t, e, "inc-1")
+	if len(got.Deps) != 1 {
+		t.Fatalf("the copy's resource is needed by %v after one admission, want exactly one", got.Deps)
+	}
+	if mqttResourceDeletable(got) {
+		t.Fatal("the copy's resource is deletable while an obligation depends on it")
 	}
 }
 
 // TestPublishAdmissionLosesWhole is the half that matters: when the admission loses, it
-// must leave NOTHING behind — no register, no marker, no exchange, and no dependency
-// increment.
+// must leave NOTHING behind: no register, no marker, no exchange, no dependency, and a copy
+// that names no exchange.
 //
 // Each member would have succeeded on its own subject, so only the shared transaction makes
 // this true. A register landing alone is the state that produces an obligation nothing
-// authorized; a dependency increment landing alone would block a cleanup forever for an
-// obligation that does not exist.
+// authorized; a dependency landing alone would block a cleanup forever for an obligation that
+// does not exist.
 func TestPublishAdmissionLosesWhole(t *testing.T) {
 	e, done := testNewEnv(t, "f105-admitpub-lose")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+	auth, _ := e.bootstrap(t, "txn-1")
+	m, mSeq := testRetainedMaterialize(t, e, auth, "pay-1", "inc-1", []byte("stored"), 1)
 
-	// Something else advances the authority first, so the admission below is stale.
-	bump := testAdmission(e, auth, authSeq, "txn-bump", 9, nil)
-	btr, err := mqttAdmitPublishTransition(bump)
-	if err != nil {
-		t.Fatalf("assembling the bump failed: %v", err)
+	// Something else advances the authority after the admission read it and before its batch is
+	// sent, so that batch is stale.
+	var bumped bool
+	hook := func(_ *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if !bumped {
+			bumped = true
+			al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
+			btr, err := mqttAdmitPublishTransition(testAdmission(e, al.rec, al.seq, "txn-bump", 9, nil))
+			if err != nil {
+				t.Errorf("assembling the bump failed: %v", err)
+			} else if _, err := e.asm.jsa.commitAuthorityTransition(btr); err != nil {
+				t.Errorf("the bump admission was refused: %v", err)
+			}
+		}
+		return send()
 	}
-	if _, err := e.asm.jsa.commitAuthorityTransition(btr); err != nil {
-		t.Fatalf("the bump admission was refused: %v", err)
-	}
-
-	stale := testAdmission(e, auth, authSeq, "txn-stale", 7, []mqttResourceDependency{
-		{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay},
+	e.asm.jsa.testTransitionCommit.Store(&hook)
+	reg := testRetainedRegister(7, m)
+	_, err := e.asm.jsa.opAdmitRetained(&mqttAdmitRetainedRequest{
+		ID: e.id, Epoch: e.epoch, Txn: "txn-stale", Op: "op-stale",
+		Gen: auth.Gen, Tenure: auth.Tenure, Register: reg, Manifest: m, ManifestSeq: mSeq,
 	})
-	str, err := mqttAdmitPublishTransition(stale)
-	if err != nil {
-		t.Fatalf("assembling the stale admission failed: %v", err)
-	}
-	if _, err := e.asm.jsa.commitAuthorityTransition(str); err == nil {
+	e.asm.jsa.testTransitionCommit.Store(nil)
+	if err == nil {
 		t.Fatalf("a publish was admitted against a superseded authority")
+	}
+	if !bumped {
+		t.Fatalf("the admission was refused before its batch was sent: %v", err)
 	}
 
 	regSubj := mqttInflightSubject(getHash(e.id), testGen, 7)
 	for name, subj := range map[string]string{
 		"register": regSubj,
 		"marker":   regSubj + "." + mqttInflightMarkerSuffix,
-		"exchange": mqttExchangeSubject(getHash(e.id), testGen, stale.Exchange.Nonce),
+		"exchange": mqttExchangeSubject(getHash(e.id), testGen, reg.Lin),
 	} {
 		if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj); err == nil {
 			t.Fatalf("the refused admission still installed its %s: that is an obligation no "+
 				"authority admitted", name)
 		}
 	}
-	rmsg, _ := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-		mqttResourceSubject(getHash(e.id), testGen, "inc-src"))
-	got, _ := mqttDecodeOutboundResource(rmsg.Data, e.id, e.epoch, testGen, "inc-src")
-	if len(got.Deps) != 0 {
+	if got, _ := testBoundaryLoadResource(t, e, "inc-1"); len(got.Deps) != 0 {
 		t.Fatalf("the refused admission still left %v depending on the resource: a cleanup "+
 			"would be blocked forever for an obligation that does not exist", got.Deps)
+	}
+	after, _, err := e.asm.jsa.loadRetainedManifest(e.id, e.epoch, testGen, "pay-1")
+	if err != nil || after.Admitted != _EMPTY_ {
+		t.Fatalf("the refused admission still left the copy naming an exchange: %+v (%v)", after, err)
 	}
 }
 
@@ -291,10 +295,7 @@ func TestPublishAdmissionNeverReplacesARegister(t *testing.T) {
 	// An existing register on the identifier, with NO marker beside it — the shape that
 	// looks free to anything reasoning from the marker's absence.
 	regSubj := mqttInflightSubject(getHash(e.id), testGen, 7)
-	prior := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	prior := testSourceRegister(7, testPairDur(), 1)
 	priorSeq, err := e.asm.jsa.storeInflightCAS(regSubj, 0, prior)
 	if err != nil {
 		t.Fatalf("planting the prior register failed: %v", err)
@@ -323,10 +324,7 @@ func TestPublishAdmissionNeverReplacesARegister(t *testing.T) {
 	// register offered here mints a fresh lineage — abandoning an exchange the client may
 	// already hold. See outbound_replace_register_test.go for both modes and every arm.
 	hand := testAdmitNothing(e, auth, authSeq, "txn-hand")
-	body, merr := json.Marshal(freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 2, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	}))
+	body, merr := json.Marshal(testSourceRegister(7, testPairDur(), 2))
 	if merr != nil {
 		t.Fatalf("marshalling the replacement register failed: %v", merr)
 	}
@@ -380,15 +378,12 @@ func TestCreateAdmissionRefusesAnotherLineage(t *testing.T) {
 	e, done := testNewEnv(t, "f105-create-lineage")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+	src := e.sharedSource(t, testGen)
 	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 	if al.status != mqttOutboundValid {
 		t.Fatalf("the authority does not load back: status %v", al.status)
 	}
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: 7, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
+	reg := testSourceRegister(7, mqttSharedDurableOf(src.Acq), 1)
 	other := mqttNewInflightNonce()
 	absent := func(subj string) bool {
 		m, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj)
@@ -403,7 +398,7 @@ func TestCreateAdmissionRefusesAnotherLineage(t *testing.T) {
 	request := func(txn string, r *mqttInflightRecord) *mqttAdmitPublishRequest {
 		return &mqttAdmitPublishRequest{
 			ID: e.id, Epoch: e.epoch, Txn: txn, Op: "op-" + txn, Gen: al.rec.Gen, Tenure: al.rec.Tenure,
-			Register: r, Deps: []mqttAdmitDependency{{Inc: "inc-src", Role: mqttRoleSourceReplay}},
+			Register: r, Shared: src,
 		}
 	}
 
@@ -485,61 +480,11 @@ func TestExchangeNonceIsTheRegisterLineage(t *testing.T) {
 	}
 }
 
-// testAdmissionRole is the role an admission takes on a resource of this KIND.
-//
-// Derived from the resource rather than passed in, because at ADMISSION the role is not a
-// choice: a delivery consumer is needed so the delivery can be replayed. The other role,
-// retained-material, is taken by the retained admission route on the payload it replays, and a
-// fixture that wanted it would name it explicitly.
-//
-// A RETAINED PAYLOAD maps to source-replay here, deliberately and unlike production: the callers
-// use it only as a SEALABLE kind (a consumer is never sealed), and the retained-material role is
-// refused by the boundary unless the retained copy names the exchange as admitted, which these
-// fixtures do not build. Mapping it to retained-material would refuse their admissions.
-func testAdmissionRole(t *testing.T, e *testOutboundEnv, inc string) mqttResourceRole {
+// testAdmitOn admits one shared QoS 1 obligation through the operation surface and returns its
+// exchange nonce.
+func testAdmitOn(t *testing.T, e *testOutboundEnv, txn string, pi uint16) string {
 	t.Helper()
-	res, _, err := e.asm.jsa.loadOutboundResource(e.id, e.epoch, testGen, inc)
-	if err != nil || res == nil {
-		t.Fatalf("the fixture cannot read resource %q to say why it is needed: %v", inc, err)
-	}
-	switch res.Kind {
-	case mqttResourceSourceConsumer, mqttResourceRetainedPayload:
-		return mqttRoleSourceReplay
-	}
-	t.Fatalf("resource %q is of kind %q, which no admission role covers", inc, res.Kind)
-	return _EMPTY_
-}
-
-// testAdmitOn admits one obligation that depends on the named resources, through the
-// OPERATION surface, and returns its exchange nonce.
-//
-// The operation reads the authority and every named resource itself, which is what a
-// converted caller will do: this fixture supplies the register the delivery path would have
-// built and the incarnations the obligation needs, and nothing else.
-func testAdmitOn(t *testing.T, e *testOutboundEnv, txn string, pi uint16, incs ...string) string {
-	t.Helper()
-	reg := freshRegisterLineage(&mqttInflightRecord{
-		State: mqttInflightPublish, PI: pi, Dur: "$MQTT_src", Seq: 1, QoS: 1,
-		Nonce: mqttNewInflightNonce(),
-	})
-	al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-	if al.status != mqttOutboundValid {
-		t.Fatalf("the authority does not load back: status %v", al.status)
-	}
-	deps := make([]mqttAdmitDependency, 0, len(incs))
-	for _, inc := range incs {
-		deps = append(deps, mqttAdmitDependency{
-			Inc: inc, Role: testAdmissionRole(t, e, inc),
-		})
-	}
-	if _, err := e.asm.jsa.opAdmitPublish(&mqttAdmitPublishRequest{
-		ID: e.id, Epoch: e.epoch, Txn: txn, Op: "op-" + txn,
-		Gen: al.rec.Gen, Tenure: al.rec.Tenure,
-		Register: reg, Deps: deps,
-	}); err != nil {
-		t.Fatalf("admission %s was refused: %v", txn, err)
-	}
-	return reg.Lin
+	return testAdmitShared(t, e, txn, pi).Lin
 }
 
 // testFinishExchange walks one exchange to TERMINAL durably, through the operation surface: a
@@ -560,41 +505,6 @@ func testFinishExchange(t *testing.T, e *testOutboundEnv, nonce string) {
 	}
 }
 
-// testWithHoldReleases adds to a hand-composed ending the release of the exchange's holds,
-// through the production helper (issue #107 7c-lc), where the ending releases in its own batch: an
-// ending of that kind without them is refused at the boundary.
-func testWithHoldReleases(t *testing.T, e *testOutboundEnv, tr *mqttAuthorityTransition,
-	cur *mqttOutboundExchange, to mqttExchangePhase) *mqttAuthorityTransition {
-	t.Helper()
-	// AS THE PRODUCTION COMPOSERS DO: an acknowledgement ending leaves its holds release-owed
-	// (outbound_release_holds.go) unless the delivery was abandoned, so it carries no release.
-	if tr.Attempt != nil && tr.Attempt.Kind == mqttTransitionAdvanceExchange && !mqttCompletionReleasesInBatch(cur) {
-		return tr
-	}
-	if err := e.asm.jsa.appendHoldReleases(tr, cur, to); err != nil {
-		t.Fatalf("composing the hold releases of %q's ending: %v", cur.Nonce, err)
-	}
-	return tr
-}
-
-// testRequireDeps asserts the exact edges a resource is left with.
-func testRequireDeps(t *testing.T, e *testOutboundEnv, inc string, want ...mqttResourceEdge) {
-	t.Helper()
-	r, _ := testBoundaryLoadResource(t, e, inc)
-	got := map[mqttResourceEdge]int{}
-	for _, d := range r.Deps {
-		got[d]++
-	}
-	for _, w := range want {
-		got[w]--
-	}
-	for d, n := range got {
-		if n != 0 {
-			t.Fatalf("resource %q is needed by %v, want exactly %v (%s off by %d)", inc, r.Deps, want, d, n)
-		}
-	}
-}
-
 // testReleaseDependency releases ONE named edge from a resource, through the operation
 // surface.
 func testReleaseDependency(t *testing.T, e *testOutboundEnv, inc, nonce, txn string) error {
@@ -608,9 +518,8 @@ func testReleaseDependency(t *testing.T, e *testOutboundEnv, inc, nonce, txn str
 
 // testReleaseEdge releases one EXACT edge, role and all.
 //
-// The helper above keeps the common source-replay case short; this one exists because a role is
-// not a detail a test may leave to a default — a release that names the wrong role is a
-// different act, and a fixture that could not say which one would be unable to test that.
+// The helper above releases the edge the record lists; this one exists because a role is not a detail a
+// test may leave to a default: a release that names the wrong role is a different act.
 func testReleaseEdge(t *testing.T, e *testOutboundEnv, inc, txn string, edge mqttResourceEdge) error {
 	t.Helper()
 	_, err := e.asm.jsa.opReleaseDependency(e.id, e.epoch, txn, "op-"+txn, testGen, inc, edge)

@@ -393,6 +393,10 @@ func mqttValidateInflightShape(r *mqttInflightRecord) error {
 		return mqttShapeErr("an in-flight canonical PUBREL on an ordinary register")
 	} else if r.QoS != 1 {
 		return mqttShapeErr("a register that names a source at a QoS other than 1")
+	} else if r.Dur != _EMPTY_ && !mqttIsSharedDurable(r.Dur) {
+		// An ordinary delivery is recorded in its session's QoS 1 checkpoint or QoS 2 window and
+		// never in a register, so the only source a register names is a shared group's.
+		return mqttShapeErr("a register that names a source outside a shared group")
 	}
 
 	if mqttOrdinarySourceRegister(r) {
@@ -615,10 +619,9 @@ func mqttValidateCancelOrigin(r *mqttInflightRecord) error {
 	return mqttShapeErr("an unknown cancellation provenance")
 }
 
-// mqttPendingFenceBodyOK is the sparse form of a pending cancellation fence, for every class
-// (ordinary, shared and retained): a PUBLISH-phase QoS 1 record of a
-// fresh allocation (lineage equal to its nonce), never acquired, carrying no token and no
-// canonical PUBREL. It is the shape
+// mqttPendingFenceBodyOK is the sparse form of a pending cancellation fence, which only a shared
+// group's QoS 1 delivery leaves: a PUBLISH-phase QoS 1 record of a fresh allocation (lineage equal
+// to its nonce), never acquired, carrying no token and no canonical PUBREL. It is the shape
 // markInflightRegisterCancelledPending writes, and nothing else may carry the provenance.
 func mqttPendingFenceBodyOK(r *mqttInflightRecord) bool {
 	return r != nil && r.Cancelled && r.CancelOrigin == mqttCancelOriginPendingCreate &&
@@ -1087,9 +1090,9 @@ func (s *mqttInflightSlotRef) adoptObservation(seq uint64, cur *mqttInflightReco
 //
 // These are exactly the dispositions C-I binds to the FULL transmission identity: "every
 // release, deletion or capacity free CASes on the whole triple". A mark, a phase advance and
-// a drain are deliberately NOT here. They do not discharge a client obligation, so binding them to `Acq` would make an ordinary
-// retirement mark fail against a slot that had merely been transmitted — a liveness bug
-// bought for no safety.
+// a drain are deliberately NOT here. They do not discharge a client obligation, so binding them
+// to `Acq` would make an ordinary phase advance fail against a slot that had merely been
+// transmitted — a liveness bug bought for no safety.
 func mqttSlotDestructiveDisposition(d mqttInflightDisposition) bool {
 	switch d {
 	case mqttSlotDeleteComplete, mqttSlotDeleteNeverTransmitted, mqttSlotDeleteTerminal,

@@ -302,23 +302,6 @@ func mqttTestRestoreOnce(restore func()) func() {
 	return func() { once.Do(restore) }
 }
 
-// ---- from unsub_drain.go ----
-
-// claimedCount reports how many sequences this drain still claims. A test observation
-// (issue #58): whether the drain is finished is retirable()/retirableExcept()'s decision, which
-// asks more than whether the count is zero.
-//
-// sess.mu must be held.
-func (d *mqttDrain) claimedCount() int {
-	n := 0
-	for _, st := range d.seqs {
-		if st.claimed {
-			n++
-		}
-	}
-	return n
-}
-
 // ---- from outbound_ops.go ----
 
 // servingAuthority is the session's standing authority, required to be serving.

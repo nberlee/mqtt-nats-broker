@@ -106,12 +106,6 @@ type mqttPending struct {
 	allocFence mqttAllocationFence
 	// demotedKind is the kind a DEMOTED entry had, which a reactivation restores (and no more).
 	demotedKind mqttPendingKind
-	// awaitingPubCompOwner marks a RELEASED DELIVERY: a PUBREL this connection transmitted whose
-	// exchange ended (its lineage released) while the client's PUBCOMP is still owed here. It is a
-	// Hold kept only so that PUBCOMP can settle the slot; the connection it names owns the wire
-	// debt, and once that owner is no longer live the entry is retired
-	// (retireReleasedDeliveriesLocked). Zero on every other entry.
-	awaitingPubCompOwner uint64
 	// custody marks an ORDINARY entry whose Receive Maximum charge the custody ledger owns:
 	// set in the critical section that converts the allocation to an admission reservation, or
 	// by recovery for a lineage the ledger charges, and never cleared. The capacity projection
@@ -176,8 +170,8 @@ type mqttPending struct {
 	// regPending marks an identifier that has been ALLOCATED but whose register is
 	// not yet confirmed, so the PUBLISH has not been transmitted and must not be
 	// (R1). Nothing else may act on the entry while it is set: a concurrent
-	// redelivery declines it, resendPendingRedelivery does not NAK it, and
-	// stageDrain does not enrol it. Cleared by the register store's owner on a
+	// redelivery declines it, and resendPendingRedelivery does not NAK
+	// it. Cleared by the register store's owner on a
 	// confirmed write; on a definite failure the entry is removed outright.
 	regPending bool
 
@@ -257,13 +251,6 @@ type mqttSendHold struct {
 	// client answers exactly the PUBRELs it received, so a unit for one it never received
 	// could never be answered and would hold the identifier for the connection's life.
 	pubCompOwed int
-	// relEntered says the OPEN PUBREL attempt (the one token names) has entered its write,
-	// so its unit may now stand for a frame on the wire. Reset by the opener, set where
-	// write entry succeeds while the token is still that attempt's, cleared with the token.
-	// Read only by pubCompEmittableOwnerLocked: an attempt not entered when a lineage
-	// release converts its entry can never emit, because write entry refuses the converted
-	// entry (issue #118).
-	relEntered bool
 	// owner is the CONNECTION IDENTITY those PUBRELs went out on — c.cid, minted by
 	// srv.gcid.Add(1), so it is monotonic, never reused and never zero for an accepted
 	// connection. A PUBCOMP is only ever processed on the session's CURRENT connection

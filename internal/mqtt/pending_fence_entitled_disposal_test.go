@@ -400,15 +400,15 @@ func TestDisposalRefusedWhileTheFenceNonceLadderRuns(t *testing.T) {
 	}
 }
 
-// W5b: the same, after a DRAIN removed the live ladder's scheduling entry while its store was in
-// flight (stageDrain's production steps: verdict staged, identifier excluded, entry untracked). Q is
-// keyed on the ladder's custody admission, not on that entry, so it still refuses. The fence is
-// PLANTED through the production fence writer: stageDrain writes none, so this is a synthetic fence
-// fixture that tests Q's predicate against a drain-removed entry, not a production producer.
+// W5b: the same, with the live ladder's scheduling entry gone while its store is in
+// flight (verdict staged, identifier excluded, entry untracked). Q is
+// keyed on the ladder's custody admission, not on that entry, so it still refuses. The entry's removal
+// and the fence, which the production fence writer plants, are synthetic: the test is of Q's predicate,
+// not of a production producer.
 //
-// Mutation M5b: key Q on the scheduling entry -> the drain-removed entry passes, the fence is
+// Mutation M5b: key Q on the scheduling entry -> the missing entry passes, the fence is
 // deleted, and the live ladder's next attempt lands.
-func TestDisposalRefusedForADrainRemovedLiveLadder(t *testing.T) {
+func TestDisposalRefusedForALiveLadderWithoutItsEntry(t *testing.T) {
 	f := newT36Fix(t, "f119-w5b")
 	steps := serveResident(t, f)
 	advances := entitledDisposalAdvances(t)

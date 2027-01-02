@@ -241,54 +241,22 @@ func TestUnsubscribeOfARetainedAdoptionFinishesFromItsLandedWrite(t *testing.T) 
 	rig.requireOmittedAndReleased()
 }
 
-// TestUnsubscribeStagingARetainedAdoptionSavesItsDrain: a delivery started on the adopted
-// consumer after the stored record was written, so the UNSUBSCRIBE stages the adoption into a
-// drain claiming it. No membership changes, but the record's selection does: the packet's save
-// must carry the drain's current claims, not the retained snapshot the store already held.
+// TestUnsubscribeStagingARetainedAdoptionSavesItsDrain: a delivery sent on the adopted consumer still
+// waits for its acknowledgement, so the UNSUBSCRIBE stages the adoption into a drain rather than
+// disposing of the consumer, and the record it writes still names it.
 func TestUnsubscribeStagingARetainedAdoptionSavesItsDrain(t *testing.T) {
 	rig := newTestRetainedTeardownRig(t, "rt-staged", false)
-	const sseq, pi = 55, 9
-	rig.sess.mu.Lock()
-	if rig.sess.cpending == nil {
-		rig.sess.cpending = make(map[string]map[uint64]uint16)
-	}
-	rig.sess.cpending[rig.dur] = map[uint64]uint16{sseq: pi}
-	if rig.sess.pendingPublish == nil {
-		rig.sess.pendingPublish = make(map[uint16]*mqttPending)
-	}
-	// A transmitted QoS 2 delivery under a confirmed register: the drain enrols it as a claim.
-	rig.sess.pendingPublish[pi] = &mqttPending{kind: mqttPendingOrdinary, ev: testPendingEv(rig.sess.gen, "rt-staged"),
-		qos: 2, jsDur: rig.dur, sseq: sseq, regSeq: 7, transmitted: true, jsAckSubject: "ack.rt-staged.55"}
-	rig.sess.mu.Unlock()
-	if testStoredDrainClaims(t, rig.sess, rig.dur)[sseq] {
-		t.Fatal("fixture: the stored retained snapshot must not already claim the started delivery")
-	}
+	testFastDelivery(rig.sess, rig.dur, 55, 9, true)
 	if codes := testMQTTUnsubV5(t, rig.c, rig.r, 2, []string{testRetainedTeardownSid}); len(codes) != 1 || codes[0] >= 0x80 {
 		t.Fatalf("UNSUBACK = %v", codes)
 	}
-	rig.sess.mu.Lock()
-	d := rig.sess.drains[testRetainedTeardownSid]
-	staged := d != nil && d.seqs[sseq] != nil && d.seqs[sseq].claimed
-	rig.sess.mu.Unlock()
-	if !staged {
-		t.Fatal("fixture: the started delivery must stage the adoption into a drain claiming it")
+	if rig.sess.drainOf(rig.dur) == nil {
+		t.Fatal("fixture: the started delivery must stage the adoption into a drain")
 	}
-	if !testStoredDrainClaims(t, rig.sess, rig.dur)[sseq] {
-		t.Fatal("the stored record does not carry the staged drain's claim on the started delivery")
+	if d := rig.disposals(); len(d) != 0 {
+		t.Fatalf("the consumer of a started delivery was handed to disposal: %v", d)
 	}
-}
-
-// testStoredDrainClaims is the set of sequences the STORED record's drain on durable claims.
-func testStoredDrainClaims(t *testing.T, sess *mqttSession, durable string) map[uint64]bool {
-	t.Helper()
-	out := map[uint64]bool{}
-	for _, pd := range testPersistedRecord(t, sess).Drains {
-		if pd == nil || pd.Cons == nil || pd.Cons.Durable != durable {
-			continue
-		}
-		for _, st := range pd.Started {
-			out[st.Seq] = true
-		}
+	if _, inDrains := testRecordNamesDurable(t, rig.sess, rig.dur); !inDrains {
+		t.Fatal("the stored record does not name the staged drain")
 	}
-	return out
 }

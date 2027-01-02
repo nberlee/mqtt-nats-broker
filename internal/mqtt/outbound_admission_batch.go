@@ -297,11 +297,7 @@ func (sess *mqttSession) attemptAdmissionBatch(c *client, gen, epoch string, aut
 		entries := make([]mqttAdmitPublishesEntry, len(items))
 		for i, it := range items {
 			nonces[i] = it.nonce
-			if mqttIsSharedDurable(it.jsDur) {
-				entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Shared: it.shared}
-			} else {
-				entries[i] = mqttAdmitPublishesEntry{Register: it.rec}
-			}
+			entries[i] = mqttAdmitPublishesEntry{Register: it.rec, Shared: it.shared}
 		}
 		out, err := sess.admitWrite(false, func() (mqttOpOutcome, error) {
 			return sess.jsa.opAdmitPublishes(&mqttAdmitPublishesRequest{

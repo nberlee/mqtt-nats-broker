@@ -194,8 +194,7 @@ func TestReleaseFactsAreReadUnderTheAccountsRecoveryEpoch(t *testing.T) {
 	// GIVE IT AN INVENTORY. The ledger must now be READ BACK — under the account's own recovery
 	// epoch — and the gate must block, because an inventory with no closure is a generation a
 	// delayed admission can still add to.
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	testAdmitOn(t, e, "txn-adm", 7, "inc-src")
+	testAdmitOn(t, e, "txn-adm", 7)
 
 	f, err = e.asm.gatherAdoptedReleaseFacts(e.id, e.epoch, testGen)
 	if err != nil {

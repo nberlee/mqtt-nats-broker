@@ -95,9 +95,9 @@ import (
 // a PUBLISH section's token drain (drainPublishAction), which can cost the PUBREC that answers it an
 // attempt, the denied delivery's disposal timer step, abandonOwnProposal's asynchronous settlement,
 // record-driven expiry's clear through settleDiscardAuthority, and every unit of the custody
-// dispatcher: one that waited would hold all the others, and the hold releaser and the floor unit
-// (issue #319), which run while deliveries do not pause, write no authority and contend on the
-// source resource and the generation ledger alone); foreground operations of the same client
+// dispatcher: one that waited would hold all the others, and the floor unit
+// (issue #319), which runs while deliveries do not pause, writes no authority and contends on the
+// generation ledger alone); foreground operations of the same client
 // contending with each other; and store failures. Background waits, and recovery is refused, for as
 // long as any foreground operation of its client is announced, so continuous foreground traffic on
 // one client delays that client's background work and cleanup without bound; a foreground operation

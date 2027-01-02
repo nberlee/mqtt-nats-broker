@@ -38,7 +38,7 @@ package mqtt
 // The arms are in the ladder's own order, and the order is load-bearing: a pure cancellation
 // tombstone is classified BEFORE the same-delivery arms because our allocation is the fresh
 // first transmission its freeing licensed, and a terminal publish is classified before the
-// retirement arms because a completed exchange is not a retirement to adopt.
+// replacement because a completed exchange is not a live occupant to replace.
 
 // mqttSlotResponse is what an authoritative read of the register subject returned. The three
 // kinds are kept apart for the reason every other read in this package keeps them apart: an
@@ -94,8 +94,7 @@ type mqttSlotDisposition uint8
 const (
 	// mqttSlotDispRefuse: withdraw this allocation and touch nothing. The catch-all for
 	// every shape whose meaning is not established — an unreadable occupant, a body naming
-	// another identifier, a past-PUBREC retirement, an occupant this allocation may not act
-	// on. Fails closed, and is the zero value's neighbour deliberately.
+	// another identifier, a read that did not resolve. Fails closed, and is the zero value's neighbour deliberately.
 	mqttSlotDispRefuse mqttSlotDisposition = iota + 1
 
 	// mqttSlotDispCreate: the subject is free. Create the pair — but a marker with no

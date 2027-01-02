@@ -245,14 +245,12 @@ const (
 	// of an exchange that already exists, and only along the protocol's own successor
 	// relation, so it can neither resurrect a terminal obligation nor skip the drain.
 	mqttTransitionAdvanceExchange mqttTransitionKind = "advance-exchange"
-	// mqttTransitionReleaseHolds releases the hold edges of obligations that already ENDED, and
-	// writes terminal the delivery duties that release earns (outbound_release_holds.go). It is
-	// AUTHORITY-FREE, always: it ends nothing, admits nothing and moves no ownership; each
-	// resource member is a CAS removing exact edges whose exchange the store shows ended, and
-	// each duty member is judged by checkDutyEndingIsEarned on the state the batch leaves. Like
-	// dispose-resource it may name any generation of the client: finished history needs no
-	// serving authority to be released.
-	mqttTransitionReleaseHolds mqttTransitionKind = "release-holds"
+	// mqttTransitionResolveDuties writes terminal the delivery duties of obligations that owe no
+	// further delivery (outbound_duty_resolve.go), and carries nothing else. It is AUTHORITY-FREE,
+	// always: it ends nothing, admits nothing and moves no ownership, and each duty member is judged
+	// by checkDutyEndingIsEarned. Like dispose-resource it may name any generation of the client:
+	// finished history needs no serving authority.
+	mqttTransitionResolveDuties mqttTransitionKind = "resolve-duties"
 	// mqttTransitionWithdrawUnsent ends ONE admitted PUBLISH obligation that was never
 	// transmitted: its register becomes a cancellation tombstone and its exchange moves
 	// Publish -> WithdrawnUnsent, in one batch.
@@ -280,12 +278,12 @@ const (
 	// and tenure, so a displaced connection's cancellation is refused, and it moves no ownership.
 	mqttTransitionTombstoneRegister mqttTransitionKind = "tombstone-register"
 	// mqttTransitionDiscardExchange ends one obligation of a DISCARDED generation (issue #107 7d): its
-	// exchange moves from a phase that does not yet release its holds to Discarded, and the batch
-	// releases every hold it has. Its licence is a FACT, not an entitlement: the exchange's own
+	// exchange moves from a phase that is not an ending to Discarded. Its licence is a FACT, not an
+	// entitlement: the exchange's own
 	// generation carries a committed discarding closure, which is immutable, so a check against it
 	// has no window. Like advance-exchange it needs no serving authority and moves no ownership —
 	// it runs under the CLOSED predecessor authority, or under a successor's after a Clean-Start
-	// handoff — and it carries the exchange and its hold releases and nothing else: no register
+	// handoff — and it carries the exchange and nothing else: no register
 	// (the reaper may already have taken it), no duty (the census resolves it later).
 	mqttTransitionDiscardExchange mqttTransitionKind = "discard-exchange"
 	// mqttTransitionFenceSharedRelease advances a SERVING authority's revision and nothing else
@@ -382,7 +380,7 @@ func mqttValidTransitionKind(k mqttTransitionKind) bool {
 		mqttTransitionAdvanceExchange, mqttTransitionMaterializePayload,
 		mqttTransitionWithdrawUnsent, mqttTransitionAbandonDelivery, mqttTransitionTombstoneRegister,
 		mqttTransitionDiscardExchange, mqttTransitionFenceSharedRelease,
-		mqttTransitionFencePendingDisposal, mqttTransitionAdvanceFloor, mqttTransitionReleaseHolds,
+		mqttTransitionFencePendingDisposal, mqttTransitionAdvanceFloor, mqttTransitionResolveDuties,
 		mqttTransitionAcceptCreate, mqttTransitionAcceptHandoff, mqttTransitionAcceptReopen, mqttTransitionAcceptDisplace, mqttTransitionBind,
 		mqttTransitionAcceptAbandon,
 		mqttTransitionWillAnchor:

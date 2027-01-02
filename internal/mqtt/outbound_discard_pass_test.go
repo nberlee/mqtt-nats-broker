@@ -125,14 +125,13 @@ func TestDiscardedAbandonedDeliveryOwesItsDiscard(t *testing.T) {
 	}
 }
 
-// T3b: an obligation whose duty already RESOLVED while it still holds is found by the census, ended,
+// T3b: an obligation whose duty already RESOLVED while it still stands is found by the census, ended,
 // and only then does the generation certify (M15).
 func TestDiscardCensusFindsAResolvedObligation(t *testing.T) {
 	e, done := testNewEnv(t, "f105-discard-census")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	gen := testDiscardClose(t, e)
 	testDiscardResolveDutyRaw(t, e, gen, nonce)
 	testDiscardSweepUntilCertified(t, e, gen, func() error {
@@ -140,7 +139,6 @@ func TestDiscardCensusFindsAResolvedObligation(t *testing.T) {
 		if x.Phase != mqttExchangeDiscarded {
 			return fmt.Errorf("the resolved obligation stands at phase %d", x.Phase)
 		}
-		testRequireHolds(t, &e.asm.jsa, x, false)
 		return nil
 	})
 }
@@ -154,8 +152,7 @@ func TestDiscardCensusDeletesWhatAnEndedObligationLeft(t *testing.T) {
 			e, done := testNewEnv(t, "f105-discard-left-"+map[string]string{"rel only": "rel", "register only": "reg"}[which])
 			defer done()
 			e.bootstrap(t, "txn-1")
-			testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-			nonce, regSubj, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+			nonce, regSubj, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 			if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
 				t.Fatalf("ending the obligation: %v", err)
 			}
@@ -209,9 +206,7 @@ func TestDiscardCensusSurvivesBudgetAndShutdown(t *testing.T) {
 	const n = 140
 	nonces := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		inc := fmt.Sprintf("inc-%03d", i)
-		testPlantResource(t, e, inc, mqttResourceSourceConsumer)
-		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%03d", i), uint16(i+1), 1, inc)
+		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%03d", i), uint16(i+1), 1)
 		nonces = append(nonces, nonce)
 	}
 	gen := testDiscardClose(t, e)
@@ -433,8 +428,7 @@ func TestDiscardReapSparesRetainedRegisters(t *testing.T) {
 	auth, _ := e.bootstrap(t, "txn-1")
 	m, mSeq := testRetainedMaterialize(t, e, auth, "pay-d", "inc-pay", []byte("retained-discard"), 2)
 	ret := testRetainedAdmit(t, e, auth, 11, m, mSeq)
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	_, ordSubj, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	_, ordSubj, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	idHash := getHash(e.id)
 	retSubj := mqttInflightSubject(idHash, auth.Gen, 11)
 	standing := func(subj string) bool {
@@ -469,8 +463,7 @@ func TestRecoveryEntryUnitCoversTheCostliestEntry(t *testing.T) {
 	e, done := testNewEnv(t, "f105-discard-unit")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	if _, err := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, nonce, mqttExchangeTerminal); err != nil {
 		t.Fatalf("ending the obligation: %v", err)
 	}
@@ -534,7 +527,7 @@ func TestDiscardConcurrentDriversConverge(t *testing.T) {
 	const n = 12
 	nonces := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%02d", i), uint16(i+1), 1, "inc-src")
+		nonce, _, _, _ := testAdmitQoS(t, e, fmt.Sprintf("txn-adm-%02d", i), uint16(i+1), 1)
 		nonces = append(nonces, nonce)
 	}
 	gen := testDiscardClose(t, e)

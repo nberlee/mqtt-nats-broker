@@ -9,10 +9,10 @@ import (
 	"github.com/nats-io/nuid"
 )
 
-// testDrainWithClaims is a drain whose consumer has n deliveries pending and unacknowledged, every
-// one claimed and still in the stream above its first sequence and the consumer's ack floor: the
-// claims recoverDrains can settle only by reading each source by sequence.
-func testDrainWithClaims(t *testing.T, sess *mqttSession, nc *nats.Conn, sid string, n int) (*mqttDrain, string, []uint64) {
+// testDrainWithDeliveries is a drain whose consumer has n deliveries pending and unacknowledged, each
+// restored from the checkpoint and not sent on this binding: only the consumer's authoritative
+// absence ends them, and the drain with them.
+func testDrainWithDeliveries(t *testing.T, sess *mqttSession, nc *nats.Conn, sid string, firstPI uint16, n int) (string, []uint16) {
 	t.Helper()
 	durable := "dur-" + sid + "-" + nuid.Next()
 	filter := "filter" + sid
@@ -32,15 +32,16 @@ func testDrainWithClaims(t *testing.T, sess *mqttSession, nc *nats.Conn, sid str
 	}); err != nil {
 		t.Fatalf("createDurableConsumer: %v", err)
 	}
-	seqs := make(map[uint64]*drainSeq, n)
-	var list []uint64
+	var pis []uint16
 	for i := 0; i < n; i++ {
 		resp, err := sess.jsa.storeMsg(mqttStreamSubjectPrefix+filter, 0, []byte("m"))
 		if err != nil {
 			t.Fatalf("storeMsg: %v", err)
 		}
-		seqs[resp.Sequence] = &drainSeq{claimed: true}
-		list = append(list, resp.Sequence)
+		pi := firstPI + uint16(i)
+		testTrackSource(sess, durable, resp.Sequence, pi,
+			mqttNewRestoredFastAllocation(durable, resp.Sequence, mqttNewInflightNonce(), sess.gen))
+		pis = append(pis, pi)
 	}
 	drainCheckFor(t, 5*time.Second, 25*time.Millisecond, func() error {
 		ci, err := sess.jsa.lookupConsumer(mqttStreamName, durable)
@@ -52,19 +53,27 @@ func testDrainWithClaims(t *testing.T, sess *mqttSession, nc *nats.Conn, sid str
 		}
 		return nil
 	})
-	return addTestDrain(sess, sid, durable, filter, 1, seqs), durable, list
+	addTestDrain(sess, sid, durable, filter, 1)
+	return durable, pis
+}
+
+// testDeliveryStands reports whether the restored delivery at pi still holds its identifier.
+func testDeliveryStands(sess *mqttSession, pi uint16) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.pendingPublish[pi] != nil
 }
 
 func testConsumerInfoSubject(durable string) string {
 	return JSApiPrefix + ".CONSUMER.INFO." + mqttStreamName + "." + durable
 }
 
-// A drain whose consumer lookup settled nothing keeps every claim, and only that drain: another
+// A drain whose consumer lookup settled nothing keeps every delivery, and only that drain: another
 // drain whose consumer is authoritatively gone is still reconciled.
 func TestRecoverDrainsUnsettledLookupSkipsOnlyThatDrain(t *testing.T) {
 	_, c, sess, nc := drainTestSession(t, "drain-unsettled")
-	dA, durA, seqsA := testDrainWithClaims(t, sess, nc, "a", 2)
-	dB, durB, seqsB := testDrainWithClaims(t, sess, nc, "b", 2)
+	durA, pisA := testDrainWithDeliveries(t, sess, nc, "a", 1, 2)
+	durB, pisB := testDrainWithDeliveries(t, sess, nc, "b", 11, 2)
 	if _, err := sess.jsa.deleteConsumer(mqttStreamName, durB, false, mqttDeleteForeground); err != nil {
 		t.Fatalf("deleting drain B's consumer: %v", err)
 	}
@@ -74,23 +83,29 @@ func TestRecoverDrainsUnsettledLookupSkipsOnlyThatDrain(t *testing.T) {
 
 	sess.recoverDrains(c)
 
-	for _, s := range seqsA {
-		if st := drainSeqState(sess, dA, s); !st.claimed {
-			t.Fatalf("drain A's claim %d was pruned on a consumer lookup that never answered", s)
+	for _, pi := range pisA {
+		if !testDeliveryStands(sess, pi) {
+			t.Fatalf("drain A's delivery %d was ended on a consumer lookup that never answered", pi)
 		}
 	}
-	for _, s := range seqsB {
-		if st := drainSeqState(sess, dB, s); st.claimed {
-			t.Fatalf("drain B's claim %d survived its consumer's authoritative absence", s)
+	if !drainRegistered(sess, durA) {
+		t.Fatal("drain A was dropped on a consumer lookup that never answered")
+	}
+	for _, pi := range pisB {
+		if testDeliveryStands(sess, pi) {
+			t.Fatalf("drain B's delivery %d survived its consumer's authoritative absence", pi)
 		}
+	}
+	if drainRegistered(sess, durB) {
+		t.Fatal("drain B survived its consumer's authoritative absence")
 	}
 }
 
 // A consumer lookup answered with neither information nor an error establishes nothing: the drain
-// keeps its claims. (It used to read that answer as the consumer gone.)
+// keeps its deliveries. (It used to read that answer as the consumer gone.)
 func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 	_, c, sess, nc := drainTestSession(t, "drain-nil-info")
-	dA, durA, seqsA := testDrainWithClaims(t, sess, nc, "a", 2)
+	durA, pisA := testDrainWithDeliveries(t, sess, nc, "a", 1, 2)
 	o := testObserveJSA(t, &sess.asm.jsa)
 	h := o.hold(testSubjectIs(testConsumerInfoSubject(durA)))
 	m := o.mark()
@@ -103,7 +118,7 @@ func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 		t.Fatal("the drain's consumer was never looked up")
 	}
 	// Wait until the reply is PARKED, not merely sent: a reply that arrived after the release
-	// would bypass the transform, and the live consumer's real answer keeps the claims too.
+	// would bypass the transform, and the live consumer's real answer keeps the deliveries too.
 	if !h.waitParked(1, 2*time.Second) {
 		t.Fatal("the drain's consumer reply was never parked")
 	}
@@ -113,10 +128,13 @@ func TestRecoverDrainsNilConsumerInfoIsIndeterminate(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the drain recovery did not complete")
 	}
-	for _, s := range seqsA {
-		if st := drainSeqState(sess, dA, s); !st.claimed {
-			t.Fatalf("claim %d was pruned on a consumer lookup that answered nothing", s)
+	for _, pi := range pisA {
+		if !testDeliveryStands(sess, pi) {
+			t.Fatalf("delivery %d was ended on a consumer lookup that answered nothing", pi)
 		}
+	}
+	if !drainRegistered(sess, durA) {
+		t.Fatal("the drain was dropped on a consumer lookup that answered nothing")
 	}
 	if cir := (&JSApiConsumerInfoResponse{}); true {
 		if ci, ok := mqttClassifyConsumerInfoResponse(cir); ci != nil || ok {

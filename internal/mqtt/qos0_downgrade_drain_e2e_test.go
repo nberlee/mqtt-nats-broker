@@ -35,15 +35,6 @@ func testDowngradeDurable(t *testing.T, sess *mqttSession, filter string) (durab
 	return cc.Durable, sid
 }
 
-// testDrainClaimsLocked is testDrainClaims for a caller already holding sess.mu.
-func testDrainClaimsLocked(sess *mqttSession) int {
-	n := 0
-	for _, d := range sess.drainByDur {
-		n += d.claimedCount()
-	}
-	return n
-}
-
 // TestMQTTQoS0ReSubscribeCompletesAQoS2ExchangePastPubRec is T2's discriminating half:
 // the QoS 2 handshake must still reach PUBCOMP after the downgrade.
 //
@@ -130,13 +121,10 @@ func TestMQTTQoS0ReSubscribeDeliversFreshMessagesOnceAtQoS0(t *testing.T) {
 	// The drain is still draining, and the fresh sequence was taken by nobody — which
 	// is what "discarded" means here.
 	sess.mu.Lock()
-	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
+	drains := len(sess.drains)
 	sess.mu.Unlock()
 	if drains != 1 {
 		t.Fatalf("the drain must still be draining while the raw QoS 0 subscription serves, got %d", drains)
-	}
-	if claims != 0 {
-		t.Fatalf("the drain must claim neither the window's started sequence nor the fresh one, got %d claims", claims)
 	}
 	if st, n := testWindowState(sess, pi), testWindowEntries(sess); st != "p" || n != 1 {
 		t.Fatalf("the window must hold the started exchange at p and NOT the fresh message: %q, %d entries", st, n)
@@ -386,7 +374,7 @@ func TestMQTTQoS0DowngradeRollbackKeepsTheConsumerLive(t *testing.T) {
 	dur, sid := testDowngradeDurable(t, sess, topic)
 
 	var saves atomic.Int32
-	var consAtRollback, drainsAtRollback, claimsAtRollback atomic.Int32
+	var consAtRollback, drainsAtRollback atomic.Int32
 	var sampled atomic.Bool
 	restore := setMQTTTestSessSaveHook(func(hs *mqttSession) error {
 		if hs != sess {
@@ -402,7 +390,6 @@ func TestMQTTQoS0DowngradeRollbackKeepsTheConsumerLive(t *testing.T) {
 				consAtRollback.Store(1)
 			}
 			drainsAtRollback.Store(int32(len(hs.drains)))
-			claimsAtRollback.Store(int32(testDrainClaimsLocked(hs)))
 			np := len(hs.pendingPublish)
 			hs.mu.Unlock()
 			if np == 1 {
@@ -438,9 +425,6 @@ func TestMQTTQoS0DowngradeRollbackKeepsTheConsumerLive(t *testing.T) {
 	}
 	if n := drainsAtRollback.Load(); n != 0 {
 		t.Fatalf("a rolled-back conversion must leave NO drain, got %d", n)
-	}
-	if n := claimsAtRollback.Load(); n != 0 {
-		t.Fatalf("a rolled-back conversion must leave no drain claims, got %d", n)
 	}
 	if !sampled.Load() {
 		t.Fatal("the outstanding exchange must survive the rollback: it was transmitted, " +
@@ -804,14 +788,14 @@ func TestMQTTQoS0DowngradeSucceedsBesideAFailedSiblingFilter(t *testing.T) {
 	// it, which is the regression this test pins.
 	sess.mu.Lock()
 	_, stillCons := sess.cons[sid]
-	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
+	drains := len(sess.drains)
 	sess.mu.Unlock()
 	if stillCons {
 		t.Fatal("the successful downgrade must stand: a stale per-filter error must not " +
 			"send a confirmed save into the rollback arm")
 	}
-	if st := testWindowState(sess, pi); drains != 1 || claims != 0 || st != "p" {
-		t.Fatalf("the conversion must survive its failed sibling (drains=%d claims=%d window=%q)", drains, claims, st)
+	if st := testWindowState(sess, pi); drains != 1 || st != "p" {
+		t.Fatalf("the conversion must survive its failed sibling (drains=%d window=%q)", drains, st)
 	}
 	if !testDurableExists(t, s, dur) {
 		t.Fatalf("the drained durable %q must survive", dur)

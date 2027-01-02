@@ -262,15 +262,6 @@ type mqttAdmitPublishRequest struct {
 	// identity and its PI and QoS are the exchange's.
 	Register *mqttInflightRecord
 
-	// Deps names the backing resources the obligation will need in order to complete, by
-	// incarnation AND by the ROLE it needs each in. Each is read here and its edge is taken in
-	// the same batch.
-	//
-	// These are the roles an ADMISSION establishes — the ones the obligation needs from the
-	// moment it exists. The roles it acquires later, as it takes an action or captures a
-	// handler, are taken by those acts and not predicted here.
-	Deps []mqttAdmitDependency
-
 	// Shared is a shared-group delivery's dependency: the exact acquisition and the shared tenure
 	// the delivery callback captured (outbound_shared_acq.go). Set exactly when the register's
 	// source is a shared group durable; its readiness is checked here, after the authority read.
@@ -280,17 +271,8 @@ type mqttAdmitPublishRequest struct {
 	Body []byte
 }
 
-// mqttAdmitDependency is one resource an admission takes an edge on, in one role.
-type mqttAdmitDependency struct {
-	// Inc is the resource incarnation and Role is why this obligation needs it. An edge is
-	// identified by (obligation nonce, role) alone: no live role names a constituent, and the
-	// resource boundary refuses a persisted edge Ref.
-	Inc  string
-	Role mqttResourceRole
-}
-
 // opAdmitPublish admits one outbound PUBLISH: the register and its unsent marker, the durable
-// exchange, an edge on each backing resource, and the authority's own revision, in ONE batch.
+// exchange, and the authority's own revision, in ONE batch.
 func (jsa *mqttJSA) opAdmitPublish(r *mqttAdmitPublishRequest) (mqttOpOutcome, error) {
 	if r == nil {
 		return mqttOpOutcome{}, fmt.Errorf("admitting a publish requires its register")
@@ -318,16 +300,6 @@ func (jsa *mqttJSA) opAdmitPublish(r *mqttAdmitPublishRequest) (mqttOpOutcome, e
 	if err := jsa.admitSharedDependency(r.ID, r.Epoch, auth.Gen, r.Register, r.Shared, x); err != nil {
 		return mqttOpOutcome{}, err
 	}
-	deps := make([]mqttResourceDependency, 0, len(r.Deps))
-	for _, d := range r.Deps {
-		res, seq, lerr := jsa.loadOutboundResource(r.ID, r.Epoch, auth.Gen, d.Inc)
-		if lerr != nil {
-			return mqttOpOutcome{}, lerr
-		}
-		deps = append(deps, mqttResourceDependency{
-			Resource: res, Seq: seq, Role: d.Role,
-		})
-	}
 	led, ledSeq, lerr := jsa.loadGenLedger(r.ID, r.Epoch, auth.Gen)
 	if lerr != nil {
 		return mqttOpOutcome{}, lerr
@@ -337,7 +309,6 @@ func (jsa *mqttJSA) opAdmitPublish(r *mqttAdmitPublishRequest) (mqttOpOutcome, e
 		Exchange: x,
 		Register: r.Register,
 		RegSubj:  mqttInflightSubject(getHash(r.ID), auth.Gen, r.Register.PI),
-		Deps:     deps,
 		Shared:   r.Shared,
 		Body:     r.Body,
 		Ledger:   led, LedgerSeq: ledSeq,
@@ -374,7 +345,7 @@ func mqttCheckAdmitRegister(id string, reg *mqttInflightRecord) error {
 	return nil
 }
 
-// mqttAdmitPublishesRequest names several ordinary (non-shared) creates of one subscription, to be
+// mqttAdmitPublishesRequest names several shared-group creates of one subscription, to be
 // admitted in ONE batch under one authority revision. Each entry is what an mqttAdmitPublishRequest
 // would carry for it; the identities of the transition and the captured entitlement are shared.
 type mqttAdmitPublishesRequest struct {
@@ -385,12 +356,10 @@ type mqttAdmitPublishesRequest struct {
 	Entries     []mqttAdmitPublishesEntry
 }
 
-// mqttAdmitPublishesEntry is one create of a batched admission. A shared-group create carries its
-// exact acquisition (Shared) and no resource dependency; any other create carries its resource
-// dependencies and no Shared.
+// mqttAdmitPublishesEntry is one create of a batched admission: a shared-group delivery with its exact
+// acquisition.
 type mqttAdmitPublishesEntry struct {
 	Register *mqttInflightRecord
-	Deps     []mqttAdmitDependency
 	Shared   *mqttAdmitShared
 	// Body is mqttAdmitPublishRequest's.
 	Body []byte
@@ -400,11 +369,10 @@ type mqttAdmitPublishesEntry struct {
 // nothing and immediately before the standing authority is read. Nil in production.
 var mqttTestAdmitBatchBeforeAuthorityHook = new(mqttKnob[func(r *mqttAdmitPublishesRequest)])
 
-// opAdmitPublishes admits several ordinary creates in one batch: one authority read compared with
-// the captured entitlement, one read per distinct resource, one ledger read, and the batch composed
-// by the one admission composer (mqttAdmitPublishesTransition). A shared-group create states its exact
-// acquisition, checked per participant against ONE set of readiness reads taken after this
-// attempt's authority read (mqttSharedReadinessReads), and takes no resource edge.
+// opAdmitPublishes admits several shared-group creates in one batch: one authority read compared with
+// the captured entitlement, one ledger read, and the batch composed by the one admission composer
+// (mqttAdmitPublishesTransition). Each states its exact acquisition, checked per participant against
+// ONE set of readiness reads taken after this attempt's authority read (mqttSharedReadinessReads).
 func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcome, error) {
 	if r == nil || len(r.Entries) == 0 {
 		return mqttOpOutcome{}, fmt.Errorf("admitting publishes requires at least one register")
@@ -412,10 +380,6 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 	for _, e := range r.Entries {
 		if err := mqttCheckAdmitRegister(r.ID, e.Register); err != nil {
 			return mqttOpOutcome{}, err
-		}
-		if (mqttIsSharedDurable(e.Register.Dur) || e.Register.bodySource()) && len(e.Deps) != 0 {
-			return mqttOpOutcome{}, fmt.Errorf("admitting publishes for %q: shared delivery %s/%d carries "+
-				"a resource dependency; its dependency is its acquisition", r.ID, e.Register.Dur, e.Register.Seq)
 		}
 	}
 	if h := mqttTestAdmitBatchBeforeAuthorityHook.Get(); h != nil {
@@ -430,13 +394,6 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 			"carries %q/%q, so these deliveries were decided under an entitlement that has moved on",
 			r.ID, r.Gen, r.Tenure, auth.Gen, auth.Tenure)
 	}
-	// EACH DISTINCT RESOURCE IS READ ONCE, and every entry naming it takes its edge from that read:
-	// the composer folds them into one member at that sequence.
-	type readRes struct {
-		res *mqttOutboundResource
-		seq uint64
-	}
-	reads := make(map[string]readRes)
 	var sharedReads *mqttSharedReadinessReads
 	entries := make([]mqttPublishAdmissionEntry, 0, len(r.Entries))
 	idHash := getHash(r.ID)
@@ -447,31 +404,18 @@ func (jsa *mqttJSA) opAdmitPublishes(r *mqttAdmitPublishesRequest) (mqttOpOutcom
 			PI: e.Register.PI, QoS: e.Register.QoS, Phase: mqttExchangePublish,
 			AdmitTxn: r.Txn, Tenure: auth.Tenure,
 		}
-		// A SHARED create's dependency is its acquisition, checked here, after the authority read,
-		// against this attempt's one set of readiness reads; any other create refuses a Shared.
+		// A create's dependency is its acquisition, checked here, after the authority read, against
+		// this attempt's one set of readiness reads.
 		if e.Shared != nil && sharedReads == nil {
 			sharedReads = newMQTTSharedReadinessReads()
 		}
 		if err := jsa.admitSharedDependencyIn(sharedReads, r.ID, r.Epoch, auth.Gen, e.Register, e.Shared, x); err != nil {
 			return mqttOpOutcome{}, err
 		}
-		deps := make([]mqttResourceDependency, 0, len(e.Deps))
-		for _, d := range e.Deps {
-			rr, ok := reads[d.Inc]
-			if !ok {
-				res, seq, lerr := jsa.loadOutboundResource(r.ID, r.Epoch, auth.Gen, d.Inc)
-				if lerr != nil {
-					return mqttOpOutcome{}, lerr
-				}
-				rr = readRes{res: res, seq: seq}
-				reads[d.Inc] = rr
-			}
-			deps = append(deps, mqttResourceDependency{Resource: rr.res, Seq: rr.seq, Role: d.Role})
-		}
 		entries = append(entries, mqttPublishAdmissionEntry{
 			Exchange: x, Register: e.Register,
-			RegSubj: mqttInflightSubject(idHash, auth.Gen, e.Register.PI), Deps: deps,
-			Shared: e.Shared, Body: e.Body,
+			RegSubj: mqttInflightSubject(idHash, auth.Gen, e.Register.PI),
+			Shared:  e.Shared, Body: e.Body,
 		})
 	}
 	led, ledSeq, lerr := jsa.loadGenLedger(r.ID, r.Epoch, auth.Gen)
@@ -508,8 +452,6 @@ type mqttReplacePublishRequest struct {
 	// occupant; its Lin must already be mqttLineageForWrite's value for the mode, which the
 	// composer re-derives and refuses on disagreement.
 	Register *mqttInflightRecord
-	// Deps are the fresh obligation's dependencies (pair only), by incarnation and role.
-	Deps []mqttAdmitDependency
 	// Shared is the fresh obligation's shared dependency (pair only), exactly as a create states it.
 	Shared *mqttAdmitShared
 }
@@ -518,8 +460,7 @@ type mqttReplacePublishRequest struct {
 // A shared delivery is admitted only WITH its dependency (at QoS 1 on the group's durable, at QoS 2
 // on its own stored body), only with the election its published QoS requires, and only against a
 // readiness observation taken now — after the caller's authority read, inside this attempt — so the
-// batch's authority CAS fences it (outbound_shared_acq.go). A dependency supplied for any other
-// register is refused.
+// batch's authority CAS fences it (outbound_shared_acq.go). Any other register is refused.
 func (jsa *mqttJSA) admitSharedDependency(id, epoch, gen string, reg *mqttInflightRecord, s *mqttAdmitShared,
 	x *mqttOutboundExchange) error {
 	return jsa.admitSharedDependencyIn(nil, id, epoch, gen, reg, s, x)
@@ -532,11 +473,8 @@ func (jsa *mqttJSA) admitSharedDependencyIn(rr *mqttSharedReadinessReads, id, ep
 
 	body := reg.bodySource()
 	if !mqttIsSharedDurable(reg.Dur) && !body {
-		if s != nil {
-			return fmt.Errorf("admitting a publish for %q on %q: a shared dependency was supplied for a "+
-				"non-shared source", id, reg.Dur)
-		}
-		return nil
+		return fmt.Errorf("admitting a publish for %q on %q: only a shared group's delivery is admitted here; "+
+			"an ordinary one is its session's checkpoint's or window's, and a retained one names its copy", id, reg.Dur)
 	}
 	if s == nil {
 		return fmt.Errorf("admitting a publish for %q on %q: a shared delivery is never admitted without "+
@@ -567,9 +505,8 @@ func (jsa *mqttJSA) admitSharedDependencyIn(rr *mqttSharedReadinessReads, id, ep
 	return mqttCheckSharedAcqPair(reg, x)
 }
 
-// opReplacePublish admits one same-delivery replacement. The register-only mode is wired; the
-// pair mode (a fresh obligation over a proven-unsent occupant, which must also dispose of the
-// predecessor obligation and release its resource edges) is pending its design and is refused.
+// opReplacePublish admits one same-delivery replacement: register-only, which continues the
+// occupant's obligation, or a pair, which supersedes a proven-unsent one with a fresh obligation.
 func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcome, error) {
 	if r == nil || r.Register == nil || r.Occupant == nil {
 		return mqttOpOutcome{}, fmt.Errorf("replacing a publish requires its register and the occupant it displaces")
@@ -591,13 +528,7 @@ func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcom
 		// PAIR: a proven-unsent occupant, replaced by a FRESH obligation. The occupant's PUBLISH
 		// obligation is SUPERSEDED (mqttExchangeSupersededUnsent) in the same batch so its packet
 		// identifier is re-allocated to the fresh obligation rather than dropped, and the fresh
-		// obligation is admitted with the OCCUPANT's preserved QoS — an incoming QoS 1 replacing a
-		// QoS 2 occupant still owes the release, so r.Deps (assembled by the caller against the
-		// occupant's QoS) still carries the canonical-PUBREL edge. The predecessor's OWN resource
-		// edges are left standing here and released by a separate durable continuation (Codex
-		// consult 15): mqttCheckResourceStep forbids adding the fresh edge and removing the old one
-		// in a single resource mutation, and keeping both temporarily is safe because the fresh
-		// edges protect the resources throughout.
+		// obligation is admitted with the OCCUPANT's preserved QoS.
 		pred, predSeq, plerr := jsa.loadOutboundExchange(r.ID, r.Epoch, auth.Gen, r.Occupant.Lin)
 		if plerr != nil {
 			return mqttOpOutcome{}, fmt.Errorf("replacing a publish for %q: its proven-unsent predecessor "+
@@ -627,14 +558,6 @@ func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcom
 		if serr := jsa.admitSharedDependency(r.ID, r.Epoch, auth.Gen, r.Register, r.Shared, x); serr != nil {
 			return mqttOpOutcome{}, serr
 		}
-		deps := make([]mqttResourceDependency, 0, len(r.Deps))
-		for _, d := range r.Deps {
-			res, seq, lerr := jsa.loadOutboundResource(r.ID, r.Epoch, auth.Gen, d.Inc)
-			if lerr != nil {
-				return mqttOpOutcome{}, lerr
-			}
-			deps = append(deps, mqttResourceDependency{Resource: res, Seq: seq, Role: d.Role})
-		}
 		led, ledSeq, lerr := jsa.loadGenLedger(r.ID, r.Epoch, auth.Gen)
 		if lerr != nil {
 			return mqttOpOutcome{}, lerr
@@ -647,7 +570,6 @@ func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcom
 			MarkerSeq:      r.MarkerSeq,
 			Register:       r.Register,
 			Exchange:       x,
-			Deps:           deps,
 			Shared:         r.Shared,
 			Predecessor:    &superseded,
 			PredecessorSeq: predSeq,
@@ -655,11 +577,6 @@ func (jsa *mqttJSA) opReplacePublish(r *mqttReplacePublishRequest) (mqttOpOutcom
 		})
 		if terr != nil {
 			return mqttOpOutcome{}, terr
-		}
-		// The superseded predecessor's holds go in this batch, merged into the fresh obligation's
-		// own member where both hold one resource (issue #107 7c-lc).
-		if herr := jsa.appendHoldReleases(tr, pred, mqttExchangeSupersededUnsent); herr != nil {
-			return mqttOpOutcome{}, herr
 		}
 		return jsa.commitOp(tr)
 	}

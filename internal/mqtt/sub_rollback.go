@@ -41,7 +41,7 @@ import (
 //
 // No lock held on entry.
 func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
-	deferredDels []*mqttDeferredDel, stagedCancels []mqttRegCancellation, facts *mqttSubPacketFacts) error {
+	deferredDels []*mqttDeferredDel, facts *mqttSubPacketFacts) error {
 
 	// A downgraded durable FAST STATE NAMES (a restored QoS 1 delivery the accepted checkpoint
 	// carries) converts here even when the stream could not be read (stageDeferredDel). Only an
@@ -50,7 +50,6 @@ func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 	// convert, a stated residual (docs/CONFORMANCE.md): until then nothing installs delivery interest
 	// for the restored delivery. Refusing the CONNECT instead could refuse every resume.
 	var keep []*subscription
-	var unvoidKept []string
 	sess.mu.Lock()
 	for _, dd := range deferredDels {
 		if dd == nil || dd.revoked || dd.cc == nil || !sess.fastHeldDurableLocked(dd.cc.Durable) {
@@ -64,11 +63,9 @@ func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 		if dd.closed != nil {
 			keep = append(keep, dd.closed)
 		}
-		unvoidKept = append(unvoidKept, dd.voided...)
 	}
 	sess.mu.Unlock()
 	sess.reopenTeardownDelivery(keep)
-	sess.unvoidRegNonces(unvoidKept)
 
 	wasUncertain := sess.isSeqUncertain()
 	var conv mqttDowngradeConversion
@@ -83,7 +80,6 @@ func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 		return conv.any() || released
 	}
 	_, err := sess.updateWithDetailConverting(tok, nil, true, convert)
-	stagedCancels = append(stagedCancels, conv.cancels...)
 
 	if err != nil {
 		if sess.classifySave(wasUncertain, err) == saveMaybeLanded {
@@ -116,34 +112,23 @@ func (sess *mqttSession) settleRestoredDowngrades(c *client, tok recordTx,
 		// order and inside the still-open transaction so no other writer can persist the
 		// state being undone.
 		var reopen []*subscription
-		var unvoid []string
 		for _, dd := range deferredDels {
 			if dd.closed != nil {
 				reopen = append(reopen, dd.closed)
 			}
-			unvoid = append(unvoid, dd.voided...)
 		}
-		// Both are ordinarily inert on this path — a cold restore installs no delivery
-		// subscription for a QoS 0 membership, so the staging closed nothing — but the
-		// UN-VOID is not optional. A descriptor the stream forbade draining had its
-		// TRANSMITTED registers voided at staging, and leaving those verdicts standing
-		// while restoring the consumer would let a later save persist an authorization to
-		// abandon registers whose deliveries are still owed.
+		// Ordinarily inert on this path: a cold restore installs no delivery subscription
+		// for a QoS 0 membership, so the staging closed nothing.
 		sess.reopenTeardownDelivery(reopen)
-		sess.unvoidRegNonces(unvoid)
 		sess.mu.Lock()
 		sess.unconvertDowngradeDrainsLocked(conv)
 		sess.restoreDowngradedConsumersLocked(deferredDels)
 		sess.mu.Unlock()
-		sess.secureRegCancellations(c, tok, stagedCancels, mqttLicenceOf(c))
 		return err
 	}
 
 	// CONFIRMED. The record names every converted durable in Drains and names no
 	// destroyed one at all, so the teardowns below are safe to run.
-	if _, casRejected := sess.secureRegCancellationsClassified(c, tok, stagedCancels, mqttLicenceOf(c)); casRejected {
-		facts.recordCASRejected = true
-	}
 	for _, dd := range deferredDels {
 		// A CONVERTED staging has no teardown left: its durable is a drain now, the
 		// record names it in Drains, and its started deliveries are still owed.
@@ -803,9 +788,8 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 			// record is confirmed, which here would delete a durable that still owes
 			// started deliveries, taking them with it.
 			//
-			// Collected, because the drain about to be handed this durable back is the
-			// PRE-ADOPTION object and claims nothing started since. See
-			// reclassifyReactivatedDrainsLocked.
+			// Collected, because the ordinary consumer may have allocated deliveries since the
+			// adoption. See reclassifyReactivatedDrainsLocked.
 			reactivated = append(reactivated, cc.Durable)
 			continue
 		}
@@ -868,9 +852,7 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 	// so it holds the same *mqttDrain pointers retirement acts on and a flag set after the
 	// snapshot was taken is visible through it — which is exactly what a post-hoc ownership
 	// check could not give us, since the resurrection arrives through a snapshot captured
-	// EARLIER. Without this, a drain retired mid-packet comes back with its sid held for the
-	// life of the session (st.intent is never cleared) and no reaper able to release it,
-	// because the durable is gone.
+	// EARLIER. Without this, a drain retired mid-packet comes back naming a durable that is gone.
 	//
 	// Each map contributes its OWN entries and neither is derived from the other. They
 	// legitimately disagree: when restoreDrains' delivery subscription fails it deletes the
@@ -887,14 +869,10 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 	// packet created is no longer owed, while one it inherited still is. Restoring the
 	// snapshot answers both without a per-entry rule.
 	sess.adoptedDrains = mqttRestoreDrainMap(snap.adoptedDrains)
-	// The reactivated drains are LIVE again from here, and the object the snapshot holds is
-	// the pre-adoption one: it claims nothing started since the adoption. Classifying those
-	// deliveries now, under this same lock, is what stops the reactivated drain acking away
-	// a source it owes — and the cancel half is not optional, because a callback parked in
-	// runInflightAdmission would otherwise confirm and transmit a sequence this drain does
-	// not claim (confirmInflightRegister checks the pending entry's identity, never drain
-	// membership).
-	rollbackWithdrawn := sess.reclassifyReactivatedDrainsLocked(reactivated, mqttLicenceOf(c))
+	// The reactivated drains are LIVE again from here: what the adopted consumer allocated and no
+	// frame was written for goes as staging would have taken it, under this same lock, so that the
+	// callback holding it finds its allocation gone rather than sending it behind the drain.
+	sess.reclassifyReactivatedDrainsLocked(reactivated)
 	sess.mu.Unlock()
 	outcome, err := sess.saveClassified(tok)
 	if err != nil {
@@ -936,34 +914,19 @@ func (sess *mqttSession) rollbackSubscribePacket(c *client, tok recordTx, subs [
 		switch outcome {
 		case saveDefinitelyFailed:
 			readd()
-			// The withdrawn pairs are NOT deleted: nothing durably says the withdrawal
-			// happened, so their registers and markers must stand. The verdicts do stay
-			// — a withdrawn allocation is never reinstated, and the source is re-offered
-			// under a fresh one.
 		case saveMaybeLanded:
 			// Once this rollback's own write is proven durable the record already
 			// describes the rolled-back session and the releases below are owed —
 			// nothing else resumes them, so the packet's consumers and their charges
 			// would be leaked.
-			//
-			// The reactivated drains' withdrawn pairs go with it EXPLICITLY: commitDrains
-			// collects d.withdrawn from STAGED drains only, and a snapshot-restored drain
-			// is not staged, while the cancellation list is built from the packet's newly
-			// created consumers and so excludes the adopted ones. Nothing else would
-			// discover them.
-			withdrawn := rollbackWithdrawn
 			sess.retainOnLanded(func(rtok recordTx) {
 				sess.finishSubscribeRollback(c, rtok, subs, added, rollbackCancels, snap, rollbackSurv)
-				sess.voidRegistersOnStream(c, withdrawn, mqttLicenceOf(c))
 			})
 		}
 		c.Errorf("MQTT: unable to persist rolled-back session after SUBSCRIBE failure: %v", err)
 		return
 	}
 	sess.finishSubscribeRollback(c, tok, subs, added, rollbackCancels, snap, rollbackSurv)
-	// Confirmed, so the verdicts naming these pairs are durable and the never-transmitted
-	// registers and markers may go, exactly as commitDrains hands a staged drain's over.
-	sess.voidRegistersOnStream(c, rollbackWithdrawn, mqttLicenceOf(c))
 }
 
 // finishSubscribeRollback releases what a SUBSCRIBE packet created, once the

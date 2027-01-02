@@ -235,9 +235,6 @@ func TestConsult71DemotedSourceRestrictions(t *testing.T) {
 		!sess.durableRestrictedLocked("rejected-pair-source") {
 		t.Fatal("a resident's identity attributed an unvalidated recovery pair")
 	}
-	if _, eligible, known := sess.drainClaimEligibleLocked(7); eligible || known {
-		t.Fatal("demoted PUBREL was classified as a known drain successor")
-	}
 }
 
 func TestConsult73PubCompSecondRecoveryGate(t *testing.T) {

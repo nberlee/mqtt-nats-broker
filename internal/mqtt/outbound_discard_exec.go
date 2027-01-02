@@ -26,17 +26,16 @@ import (
 // same visit (outbound_recovery_kick.go) — retires it, one CAS'd transition or one classified
 // physical act per step, re-classifying from the records on the next visit:
 //
-//	exchange, holds not released      -> discard-exchange: Discarded, holds released in the batch
+//	exchange, not ended               -> discard-exchange: Discarded
 //	exchange, rel, body or register   -> delete them, the rel FIRST (the register carries the rel's
 //	                                     identity proof), confirmed, at exact sequences
 //	source consumer, no decision -> the generation-discarded disposal (closure-licensed)
-//	disposed, still held              -> waits: its holders are ended through their own duties
-//	disposed, nothing holds it        -> authorize deletion, which retires the name
+//	disposed                          -> authorize deletion, which retires the name
 //	deletion authorized               -> delete, classify, record the outcome and end the duty
 //
 // The DISCARD CENSUS is what makes the exchange half complete. A delivery duty may already be
 // resolved while its obligation still owes discard work — an abandoned delivery's duty resolves
-// while it holds, a shared one holds nothing, an ended retained one may still have its rel — so for
+// before its exchange ends, an ended retained one may still have its rel — so for
 // a discarded root the sweep also returns RESOLVED exchange duties, and the visit counts one as
 // unresolved exactly while its work remains. No terminal duty is reopened and nothing is allocated
 // after the seal: what changes is only which ordinals the root may certify past. The census is
@@ -56,7 +55,7 @@ func (jsa *mqttJSA) classifyDiscardedExchangeDuty(id, epoch, gen string, d *mqtt
 				"what this broker cannot read it may neither end nor call finished", d.Ref, err),
 		}
 	}
-	if !mqttExchangeReleasesHolds(x.Phase) {
+	if !mqttExchangeEndedOrDiscarded(x.Phase) {
 		return mqttDutyVerdict{
 			Disposition: mqttDutyOwesWork, Work: mqttDutyWorkDiscardEnd,
 			Why: fmt.Sprintf("the obligation stands at phase %d in a discarded generation: nothing "+
@@ -78,8 +77,7 @@ func (jsa *mqttJSA) classifyDiscardedExchangeDuty(id, epoch, gen string, d *mqtt
 	}
 	return mqttDutyVerdict{
 		Disposition: mqttDutyMayResolve,
-		Why: "the obligation ended and its records are gone; its resolution releases any hold " +
-			"still listed (an acknowledgement ending's, outbound_release_holds.go)",
+		Why:         "the obligation ended and its records are gone",
 	}
 }
 
@@ -151,7 +149,7 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 			return
 		}
 		x, _, xerr := jsa.loadOutboundExchange(root.ID, root.Epoch, root.Gen, d.Entry.Ref)
-		if xerr != nil || x == nil || !mqttExchangeReleasesHolds(x.Phase) {
+		if xerr != nil || x == nil || !mqttExchangeEndedOrDiscarded(x.Phase) {
 			return
 		}
 		st, serr := jsa.loadDiscardCleanup(root.ID, root.Epoch, root.Gen, x)
@@ -202,7 +200,7 @@ func (as *mqttAccountSessionManager) performDiscardWork(s *Server, root *mqttRec
 func (as *mqttAccountSessionManager) discardOneObligation(s *Server, root *mqttRecoveryRoot, nonce string) {
 	txn := mqttNewInflightNonce()
 	_, err := as.jsa.opDiscardExchange(root.ID, root.Epoch, txn, root.Gen, nonce)
-	if err != nil && !errors.Is(err, errMQTTExchangeAlreadyReleased) {
+	if err != nil && !errors.Is(err, errMQTTExchangeAlreadyEnded) {
 		s.Debugf("MQTT recovery pass: discarding obligation %q of %q/%q: %v", nonce, root.ID, root.Gen, err)
 	}
 }

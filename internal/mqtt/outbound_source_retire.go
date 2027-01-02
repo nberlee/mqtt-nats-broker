@@ -22,15 +22,13 @@ import (
 //
 // A route that ends a subscription — an UNSUBSCRIBE, a QoS 0 downgrade, a rolled-back SUBSCRIBE,
 // a drain's retirement, a failed provisioning, a resume repair's undo — no longer deletes the
-// consumer. It decides, and hands the decision here. The consumer is a resource an admitted
-// obligation may still hold, and its physical name is the thing that obligation's replay depends
-// on, so the delete happens only after:
+// consumer. It decides, and hands the decision here. A delivery the session still owes may need the
+// consumer for its replay, so the delete happens only after:
 //
 //  1. the DISPOSAL decision stands on the resource, written under the entitlement the route
 //     decided with (opRequestDisposal; a decision is never re-made under a successor);
-//  2. every hold on it has been released — by its obligation's ending in that ending's batch, or,
-//     for an acknowledgement ending, by a release-holds batch (outbound_release_holds.go), which
-//     this step composes itself for the ended holders it finds;
+//  2. nothing of the session's QoS 1 checkpoint or QoS 2 window still holds it
+//     (fastSourceHeldLocked);
 //  3. the deletion is AUTHORIZED, which retires the physical name in the same batch, so no
 //     obligation can depend on it again and no replacement can ever claim it;
 //  4. the delete is performed and its outcome CLASSIFIED, and recorded with the cleanup duty's
@@ -159,8 +157,9 @@ func (sess *mqttSession) handSourceDisposal(gen, name, inc, reason string, ent m
 	sess.handSourceRetirement(&mqttSourceRetirement{gen: gen, name: name, inc: inc, reason: reason, ent: ent})
 }
 
-// wakeSourceRetirements resets the backoff of every source retirement in custody: an ending that
-// released a hold is the event their withheld step was waiting for. A hint; each step re-reads.
+// wakeSourceRetirements resets the backoff of every source retirement in custody: the checkpoint or
+// the window let a consumer go, which is what their withheld step was waiting for. A hint; each step
+// re-reads, and the retirement owner revisits what is pending without one.
 func (sess *mqttSession) wakeSourceRetirements() {
 	rc := &sess.retainedReclaim
 	rc.mu.Lock()
@@ -276,34 +275,8 @@ func (sess *mqttSession) retireSourceStep(it *mqttSourceRetirement) (mqttReclaim
 			it.disposed = false
 			return mqttReclaimWithheld, fmt.Errorf("the disposal of %q is not visible yet", it.name)
 		}
-		if len(r.Deps) > 0 {
-			// HELD. A hold whose obligation already ENDED is RELEASE-OWED (an acknowledgement
-			// ending's, outbound_release_holds.go): the retirement waits on exactly those edges, so
-			// it releases them itself rather than waiting for a releaser that may not run here.
-			var owed []string
-			for _, d := range r.Deps {
-				if !mqttHoldRole(d.Role) || len(owed) == mqttHoldReleaseBatch {
-					continue
-				}
-				x, _, xerr := jsa.loadOutboundExchange(id, epoch, r.Gen, d.Nonce)
-				if xerr == nil && x != nil && mqttExchangeReleasesHolds(x.Phase) {
-					owed = append(owed, d.Nonce)
-				}
-			}
-			if len(owed) > 0 {
-				out, rerr := jsa.opReleaseHolds(id, epoch, r.Gen, owed, nil, mqttNewInflightNonce(), nil)
-				if rerr != nil {
-					return mqttReclaimWithheld, fmt.Errorf("releasing %d ended obligation(s)' holds on %q: %w",
-						len(owed), it.name, rerr)
-				}
-				if len(out.cleared) > 0 {
-					return mqttReclaimProgress, nil
-				}
-			}
-			return mqttReclaimWithheld, fmt.Errorf("%d obligation(s) still hold %q", len(r.Deps), it.name)
-		}
-		// A QoS 1 fast-path delivery writes no dependency, so its hold is the session's own: an
-		// allocation of this source, a Fast Hold standing for one, or a settlement still confirming.
+		// What holds a source consumer is the session's own: an allocation of this source, a Fast Hold
+		// standing for one, a settlement still confirming, or an entry of the QoS 2 window.
 		sess.mu.Lock()
 		held := sess.fastSourceHeldLocked(r.Name)
 		sess.mu.Unlock()

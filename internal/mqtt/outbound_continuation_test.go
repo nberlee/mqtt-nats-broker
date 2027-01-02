@@ -136,36 +136,35 @@ func TestAResourceDutyOwesTheRightStage(t *testing.T) {
 			v.Disposition, v.Work, v.Why)
 	}
 
-	// SEALED with a dependent: not yet actionable, which is a withholding and not work. A
-	// retained payload, again a sealing kind (a PUBREL consumer is now the logical-use fence's).
-	testPlantResource(t, e, "inc-b", mqttResourceRetainedPayload)
-	nonce := testAdmitOn(t, e, "txn-adm", 7, "inc-b")
-	bCleanup := &mqttDutyEntry{
-		ID: e.id, Epoch: e.epoch, Gen: testGen, Ord: 3,
-		Kind: mqttDutyCleanup, Ref: "inc-b", State: mqttDutyNotYetActionable,
+	// SEALED with a dependent: not yet actionable, which is a withholding and not work. It is a stored
+	// delivery's copy, whose two duties its reservation allocated: an ended delivery's copy is sealed
+	// while its edge still stands.
+	nonce, incB := testAdmitStored(t, e, "b", 7, 1)
+	testFinishExchange(t, e, nonce)
+	testSealCopy(t, e, incB)
+	duty := func(kind mqttDutyKind) *mqttDutyEntry {
+		t.Helper()
+		ord, err := e.asm.jsa.resourceDutyOrdinal(e.id, e.epoch, testGen, incB, kind)
+		if err != nil {
+			t.Fatalf("finding the %s duty of %q: %v", kind, incB, err)
+		}
+		d, _ := testLoadDuty(t, e, ord)
+		return d
 	}
-	// STORED, because the completion below is the production one, which ends this duty in the
-	// same batch as the resource and reads it to do so.
-	testPlantNewDuty(t, e, bCleanup)
+	bCleanup := duty(mqttDutyCleanup)
 	if v := e.asm.jsa.classifyOutstandingDuty(e.id, e.epoch, testGen, bCleanup); v.Disposition !=
 		mqttDutyWithheld {
 		t.Fatalf("a resource with a dependent was %v, want withheld: %s", v.Disposition, v.Why)
 	}
 	// Its provisioning duty may resolve, because sealing is the fact that duty is about.
-	bProvision := &mqttDutyEntry{
-		ID: e.id, Epoch: e.epoch, Gen: testGen, Ord: 4,
-		Kind: mqttDutyProvision, Ref: "inc-b", State: mqttDutyPending,
-	}
+	bProvision := duty(mqttDutyProvision)
 	if v := e.asm.jsa.classifyOutstandingDuty(e.id, e.epoch, testGen, bProvision); v.Disposition !=
 		mqttDutyMayResolve {
 		t.Fatalf("a sealed resource's provisioning duty was %v: %s", v.Disposition, v.Why)
 	}
 
 	// SEALED with its dependent released: NOW the authorizing CAS is owed.
-	testFinishExchange(t, e, nonce)
-	if err := testReleaseEdge(t, e, "inc-b", "txn-rel", mqttResourceEdge{
-		Nonce: nonce, Role: mqttRoleSourceReplay,
-	}); err != nil {
+	if err := testReleaseEdge(t, e, incB, "txn-rel", testEdge(nonce)); err != nil {
 		t.Fatalf("releasing the edge: %v", err)
 	}
 	if v := e.asm.jsa.classifyOutstandingDuty(e.id, e.epoch, testGen, bCleanup); v.Disposition !=
@@ -176,7 +175,7 @@ func TestAResourceDutyOwesTheRightStage(t *testing.T) {
 
 	// AUTHORIZED: the cleanup itself is owed, and a delete returning success would not end it.
 	if _, err := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-auth", "op-auth",
-		testGen, "inc-b"); err != nil {
+		testGen, incB); err != nil {
 		t.Fatalf("authorizing the deletion: %v", err)
 	}
 	if v := e.asm.jsa.classifyOutstandingDuty(e.id, e.epoch, testGen, bCleanup); v.Disposition !=
@@ -186,7 +185,7 @@ func TestAResourceDutyOwesTheRightStage(t *testing.T) {
 	}
 
 	// CLASSIFIED: only now may the duty resolve.
-	if err := testCompleteCleanupAt(t, e, testGen, "inc-b", bCleanup.Ord, "txn-done",
+	if err := testCompleteCleanupAt(t, e, testGen, incB, bCleanup.Ord, "txn-done",
 		mqttCleanupRemoved); err != nil {
 		t.Fatalf("completing the cleanup: %v", err)
 	}

@@ -155,7 +155,7 @@ func (te *testTerminalEnv) waitDischarged(t *testing.T, why string) {
 		// a stale acquisition ordinal would suppress the source for the life of the session.
 		te.sess.mu.Lock()
 		owners := len(te.sess.terminalSources)
-		retired := te.sess.sourceRetiredLocked(te.dur, te.sseq)
+		retired := te.sess.sourceEndingHeldLocked(te.dur, te.sseq)
 		te.sess.mu.Unlock()
 		if te.slot() == nil && !reserved && owners == 0 && !retired {
 			return
@@ -243,7 +243,7 @@ func TestMQTTAcknowledgementTerminalCleanupSurvivesFailures(t *testing.T) {
 						reserved, _ := te.identifierHeld()
 						te.sess.mu.Lock()
 						owners := len(te.sess.terminalSources)
-						retired := te.sess.sourceRetiredLocked(te.dur, te.sseq)
+						retired := te.sess.sourceEndingHeldLocked(te.dur, te.sseq)
 						te.sess.mu.Unlock()
 						if te.slot() != nil || reserved || owners != 0 || retired {
 							t.Fatalf("a landed advance must be finished within the acknowledgement: slot=%+v "+
@@ -891,9 +891,9 @@ func TestMQTTRecoverPublishTerminalSlotRefusesAPreservedRewrite(t *testing.T) {
 			terminal := *cur
 			observed := testAdvanceTerminalPair(t, te.testInflightEnv, te.subject, smsg.Sequence, &terminal)
 			if tc.rewrite {
-				// A retirement mark or custody write of the SAME exchange lands between the
+				// A custody write of the SAME exchange lands between the
 				// caller's observation and its delete: same identity, new sequence.
-				// The same record at a NEW sequence: what a custody write or a mark looks
+				// The same record at a NEW sequence: what a custody write looks
 				// like from here. The body is unchanged on purpose — the identity is what
 				// this test is about, not the content.
 				moved := terminal

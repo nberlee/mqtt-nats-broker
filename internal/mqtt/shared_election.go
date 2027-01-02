@@ -369,5 +369,5 @@ func (sess *mqttSession) withdrawDisplaced(sec *mqttPublishSection) {
 	if !sec.tok.displaced || sec.tok.actionHeld || !sess.oversizeDisposalAllowed(sec.cc, sec.pi, sec.tok) {
 		return
 	}
-	sess.dropProvenUnsentEntryFor(sec.pi, nil, sec.lic, false, nil)
+	sess.dropProvenUnsentEntryFor(sec.pi, nil, sec.lic, nil)
 }

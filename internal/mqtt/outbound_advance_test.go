@@ -238,9 +238,8 @@ func TestClosedGenerationsObligationStillEnds(t *testing.T) {
 	defer done()
 
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 	stored, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 2)
-	sourced, _, _, _ := testAdmitQoS(t, e, "txn-adm-src", 8, 1, "inc-src")
+	sourced, _, _, _ := testAdmitQoS(t, e, "txn-adm-src", 8, 1)
 	testCloseAndSucceed(t, e)
 
 	// G1's exchanges advance under G2's serving authority, all the way to terminal: the stored
@@ -264,16 +263,13 @@ func TestClosedGenerationsObligationStillEnds(t *testing.T) {
 			t.Fatalf("assembling the cross-generation advance to %d failed: %v", step.to, aerr)
 		}
 		adv = testWithSlotMember(t, &e.asm.jsa, adv, cur.Gen, cur.Nonce, step.to)
-		// The acknowledgement ending leaves G1's source hold release-owed (issue #107 7c-lc).
-		adv = testWithHoldReleases(t, e, adv, cur, step.to)
 		if _, ccerr := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, adv)); ccerr != nil {
 			t.Fatalf("a closed generation's obligation could not advance to %d: %v", step.to, ccerr)
 		}
 	}
-	// A release-holds batch over the stored ending releases G1's hold while G2 serves: the
-	// resource member names the obligation's own, earlier, generation (P-4).
-	testReleaseOwed(t, e, sourced)
-	testRequireDeps(t, e, "inc-src")
+	// The ended obligation's duty is resolved while G2 serves: the member names the obligation's own,
+	// earlier, generation.
+	testResolve(t, e, sourced)
 	for _, nonce := range []string{stored, sourced} {
 		end, _ := testLoadExchange(t, e, testGen, nonce)
 		if end.Phase != mqttExchangeTerminal {
@@ -559,7 +555,6 @@ func TestAdvanceIsCheckedAgainstTheStoreNotItsBuilder(t *testing.T) {
 	}
 	legit.Extra = []mqttTransitionMember{{subj: legit.Extra[0].subj, expect: freshSeq, body: skipBody}}
 	legit = testWithSlotMember(t, &e.asm.jsa, legit, fresh.Gen, fresh.Nonce, mqttExchangeTerminal)
-	legit = testWithHoldReleases(t, e, legit, fresh, mqttExchangeTerminal)
 	// This one IS legal from pubrel-owed, so it must COMMIT: the boundary check refuses
 	// illegal moves, not every substituted body, and a check that refused this would be
 	// refusing the mechanism's ordinary use.

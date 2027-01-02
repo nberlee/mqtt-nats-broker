@@ -27,8 +27,8 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 	const other = "yyyyyyyyyyyyyyyyyyyyyy"
 	base := func() *mqttInflightRecord {
 		return &mqttInflightRecord{
-			SourceAckReply: testInflightAckSubject("$MQTT_msgs_x", 41, 1),
-			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 1,
+			SourceAckReply: testInflightAckSubject(testSharedSrcDur, 41, 1),
+			PI:             7, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 			State: mqttInflightPublish, Nonce: nonce,
 			// A legal base carries a well-formed LINEAGE, so every row below still fails
 			// for the fault it was written to catch rather than for a missing lineage.
@@ -50,6 +50,7 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		stored(r)
 		r.State, r.RelSubj, r.RelID = st, mqttRetainedRelSubject("idhash", "gen", nonce), nonce
 	}
+	const outsideGroup = "a source outside a shared group"
 	for _, tc := range []struct {
 		name  string
 		build func(*mqttInflightRecord)
@@ -58,6 +59,10 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 		// WHO MAY CARRY QoS 2: a non-shared QoS 2 delivery lives in its session's window and a
 		// shared one stores its message, so a register that names a source is QoS 1.
 		{"a source named at QoS 2", func(r *mqttInflightRecord) { r.QoS = 2 }, false},
+		{outsideGroup, func(r *mqttInflightRecord) {
+			r.Dur = "$MQTT_msgs_x"
+			r.SourceAckReply = testInflightAckSubject(r.Dur, r.Seq, 1)
+		}, false},
 		{"a source beside a stored copy", func(r *mqttInflightRecord) {
 			r.Payload, r.Digest = nonce, "digest"
 		}, false},
@@ -194,6 +199,10 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 			if !tc.legal && err == nil {
 				t.Fatal("must be refused, was accepted")
 			}
+			// The base names a shared group's source, so only the row about that is refused for it.
+			if err != nil && strings.Contains(err.Error(), outsideGroup) != (tc.name == outsideGroup) {
+				t.Fatalf("refused for the wrong reason: %v", err)
+			}
 		})
 	}
 	if err := mqttValidateInflightShape(nil); err == nil {
@@ -216,7 +225,7 @@ func TestInflightSlotShapeMatrix(t *testing.T) {
 // typed test cannot express a field the struct does not have.
 func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	t.Parallel()
-	const legal = `{"source_ack_reply":"$JS.ACK.$MQTT_msgs.$MQTT_msgs_x.1.41.41.0.0","pi":7,"dur":"$MQTT_msgs_x","seq":41,"qos":1,"state":"publish",` +
+	legal := `{"source_ack_reply":"` + testInflightAckSubject(testSharedSrcDur, 41, 1) + `","pi":7,"dur":"` + testSharedSrcDur + `","seq":41,"qos":1,"state":"publish",` +
 		`"nonce":"xxxxxxxxxxxxxxxxxxxxxx","lin":"xxxxxxxxxxxxxxxxxxxxxx",` +
 		`"claim":"yyyyyyyyyyyyyyyyyyyyyy","acq":0}`
 
@@ -226,7 +235,7 @@ func TestInflightRecordDecodeIsAClosedSchema(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("the legal body must decode, got %v", err)
 	}
-	if rec.PI != 7 || rec.Dur != "$MQTT_msgs_x" || rec.Seq != 41 || rec.QoS != 1 ||
+	if rec.PI != 7 || rec.Dur != testSharedSrcDur || rec.Seq != 41 || rec.QoS != 1 ||
 		rec.State != mqttInflightPublish || rec.Acq != 0 {
 		t.Fatalf("the legal body decoded to the wrong record: %+v", rec)
 	}
@@ -389,7 +398,7 @@ func TestInflightRecordKeySetIsDerivedFromTheStruct(t *testing.T) {
 	// Round-trip: every key the record MARSHALS to must be one the walk accepts, or the
 	// broker would write records it cannot read back.
 	body, err := json.Marshal(freshRegisterLineage(&mqttInflightRecord{
-		PI: 7, Dur: "d", Seq: 41, QoS: 1, Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
+		PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, Nonce: "xxxxxxxxxxxxxxxxxxxxxx",
 		State: mqttInflightPublish, Claim: "c", ClaimSeq: 3,
 		Cancelled:    true,
 		CancelOrigin: mqttCancelOriginOccupant, // issue #90: the provenance member marshals too
@@ -508,221 +517,6 @@ func TestInflightSlotPhaseGate(t *testing.T) {
 				t.Errorf("disposition %v must be refused on unsupported state %q", d, st)
 			}
 		}
-	}
-}
-
-// TestMarkerLessDrainIntentQuarantineSurvivesSubscribeCycles walks the exact bypass two
-// review rounds found, one cycle at a time, because each round's fix opened the next.
-//
-// A past-PUBREC drain intent with no usable exchange identity is quarantined on restore.
-// Round 7 found that adoption erased it: an ordinary QoS>0 re-SUBSCRIBE removed the drain
-// from both maps and a later save omitted the intent. Round 8 found that refusing adoption
-// merely moved the bypass one cycle out — a fresh consumer under the same sid, then a
-// SECOND unsubscribe, staged a new drain into the same map slot and orphaned the
-// quarantined one.
-//
-// So this asserts the property both fixes exist for: the quarantine owns its sid, and no
-// subscription cycle can take it away.
-func TestMarkerLessDrainIntentQuarantineSurvivesSubscribeCycles(t *testing.T) {
-	t.Parallel()
-	const sid = "1"
-	const dur = "$MQTT_plain_marker_less"
-
-	persisted := &mqttPersistedDrain{
-		Cons:    &ConsumerConfig{Durable: dur},
-		Subject: "q2/marker/less",
-		QoS:     2,
-		Started: []mqttPersistedDrainSeq{{
-			// Past PUBREC — PubRel with a packet identifier — and NO OwnerNonce, which is a
-			// shape this broker does not write.
-			Seq: 41, PubRel: true, PI: 7,
-		}},
-	}
-
-	d := mqttDrainFromPersisted(persisted)
-	if d == nil {
-		t.Fatal("the drain must be RESTORED, not dropped: dropping it accepts the session " +
-			"without a drain whose consumer and pending exchange are still stranded")
-	}
-	st := d.seqs[41]
-	if st == nil || !st.intent {
-		t.Fatalf("the past-PUBREC intent must be restored, got %+v", st)
-	}
-	if !st.ownerUnusable {
-		t.Fatal("an intent with no usable exchange identity must be quarantined")
-	}
-	if st.ownerNonce != _EMPTY_ {
-		t.Errorf("ownerNonce = %q, want empty", st.ownerNonce)
-	}
-
-	sess := &mqttSession{
-		drains:     map[string]*mqttDrain{sid: d},
-		drainByDur: map[string]*mqttDrain{dur: d},
-		cpending:   map[string]map[uint64]uint16{dur: {41: 7}},
-	}
-
-	// Cycle one: a re-SUBSCRIBE must NOT adopt the quarantined drain away.
-	if sess.adoptDrainLocked(sid) {
-		t.Fatal("adoption must be refused while a sequence is quarantined: adopting converts " +
-			"the consumer back to a membership and the next save omits the intent")
-	}
-	if sess.drains[sid] != d {
-		t.Fatal("the quarantined drain must still own its sid after a refused adoption")
-	}
-	if sess.drainByDur[dur] != d {
-		t.Fatal("the quarantined drain must still be reachable by durable")
-	}
-
-	// Cycle two: a fresh consumer under the same sid, then a SECOND unsubscribe. Staging
-	// must not take the sid from the quarantined drain.
-	fresh := &ConsumerConfig{Durable: "$MQTT_plain_fresh"}
-	sess.cpending[fresh.Durable] = map[uint64]uint16{99: 8}
-	if sess.stageDrain(sid, fresh, nil, mqttTestLicence(sess, nil)) {
-		t.Fatal("staging must be refused while a quarantined drain owns this sid: otherwise the " +
-			"new drain takes the map slot and the record, serialized by that map, loses the intent")
-	}
-	if got := sess.drains[sid]; got != d {
-		t.Fatalf("the quarantined drain lost its sid to a later stage: %p vs %p", got, d)
-	}
-	if sess.drains[sid].seqs[41] == nil || !sess.drains[sid].seqs[41].ownerUnusable {
-		t.Fatal("the quarantine must survive the whole cycle")
-	}
-
-	// And the record built from this session still carries the intent, which is what a
-	// restart reads. Losing it here is what let the source be retransmitted.
-	if len(d.startedSeqs()) == 0 {
-		t.Fatal("the persisted Started list must still carry the quarantined intent")
-	}
-
-	// Cycle three, and the property the first two fixes were symptoms of: the quarantine
-	// OWNS its sid, so nothing may provision alongside it either. Round 9 found that the
-	// dual drain-and-live-consumer state the refusals left behind cannot be represented by
-	// fork repair — mqttGrantFromRecord treats Drains[sid] and Cons[sid] as exclusive and
-	// drops the consumer — so a fresh durable's started deliveries would be keyed to a
-	// durable the merge omitted.
-	if got := sess.drainSidHoldLocked(sid); got != mqttDrainHeldUnusableIdentity {
-		t.Fatalf("the sid must report an unusable identity, which is what every occupying "+
-			"path asks and what names the operator action, got %v", got)
-	}
-	if got := sess.drainSidHoldLocked("some-other-sid"); got != mqttDrainNotHeld {
-		t.Errorf("an unrelated sid must not be held, got %v", got)
-	}
-}
-
-// TestDrainHoldIsScopedToItsOwnSequences keeps the property honest in the negative
-// direction: a drain carrying NO past-PUBREC intent must not be held, or an ordinary
-// re-SUBSCRIBE would be refused and the fix would be worse than the defect.
-//
-// The fixture's premise CHANGED with issue #96 and the change is the point. It used to build
-// this "ordinary" drain with a claimed valid intent — {PubRel: true, PI: 7, OwnerNonce} —
-// and assert that it adopts. That is exactly the adoption issue #96 says must not happen: it
-// drops the drain and its whole seqs map, after which the unacknowledged source is re-offered
-// on the ordinary path as a fresh PUBLISH of an exchange the client has already answered.
-// So the intent case moved to TestAdoptionRefusedWhileADrainCarriesAPastPubRecIntent and
-// this test keeps only PUBLISH-phase claims, which is what "ordinary" actually means.
-func TestDrainHoldIsScopedToItsOwnSequences(t *testing.T) {
-	t.Parallel()
-	const sid, dur = "1", "$MQTT_plain_ok"
-	d := mqttDrainFromPersisted(&mqttPersistedDrain{
-		Cons: &ConsumerConfig{Durable: dur}, QoS: 2,
-		Started: []mqttPersistedDrainSeq{
-			{Seq: 41, PI: 7}, // started, not past PUBREC
-			{Seq: 42, PI: 8},
-		},
-	})
-	if d == nil {
-		t.Fatal("a supported drain must restore")
-	}
-	for _, seq := range []uint64{41, 42} {
-		if st := d.seqs[seq]; st == nil || st.intent {
-			t.Fatalf("seq %d must restore as a PUBLISH-phase claim, or this test proves "+
-				"nothing about the negative direction: %+v", seq, st)
-		}
-	}
-	sess := &mqttSession{
-		drains: map[string]*mqttDrain{sid: d}, drainByDur: map[string]*mqttDrain{dur: d},
-		cpending: map[string]map[uint64]uint16{dur: {41: 7}},
-	}
-	if got := sess.drainSidHoldLocked(sid); got != mqttDrainNotHeld {
-		t.Fatalf("a drain owing no PUBREL must not be held, got %v", got)
-	}
-	if !sess.adoptDrainLocked(sid) {
-		t.Fatal("an ordinary re-SUBSCRIBE must still adopt its drain")
-	}
-	if sess.cons[sid] == nil {
-		t.Error("adoption must hand the consumer back as an ordinary membership")
-	}
-}
-
-// TestQuarantineRefusesEverySidOfAWildcardFilter is the paired-SID case, and it exists
-// because the single-sid property test did not reach it.
-//
-// A wildcard such as `foo/#` owns a main sid AND a level-up companion. A per-sid refusal
-// processed them independently, so a USABLE main drain was adopted into sess.cons and only
-// the companion then failed — and the per-filter failure cleanup does not put an adopted
-// drain back, while the persisted record omits a consumer with no membership. The next
-// successful save therefore dropped that drain's Started obligations and durable identity.
-//
-// The property is that the FILTER is the atomicity boundary: if ANY of its sids is
-// quarantined, none of them is touched.
-func TestQuarantineRefusesEverySidOfAWildcardFilter(t *testing.T) {
-	t.Parallel()
-	const mainSid = "foo.>"
-	companion := mainSid[:len(mainSid)-2] + mqttMultiLevelSidSuffix
-	if !mqttNeedSubForLevelUp(mainSid) {
-		t.Fatalf("%q must own a level-up companion for this test to mean anything", mainSid)
-	}
-	sids := mqttUnsubSids(mainSid)
-	if len(sids) != 2 || sids[0] != mainSid || sids[1] != companion {
-		t.Fatalf("mqttUnsubSids(%q) = %v, want the main sid and its companion", mainSid, sids)
-	}
-
-	// A PUBLISH-phase claim, deliberately. Before issue #96 this drain carried a valid claimed
-	// intent and the test asserted it was NOT quarantined; the widened hold makes every
-	// past-PUBREC intent hold its sid, so that fixture would now be held for its own reason
-	// and the companion would prove nothing. The subject here is wildcard ATOMICITY — a
-	// usable main sid must not be adopted when the companion is refused — so the main drain
-	// has to be genuinely unheld.
-	usable := mqttDrainFromPersisted(&mqttPersistedDrain{
-		Cons: &ConsumerConfig{Durable: "$MQTT_main_ok"}, QoS: 2,
-		Started: []mqttPersistedDrainSeq{{Seq: 41, PI: 7}},
-	})
-	quarantined := mqttDrainFromPersisted(&mqttPersistedDrain{
-		Cons: &ConsumerConfig{Durable: "$MQTT_companion_markerless"}, QoS: 2,
-		Started: []mqttPersistedDrainSeq{{Seq: 42, PubRel: true, PI: 8}}, // no OwnerNonce
-	})
-	if usable == nil || quarantined == nil {
-		t.Fatal("both drains must restore")
-	}
-	sess := &mqttSession{
-		drains: map[string]*mqttDrain{mainSid: usable, companion: quarantined},
-	}
-
-	// The main sid alone looks fine — which is exactly how the partial adoption happened.
-	if got := sess.drainSidHoldLocked(mainSid); got != mqttDrainNotHeld {
-		t.Fatalf("the main drain owes no PUBREL and must not be held on its own, got %v", got)
-	}
-	if got := sess.drainSidHoldLocked(companion); got != mqttDrainHeldUnusableIdentity {
-		t.Fatalf("the companion drain must report an unusable identity, got %v", got)
-	}
-
-	// So the filter-level question is the one that has to be asked, and it must refuse.
-	any := false
-	for _, sid := range mqttUnsubSids(mainSid) {
-		if sess.drainSidHoldLocked(sid) != mqttDrainNotHeld {
-			any = true
-		}
-	}
-	if !any {
-		t.Fatal("a filter with ANY quarantined sid must be refused as a whole")
-	}
-
-	// And nothing was adopted while establishing that: both drains still own their sids.
-	if sess.drains[mainSid] != usable || sess.drains[companion] != quarantined {
-		t.Fatal("checking must not adopt or move either drain")
-	}
-	if sess.cons != nil {
-		t.Fatalf("no consumer may be installed by the check, got %v", sess.cons)
 	}
 }
 

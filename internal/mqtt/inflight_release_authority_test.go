@@ -4,8 +4,6 @@ import (
 	"math"
 	"reflect"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // TestSlotReleaseAuthorityPrecedence is C-IV's oracle (issue #100).
@@ -29,7 +27,7 @@ func TestSlotReleaseAuthorityPrecedence(t *testing.T) {
 	base := func() *mqttInflightRecord {
 		return &mqttInflightRecord{
 			SourceAckReply: testInflightAckSubject("$MQTT_msgs_x", 41, 1),
-			PI:             7, Dur: "$MQTT_msgs_x", Seq: 41, QoS: 1, State: mqttInflightPublish,
+			PI:             7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, State: mqttInflightPublish,
 			Nonce: nonce, Lin: nonce, Claim: other, Acq: 3,
 		}
 	}
@@ -226,7 +224,7 @@ func TestSlotEvidenceCannotIdentifyATokensOwner(t *testing.T) {
 func TestInflightSlotTransmissionCounterIsMonotone(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-acq-monotone")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// A DISTINCT IDENTIFIER PER ROW, so no row has to delete another's record and each
 	// starts from a known counter on a subject nothing else has touched.

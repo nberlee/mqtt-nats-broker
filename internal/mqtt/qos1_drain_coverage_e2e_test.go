@@ -88,7 +88,7 @@ func TestQoS1FastUnsubscribeCoversItsDurableBeforeTheDrainCommits(t *testing.T) 
 	if !named {
 		t.Fatalf("the UNSUBSCRIBE committed while the stored checkpoint did not name X at %d: %+v", pi, ck.Body.E)
 	}
-	// The drain the record names claims no fast delivery.
+	// The record names the drain, and the drain no delivery.
 	ps, _ := testLoadSessRecordByHash(t, testMQTTGetAccountSessionManager(t, s, id), getHash(id))
 	if ps == nil {
 		t.Fatal("fixture: no session record")
@@ -97,10 +97,8 @@ func TestQoS1FastUnsubscribeCoversItsDurableBeforeTheDrainCommits(t *testing.T) 
 	for _, d := range ps.Drains {
 		if d != nil && d.Cons != nil && d.Cons.Durable == dur {
 			found = true
-			for _, e := range d.Started {
-				if e.Fast || e.PI == pi {
-					t.Fatalf("the drain record names the fast delivery: %+v", e)
-				}
+			if len(d.Started) != 0 {
+				t.Fatalf("the drain record names a delivery: %s", d.Started)
 			}
 		}
 	}

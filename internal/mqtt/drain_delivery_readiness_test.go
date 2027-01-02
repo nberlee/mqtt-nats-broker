@@ -67,9 +67,7 @@ func TestReclaimInstallsDeliveryForASubscriptionLessDrain(t *testing.T) {
 
 	const dur, sid = "dur-reclaim-installs", "foo"
 	cfg := realDrainConsumer(t, sess, dur, sid)
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{
-		41: {claimed: true},
-	})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc = cfg
 	sess.mu.Unlock()
@@ -118,13 +116,6 @@ func TestReclaimInstallsDeliveryForASubscriptionLessDrain(t *testing.T) {
 	if charged != 0 {
 		t.Fatalf("a durable that predates this call must not be charged, got %d", charged)
 	}
-	// Adoption detaches the drain OBJECT from the session maps without touching its
-	// per-sequence state. Pinned because the reclaim must not quietly clear it on the
-	// way past: what re-establishes those claims for the adopted consumer is the durable
-	// scans, and they need the object intact to do it.
-	if d.seqs[41] == nil {
-		t.Fatal("adoption must leave the detached drain object's sequence state intact")
-	}
 }
 
 // TestReclaimInstallsWithTheRequestedTermsNotTheDrainsTerms is entered DIRECTLY at the
@@ -146,7 +137,7 @@ func TestReclaimInstallsWithTheRequestedTermsNotTheDrainsTerms(t *testing.T) {
 
 	const dur, sid = "dur-reclaim-terms", "foo"
 	cfg := realDrainConsumer(t, sess, dur, sid)
-	d := addTestDrain(sess, sid, dur, sid, 2, nil)
+	d := addTestDrain(sess, sid, dur, sid, 2)
 	sess.mu.Lock()
 	// Every term differs from what the re-SUBSCRIBE will ask for, so no assertion
 	// below can pass by coincidence.
@@ -201,7 +192,7 @@ func TestReclaimDerivesTheReservedFlagFromTheFilter(t *testing.T) {
 	const filter = ">"
 	const dur, sid = "dur-reclaim-reserved", ">"
 	cfg := realDrainConsumer(t, sess, dur, filter)
-	d := addTestDrain(sess, sid, dur, filter, 1, nil)
+	d := addTestDrain(sess, sid, dur, filter, 1)
 	sess.mu.Lock()
 	d.cc = cfg
 	sess.mu.Unlock()
@@ -239,9 +230,7 @@ func TestAFailedReclaimAdoptsNothingAndLeavesNoRegistration(t *testing.T) {
 
 	const dur, sid = "dur-reclaim-fails", "foo"
 	cfg := realDrainConsumer(t, sess, dur, sid)
-	d := addTestDrain(sess, sid, dur, sid, 1, map[uint64]*drainSeq{
-		41: {claimed: true},
-	})
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc = cfg
 	sess.mu.Unlock()
@@ -275,9 +264,6 @@ func TestAFailedReclaimAdoptsNothingAndLeavesNoRegistration(t *testing.T) {
 	if live != nil {
 		t.Fatal("a failed reclaim must adopt nothing (I7)")
 	}
-	if st := d.seqs[41]; st == nil || !st.claimed {
-		t.Fatalf("a failed reclaim must not touch the drain's claims, got %+v", st)
-	}
 	if drainRegistered(sess, dur) {
 		t.Fatal("a failed reclaim must leave NO reverse-index entry: that is the state a " +
 			"failed restore leaves, and what the next resume retries from")
@@ -302,15 +288,14 @@ func TestAHeldDrainIsNeitherReclaimedNorAdopted(t *testing.T) {
 
 	const dur, sid = "dur-reclaim-held", "foo"
 	cfg := realDrainConsumer(t, sess, dur, sid)
-	d := addTestDrain(sess, sid, dur, sid, 2, map[uint64]*drainSeq{
-		41: {claimed: true, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	d := addTestDrain(sess, sid, dur, sid, 2)
 	sess.mu.Lock()
 	d.cc = cfg
+	d.removalMarked = true
 	held := sess.drainSidHoldLocked(sid)
 	sess.mu.Unlock()
 	unindexDrain(sess, d)
-	if held != mqttDrainHeldPastPubRecIntent {
+	if held != mqttDrainHeldRemovalOutstanding {
 		t.Fatalf("the fixture must be HELD, or there is no refusal to prove, got %v", held)
 	}
 
@@ -349,7 +334,7 @@ func TestAnAlreadyDeliveringDrainIsLeftToTheOrdinaryAdoption(t *testing.T) {
 
 	const dur, sid = "dur-reclaim-healthy", "foo"
 	cfg := realDrainConsumer(t, sess, dur, sid)
-	d := addTestDrain(sess, sid, dur, sid, 1, nil)
+	d := addTestDrain(sess, sid, dur, sid, 1)
 	sess.mu.Lock()
 	d.cc = cfg
 	// ACTUALLY delivering, which means a real subscription on the deliver subject.

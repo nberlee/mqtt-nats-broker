@@ -90,8 +90,7 @@ func TestExchangeAdvancedOnlyWithItsSlot(t *testing.T) {
 	e, done := testNewEnv(t, "companion-slot")
 	defer done()
 	auth, _ := e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, reg, seq := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	jsa := &e.asm.jsa
 
 	compose := func() *mqttAuthorityTransition {
@@ -109,7 +108,6 @@ func TestExchangeAdvancedOnlyWithItsSlot(t *testing.T) {
 		if terr != nil {
 			t.Fatalf("composing the acknowledgement: %v", terr)
 		}
-		// No hold release: an acknowledgement ending leaves its holds release-owed.
 		return tr
 	}
 	full := compose()

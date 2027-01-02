@@ -1,22 +1,7 @@
-// The identity-conditioned, subject-addressed register release (issue #38).
-//
-// These tests pin the contract that closed issue #38's independently reachable defect: a
-// register delete is addressed by SUBJECT and removes only the exact sequence that
-// subject currently holds, and only when the occupant's identity matches.
-//
-// The defect the contract replaces, from issue #70's own table: the drain used to persist an
-// absolute in-flight record sequence in the session record, and its release deleted that
-// sequence directly "with no subject or record identity check at all". After that stream is
-// recreated the sequence names an unrelated register — another session's — and the delete
-// destroyed it. The drain now persists no register sequence at all (issue #71), so there is
-// nothing remembered to address.
-//
-// Two invariants remain, and an earlier draft conflated them into one:
-//
-//	subject isolation  -> a register on another subject is never reached, whatever
-//	                      absolute sequence it occupies
-//	M7 removes the identity COMPARISON -> a foreign occupant of our own subject is
-//	                                      destroyed
+// A step that overwrites or removes a register acts on the record it READ, by its subject, its exact
+// sequence and the identity in its body (issue #38): a record of another identifier, another
+// exchange or a later write is refused and stands. The reaping of a retired incarnation's registers
+// is the destructive pass these fixtures pin.
 
 package mqtt
 
@@ -29,8 +14,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // testInflightOccupant is one planted register, as the seam returns it.
@@ -121,181 +104,6 @@ func testPlantUnsentMarkers(as *mqttAccountSessionManager, unsent map[string]str
 	}
 }
 
-// testPlantAbsentMarkers is the truthful default for a harness that plants registers and
-// never writes a marker beside them. It exists so a release fixture has an evidence
-// BACKEND at all: with none, C-IV's loader reports the marker INDETERMINATE and arm 1
-// withholds every release, which is a fixture artefact rather than a property of the code.
-func testPlantAbsentMarkers(as *mqttAccountSessionManager) {
-	testPlantUnsentMarkers(as, nil)
-}
-
-// TestInflightIdentityReleaseContract walks all six outcomes of the contract, because
-// each one is a caller obligation rather than an implementation detail: two authorize
-// the caller to record progress, one deletes, and three withhold.
-func TestInflightIdentityReleaseContract(t *testing.T) {
-	t.Parallel()
-	const (
-		subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
-		ourDur  = "$MQTT_abc"
-		ourSeq  = uint64(41)
-	)
-	ours := func() *mqttInflightRecord {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: mqttNewInflightNonce()})
-	}
-
-	for _, tc := range []struct {
-		name      string
-		occupants map[string]testInflightOccupant
-		// unsent names the subjects whose planted occupant still has its OWN unsent
-		// marker beside it. That is the one admissible proof of non-transmission, and a
-		// release that DELETES requires it (C-IV arm 4); every other subject models a
-		// store with no marker, which proves only that the exchange is possibly-attempted.
-		unsent  []string
-		loadErr map[string]error
-		want    mqttInflightIdentityOutcome
-		wantDel []uint64
-	}{
-		{
-			name:      "absent subject is already gone",
-			occupants: map[string]testInflightOccupant{},
-			want:      mqttInflightAlreadyGone,
-		},
-		{
-			name:      "an identity match PROVEN UNSENT is released at the sequence the load returned",
-			occupants: map[string]testInflightOccupant{subject: {rec: ours(), seq: 900}},
-			unsent:    []string{subject},
-			want:      mqttInflightReleased,
-			wantDel:   []uint64{900},
-		},
-		{
-			// D3, and the half of the contract that separates RELEASING THE REQUEST from
-			// FREEING THE IDENTIFIER. The occupant is ours by identity, so the caller's
-			// request is discharged and its drain may proceed — but with no marker and no
-			// cancellation nothing proves the PUBLISH never left, so the slot is PRESERVED
-			// and the identifier stays reserved. The pre-issue #100 contract deleted here, which
-			// is the second opinion about a live generation's identifier that C-IV removes.
-			name:      "an identity match with NO proof of non-transmission is released WITHOUT deletion",
-			occupants: map[string]testInflightOccupant{subject: {rec: ours(), seq: 904}},
-			want:      mqttInflightReleased,
-			wantDel:   nil,
-		},
-		{
-			name: "identity MISMATCH preserves the occupant",
-			occupants: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_other", Seq: 12345, QoS: 1, Nonce: mqttNewInflightNonce()}),
-				seq: 901,
-			}},
-			want: mqttInflightAlreadyGone,
-			// The whole point: nothing is deleted. Under sequence addressing this is
-			// the case that destroyed another session's register.
-			wantDel: nil,
-		},
-		{
-			name: "a LATER exchange on the same identifier is preserved too",
-			occupants: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq + 1, QoS: 1, Nonce: mqttNewInflightNonce()}),
-				seq: 902,
-			}},
-			want:    mqttInflightAlreadyGone,
-			wantDel: nil,
-		},
-		{
-			name:      "an unreadable occupant fails closed",
-			occupants: map[string]testInflightOccupant{subject: {rec: nil, seq: 903}},
-			want:      mqttInflightUndecided,
-			wantDel:   nil,
-		},
-		{
-			name:      "an indeterminate read fails closed and is never an absence",
-			occupants: map[string]testInflightOccupant{},
-			loadErr:   map[string]error{subject: fmt.Errorf("timeout")},
-			want:      mqttInflightUndecided,
-			wantDel:   nil,
-		},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			as := &mqttAccountSessionManager{}
-			deleted := testPlantInflight(t, as, tc.occupants, tc.loadErr)
-			markers := map[string]string{}
-			for _, subj := range tc.unsent {
-				markers[subj] = tc.occupants[subj].rec.Nonce
-			}
-			testPlantUnsentMarkers(as, markers)
-
-			got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, subject, ourDur, ourSeq)
-			if got != tc.want {
-				t.Errorf("outcome = %d, want %d", got, tc.want)
-			}
-			if len(*deleted) != len(tc.wantDel) {
-				t.Fatalf("deleted %v, want %v", *deleted, tc.wantDel)
-			}
-			for i, seq := range tc.wantDel {
-				if (*deleted)[i] != seq {
-					t.Errorf("delete %d = %d, want %d", i, (*deleted)[i], seq)
-				}
-			}
-		})
-	}
-}
-
-// TestInflightIdentityReleaseSparesAReusedSequence is the fixture M7 mutates, written to
-// fail for the RIGHT reason.
-//
-// The staging is the recreation: our register is GONE (the stream was recreated), and an
-// unrelated session's register now occupies the absolute sequence ours once held. Two
-// distinct facts are asserted:
-//
-//  1. addressing by our SUBJECT finds nothing, so we release nothing: the reused sequence
-//     is out of reach;
-//  2. if the subject is instead occupied by a FOREIGN register, the identity comparison
-//     spares it — which is what M7 breaks by deleting whatever it finds.
-func TestInflightIdentityReleaseSparesAReusedSequence(t *testing.T) {
-	t.Parallel()
-	const (
-		ourSubject    = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
-		victimSubject = mqttInflightStreamSubjectPrefix + "zyxwvuts.hhhhhhhhhhhhhhhhhhhhhh.9"
-		ourDur        = "$MQTT_abc"
-		ourSeq        = uint64(41)
-		reusedSeq     = uint64(500) // the absolute sequence our register held before the recreation
-	)
-
-	t.Run("our subject is empty after the recreation, so nothing is released", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		// The victim occupies the sequence our register once held, but on ITS OWN
-		// subject. Addressing by subject cannot reach it.
-		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
-			victimSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 9, Dur: "$MQTT_victim", Seq: 77,
-				QoS: 1, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
-		}, nil)
-
-		if got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, ourSubject, ourDur, ourSeq); got != mqttInflightAlreadyGone {
-			t.Fatalf("outcome = %d, want AlreadyGone", got)
-		}
-		if len(*deleted) != 0 {
-			t.Fatalf("the victim at sequence %d was destroyed: deletes = %v", reusedSeq, *deleted)
-		}
-	})
-
-	t.Run("a foreign occupant on our subject is spared by the identity comparison", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
-			ourSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_victim", Seq: 77,
-				QoS: 1, Nonce: mqttNewInflightNonce()}), seq: reusedSeq},
-		}, nil)
-
-		if got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, ourSubject, ourDur, ourSeq); got != mqttInflightAlreadyGone {
-			t.Fatalf("outcome = %d, want AlreadyGone", got)
-		}
-		if len(*deleted) != 0 {
-			t.Fatalf("a foreign register on our own subject was destroyed: deletes = %v", *deleted)
-		}
-	})
-}
-
 // testReapEnv drives reapIncarnationRegisters deterministically: a subject enumeration
 // with a watermark, a batched load, and a record of every delete issued.
 //
@@ -374,7 +182,7 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			subjects:  map[string]uint64{ourSubject: 1},
 			watermark: 100,
 			loaded: map[string]testInflightOccupant{ourSubject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 90,
 			}},
 		}
@@ -395,11 +203,11 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			subjects:  map[string]uint64{ourSubject: 1, lateSubject: 1},
 			watermark: 100,
 			loaded: map[string]testInflightOccupant{
-				ourSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41,
+				ourSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41,
 					QoS: 1, Nonce: mqttNewInflightNonce()}), seq: 90},
 				// Written after the enumeration took its watermark: enumerated, but not
 				// this pass's to destroy.
-				lateSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 8, Dur: "$MQTT_abc", Seq: 42,
+				lateSubject: {rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 8, Dur: testSharedSrcDur, Seq: 42,
 					QoS: 1, Nonce: mqttNewInflightNonce()}), seq: 900},
 			},
 		}
@@ -420,7 +228,7 @@ func TestReapIncarnationRegistersRespectsItsWatermark(t *testing.T) {
 			subjects:  map[string]uint64{ourSubject: 1},
 			watermark: 0,
 			loaded: map[string]testInflightOccupant{ourSubject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, Nonce: mqttNewInflightNonce()}),
 				seq: 90,
 			}},
 		}
@@ -489,274 +297,6 @@ func testPlantInflightLoadMulti(t *testing.T, as *mqttAccountSessionManager, e *
 	as.mu.Unlock()
 }
 
-// TestInflightIdentityReleaseFollowsARewrite covers the window holistic review round 2
-// found: the release loaded a MATCHING register at S, deleted S, and returned Released —
-// but if the same delivery was rewritten to S2 in between, S was already absent, the
-// confirmed delete read that as success, and the caller went on to clear its progress,
-// persist its claim removal and acknowledge the source while S2 survived. The same
-// phantom subject addressing exists to prevent, reached one step later.
-//
-// The fixture stages exactly that: the first load sees S, and by the time the release
-// re-reads, the subject holds S2 with the SAME (Dur, Seq). A correct release follows the
-// rewrite; the pre-fix one reported Released after deleting S alone.
-func TestInflightIdentityReleaseFollowsARewrite(t *testing.T) {
-	t.Parallel()
-	const (
-		subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
-		ourDur  = "$MQTT_abc"
-		ourSeq  = uint64(41)
-	)
-	// THE REWRITE KEEPS THE WHOLE TRANSMISSION IDENTITY — the same allocation's nonce and the
-	// same counter — because that is what "the same delivery, new sequence" means under C-I.
-	// This fixture used to mint a FRESH nonce per occupant, which made S2 a DIFFERENT
-	// allocation and turned the test into a requirement to delete a successor on evidence
-	// about ours (holistic review round 1, finding 1; C14). The successor cases are now their
-	// own twins below.
-	nonce := mqttNewInflightNonce()
-	rec := func() *mqttInflightRecord {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: nonce})
-	}
-
-	as := &mqttAccountSessionManager{}
-	// A sequence of occupants: S, then the rewrite at S2, then clear.
-	occupants := []testInflightOccupant{
-		{rec: rec(), seq: 100},
-		{rec: rec(), seq: 200}, // the rewrite: same identity, new sequence
-	}
-	var reads int
-	var deleted []uint64
-	as.mu.Lock()
-	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		defer func() { reads++ }()
-		if reads >= len(occupants) {
-			return nil, nil, nil // clear
-		}
-		occ := occupants[reads]
-		return occ.rec, &StoredMsg{Sequence: occ.seq, Subject: subject}, nil
-	}
-	as.testInflightDelete = func(seq uint64) error {
-		deleted = append(deleted, seq)
-		return nil
-	}
-	as.mu.Unlock()
-	// THE SAME ALLOCATION'S OWN MARKER, and it stays present across the rewrite: a rewrite
-	// moves a register to a new sequence, it does not put the PUBLISH on the wire. So the
-	// proof of non-transmission that licensed deleting S licenses following it to S2, which
-	// is exactly the window this fixture exists for — without it the release would stop at
-	// the first slot and leave S2 behind for a different reason than the one under test.
-	testPlantUnsentMarkers(as, map[string]string{subject: nonce})
-
-	got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, subject, ourDur, ourSeq)
-	if got != mqttInflightReleased {
-		t.Fatalf("outcome = %d, want Released once the subject is genuinely clear", got)
-	}
-	// BOTH sequences must be deleted. Deleting only 100 is the defect: the caller would
-	// then persist its claim removal and ack the source while 200 survived with its
-	// consumer about to be destroyed.
-	if len(deleted) != 2 || deleted[0] != 100 || deleted[1] != 200 {
-		t.Fatalf("deleted %v, want [100 200] — the release must follow the rewrite rather than "+
-			"reading an already-absent sequence as a clear subject", deleted)
-	}
-}
-
-// testReleaseSequence plants a sequence of occupants the release reads one after another,
-// modelling the store: each read returns the next occupant until they run out, and every
-// delete is recorded.
-func testReleaseSequence(t *testing.T, as *mqttAccountSessionManager, subject string,
-	occupants []testInflightOccupant) *[]uint64 {
-
-	t.Helper()
-	var reads int
-	deleted := &[]uint64{}
-	as.mu.Lock()
-	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		defer func() { reads++ }()
-		if reads >= len(occupants) {
-			return nil, nil, nil
-		}
-		occ := occupants[reads]
-		return occ.rec, &StoredMsg{Sequence: occ.seq, Subject: subject}, nil
-	}
-	as.testInflightDelete = func(seq uint64) error {
-		*deleted = append(*deleted, seq)
-		return nil
-	}
-	as.mu.Unlock()
-	// The truthful default: this harness plants registers and writes no marker beside
-	// them, so the marker reads ABSENT. A fixture that means to prove non-transmission
-	// overrides it with testPlantUnsentMarkers.
-	testPlantAbsentMarkers(as)
-	return deleted
-}
-
-// THE SUCCESSOR TWINS (C14). After OUR sequence is deleted, the subject is found holding the
-// same source under a DIFFERENT transmission identity — a new allocation (fresh nonce), or the
-// same allocation transmitted again (Acq+1). Either is a successor: preserved, AlreadyGone,
-// and only sequence 100 deleted. The pre-fix release followed the source and deleted it.
-//
-// Mutation M93: compare only (Dur, Seq) in the rewrite loop, as HEAD did.
-func TestInflightIdentityReleasePreservesASuccessor(t *testing.T) {
-	t.Parallel()
-	const (
-		subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
-		ourDur  = "$MQTT_abc"
-		ourSeq  = uint64(41)
-	)
-	ours := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: mqttNewInflightNonce()})
-	newAllocation := *ours
-	newAllocation.Nonce = mqttNewInflightNonce()
-	retransmitted := *ours
-	retransmitted.Acq = ours.Acq + 1
-	for _, tc := range []struct {
-		name      string
-		successor *mqttInflightRecord
-	}{
-		{"a new allocation for the same source", &newAllocation},
-		{"the same allocation transmitted again", &retransmitted},
-	} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			as := &mqttAccountSessionManager{}
-			deleted := testReleaseSequence(t, as, subject, []testInflightOccupant{
-				{rec: ours, seq: 100},
-				{rec: tc.successor, seq: 200},
-			})
-			// OUR OWN ALLOCATION'S MARKER, so the deletion of 100 is licensed by real
-			// evidence and the successor's survival is attributable to IDENTITY FENCING
-			// rather than to a fixture with no evidence backend — which would have
-			// preserved 200 for the wrong reason and proved nothing about C14. It matters
-			// most for the retransmitted twin: that record shares our nonce, so it is
-			// PROVEN UNSENT too, and only its advanced Acq stands between it and deletion.
-			testPlantUnsentMarkers(as, map[string]string{subject: ours.Nonce})
-			got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, subject, ourDur, ourSeq)
-			if got != mqttInflightAlreadyGone {
-				t.Fatalf("outcome = %d, want AlreadyGone: the successor is not ours to release", got)
-			}
-			if len(*deleted) != 1 || (*deleted)[0] != 100 {
-				t.Fatalf("deleted %v, want [100] only — the successor at 200 must survive", *deleted)
-			}
-		})
-	}
-}
-
-// THE PERSISTED REQUEST BINDS EVERY RETRY (C13 gate for finding 1). Rel(k) was recorded by an
-// earlier attempt — possibly before a restart — and the delete did not land; the subject now
-// holds the same allocation at k+1. The retry must NOT delete it, must retire exactly Rel(k),
-// and must leave a NEWER request alone.
-//
-// Mutation M94: have the release rebuild its identity from the first load when a Rel exists.
-func TestInflightIdentityReleaseIsBoundToThePersistedRequest(t *testing.T) {
-	t.Parallel()
-	const (
-		subject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.7"
-		ourDur  = "$MQTT_abc"
-		ourSeq  = uint64(41)
-	)
-	nonce := mqttNewInflightNonce()
-	atK := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: ourDur, Seq: ourSeq, QoS: 1, Nonce: nonce})
-	atK1 := *atK
-	atK1.Acq = atK.Acq + 1
-	relK := &mqttPersistedDrainRelease{Subject: subject, Nonce: nonce, Acq: atK.Acq}
-
-	drainSession := func(as *mqttAccountSessionManager, rel *mqttPersistedDrainRelease) (*mqttSession, *drainSeq) {
-		st := &drainSeq{claimed: true, rel: rel}
-		sess := &mqttSession{asm: as, drainByDur: map[string]*mqttDrain{
-			ourDur: {cc: &ConsumerConfig{Durable: ourDur}, seqs: map[uint64]*drainSeq{ourSeq: st}},
-		}}
-		return sess, st
-	}
-
-	t.Run("a superseded request retires and deletes nothing", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		deleted := testReleaseSequence(t, as, subject, []testInflightOccupant{{rec: &atK1, seq: 300}})
-		// The occupant shares our nonce, so its marker is OURS and it is proven unsent.
-		// The stale Acq is then the only thing standing between the retry and a deletion,
-		// which is what this subtest is for: `Rel` binds the REQUEST, and non-transmission
-		// is a separate fact that never authorizes acting on a different acquisition.
-		testPlantUnsentMarkers(as, map[string]string{subject: nonce})
-		sess, st := drainSession(as, relK)
-		if got := as.releaseInflightRegisterByIdentity(nil, sess, subject, ourDur, ourSeq); got != mqttInflightAlreadyGone {
-			t.Fatalf("outcome = %d, want AlreadyGone", got)
-		}
-		if len(*deleted) != 0 {
-			t.Fatalf("deleted %v: a request for Acq %d authorizes nothing about Acq %d", *deleted, atK.Acq, atK1.Acq)
-		}
-		// THE REQUEST STANDS until the claim removal that consumes it is durable (holistic
-		// review round 4, finding 1). Retiring it here was the earlier rule, and it let a
-		// retry whose claim removal had been refused bind to the successor this call just
-		// preserved. What must not happen is a DELETION, asserted above.
-		if st.rel != relK {
-			t.Fatalf("the request must still bind this retry, got %+v", st.rel)
-		}
-	})
-	t.Run("the matching request still deletes its own target", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		deleted := testReleaseSequence(t, as, subject, []testInflightOccupant{{rec: atK, seq: 300}})
-		// The releasable target's OWN matching marker: the request identifies WHICH slot,
-		// and this is the separate proof that its PUBLISH never left, which is what
-		// licenses freeing the identifier rather than merely discharging the request.
-		testPlantUnsentMarkers(as, map[string]string{subject: nonce})
-		sess, _ := drainSession(as, relK)
-		if got := as.releaseInflightRegisterByIdentity(nil, sess, subject, ourDur, ourSeq); got != mqttInflightReleased {
-			t.Fatalf("outcome = %d, want Released", got)
-		}
-		if len(*deleted) != 1 || (*deleted)[0] != 300 {
-			t.Fatalf("deleted %v, want [300]", *deleted)
-		}
-	})
-	t.Run("an uninterpretable request never falls back to the occupant", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		deleted := testReleaseSequence(t, as, subject, []testInflightOccupant{{rec: atK, seq: 300}})
-		sess, _ := drainSession(as, &mqttPersistedDrainRelease{Subject: subject, Nonce: "not-a-nonce"})
-		if got := as.releaseInflightRegisterByIdentity(nil, sess, subject, ourDur, ourSeq); got != mqttInflightUndecided {
-			t.Fatalf("outcome = %d, want Undecided", got)
-		}
-		if len(*deleted) != 0 {
-			t.Fatalf("deleted %v on a request this broker cannot interpret", *deleted)
-		}
-	})
-	// A VALID REQUEST FOR A DIFFERENT TARGET — the drained delivery was re-offered under a new
-	// identifier after an earlier attempt recorded it. It is settled against ITS OWN target
-	// first, then the release proceeds on the current one. The pre-fix release refused such a
-	// request as uninterpretable on every retry, so the drain was never retired.
-	// Mutation M110: refuse a Rel naming another subject.
-	t.Run("a request for a different target is settled first", func(t *testing.T) {
-		t.Parallel()
-		const oldSubject = mqttInflightStreamSubjectPrefix + "abcdefgh.gggggggggggggggggggggg.6"
-		as := &mqttAccountSessionManager{}
-		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
-			subject: {rec: atK, seq: 300}, // the current target; the old one is gone
-		}, nil)
-		// Only the CURRENT target has a marker. The old subject holds nothing at all, so
-		// settling its request cannot be mistaken for evidence about this one.
-		testPlantUnsentMarkers(as, map[string]string{subject: nonce})
-		old := &mqttPersistedDrainRelease{Subject: oldSubject, Nonce: mqttNewInflightNonce(), Acq: 1}
-		sess, st := drainSession(as, old)
-		if got := as.releaseInflightRegisterByIdentity(nil, sess, subject, ourDur, ourSeq); got != mqttInflightReleased {
-			t.Fatalf("outcome = %d, want Released once the old request is settled", got)
-		}
-		if len(*deleted) != 1 || (*deleted)[0] != 300 {
-			t.Fatalf("deleted %v, want [300] — the current target, after the old request settled", *deleted)
-		}
-		if st.rel != nil && st.rel.Subject == oldSubject {
-			t.Fatalf("the settled request for %q must be retired", oldSubject)
-		}
-	})
-	t.Run("retirement never clears a newer request", func(t *testing.T) {
-		t.Parallel()
-		newer := &mqttPersistedDrainRelease{Subject: subject, Nonce: nonce, Acq: atK1.Acq}
-		sess, st := drainSession(&mqttAccountSessionManager{}, newer)
-		sess.retireDrainReleaseRequest(ourDur, ourSeq, relK)
-		if st.rel != newer {
-			t.Fatalf("retiring Rel(%d) cleared the newer Rel(%d)", relK.Acq, newer.Acq)
-		}
-	})
-}
-
 // TestReapIncarnationRegistersResamplesAZeroWatermark covers the rule holistic review
 // round 2 required: a zero watermark is RESAMPLED, not refused on the first sample.
 //
@@ -782,7 +322,7 @@ func TestReapIncarnationRegistersResamplesAZeroWatermark(t *testing.T) {
 		env := &testReapEnv{
 			subjects: map[string]uint64{subject: 1},
 			loaded: map[string]testInflightOccupant{subject: {
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
+				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 					Nonce: mqttNewInflightNonce()}), seq: 90,
 			}},
 		}
@@ -837,66 +377,6 @@ func TestReapIncarnationRegistersResamplesAZeroWatermark(t *testing.T) {
 	})
 }
 
-// TestFinalizeDrainDeliveryAddressesByPacketIdentifier pins the addressing decision ON THE
-// PRODUCTION PATH, which is what holistic review round 2 required.
-//
-// An earlier test called the former drainRegisterSubject helper directly, so a regression that
-// pointed finalizeDrainDelivery back at a sequence-addressed delete — leaving the helper intact
-// but unused — would have passed it. That is
-// feedback_fixture_must_reach_its_route exactly: a green test that never reaches the code
-// it names.
-//
-// So this drives finalizeDrainDelivery itself and asserts which SUBJECT the release asked
-// for. The register read is made indeterminate on purpose: the release then withholds and
-// the finalize returns before opening a record transaction, which keeps the fixture to the
-// one decision under test.
-func TestFinalizeDrainDeliveryAddressesByPacketIdentifier(t *testing.T) {
-	t.Parallel()
-	const (
-		idHash    = "abcdefgh"
-		gen       = "gggggggggggggggggggggg"
-		jsDur     = "$MQTT_drain_abc"
-		sourceSeq = uint64(41)
-		pi        = uint16(7)
-	)
-
-	as := &mqttAccountSessionManager{}
-	var asked []string
-	as.mu.Lock()
-	as.testInflightLoad = func(subject string) (*mqttInflightRecord, *StoredMsg, error) {
-		asked = append(asked, subject)
-		// Indeterminate: the release withholds, so the finalize returns before any
-		// record transaction. The assertion is about the SUBJECT, not the outcome.
-		return nil, nil, fmt.Errorf("test: indeterminate")
-	}
-	as.testInflightDelete = func(seq uint64) error {
-		t.Errorf("no delete may be issued when the register read is indeterminate: got %d", seq)
-		return nil
-	}
-	as.mu.Unlock()
-
-	sess := &mqttSession{id: "drain-addressing", idHash: idHash, gen: gen, asm: as}
-	d := &mqttDrain{
-		cc: &ConsumerConfig{Durable: jsDur},
-		seqs: map[uint64]*drainSeq{
-			sourceSeq: {claimed: true, pi: pi},
-		},
-	}
-	sess.drainByDur = map[string]*mqttDrain{jsDur: d}
-
-	if handled := sess.finalizeDrainDelivery(nil, jsDur, sourceSeq, _EMPTY_); !handled {
-		t.Fatal("the finalize must handle the delivery, withholding on an unresolved register")
-	}
-	if len(asked) != 1 {
-		t.Fatalf("the release made %d reads, want exactly 1: %v", len(asked), asked)
-	}
-	want := mqttInflightSubject(idHash, gen, pi)
-	if asked[0] != want {
-		t.Errorf("the release addressed %q, want %q — the production path must derive the "+
-			"subject from the packet identifier", asked[0], want)
-	}
-}
-
 // TestReapIncarnationRegistersPipelinesUnderItsCap exercises the CONCURRENT half of the
 // reap, which no other fixture reaches: with one or two sequences the delete pipeline runs
 // a single goroutine, so the -race detector never sees it and the concurrency cap is
@@ -924,7 +404,7 @@ func TestReapIncarnationRegistersPipelinesUnderItsCap(t *testing.T) {
 		subject := mqttInflightSubject(idHash, gen, uint16(i))
 		env.subjects[subject] = 1
 		env.loaded[subject] = testInflightOccupant{
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 1,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: testSharedSrcDur, Seq: uint64(i), QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: uint64(1000 + i),
 		}
@@ -1004,7 +484,7 @@ func TestReapIncarnationRegistersAggregatesFailures(t *testing.T) {
 		subject := mqttInflightSubject(idHash, gen, uint16(i))
 		env.subjects[subject] = 1
 		env.loaded[subject] = testInflightOccupant{
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: "$MQTT_abc", Seq: uint64(i), QoS: 1,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: uint16(i), Dur: testSharedSrcDur, Seq: uint64(i), QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: uint64(1000 + i),
 		}
@@ -1038,111 +518,6 @@ func TestReapIncarnationRegistersAggregatesFailures(t *testing.T) {
 	}
 }
 
-// TestFinalizeDrainDeliveryReleasesByIdentifierAndHoldsOnAmbiguity covers the defect holistic
-// review round 3 found: the release used to run only when a remembered register sequence was
-// NONZERO.
-//
-// That guard was itself the bug. Recovery zeroed the remembered sequence for the AMBIGUOUS
-// duplicate-register case, so its absence meant "do not release", and the finalize read it as
-// "nothing to release" — skipping classification and continuing into durable claim removal and
-// source acknowledgement while the registers survived behind a consumer about to be deleted.
-// The drain now remembers no register sequence (issue #71), and the two states below are told
-// apart by the regAmbiguous observation alone.
-func TestFinalizeDrainDeliveryReleasesByIdentifierAndHoldsOnAmbiguity(t *testing.T) {
-	t.Parallel()
-	const (
-		idHash    = "abcdefgh"
-		gen       = "gggggggggggggggggggggg"
-		jsDur     = "$MQTT_drain_abc"
-		sourceSeq = uint64(41)
-		pi        = uint16(7)
-	)
-	subject := mqttInflightSubject(idHash, gen, pi)
-
-	t.Run("an unambiguous delivery with a MATCHING occupant releases it", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		var deleted []uint64
-		// ONE allocation across every read, so the marker planted below names THIS
-		// occupant. A fresh nonce per read would make each load a different exchange and
-		// no marker could ever match one.
-		nonce := mqttNewInflightNonce()
-		as.mu.Lock()
-		as.testInflightLoad = func(s string) (*mqttInflightRecord, *StoredMsg, error) {
-			if s != subject {
-				t.Errorf("addressed %q, want the PI-derived %q", s, subject)
-			}
-			if len(deleted) > 0 {
-				// The confirming re-read is made indeterminate on purpose: the release
-				// then withholds and the finalize returns BEFORE opening a record
-				// transaction, keeping this fixture to the one decision under test —
-				// that the release ran. The delete has already
-				// happened by then, which is what the assertion checks.
-				return nil, nil, fmt.Errorf("test: indeterminate confirming read")
-			}
-			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
-				Nonce: nonce}), &StoredMsg{Sequence: 90, Subject: subject}, nil
-		}
-		as.testInflightDelete = func(seq uint64) error {
-			deleted = append(deleted, seq)
-			return nil
-		}
-		as.mu.Unlock()
-		// The occupant's own marker. Nothing in this scenario requires prior transmission —
-		// the drain is releasing a delivery whose PUBLISH never left — so this is the
-		// truthful store state, and it is what licenses the deletion of 90.
-		testPlantUnsentMarkers(as, map[string]string{subject: nonce})
-
-		sess := &mqttSession{id: "unambiguous", idHash: idHash, gen: gen, asm: as}
-		d := &mqttDrain{cc: &ConsumerConfig{Durable: jsDur}, seqs: map[uint64]*drainSeq{
-			sourceSeq: {claimed: true, pi: pi},
-		}}
-		sess.drainByDur = map[string]*mqttDrain{jsDur: d}
-
-		_ = sess.finalizeDrainDelivery(nil, jsDur, sourceSeq, _EMPTY_)
-		if len(deleted) != 1 || deleted[0] != 90 {
-			t.Fatalf("deleted %v, want [90] — the register its identifier names must be released", deleted)
-		}
-	})
-
-	t.Run("an AMBIGUOUS delivery releases nothing and does not finalize", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		var deleted []uint64
-		var loads int
-		as.mu.Lock()
-		as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-			loads++
-			return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
-				Nonce: mqttNewInflightNonce()}), &StoredMsg{Sequence: 90, Subject: subject}, nil
-		}
-		as.testInflightDelete = func(seq uint64) error {
-			deleted = append(deleted, seq)
-			return nil
-		}
-		as.mu.Unlock()
-
-		sess := &mqttSession{id: "ambiguous", idHash: idHash, gen: gen, asm: as}
-		st := &drainSeq{claimed: true, pi: pi, regAmbiguous: true}
-		d := &mqttDrain{cc: &ConsumerConfig{Durable: jsDur}, seqs: map[uint64]*drainSeq{sourceSeq: st}}
-		sess.drainByDur = map[string]*mqttDrain{jsDur: d}
-
-		if handled := sess.finalizeDrainDelivery(nil, jsDur, sourceSeq, _EMPTY_); !handled {
-			t.Fatal("the finalize must handle the delivery, withholding on ambiguity")
-		}
-		if len(deleted) != 0 {
-			t.Errorf("deleted %v: an ambiguous delivery must release NOTHING", deleted)
-		}
-		if loads != 0 {
-			t.Errorf("made %d register reads: ambiguity is decided before any read", loads)
-		}
-		// And the claim must still stand, or the source would be acknowledged.
-		if !st.claimed {
-			t.Error("the claim was cleared, so the finalize proceeded despite ambiguity")
-		}
-	})
-}
-
 // TestReapIncarnationRegistersTargetsTheLoadedSequence pins the EXACT-TARGET invariant of
 // row 8i, which plan revision 6 assigned to M9 and which an earlier revision of these tests
 // silently dropped — the identifier M9 was reused for the concurrency cap instead. Review
@@ -1169,7 +544,7 @@ func TestReapIncarnationRegistersTargetsTheLoadedSequence(t *testing.T) {
 		subjects:  map[string]uint64{subject: 1},
 		watermark: 1_000_000,
 		loaded: map[string]testInflightOccupant{subject: {
-			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
+			rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 				Nonce: mqttNewInflightNonce()}),
 			seq: 100, // S, what the load reports
 		}},
@@ -1181,7 +556,7 @@ func TestReapIncarnationRegistersTargetsTheLoadedSequence(t *testing.T) {
 	// fixture discriminate rather than merely pass.
 	as.mu.Lock()
 	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: "$MQTT_abc", Seq: 41, QoS: 1,
+		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1,
 			Nonce: mqttNewInflightNonce()}), &StoredMsg{Sequence: 200, Subject: subject}, nil
 	}
 	as.mu.Unlock()
@@ -1214,28 +589,14 @@ func TestInflightDestructivePathsBindPIToSubject(t *testing.T) {
 	const (
 		idHash = "abcdefgh"
 		gen    = "gggggggggggggggggggggg"
-		ourDur = "$MQTT_abc"
 		ourSeq = uint64(41)
 	)
+	ourDur := testSharedSrcDur
 	subject := mqttInflightSubject(idHash, gen, 7)
 	// Body says PI 9; the subject says 7. (Dur, Seq) match, so a check on those alone
 	// would delete it.
 	inconsistent := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 9, Dur: ourDur, Seq: ourSeq, QoS: 1,
 		Nonce: mqttNewInflightNonce()})
-
-	t.Run("the release refuses it", func(t *testing.T) {
-		t.Parallel()
-		as := &mqttAccountSessionManager{}
-		deleted := testPlantInflight(t, as, map[string]testInflightOccupant{
-			subject: {rec: inconsistent, seq: 100},
-		}, nil)
-		if got := as.releaseInflightRegisterByIdentity(nil, &mqttSession{asm: as}, subject, ourDur, ourSeq); got != mqttInflightUndecided {
-			t.Fatalf("outcome = %d, want Undecided: a body/subject mismatch is unreadable", got)
-		}
-		if len(*deleted) != 0 {
-			t.Fatalf("deleted %v: an inconsistent record must not be destroyed", *deleted)
-		}
-	})
 
 	t.Run("the teardown reap refuses it and aborts", func(t *testing.T) {
 		t.Parallel()
@@ -1256,42 +617,6 @@ func TestInflightDestructivePathsBindPIToSubject(t *testing.T) {
 	})
 }
 
-// TestDrainAmbiguityClearsWhenTheDuplicatesVanish pins the convergence hole review round 4
-// found in my own reasoning: I had checked that a group of exactly ONE clears the flag, but
-// not the case where BOTH duplicates disappear — the grouping loop only visits pairs that
-// still have registers, so the flag stayed set and the drain stayed unfinalizable forever
-// with allocation withheld, while no ambiguous register remained.
-//
-// A flag that only ever sets is a latch, not an observation. The fix recomputes from
-// scratch over every claimed entry, and this asserts the zero-member case specifically.
-func TestDrainAmbiguityClearsWhenTheDuplicatesVanish(t *testing.T) {
-	t.Parallel()
-	const (
-		jsDur     = "$MQTT_drain_abc"
-		sourceSeq = uint64(41)
-	)
-	st := &drainSeq{claimed: true, pi: 7, regAmbiguous: true}
-	d := &mqttDrain{cc: &ConsumerConfig{Durable: jsDur}, seqs: map[uint64]*drainSeq{sourceSeq: st}}
-	sess := &mqttSession{id: "converge", drains: map[string]*mqttDrain{"filter": d}}
-
-	// Drive the PRODUCTION recomputation (recovery's compute and apply halves) with an EMPTY scan result — both duplicates gone.
-	// The grouping loop then visits nothing for this key, which is exactly the case that
-	// used to leave the flag standing. Calling the real function rather than re-enacting
-	// it is the point: feedback_fixture_must_reach_its_route.
-	sess.mu.Lock()
-	owned, ambiguous, obs := sess.computeDrainRegisterStateLocked(map[string][]mqttRecoveredInflightReg{})
-	sess.applyDrainRegisterStateLocked(obs)
-	sess.mu.Unlock()
-	if len(owned) != 0 || len(ambiguous) != 0 {
-		t.Errorf("an empty scan reported owned=%v ambiguous=%v", owned, ambiguous)
-	}
-
-	if st.regAmbiguous {
-		t.Fatal("the flag survived a scan that found no registers at all: it is a latch, not " +
-			"an observation, and the drain can never finalize")
-	}
-}
-
 // TestStoreInflightRegisterRefusesAMismatchedOccupant reaches the THIRD destructive path —
 // the store's ambiguous-resolution switch — which holistic review round 5 found lacked the
 // PI-to-subject binding that rounds 4 required of the other two.
@@ -1309,7 +634,7 @@ func TestDrainAmbiguityClearsWhenTheDuplicatesVanish(t *testing.T) {
 func TestStoreInflightRegisterRefusesAMismatchedOccupant(t *testing.T) {
 	t.Parallel()
 	e := testNewInflightEnv(t, "client-pi-mismatch")
-	dur := e.sess.idHash + "_" + nuid.Next()
+	dur := e.sharedDur(t)
 
 	// Occupy identifier 42's subject with a record whose BODY names 43. It is otherwise
 	// perfectly valid — and `Cancelled`, so without the binding the switch would happily
@@ -1386,7 +711,7 @@ func TestInflightLiveOwnerContentionNeedsAnOwnershipPredicate(t *testing.T) {
 
 	// ---- Actor A: a live session with a real started delivery -------------------
 	sessA := testProvisionSession(t, a, cid)
-	dur := sessA.idHash + "_" + nuid.Next()
+	dur := testSharedSrcDur
 
 	sessA.mu.Lock()
 	sessA.last_pi = 6
@@ -1485,97 +810,6 @@ func TestInflightLiveOwnerContentionNeedsAnOwnershipPredicate(t *testing.T) {
 		"(generation %q); B's entitlement watermark is %d", subject, smsg2.Sequence, gen, watermark)
 }
 
-// TestDrainAmbiguityStaysWhenTheSurvivorIsOnAnotherPI is the fixture holistic review round 6
-// found MISSING: the dossier named it and the branch it covers went into the tree without it.
-// The mutation ledger recorded neither. That is feedback_fixture_must_reach_its_route in its
-// worst form — not a fixture that missed the route it named, a fixture that was never written
-// at all, while the claim that it existed was carried forward into a review.
-//
-// # What the branch is for
-//
-// Review round 5's fix made the ambiguity flag an OBSERVATION rather than a latch, recomputed
-// from scratch each scan. That created a second hole in the other direction: a group of
-// exactly one cleared the flag on size alone. With duplicates on identifiers A and B, if A's
-// register vanishes the next scan sees a singleton on B and reads it as settled — while this
-// drain entry still ADDRESSES A. The release then finds A absent, reads AlreadyGone, and lets
-// the claim and the consumer go, while B survives as a phantom register holding a Receive
-// Maximum slot for the life of the session.
-//
-// So a singleton settles an entry only when it sits on the identifier that entry addresses.
-// Both directions are asserted, because a guard that refused every singleton would also pass
-// the ambiguous half while breaking every ordinary recovery.
-func TestDrainAmbiguityStaysWhenTheSurvivorIsOnAnotherPI(t *testing.T) {
-	t.Parallel()
-	const (
-		jsDur     = "$MQTT_drain_survivor"
-		sourceSeq = uint64(41)
-		entryPI   = uint16(7)
-		regSeq    = uint64(500)
-	)
-
-	// One scan member, and the ONLY thing that varies between the two runs is the identifier
-	// its body names. Everything else — the durable, the source sequence, the register
-	// sequence — is held fixed, so a pass cannot come from the group being unmatched.
-	scanOn := func(pi uint16) map[string][]mqttRecoveredInflightReg {
-		return map[string][]mqttRecoveredInflightReg{
-			"single": {{
-				rec: freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: pi, Dur: jsDur, Seq: sourceSeq, QoS: 1,
-					Nonce: mqttNewInflightNonce()}),
-				seq: regSeq,
-			}},
-		}
-	}
-	newSess := func() (*mqttSession, *drainSeq) {
-		st := &drainSeq{claimed: true, pi: entryPI}
-		d := &mqttDrain{cc: &ConsumerConfig{Durable: jsDur}, seqs: map[uint64]*drainSeq{sourceSeq: st}}
-		return &mqttSession{
-			id:         "survivor",
-			drains:     map[string]*mqttDrain{"filter": d},
-			drainByDur: map[string]*mqttDrain{jsDur: d},
-		}, st
-	}
-
-	t.Run("the survivor is on THIS entry's identifier", func(t *testing.T) {
-		sess, st := newSess()
-		sess.mu.Lock()
-		owned, ambiguous, obs := sess.computeDrainRegisterStateLocked(scanOn(entryPI))
-		sess.applyDrainRegisterStateLocked(obs)
-		sess.mu.Unlock()
-
-		if len(ambiguous) != 0 {
-			t.Errorf("a singleton on the addressed identifier was reported ambiguous: %v", ambiguous)
-		}
-		if !owned["single"] {
-			t.Errorf("a singleton on the addressed identifier was not reported owned: %v", owned)
-		}
-		if st.regAmbiguous {
-			t.Error("the entry stayed ambiguous even though the one surviving register is the " +
-				"identifier it addresses: no scan can ever finalize this delivery")
-		}
-	})
-
-	t.Run("the survivor is on ANOTHER identifier", func(t *testing.T) {
-		sess, st := newSess()
-		sess.mu.Lock()
-		owned, ambiguous, obs := sess.computeDrainRegisterStateLocked(scanOn(entryPI + 2))
-		sess.applyDrainRegisterStateLocked(obs)
-		sess.mu.Unlock()
-
-		if len(owned) != 0 {
-			t.Errorf("a singleton on a DIFFERENT identifier was reported owned: %v", owned)
-		}
-		if !ambiguous["single"] {
-			t.Errorf("a singleton on a DIFFERENT identifier was not reported ambiguous: %v", ambiguous)
-		}
-		if !st.regAmbiguous {
-			t.Fatal("one register survived, on an identifier this entry does not address, and the " +
-				"entry was read as settled: the release will find its own identifier absent, " +
-				"take that for completion, and leave the survivor as a phantom holding a " +
-				"Receive Maximum slot")
-		}
-	})
-}
-
 // ---------------------------------------------------------------------------
 // The read-after-CAS reconciliation family
 // ---------------------------------------------------------------------------
@@ -1658,7 +892,7 @@ func TestMarkInflightRegisterCancelledRefusesAMismatchedOccupant(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "client-cancel-"+strconv.FormatBool(tc.cancelled))
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			nonce := mqttNewInflightNonce()
 			subject, seq := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, tc.cancelled)
 
@@ -1692,7 +926,7 @@ func TestMarkInflightRegisterCancelledPendingRefusesAMismatchedOccupant(t *testi
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "client-pending-"+strconv.FormatBool(tc.cancelled))
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			nonce := mqttNewInflightNonce()
 			subject, _ := testPlantMismatchedRegister(t, e, 42, dur, 500, nonce, tc.cancelled)
 
@@ -1749,7 +983,7 @@ func TestMarkInflightRegisterCancelledRefusesAnUnreadableOccupant(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := testNewInflightEnv(t, "client-unreadable-cancel")
-			dur := e.sess.idHash + "_" + nuid.Next()
+			dur := e.sharedDur(t)
 			nonce := mqttNewInflightNonce()
 			subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 42)
 
@@ -1795,7 +1029,7 @@ func TestMarkInflightRegisterCancelledRefusesAnUnreadableOccupant(t *testing.T) 
 	// and the fixture asserting a refusal is what tells the two situations apart.
 	t.Run("its caller keeps the nonce verdict", func(t *testing.T) {
 		e := testNewInflightEnv(t, "client-unreadable-void")
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		nonce := mqttNewInflightNonce()
 		subject := mqttInflightSubject(e.sess.idHash, e.sess.gen, 42)
 
@@ -1833,163 +1067,4 @@ func TestMarkInflightRegisterCancelledRefusesAnUnreadableOccupant(t *testing.T) 
 				"delivery was never transmitted")
 		}
 	})
-}
-
-// TestFinalizeDrainDeliveryRefusesAfterAClearRemintsTheGeneration is holistic review round
-// 23's HIGH finding, made deterministic.
-//
-// finalizeDrainDelivery captures (drain, seq) at its head, unlocks, and does JetStream work.
-// A concurrent clear() nils drainByDur, RE-MINTS the generation, and resets last_pi to 0 so
-// a reused object reallocates the same low identifiers. Reading sess.gen for the release
-// without re-proving the captured drain therefore pairs the OLD delivery's packet identifier
-// with the NEW generation — and releaseInflightRegisterByIdentity matches on the subject's
-// own identifier plus (Dur, Seq), where shared group durables are named deterministically.
-// The fresh incarnation's register is then a FULL match and is deleted while its client may
-// still hold that identifier, with the record fence acquired too late to stop it.
-//
-// The planted record is a genuine production match rather than a partial struct: the body's
-// PI agrees with the subject that addresses it, Dur and Seq are the values the stale drain
-// carries, QoS is real and the nonce is the full 22 characters. A fixture that returned a
-// half-built record would fail the release's own readability checks instead of reaching the
-// identity comparison, and would pass against the defect.
-//
-// Mutations: M20 removes the pre-release currency check; M21 restores the live
-// sess.idHash/sess.gen read for the subject. Each must fail this test.
-func TestFinalizeDrainDeliveryRefusesAfterAClearRemintsTheGeneration(t *testing.T) {
-	t.Parallel()
-	const (
-		idHash    = "abcdefgh"
-		oldGen    = "gggggggggggggggggggggg"
-		freshGen  = "hhhhhhhhhhhhhhhhhhhhhh"
-		jsDur     = "$MQTT_SHARED_deterministic"
-		sourceSeq = uint64(41)
-		pi        = uint16(1) // what a reset allocator hands out again
-		freshSeq  = uint64(9001)
-	)
-
-	as := &mqttAccountSessionManager{}
-	sess := &mqttSession{id: "drain-reminted", idHash: idHash, gen: oldGen, asm: as}
-	d := &mqttDrain{
-		cc: &ConsumerConfig{Durable: jsDur},
-		seqs: map[uint64]*drainSeq{
-			sourceSeq: {claimed: true, pi: pi},
-		},
-	}
-	sess.drainByDur = map[string]*mqttDrain{jsDur: d}
-
-	// The FRESH incarnation's register: same durable (group durables are deterministic),
-	// same source sequence (the group re-offered the message), same identifier (the
-	// allocator was reset) — everything the release compares.
-	freshSubject := mqttInflightSubject(idHash, freshGen, pi)
-	var reads, deletes []string
-	as.mu.Lock()
-	as.testInflightLoad = func(subject string) (*mqttInflightRecord, *StoredMsg, error) {
-		reads = append(reads, subject)
-		if subject != freshSubject {
-			return nil, nil, nil // nothing on the retired incarnation's subject
-		}
-		return freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish,
-			PI:    pi,
-			Dur:   jsDur,
-			Seq:   sourceSeq,
-			QoS:   1,
-			Nonce: "nnnnnnnnnnnnnnnnnnnnnn",
-		}), &StoredMsg{Subject: freshSubject, Sequence: freshSeq}, nil
-	}
-	as.testInflightDelete = func(seq uint64) error {
-		deletes = append(deletes, fmt.Sprintf("seq=%d", seq))
-		return nil
-	}
-	// The clear() happens in the one window that matters: after the entry capture, before
-	// the release proves the drain current. Only the parts that drive this hazard are
-	// staged — the drain maps dropped, the generation re-minted, the allocator reset.
-	as.testDrainBeforeRegisterRelease = func() {
-		sess.mu.Lock()
-		sess.drainByDur = nil
-		sess.gen = freshGen
-		sess.last_pi = 0
-		sess.mu.Unlock()
-	}
-	as.mu.Unlock()
-
-	sess.finalizeDrainDelivery(nil, jsDur, sourceSeq, _EMPTY_)
-
-	if len(deletes) != 0 {
-		t.Fatalf("the stale finalizer deleted a FRESH incarnation's register: %v — its client "+
-			"may still hold packet identifier %d, and recovery will not reserve it", deletes, pi)
-	}
-	for _, r := range reads {
-		if r == freshSubject {
-			t.Fatalf("the stale finalizer addressed the fresh incarnation's subject %q: the "+
-				"release must not run at all once the captured drain is retired", r)
-		}
-	}
-}
-
-// TestFinalizeDrainDeliveryWithholdsWhenClearedDuringTheRelease is the SECOND window, and it
-// is not a repetition of the first: clear() can finish during the register round trips, after
-// which tryBeginRecordTx opens legitimately against the NEW record epoch while every local
-// still refers to the RETIRED incarnation's drain state. Mutating, saving or acking then
-// carries a retired delivery's decisions into a fresh session's record.
-//
-// Staged from inside the load hook, which runs during the release itself. The release is
-// allowed to complete — that work is irreversible by design — and what must NOT happen is
-// the save or the ack.
-//
-// Mutation: M22 removes the post-release, post-fence revalidation. Without it the second
-// guard would be asserted but never mutation-proved.
-func TestFinalizeDrainDeliveryWithholdsWhenClearedDuringTheRelease(t *testing.T) {
-	t.Parallel()
-	const (
-		idHash    = "abcdefgh"
-		oldGen    = "gggggggggggggggggggggg"
-		freshGen  = "hhhhhhhhhhhhhhhhhhhhhh"
-		jsDur     = "$MQTT_SHARED_midrelease"
-		sourceSeq = uint64(53)
-		pi        = uint16(3)
-	)
-
-	as := &mqttAccountSessionManager{}
-	sess := &mqttSession{id: "drain-midrelease", idHash: idHash, gen: oldGen, asm: as}
-	st := &drainSeq{claimed: true, pi: pi}
-	d := &mqttDrain{
-		cc:   &ConsumerConfig{Durable: jsDur},
-		seqs: map[uint64]*drainSeq{sourceSeq: st},
-	}
-	sess.drainByDur = map[string]*mqttDrain{jsDur: d}
-
-	acked := 0
-	as.mu.Lock()
-	as.testInflightLoad = func(string) (*mqttInflightRecord, *StoredMsg, error) {
-		// The release is under way; the session is cleared and reused right here.
-		sess.mu.Lock()
-		sess.drainByDur = nil
-		sess.gen = freshGen
-		sess.last_pi = 0
-		sess.mu.Unlock()
-		return nil, nil, nil // our register is already gone: the release succeeds
-	}
-	as.testInflightSourceAck = func(string) error {
-		acked++
-		return nil
-	}
-	as.mu.Unlock()
-
-	if handled := sess.finalizeDrainDelivery(nil, jsDur, sourceSeq, _EMPTY_); !handled {
-		t.Fatal("the delivery must be reported handled: the register release already happened, " +
-			"so it may not be re-driven as though nothing had been done")
-	}
-	if acked != 0 {
-		t.Fatalf("the stale finalizer acknowledged the source %d time(s) after the session was "+
-			"cleared mid-release", acked)
-	}
-	// The retired state must be left exactly as it was: a retired delivery's claim is not
-	// this fresh incarnation's to clear, and unclaimUnconfirmed marks a removal in progress.
-	sess.mu.Lock()
-	claimed, unconfirmed := st.claimed, st.unclaimUnconfirmed
-	sess.mu.Unlock()
-	if !claimed || unconfirmed {
-		t.Fatalf("the retired drain state was mutated after the clear: claimed=%v unconfirmed=%v",
-			claimed, unconfirmed)
-	}
 }

@@ -133,9 +133,7 @@ type mqttTerminalRetry struct {
 	prompt bool
 }
 
-// Install before untracking, under the same lock. Suppression is independent of
-// srcAckOwed: a retirement callback cannot clear this owner's restriction.
-// Creation also arms an exact continuation. It has no MQTT ACK authority: an
+// Install before untracking, under the same lock. Creation also arms an exact continuation. It has no MQTT ACK authority: an
 // unresolved live ACK still belongs to its handler/resolution cell. Once that
 // owner establishes a terminal carrier, this continuation can settle its source.
 func (sess *mqttSession) holdTerminalSourceLocked(ref mqttInflightSlotRef) *mqttTerminalSource {
@@ -187,12 +185,8 @@ func (sess *mqttSession) terminalSourcePair(ref mqttInflightSlotRef, r *mqttInfl
 		return false
 	}
 	x, ok := sess.ackExchangeFor(r, ref.name.gen)
-	if !ok || x.QoS != r.QoS ||
+	if !ok || x.QoS != r.QoS || x.Phase != mqttExchangeTerminal ||
 		x.ID != sess.id || x.Epoch != sess.asm.sessStreamEpoch || x.Gen != ref.name.gen {
-		return false
-	}
-	if (r.QoS == 1 && x.Phase != mqttExchangeTerminal) ||
-		(r.QoS == 2 && x.Phase != mqttExchangeRejected) {
 		return false
 	}
 	if f := x.Abandoned; f != nil {
@@ -225,8 +219,6 @@ func (sess *mqttSession) settleTerminalSource(subject string, seq uint64, r *mqt
 	}
 	w.record = *r
 	w.busy = true
-	retiredKey := mqttDeferredKey{r.Dur, r.Seq}
-	retired := sess.srcAckOwed[retiredKey]
 	reply := w.reply
 	handedBack := sess.sourceHandBackHeldLocked(r.Dur, r.Seq)
 	sess.mu.Unlock()
@@ -269,10 +261,6 @@ func (sess *mqttSession) settleTerminalSource(subject string, seq uint64, r *mqt
 		// recovery set holds for the same source at another identifier (qos1_recovery_set.go). A
 		// message gone by expiry ends this register's work, never the other entry's identifier.
 		sess.fastRecoveryProveSourceLocked(r.Dur, r.Seq, 0, _EMPTY_)
-	}
-	if proof.permits(subject, seq, r) && retired != nil && retired.nonce == r.Nonce &&
-		retired.pi == r.PI && sess.srcAckOwed[retiredKey] == retired {
-		delete(sess.srcAckOwed, retiredKey)
 	}
 	return proof.permits(subject, seq, r)
 }

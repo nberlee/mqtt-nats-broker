@@ -62,14 +62,12 @@ func testRecordNamesDurable(t *testing.T, sess *mqttSession, durable string) (in
 	return inCons, inDrains
 }
 
-// testAdoptedDrain drives a real adoption: a drain with a started delivery, then
+// testAdoptedDrain drives a real adoption: a drain, then
 // adoptDrainLocked, which is the production entry point every re-SUBSCRIBE of a QoS > 0
 // filter reaches.
 func testAdoptedDrain(t *testing.T, sess *mqttSession, sid, durable, filter string) *mqttDrain {
 	t.Helper()
-	d := addTestDrain(sess, sid, durable, filter, 1, map[uint64]*drainSeq{
-		41: {claimed: true, pi: 7},
-	})
+	d := addTestDrain(sess, sid, durable, filter, 1)
 	sess.mu.Lock()
 	adopted := sess.adoptDrainLocked(sid)
 	held := sess.adoptedDrains[sid]
@@ -254,7 +252,7 @@ func TestMarkedDrainRefusesItsFilterThroughTheSharedHold(t *testing.T) {
 	_, _, sess, _ := drainTestSession(t, "adopted-marked-hold")
 	const sid, dur = "foo.bar", "dur-marked-hold"
 
-	d := addTestDrain(sess, sid, dur, "foo.bar", 1, map[uint64]*drainSeq{})
+	d := addTestDrain(sess, sid, dur, "foo.bar", 1)
 
 	sess.mu.Lock()
 	before := sess.drainSidHoldLocked(sid)
@@ -289,8 +287,8 @@ func TestMarkedDrainRefusesItsFilterThroughTheSharedHold(t *testing.T) {
 // TestEligibilityRefusesWhileAnUnresolvedReservationNamesTheDurable is the cross-broker half
 // of the eligibility gate.
 //
-// The known claim set emptying is not the same as nothing being owed. An unresolved
-// reservation can still name this durable, and once a save has omitted the entry a sibling
+// No checkpoint entry naming the durable is not the same as nothing being owed. An unresolved
+// reservation can still name it, and once a save has omitted the entry a sibling
 // sweep deletes the consumer that obligation belongs to — which no local decision to
 // postpone retirement reaches. So the mark must be refused, and the save must RETAIN the
 // empty reference.
@@ -299,7 +297,7 @@ func TestEligibilityRefusesWhileAnUnresolvedReservationNamesTheDurable(t *testin
 	_, _, sess, _ := drainTestSession(t, "adopted-eligibility")
 	const dur = "dur-eligibility"
 
-	d := addTestDrain(sess, "foo.bar", dur, "foo.bar", 1, map[uint64]*drainSeq{})
+	d := addTestDrain(sess, "foo.bar", dur, "foo.bar", 1)
 
 	sess.mu.Lock()
 	// A completed apply, so uncertainty is attributed per source rather than session-wide.
@@ -311,7 +309,7 @@ func TestEligibilityRefusesWhileAnUnresolvedReservationNamesTheDurable(t *testin
 		9: {jsDur: dur, sseq: 55, markerOpaque: true},
 	}
 	restricted := sess.durableRestrictedLocked(dur)
-	marked := sess.markRemovalIfEligibleLocked(d, nil, mqttOutboundEntitlement{})
+	marked := sess.markRemovalIfEligibleLocked(d, mqttOutboundEntitlement{})
 	sess.mu.Unlock()
 
 	if !restricted {
@@ -325,71 +323,18 @@ func TestEligibilityRefusesWhileAnUnresolvedReservationNamesTheDurable(t *testin
 		t.Fatalf("save: %v", err)
 	}
 	if _, inDrains := testRecordNamesDurable(t, sess, dur); !inDrains {
-		t.Fatal("an ineligible drain keeps its reference: the save clears claims, it does not un-name")
+		t.Fatal("an ineligible drain keeps its reference: a save does not un-name it")
 	}
 
 	// With the reservation resolved, the same drain becomes eligible. Without this arm the
 	// test passes for a gate that refuses everything.
 	sess.mu.Lock()
 	sess.pendingPublish = nil
-	nowMarked := sess.markRemovalIfEligibleLocked(d, nil, mqttOutboundEntitlement{})
+	nowMarked := sess.markRemovalIfEligibleLocked(d, mqttOutboundEntitlement{})
 	sess.mu.Unlock()
 	if !nowMarked {
 		t.Fatal("with nothing restricting the durable the mark must be granted, or the gate " +
 			"is refusing unconditionally and proves nothing")
-	}
-}
-
-// TestEligibilityTreatsThisAttemptsOwnRemovalAsLanded is the clause that makes the pre-save
-// mark reachable at all.
-//
-// The owning transition sets unclaimUnconfirmed on the claim it is removing BEFORE it
-// classifies its own save — the guard has to go on with the mutation, or a delivery arriving
-// during the save reads a removal whose outcome is unknown as durable. HEAD's retirable()
-// rejects exactly that state, so asking it here always answers "not retirable": the gate
-// would never open and no ordinary drain would ever have its reference omitted.
-//
-// So this attempt's own removals are discounted, and NOTHING else is: another claim, or
-// another sequence whose removal is still unconfirmed, still refuses.
-func TestEligibilityTreatsThisAttemptsOwnRemovalAsLanded(t *testing.T) {
-	t.Parallel()
-	_, _, sess, _ := drainTestSession(t, "adopted-own-removal")
-	const dur = "dur-own-removal"
-
-	d := addTestDrain(sess, "foo.bar", dur, "foo.bar", 1, map[uint64]*drainSeq{
-		41: {claimed: true, pi: 7},
-	})
-
-	sess.mu.Lock()
-	sess.inflightApplyCompletedWalk, sess.inflightWalks = 1, 1
-	// Exactly the state finalizeDrainDelivery is in when it decides: claim released, guard
-	// on, outcome not yet known.
-	d.seqs[41].claimed = false
-	d.seqs[41].unclaimUnconfirmed = true
-	plainPredicate := d.retirable()
-	marked := sess.markRemovalIfEligibleLocked(d, map[uint64]bool{41: true}, mqttOutboundEntitlement{})
-	sess.mu.Unlock()
-
-	if plainPredicate {
-		t.Fatal("fixture: HEAD's predicate must REJECT this state, or the discounting below " +
-			"is untested")
-	}
-	if !marked {
-		t.Fatal("the gate must discount THIS attempt's own removal: asking the plain " +
-			"predicate never opens it, so an ordinary drain's reference is never omitted and " +
-			"its durable is never deleted")
-	}
-
-	// A second sequence whose removal this attempt does NOT own still refuses, so the
-	// discount is scoped rather than a blanket bypass.
-	sess.mu.Lock()
-	d.removalMarked = false
-	d.seqs[42] = &drainSeq{claimed: false, unclaimUnconfirmed: true, pi: 8}
-	scoped := sess.markRemovalIfEligibleLocked(d, map[uint64]bool{41: true}, mqttOutboundEntitlement{})
-	sess.mu.Unlock()
-	if scoped {
-		t.Fatal("only this attempt's removals are discounted: another unconfirmed removal " +
-			"still refuses, or the discount has become a bypass of the guard itself")
 	}
 }
 
@@ -412,7 +357,7 @@ func TestFailedRemovalClearsTheMarkBeforeReleasingTheFence(t *testing.T) {
 	_, c, sess, _ := drainTestSession(t, "adopted-removal-ordering")
 	const dur = "dur-removal-ordering"
 
-	d := addTestDrain(sess, "foo.bar", dur, "foo.bar", 1, map[uint64]*drainSeq{})
+	d := addTestDrain(sess, "foo.bar", dur, "foo.bar", 1)
 	sess.mu.Lock()
 	sess.inflightApplyCompletedWalk, sess.inflightWalks = 1, 1
 	sess.mu.Unlock()

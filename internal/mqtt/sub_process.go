@@ -441,9 +441,6 @@ type mqttDeferredDel struct {
 	cc  *ConsumerConfig
 	// The delivery barrier this staging lowered, nil when there was none to lower.
 	closed *subscription
-	// The verdicts it recorded on TRANSMITTED registers. Those deliveries stay live and
-	// still owe their identifiers, so a withdrawal has to withdraw these too.
-	voided []string
 	// A later occurrence of this sid re-established QoS > 0, so the teardown must not
 	// run. The entry STAYS in the packet's list: a per-filter cancellation still has to
 	// find it, to re-stage the downgrade when the reviving occurrence itself fails.
@@ -452,9 +449,7 @@ type mqttDeferredDel struct {
 	// because the stream permits draining at all (drainingVerdictOf, checked once per
 	// packet). It says nothing about whether the consumer holds started deliveries —
 	// stageDrain decides that, once, at the conversion boundary, so there is exactly one
-	// "started deliveries" predicate. A candidate's staging cancels the not-yet-transmitted
-	// allocations but does NOT void the transmitted ones, because those are the exchanges
-	// the conversion preserves. See convertDowngradeCandidatesLocked.
+	// "started deliveries" predicate. See convertDowngradeCandidatesLocked.
 	convert bool
 	// converted says the conversion actually happened, so the confirmed save must NOT run
 	// the irreversible teardown for this entry: the durable is a drain now, named in the
@@ -480,19 +475,7 @@ type mqttDeferredDel struct {
 // live entry created by this packet the pair "cons[sid] present, its delivery subscription
 // closed" has no other producer — which is why its test synthesizes the state.
 //
-// What it deliberately does NOT undo is the staged CANCELLATIONS. The staging destroyed
-// the not-yet-transmitted allocations outright: the pending slot is a cancelled stub and
-// the ack subject is parked in sess.deferred. Their tombstones must still ride the packet's
-// write, or a register store still in flight lands with nothing to explain it and holds an
-// identifier and a Receive Maximum slot for the rest of the session. Their withheld markers
-// stay in sess.deferred for the same reason, and a resumed delivery consumes one normally.
-//
-// For a CONVERSION CANDIDATE there is also nothing to un-void: its staging recorded no
-// verdict on a transmitted register, precisely because those exchanges were to be drained. The message
-// itself is untransmitted and unacked in JetStream, so it is re-offered through the
-// subscription this revocation just restored and trackPublish allocates a fresh identifier.
-//
-// sess.mu must be held for the WHOLE of it — the barrier, the terms and the un-void are one
+// sess.mu must be held for the WHOLE of it — the barrier and the terms are one
 // state change. It is the SPLIT that is the defect: a delivery dispatched between a reopen
 // and a later refresh would be sent at the PRE-PACKET QoS, so a session this packet
 // downgrades 2 -> 1 would transmit a QoS 2 PUBLISH under a QoS 1 grant [MQTT-3.8.4-8]. The
@@ -524,7 +507,6 @@ func (dd *mqttDeferredDel) revokeLocked(c *client, sess *mqttSession,
 	dd.closed.mqtt.subID = subID
 	dd.closed.mqtt.closed = false
 	sess.subsMu.Unlock()
-	sess.unvoidRegNoncesLocked(dd.voided)
 	dd.revoked = true
 	return nil
 }
@@ -626,7 +608,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		if f.qos > 2 {
 			f.qos = 2
 		}
-		// A QUARANTINED drain refuses the WHOLE FILTER, checked here because the filter —
+		// A HELD drain refuses the WHOLE FILTER, checked here because the filter —
 		// not the sid — is the atomicity boundary.
 		//
 		// A wildcard such as `foo/#` owns a main sid AND a level-up companion, and the
@@ -840,16 +822,12 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	// client's exchange survives the downgrade because [MQTT-3.8.4-4] forbids
 	// interrupting the flow of publications. See convertDowngradeCandidatesLocked.
 	//
-	// Each entry also carries what its deferral staged — the barrier it lowered, the
-	// verdicts it recorded, and its DISPOSITION (destroy, or convert into a drain) — so
+	// Each entry also carries what its deferral staged — the barrier it lowered and its
+	// DISPOSITION (destroy, or convert into a drain) — so
 	// the list is the SINGLE authority on "this consumer is being removed by this packet
 	// and what becomes of it". See mqttDeferredDel for why the two parallel
 	// slices that used to hold those facts are gone.
 	var deferredDels []*mqttDeferredDel
-	// Registrations this packet withdraws, cancelled inside its own transaction. Unlike
-	// the barrier and the verdicts these are NOT withdrawn by a revocation: the
-	// allocation is already destroyed, so its tombstone still owes the packet's write.
-	var stagedCancels []mqttRegCancellation
 	// The sids the CURRENT filter revoked, reset at the top of each iteration alongside
 	// filterDefStart. A wildcard filter can revoke on both halves, so it holds up to two.
 	// Its consumer is the per-filter cancellation, which owes each of them a fresh
@@ -859,9 +837,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 
 	// liveDeferredDel is the packet's staged-downgrade lookup for one sid, and the reason
 	// at most one LIVE entry can exist per sid: a staging consults it first and stages
-	// nothing when one is already there. That is a lookup, not a deduction — the barrier
-	// argument alone would be too strong, because a second voidRegistrationsLocked WOULD
-	// still find the transmitted entries and re-record verdicts already recorded.
+	// nothing when one is already there.
 	//
 	// It also removes a pre-existing double CONSUMER.DELETE for [{foo,0},{foo,0}], where
 	// two entries for one config ran the irreversible teardown twice.
@@ -904,21 +880,17 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			dd.convert = sess.fastHeldDurableLocked(cc.Durable)
 			sess.mu.Unlock()
 		}
-		// The teardown itself is deferred to the confirmed save, but the CANCELLATION
-		// is not: it belongs in the write that downgrades this filter, or the
-		// identifier it withdraws has nothing to recover it. The delivery barrier
-		// comes first, so nothing allocates a further identifier behind the snapshot;
-		// a rollback — or a revocation — reopens it, because the QoS 1/2 subscription
-		// is then still the client's.
+		// The teardown itself is deferred to the confirmed save, but the DELIVERY BARRIER
+		// is not, so nothing starts on the consumer meanwhile; a rollback — or a
+		// revocation — reopens it, because the QoS 1/2 subscription is then still the
+		// client's.
 		sess.mu.Lock()
-		cancels, sub, sent := sess.stageDeferredDeleteLocked(c, cc, dd.convert)
+		dd.closed = sess.closeTeardownDeliveryLocked(c, cc)
 		// Fenced with the delivery barrier, in this section: no first fast frame on the durable until
 		// the packet ends, so its coverage gate (below, before the final update) covers every one.
 		sess.fenceFastDurablesLocked([]string{cc.Durable})
 		downgradeFenced = append(downgradeFenced, cc.Durable)
 		sess.mu.Unlock()
-		dd.closed, dd.voided = sub, sent
-		stagedCancels = append(stagedCancels, cancels...)
 		deferredDels = append(deferredDels, dd)
 		mqttTestSubPauseHook("staged:" + sid)
 	}
@@ -1119,7 +1091,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		// Deferred consumer deletes recorded by THIS filter, so a later per-filter
 		// failure can cancel them (restore the sess.cons entry, keep the durable).
 		// One boundary now, because each entry carries what its deferral staged: the
-		// delivery barrier it lowered and the verdicts it recorded. A filter that FAILS
+		// delivery barrier it lowered. A filter that FAILS
 		// keeps its original QoS 1/2 membership — the final update simply skips it — so
 		// a barrier left down would silently stop that subscription delivering until the
 		// client reconnects.
@@ -1129,32 +1101,20 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			// The sess.cons entries are still there — the release runs at the
 			// packet's final-update boundary, which is later than any per-filter
 			// cancellation can be — so cancelling this filter's own stagings is just
-			// dropping their descriptors and undoing what they staged. Both undos are
-			// idempotent, so a revoked entry passing through either is inert.
+			// dropping their descriptors and lifting the barriers they lowered. That is
+			// idempotent, so a revoked entry passing through is inert.
 			var reopen []*subscription
-			var unvoid []string
 			for _, dd := range deferredDels[filterDefStart:] {
 				if dd.closed != nil {
 					reopen = append(reopen, dd.closed)
 				}
-				unvoid = append(unvoid, dd.voided...)
 			}
 			sess.reopenTeardownDelivery(reopen)
-			sess.unvoidRegNonces(unvoid)
 			deferredDels = deferredDels[:filterDefStart]
 			// And every downgrade this filter REVOKED is owed again: the revival
 			// failed, so sess.update skips it and the earlier occurrence's QoS 0
-			// membership stands. Re-staged through the same helper rather than by
-			// restoring the saved barrier and verdicts, because between the revocation
-			// and this failure the barrier was OPEN and the durable live — new
-			// deliveries may have been tracked and new identifiers allocated, and only a
-			// fresh withdrawal takes them into the packet's own membership-removal write.
-			//
-			// WHICH withdrawal depends on the disposition, and the helper decides: a
-			// consumer being DESTROYED takes voidRegistrationsLocked, verdicts and all,
-			// while a conversion CANDIDATE takes the cancel arm alone and leaves its
-			// transmitted registers untouched, because those exchanges are about to be
-			// drained rather than abandoned.
+			// membership stands. The barrier is lowered afresh rather than restored: between
+			// the revocation and this failure it was OPEN and the durable live.
 			for _, sid := range revokedThisFilter {
 				dd := func() *mqttDeferredDel {
 					for _, d := range deferredDels {
@@ -1169,10 +1129,8 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				}
 				dd.revoked = false
 				sess.mu.Lock()
-				cancels, sub, sent := sess.stageDeferredDeleteLocked(c, dd.cc, dd.convert)
+				dd.closed = sess.closeTeardownDeliveryLocked(c, dd.cc)
 				sess.mu.Unlock()
-				dd.closed, dd.voided = sub, sent
-				stagedCancels = append(stagedCancels, cancels...)
 			}
 			revokedThisFilter = revokedThisFilter[:0]
 		}
@@ -1459,7 +1417,6 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 		} else {
 			_, err = sess.updateWithDetailConverting(tok, filters, true, convert)
 		}
-		stagedCancels = append(stagedCancels, conv.cancels...)
 		if err != nil {
 			// The session record could not be persisted. Rather than leave a
 			// partially-applied SUBSCRIBE live with no SUBACK sent, tear down every
@@ -1516,15 +1473,12 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 				return nil, facts, err
 			}
 			var reopen []*subscription
-			var unvoid []string
 			for _, dd := range deferredDels {
 				if dd.closed != nil {
 					reopen = append(reopen, dd.closed)
 				}
-				unvoid = append(unvoid, dd.voided...)
 			}
 			sess.reopenTeardownDelivery(reopen)
-			sess.unvoidRegNonces(unvoid)
 			// BEFORE the rollback: it discovers this packet's own consumers by walking
 			// sess.cons, and a converted one has left that map — so without this a
 			// consumer the packet CREATED and then converted is neither restored nor
@@ -1539,24 +1493,16 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 			sess.restoreDowngradedConsumersLocked(deferredDels)
 			sess.mu.Unlock()
 			sess.rollbackSubscribePacket(c, tok, subs, consSnap, snap)
-			sess.secureRegCancellations(c, tok, stagedCancels, mqttLicenceOf(c))
 		} else {
 			// Save confirmed: now run the irreversible teardown of the consumers that
 			// this packet downgraded to QoS 0 and did NOT convert into drains.
-			// Durable in the packet's record already; this lets the registers go now
-			// rather than at the next resume.
 			//
-			// Both record writes below are reached on an OTHERWISE-SUCCESSFUL packet,
-			// so a CAS rejection in either is precisely the swallowed evidence that
-			// would let the gate open as "quiet" while the session's surviving shared
-			// subscriptions serve under a membership this broker can no longer speak for.
-			// The
-			// classified forms exist so the bare bool — which merges a CAS rejection
-			// with a local failure and an ambiguity — cannot hide it. See
-			// mqttSubPacketFacts.recordCASRejected.
-			if _, casRejected := sess.secureRegCancellationsClassified(c, tok, stagedCancels, mqttLicenceOf(c)); casRejected {
-				facts.recordCASRejected = true
-			}
+			// It can reach a record write on an OTHERWISE-SUCCESSFUL packet, so a CAS
+			// rejection there is precisely the swallowed evidence that would let the gate
+			// open as "quiet" while the session's surviving shared subscriptions serve
+			// under a membership this broker can no longer speak for. The classified form
+			// exists so the bare bool — which merges a CAS rejection with a local failure
+			// and an ambiguity — cannot hide it. See mqttSubPacketFacts.recordCASRejected.
 			for _, dd := range deferredDels {
 				// A REVOKED staging has no teardown left to run: a later occurrence of
 				// this filter re-established QoS > 0, so the record ends naming this
@@ -1593,7 +1539,7 @@ func (as *mqttAccountSessionManager) processSubs(sess *mqttSession, c *client, t
 	}
 
 	if !fromSubProto && len(deferredDels) > 0 {
-		if cerr := sess.settleRestoredDowngrades(c, tok, deferredDels, stagedCancels, &facts); cerr != nil {
+		if cerr := sess.settleRestoredDowngrades(c, tok, deferredDels, &facts); cerr != nil {
 			return nil, facts, cerr
 		}
 	}

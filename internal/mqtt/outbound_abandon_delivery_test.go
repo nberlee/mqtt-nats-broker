@@ -85,7 +85,7 @@ func TestAbandonDeniedDeliveryReleasesTheChargeNotTheIdentifier(t *testing.T) {
 	sess.mu.Lock()
 	_, ent := sess.pendingPublish[f.pi]
 	_, mapped := sess.cpending[testSharedSrcDur][f.sseq]
-	suppressed := sess.sourceRetiredLocked(testSharedSrcDur, f.sseq)
+	suppressed := sess.sourceEndingHeldLocked(testSharedSrcDur, f.sseq)
 	sess.mu.Unlock()
 	if ent || mapped || !suppressed {
 		t.Fatalf("memory after the abandonment: entry=%v mapping=%v suppressed=%v", ent, mapped, suppressed)
@@ -411,7 +411,7 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 	f.e.sess.mu.Lock()
 	_, entB := f.e.sess.pendingPublish[f.pi]
 	_, mappedB := f.e.sess.cpending[testSharedSrcDur][f.sseq]
-	supB := f.e.sess.sourceRetiredLocked(testSharedSrcDur, f.sseq)
+	supB := f.e.sess.sourceEndingHeldLocked(testSharedSrcDur, f.sseq)
 	f.e.sess.mu.Unlock()
 	if entB || mappedB || !supB {
 		t.Fatalf("same-object recovery: entry=%v mapping=%v suppressed=%v", entB, mappedB, supB)
@@ -428,7 +428,7 @@ func TestAbandonedDeliveryRecovery(t *testing.T) {
 	restored.mu.Lock()
 	_, entA := restored.pendingPublish[f.pi]
 	_, mappedA := restored.cpending[testSharedSrcDur][f.sseq]
-	supA := restored.sourceRetiredLocked(testSharedSrcDur, f.sseq)
+	supA := restored.sourceEndingHeldLocked(testSharedSrcDur, f.sseq)
 	restored.mu.Unlock()
 	if entA || mappedA || !supA {
 		t.Fatalf("cold recovery: entry=%v mapping=%v suppressed=%v", entA, mappedA, supA)
@@ -574,8 +574,8 @@ func TestAbandonedRegisterIsClosedToEveryDisposition(t *testing.T) {
 		}
 	}
 	nonce := mqttNewInflightNonce()
-	rec := &mqttInflightRecord{PI: 3, Dur: "SRC", Seq: 1, QoS: 1, Nonce: nonce, Lin: nonce,
-		SourceAckReply: testInflightAckSubject("SRC", 1, 1),
+	rec := &mqttInflightRecord{PI: 3, Dur: testSharedSrcDur, Seq: 1, QoS: 1, Nonce: nonce, Lin: nonce,
+		SourceAckReply: testInflightAckSubject(testSharedSrcDur, 1, 1),
 		Claim:          "c", State: mqttInflightDeliveryAbandoned, AbandonReason: mqttAbandonReasonACLDeny, AbandonTenure: "t"}
 	v := mqttClassifyInflightSlot(mqttSlotObservation{resp: mqttSlotSubjectPresent, occupant: rec, seq: 9,
 		subjectNamesOccupant: true}, mqttAllocationIntent{nonce: nonce})
@@ -754,114 +754,6 @@ func testAbandonEvidence(t *testing.T, e *testInflightEnv, pi uint16, subject st
 		Reply: testInflightAckSubject(p.jsDur, p.sseq, 2)}
 }
 
-// T43 (consult 35). A restored delivery a drain already CLAIMS is excluded from abandonment: it
-// keeps the pre-row-5 disposal, its exchange stays Publish, and the ledger holds its charge and
-// identifier — live, with the drain known only through sess.drains, and restored from the record
-// before the deny; and across a further recovery after the register is gone.
-//
-// Mutation M43a: the exclusion removed -> an abandonment is written.
-// Mutation M43b: the lookup reads the delivery index (drainByDur) only -> the drains-only case
-// is abandoned.
-func TestDrainClaimedDeliveryIsNotAbandoned(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name       string
-		drainsOnly bool
-		drainQoS   byte
-	}{{name: "live", drainQoS: 1}, {name: "drains-only", drainsOnly: true, drainQoS: 1}, {name: "qos0-drain", drainQoS: 0}} {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			f := testAbandonAdmitted(t, "abandon-drain-"+tc.name, 1)
-			sess := f.e.sess
-			sess.mu.Lock()
-			sess.restoreDrainLocked("sid-"+tc.name, mqttDrainFromPersisted(&mqttPersistedDrain{
-				Cons: &ConsumerConfig{Durable: testSharedSrcDur}, QoS: tc.drainQoS,
-				Started: []mqttPersistedDrainSeq{{Seq: f.sseq, PI: f.pi}},
-			}))
-			if tc.drainsOnly {
-				delete(sess.drainByDur, testSharedSrcDur)
-			}
-			st := sess.drainSeqLocked(testSharedSrcDur, f.sseq)
-			sess.mu.Unlock()
-			if st == nil || !st.claimed {
-				t.Fatal("fixture: the drain must claim the restored delivery")
-			}
-			if r := f.deny(); r != mqttAbandonNone {
-				t.Fatalf("a drain-claimed delivery's deny returned %v, want the pre-row-5 disposal", r)
-			}
-			testAbandonRequireHeldNotAbandoned(t, f)
-		})
-	}
-	t.Run("restored-before-deny", func(t *testing.T) {
-		t.Parallel()
-		f := testAbandonAdmitted(t, "abandon-drain-cold", 1)
-		restored, _, err := f.e.asm.createOrRestoreSession(f.e.sess.id, f.e.s.getOpts())
-		if err != nil || restored == f.e.sess {
-			t.Fatalf("createOrRestoreSession: %v", err)
-		}
-		restored.restoreDrainsFromRecord(&mqttPersistedSession{Drains: map[string]*mqttPersistedDrain{
-			"sid-cold": {Cons: &ConsumerConfig{Durable: testSharedSrcDur}, QoS: 1,
-				Started: []mqttPersistedDrainSeq{{Seq: f.sseq, PI: f.pi}}},
-		}})
-		if _, err := restored.recoverInflightRegisters(f.e.c); err != nil {
-			t.Fatalf("recoverInflightRegisters: %v", err)
-		}
-		testCustodyRM1(t, restored)
-		restored.mu.Lock()
-		restored.c = f.e.c
-		restored.mu.Unlock()
-		if r := restored.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, f.reply); r != mqttAbandonNone {
-			t.Fatalf("a record-restored drain claim was abandoned: %v", r)
-		}
-		if x := f.exchange(t); x.Phase != mqttExchangePublish {
-			t.Fatalf("the exchange moved to %d", x.Phase)
-		}
-	})
-}
-
-func testAbandonRequireHeldNotAbandoned(t *testing.T, f *testAbandonFix) {
-	t.Helper()
-	if x := f.exchange(t); x.Phase != mqttExchangePublish {
-		t.Fatalf("a drain-claimed delivery's exchange moved to phase %d", x.Phase)
-	}
-	if cur, _ := f.register(t); cur != nil && cur.State == mqttInflightDeliveryAbandoned {
-		t.Fatal("a drain-claimed delivery's register was abandoned")
-	}
-	if c := testCustodyCapacity(f.e.sess); c != 0 {
-		t.Fatalf("the Publish exchange's charge was released: capacity %d", c)
-	}
-	if got := testCustodyMints(f.e.sess, f.pi); got == f.pi {
-		t.Fatalf("the Publish exchange's identifier %d was handed out", f.pi)
-	}
-	// And across a further recovery, with its register gone: the ledger still holds it.
-	restored, _, err := f.e.asm.createOrRestoreSession(f.e.sess.id, f.e.s.getOpts())
-	if err != nil {
-		t.Fatalf("createOrRestoreSession: %v", err)
-	}
-	testCustodyRM1(t, restored)
-	if _, err := restored.recoverInflightRegisters(f.e.c); err != nil {
-		t.Fatalf("recoverInflightRegisters: %v", err)
-	}
-	if !testCustodyHasExchange(restored, f.lin) || testCustodyCapacity(restored) != 0 {
-		t.Fatal("after recovery the Publish exchange no longer holds its charge")
-	}
-}
-
-// T44. While an abandonment is in flight, no drain may claim the delivery.
-//
-// Mutation M44: drainClaimEligibleLocked ignores the in-flight mark -> eligible.
-func TestAbandoningDeliveryIsNotDrainEligible(t *testing.T) {
-	f := testAbandonAdmitted(t, "abandon-drain-owner", 1)
-	w := testUnitCInstallDisposal(t, f)
-	f.e.sess.mu.Lock()
-	defer f.e.sess.mu.Unlock()
-	_, eligible, knownPubRel := f.e.sess.drainClaimEligibleLocked(f.pi)
-	if eligible || knownPubRel || !f.e.sess.disposalCurrentLocked(w) {
-		t.Fatal("an installed disposal was drain eligible")
-	}
-}
-
 // T32c. The ACTUAL delivery callback, re-offering an abandoned source under an ALLOWING identity
 // (no authorization configured): it is suppressed — no identifier allocated, no entry tracked.
 //
@@ -896,48 +788,40 @@ func TestAbandonedSourceReofferIsSuppressedAtTheCallback(t *testing.T) {
 	}
 }
 
-func testAbandonDrainEligible(sess *mqttSession, pi uint16) bool {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	_, eligible, _ := sess.drainClaimEligibleLocked(pi)
-	return eligible
-}
-
-// T45 (H-2). The drain fence is held for the whole abandonment and ends only where it is
-// settled: (a) in flight the delivery is not drain-eligible, and a settled abandonment leaves no
-// entry to claim; (b) an abandonment whose landing is UNKNOWN keeps the fence until a later
-// attempt settles it; (c) a second deny meeting an attempt in flight writes nothing.
+// T45 (H-2). An abandonment keeps its entry until it is settled: (a) a settled one leaves none;
+// (b) one whose landing is UNKNOWN keeps it until a later attempt settles it; (c) a second deny
+// meeting an attempt in flight writes nothing.
 //
-// Mutation M45a: the in-flight mark not set -> eligible while the write is in flight.
-// Mutation M45b: an unresolved outcome lifts the fence -> eligible after it.
 // Mutation M45c: a second deny ignores the in-flight mark -> two writes.
-func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
+func TestAbandonmentKeepsItsEntryUntilSettled(t *testing.T) {
 	t.Parallel()
 	t.Run("in-flight-then-settled", func(t *testing.T) {
 		t.Parallel()
 		f := testAbandonAdmitted(t, "abandon-fence-settled", 1)
-		var eligibleInFlight atomic.Bool
+		resident := func() bool {
+			f.e.sess.mu.Lock()
+			defer f.e.sess.mu.Unlock()
+			return f.e.sess.pendingPublish[f.pi] != nil
+		}
+		var residentInFlight atomic.Bool
 		f.e.asm.mu.Lock()
 		f.e.asm.testAbandonDelivery = func(req *mqttAbandonDeliveryRequest, write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 			out, err := write()
-			eligibleInFlight.Store(testAbandonDrainEligible(f.e.sess, f.pi))
+			residentInFlight.Store(resident())
 			return out, err
 		}
 		f.e.asm.mu.Unlock()
 		if r := f.deny(); r != mqttAbandonDone {
 			t.Fatalf("deny: %v", r)
 		}
-		if eligibleInFlight.Load() {
-			t.Fatal("the delivery was drain-eligible while its abandonment was in flight")
+		if !residentInFlight.Load() {
+			t.Fatal("the delivery's entry went before its abandonment was settled")
 		}
-		f.e.sess.mu.Lock()
-		_, resident := f.e.sess.pendingPublish[f.pi]
-		f.e.sess.mu.Unlock()
-		if resident {
-			t.Fatal("a settled abandonment left its entry for a drain to claim")
+		if resident() {
+			t.Fatal("a settled abandonment left its entry")
 		}
 	})
-	t.Run("unresolved-keeps-the-fence", func(t *testing.T) {
+	t.Run("unresolved-keeps-the-entry", func(t *testing.T) {
 		t.Parallel()
 		f := testAbandonAdmitted(t, "abandon-fence-unresolved", 1)
 		var fault atomic.Bool
@@ -961,8 +845,11 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 		if r := f.deny(); r != mqttAbandonPending {
 			t.Fatalf("an unresolved abandonment returned %v to the deny, want pending", r)
 		}
-		if testAbandonDrainEligible(f.e.sess, f.pi) {
-			t.Fatal("an abandonment whose landing is unknown lifted the drain fence")
+		f.e.sess.mu.Lock()
+		_, unsettled := f.e.sess.pendingPublish[f.pi]
+		f.e.sess.mu.Unlock()
+		if !unsettled {
+			t.Fatal("an abandonment whose landing is unknown gave its entry up")
 		}
 		fault.Store(false)
 		if r := f.deny(); r != mqttAbandonDone {
@@ -1008,11 +895,11 @@ func TestAbandonmentFencesDrainStagingUntilSettled(t *testing.T) {
 }
 
 // T46 (H-3). An abandonment that COMMITTED behind a lost response is settled by its own handle,
-// never by a later attempt's reads: a retry whose evidence read fails keeps the delivery fenced
-// from drain staging, and the fence ends only when the earlier handle positively resolves.
+// never by a later attempt's reads: a retry whose evidence read fails keeps the delivery's entry,
+// and it goes only when the earlier handle positively resolves.
 //
 // Mutation M46: the retry ignores the retained handles (the H-2 tree) -> the failed evidence
-// read lifts the fence while the committed abandonment is still unsettled.
+// read settles the delivery while the committed abandonment is still unsettled.
 // Mutation M46b: a still-unknown retained handle is dropped -> the same.
 // Mutation M46c: a LANDED retained handle is not taken as the answer -> the retry issues a new op.
 func TestUnsettledAbandonmentOutlivesAFailedRetry(t *testing.T) {
@@ -1062,16 +949,9 @@ func TestUnsettledAbandonmentOutlivesAFailedRetry(t *testing.T) {
 	if x := f.exchange(t); x.Phase != mqttExchangeDeliveryAbandoned {
 		t.Fatalf("fixture: the abandonment must have committed, exchange at phase %d", x.Phase)
 	}
-	if testAbandonDrainEligible(f.e.sess, f.pi) {
-		t.Fatal("a committed abandonment with an unknown landing lifted the drain fence")
-	}
-
 	readFault.Store(true)
 	if r := f.deny(); r == mqttAbandonDone {
 		t.Fatalf("the faulted retry returned done")
-	}
-	if testAbandonDrainEligible(f.e.sess, f.pi) {
-		t.Fatal("a retry's failed evidence read lifted the fence over an unsettled committed abandonment")
 	}
 	f.e.sess.mu.Lock()
 	_, resident := f.e.sess.pendingPublish[f.pi]

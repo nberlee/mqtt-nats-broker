@@ -24,20 +24,20 @@
 // so it survives a disconnect, a broker restart and a failover, and it lives until
 // every started delivery completes or the session ends.
 //
+// A drain NAMES NO DELIVERY: it keeps a consumer, and what is still owed of it stands in the
+// session's own records. A QoS 1 delivery is the checkpoint's (qos1_drain_view.go) and resends through
+// its standing entry; a QoS 2 one is the window's, which stores its message (qos2_window.go). What the
+// drain asks of them is whether any still needs the consumer (durableRestrictedLocked).
+//
 // The invariants that make it safe, in the order they matter:
 //
-//	I1  persist-before-ack. A JetStream delivery of a claimed sequence is acked
-//	    only after a CONFIRMED save in which the drain no longer claims it. One
-//	    helper owns every such ack; there is no bare sendAck on a claimed sequence.
-//	I2  the commit points. QoS 1 has one phase. For QoS 2 the durable PUBREL INTENT
-//	    commits the exit from the PUBLISH phase (past it the payload is never
-//	    resent), and only a CONFIRMED PUBREL — stored AND in delivery — authorizes
-//	    removing and acking the source claim.
+//	I1  an offer that arrives through a drain is acknowledged only where nothing owes its source
+//	    (sourceRestrictedLocked): acknowledged away, a started delivery could not be resent.
 //	I3  an entry exists in the record iff its durable must survive; the durable is
 //	    deleted only after the save that removed the entry.
-//	I5  only a delivery that was actually TRANSMITTED is drained: enrolment comes from
-//	    the started set (cpending). Withheld-attempt markers are dropped, not drained;
-//	    a marker records that an attempt was withheld, not the exchange's history.
+//	I5  only a delivery a frame was written for keeps the consumer. One proven unsent is withdrawn,
+//	    and withheld-attempt markers are dropped: a marker records that an attempt was withheld,
+//	    not the exchange's history.
 //	I7  single ownership. From the moment a drain is staged its ConsumerConfig lives
 //	    exclusively in sess.drains and its cons[sid] entry is gone, so nothing can
 //	    reach a drained consumer through cons — which would otherwise create a
@@ -50,47 +50,10 @@ package mqtt
 
 import (
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"time"
 )
-
-// drainPhase is where one drained sequence sits in its exchange. It is
-// deliberately three-valued rather than a "do not resend" boolean: a boolean would
-// conflate "a PUBREL exists" with "the store outcome is unknown", and the second
-// must not authorize finalizing. Finalize-and-ack on an unlanded store would
-// delete the drain and leave the client waiting for a PUBREL that does not exist —
-// losing the message.
-type drainPhase uint8
-
-const (
-	// drainPublish: the payload may be (re)delivered.
-	drainPublish drainPhase = iota
-	// drainPubRelUncertain: past PUBREC, but whether the PUBREL record exists is
-	// unknown. The payload is never resent (the durable intent forbids it) and the
-	// source is never finalized or acked. This is a WITHIN-CONNECTION state only:
-	// it covers the interval between the intent write and the store outcome, and is
-	// never a resume-time verdict, because the persisted intent always resolves the
-	// question positively.
-	drainPubRelUncertain
-	// drainPubRelConfirmed: the PUBREL is proven to exist, because it was
-	// DELIVERED (or found present at its sequence). Only this authorizes finalizing
-	// and acking the source claim.
-	drainPubRelConfirmed
-)
-
-func (p drainPhase) String() string {
-	switch p {
-	case drainPubRelUncertain:
-		return "pubrel-uncertain"
-	case drainPubRelConfirmed:
-		return "pubrel-confirmed"
-	default:
-		return "publish"
-	}
-}
 
 // mqttPersistedDrain is one draining consumer as it appears in the session record.
 //
@@ -108,235 +71,9 @@ type mqttPersistedDrain struct {
 	NoLocal bool   `json:"no_local,omitempty"`
 	RAP     bool   `json:"rap,omitempty"`
 	SubID   int    `json:"sub_id,omitempty"`
-	// Started is one entry per stream sequence whose onward delivery had begun.
-	Started []mqttPersistedDrainSeq `json:"started,omitempty"`
-}
-
-// mqttPersistedDrainSeq is one started delivery.
-//
-// PubRel/PI are the QoS 2 second phase's INTENT, and they are the linearization
-// point of the whole thing: written BEFORE the PUBREL is stored, so recovery is
-// positive rather than a guess. Either the record owes a PUBREL — recreate it,
-// under the original identifier — or it does not, and the payload may be
-// redelivered.
-//
-// Attempt exists because deduplication cannot be trusted as a completion signal: a
-// dedupe entry outlives its message, so recreating under the same id can be
-// accepted as a duplicate that stores nothing. A recreate that has VERIFIED its
-// record absent bumps Attempt and retries under a fresh identity. It must never
-// wrap — an overflow fails closed rather than reusing an old identity.
-type mqttPersistedDrainSeq struct {
-	Seq     uint64 `json:"seq"`
-	PubRel  bool   `json:"pubrel,omitempty"`
-	PI      uint16 `json:"pi,omitempty"`
-	Attempt uint64 `json:"attempt,omitempty"`
-	// No register sequence is persisted. The drain's register is the one PI names: the
-	// release addresses it by that subject and removes only an identity-matched occupant
-	// (finalizeDrainDelivery), so an absolute in-flight record sequence here would decide
-	// nothing and would name an unrelated register once that stream is recreated.
-
-	// OwnerNonce is the EXCHANGE identity this drained delivery owns, persisted with the
-	// intent and BEFORE the PUBREL is stored.
-	//
-	// Not redundant with the record's own header: recovery may find the record MISSING and
-	// have to recreate it, and minting a replacement nonce there would create a DIFFERENT
-	// exchange — one the durable owner slot does not name, so the recreated record could
-	// never act. The intent is therefore where the identity has to live, because the intent
-	// is what proves the exchange is past PUBREC in the first place.
-	//
-	// MANDATORY wherever PubRel is set. A marker-less intent cannot have been written by
-	// this broker, so it is an unsupported persisted shape and REFUSES THE WHOLE SESSION
-	// RECORD, read-only, on issue #61's precedent — never per entry, because this field is
-	// nested in the authoritative $MQTT_sess record and accepting it per entry would force
-	// a later save to reserialize an unsupported shape, normalize it (migration), or refuse
-	// the save.
-	//
-	// owesPubRel() deliberately does NOT test it. A missing nonce must never read as "no
-	// PUBREL owed": that would redeliver the payload of an exchange already past PUBREC,
-	// which is strictly worse than the refusal.
-	OwnerNonce string `json:"owner,omitempty"`
-	// Fast is recognized only to be REFUSED: a drain record never names a QoS 1 fast-path delivery
-	// (the checkpoint owns it, qos1_drain_view.go). A record carrying it was written by a
-	// prototype of this format and is refused at decode (mqttPersistedSession.UnmarshalJSON).
-	Fast bool `json:"fast,omitempty"`
-
-	// Rel is the POSITIVE record that this drained delivery has RELEASE WORK OUTSTANDING
-	// against one exact exchange (L4, issue #100).
-	//
-	// Its absence means no release is pending. It NEVER means a release already happened,
-	// and that asymmetry is the whole reason it exists. The finalizer used to release the
-	// register and only then open its record transaction, so a discriminated return value
-	// died on a crash; and REVERSING the two does not fix it, because a persisted claim
-	// REMOVAL is an OMISSION — startedSeqs skips every unclaimed sequence, so the
-	// identifier and exchange metadata vanish with the entry and recovery is back to
-	// inferring authority from an absence, which is the first of three refuted proofs.
-	//
-	// A positive, identity-bound record has none of that shape: after a crash recovery
-	// finds "release pending for (subject, nonce, acq)" and can act on it, or find its
-	// target authoritatively absent and settle exactly that request without concluding
-	// anything about whatever occupies the identifier now.
-	//
-	// It is a REQUEST, not evidence. It does not prove completion and it confers no
-	// release authority: mqttSlotReleaseAuthority must still authorize the disposition.
-	Rel *mqttPersistedDrainRelease `json:"rel,omitempty"`
-}
-
-// mqttPersistedDrainRelease names the ONE exchange a drained delivery's outstanding
-// release targets, by its full transmission identity (C-I).
-//
-// Every member is MANDATORY where the struct is present. A Rel missing one names no
-// exchange, so it is an unsupported persisted shape and REFUSES THE WHOLE SESSION
-// RECORD, read-only, on issue #61's precedent and exactly as OwnerNonce does — never per
-// entry, because accepting it per entry would force a later save to reserialize an
-// unsupported shape, normalize it (migration), or refuse the save.
-type mqttPersistedDrainRelease struct {
-	// Subject is the slot's own subject, which is the identity (issue #38). It carries the
-	// incarnation, so a Rel can never be applied across a generation discard.
-	Subject string `json:"subject"`
-	// Nonce is the ALLOCATION this release targets.
-	Nonce string `json:"nonce"`
-	// Acq is the TRANSMISSION within that allocation. A moved Acq means the target is
-	// superseded and the request is RETIRED — never retargeted at the newer counter,
-	// which is precisely the discharge C-I refuses.
-	Acq uint64 `json:"acq"`
-	// Attempt counts the attempts made against this target, for operator visibility. It
-	// authorizes nothing and bounds nothing: the work is retried until it is settled.
-	Attempt uint64 `json:"attempt,omitempty"`
-}
-
-// UnmarshalJSON refuses an INCOMPLETE request before the typed decode can lose the
-// difference between "absent" and "zero" (holistic review round 5, finding 4).
-//
-// Every member is mandatory, and the struct's own comment says an incomplete one refuses the
-// whole session record. Plain decoding cannot deliver that: a Rel omitting `acq` — or carrying
-// an explicit null or 0 — arrives as a well-formed request naming transmission ZERO, which
-// `valid` then accepts — and zero is a REAL counter (a register never re-acquired carries it),
-// so nothing downstream can tell the fabricated identity from a genuine one. The next save
-// would also normalize the missing field, which is migration.
-//
-// Refusing here propagates through mqttDecodeSessionRecord, whose decode failure is the
-// record-level refusal issue #61's precedent requires.
-func (r *mqttPersistedDrainRelease) UnmarshalJSON(b []byte) error {
-	var aux struct {
-		Subject *string `json:"subject"`
-		Nonce   *string `json:"nonce"`
-		Acq     *uint64 `json:"acq"`
-		Attempt uint64  `json:"attempt,omitempty"`
-	}
-	if err := json.Unmarshal(b, &aux); err != nil {
-		return err
-	}
-	switch {
-	case aux.Subject == nil || *aux.Subject == _EMPTY_:
-		return fmt.Errorf("drain release request names no subject")
-	case aux.Nonce == nil || !mqttValidInflightNonce(*aux.Nonce):
-		return fmt.Errorf("drain release request names no allocation")
-	case aux.Acq == nil:
-		return fmt.Errorf("drain release request names no transmission counter")
-	}
-	r.Subject, r.Nonce, r.Acq, r.Attempt = *aux.Subject, *aux.Nonce, *aux.Acq, aux.Attempt
-	return nil
-}
-
-// valid reports whether a persisted Rel names an exchange at all.
-//
-// It does NOT test the counter's value: zero is the counter of a register that has never been
-// re-acquired, which is an ordinary transmission identity. What zero may not mean is "the
-// field was absent", and that distinction is enforced at decode time — where the information
-// still exists — rather than here.
-func (r *mqttPersistedDrainRelease) valid() bool {
-	return r != nil && r.Subject != _EMPTY_ && mqttValidInflightNonce(r.Nonce)
-}
-
-// drainSeq is the in-memory state of one drained sequence.
-//
-// claimed mirrors the persisted Started list EXACTLY, and it plus the intent are
-// the only fields the record reflects. A failed save leaves them unchanged, so the
-// next redelivery simply retries; nothing "moves between maps". The phase is not
-// persisted — the intent is — so recovery derives it from one durable authority
-// rather than two.
-type drainSeq struct {
-	claimed bool
-	// unclaimUnconfirmed means claimed was cleared by a write whose outcome is
-	// UNKNOWN. It is not a third value of claimed: the record may or may not still
-	// hold this sequence, so the removal must not authorize anything IRREVERSIBLE —
-	// no JetStream ack, no PUBREL forwarded. Those are exactly the actions that
-	// cannot be taken back if the write turns out never to have landed, which is why
-	// in-memory "not claimed" is not by itself evidence of durable removal (I1).
-	// Cleared by the resolution: proving the write durable discharges the ack, and a
-	// definite failure restores the claim inside the writer's own transaction.
-	unclaimUnconfirmed bool
-	phase              drainPhase
-	// intent is the persisted fact that this exchange is past PUBREC and owes a
-	// PUBREL under pi. It is tracked separately from pi because pi is also set for
-	// a delivery still in the PUBLISH phase — a sequence carrying an identifier is
-	// NOT the same as one owing a PUBREL, and conflating them would make recovery
-	// recreate a PUBREL for an exchange the client never PUBREC'd.
-	intent bool
-	// pi is the packet identifier this delivery is using.
-	pi uint16
-	// disposing marks a claimed delivery whose proven-unsent entry was discarded (Message Expiry, a
-	// Maximum Packet Size refusal) with its register handed to this drain's finalizer
-	// (dropProvenUnsentEntryFor). In memory only: set in the section that excludes the identifier
-	// and untracks the entry, cleared when the claim's removal lands. While it stands the drain
-	// holds its sid (drainSidHoldLocked), so no adoption takes the claim from the finalizer before
-	// its release request exists; after a restart the preserved register restores the mapping.
-	disposing bool
-	// rel is the in-memory half of the persisted release request (L4). Non-nil means
-	// this entry has release work outstanding against the exchange it names, and that
-	// obligation OUTLIVES the entry's claim: it survives source pruning, it overrides a
-	// save's removal discount, it is serialized whether or not the entry is still
-	// claimed, and it withholds the dependent acknowledgement until it is settled.
-	rel *mqttPersistedDrainRelease
-	// attempt is the PUBREL store-attempt generation (see mqttPersistedDrainSeq).
-	attempt uint64
-	// ack is the latest JetStream ack subject seen for this sequence, so a
-	// finalize can ack the delivery that is actually outstanding.
-	ack string
-	// finalizeRetry means a withheld completion already has a retry chain running, so a
-	// second withheld attempt does not start a second one. In memory only: the obligation
-	// itself is the persisted claim, and a restart re-derives it from that.
-	finalizeRetry bool
-	// regAmbiguous means recovery found MORE THAN ONE register naming this one drained
-	// delivery, on different packet identifiers. A stream sequence orders the writes and
-	// not the sends, so which one the client holds is unknowable: NONE may be released and
-	// this delivery may not finalize.
-	//
-	// CONVERGENCE. The flag is an OBSERVATION, not a latch: it is not persisted, and every
-	// complete recovery scan recomputes it from scratch over all claimed entries — clearing
-	// it first, so a pair that has since vanished entirely does not leave it standing.
-	// Review caught that too: an earlier revision only cleared it for groups the scan still
-	// found, so two duplicates disappearing left the drain unfinalizable forever.
-	//
-	// Convergence is therefore at the NEXT RESUME rather than mid-connection, which is the
-	// same contract `piSpaceIncomplete` carries for the same underlying state — that flag
-	// is likewise "cleared by the next resume that completes its scans and finds nothing
-	// unaccountable". A session that never resumes stays degraded, and it was already
-	// degraded: recovery logs that all such registers are reserved, none released, and new
-	// outbound QoS 1/2 allocation withheld for the session. What this change stops is the
-	// drain FINALIZING over that state, not the state itself.
-	//
-	// It is a positive flag rather than the absence of some remembered register because
-	// issue #38's review found the two being conflated: the release used to run only when a
-	// remembered register sequence was nonzero, recovery zeroed it for exactly this
-	// ambiguous case, and the finalize then removed the claim and acknowledged the source
-	// while both registers survived behind a consumer about to be deleted. An absence may
-	// never authorize progress.
-	regAmbiguous bool
-	// ownerUnusable means this sequence's PERSISTED INTENT carries no usable exchange
-	// identity, so nothing may be finalized on it.
-	//
-	// Separate from regAmbiguous, and a review is the reason. I first reused that flag, but
-	// applyDrainRegisterStateLocked deliberately RECOMPUTES it from scratch on every
-	// complete scan — that is what lets a duplicate-register pair converge once the pair
-	// vanishes — so the marker was cleared on the next resume and the quarantine evaporated.
-	// This one is derived from the record's own bytes, not from a scan, so nothing
-	// recomputes it away.
-	ownerUnusable bool
-	// ownerNonce is the exchange identity (see mqttPersistedDrainSeq.OwnerNonce). Set with
-	// the intent, and what a recreate must write so the record names the same exchange the
-	// owner slot does.
-	ownerNonce string
+	// Started is recognized only to be REFUSED, whatever it holds (mqttUnsupportedDrainEntry): a drain
+	// names no delivery, and a record that names one was not written by this format. Never written.
+	Started json.RawMessage `json:"started,omitempty"`
 }
 
 // mqttDrain is a draining consumer in memory.
@@ -387,26 +124,15 @@ type mqttDrain struct {
 	// transmitted, but never registered either. What the field means is ownership of the
 	// marker's retirement, not the reason the marker exists.
 	cancelled map[mqttDeferredKey]string
-	// withdrawn is every CONFIRMED, never-transmitted entry this staging withdrew from the
-	// durable (N-7.7): its register and unsent marker are deleted as never transmitted
-	// once the packet's save is confirmed (commitDrains hands them to the caller), and
-	// its void verdict is recorded now so a crash in between still tells the next
-	// resume the delivery never went out. A rollback un-voids them; the entries themselves
-	// are re-allocated by the source's next offer, whose store replaces the standing pair.
-	withdrawn []mqttVoidedReg
-
 	// removalMarked says an owned retirement transition has decided this exact object's
 	// reference is to be omitted, and it is the ONLY thing that authorizes the record
 	// builder to leave a drain out.
 	//
-	// Emptiness alone must not: I3's rule — the save that clears the last claim is the save
-	// that removes the entry, so the durable is unreferenced BEFORE it is deleted — is a
-	// property of the retirement TRANSITION, not of the claim count, and reading the count
-	// instead let any writer un-name a durable whose obligations were not yet known.
-	// Marking is also gated on retirement ELIGIBILITY, not just on the known claim set
-	// emptying: an unresolved reservation may still belong to this durable, and once a save
-	// has omitted the entry a sibling sweep can delete it, which no local postponement
-	// prevents.
+	// Owing nothing alone must not: omission is a property of the retirement TRANSITION, and
+	// reading the absence of work instead let any writer un-name a durable whose obligations were
+	// not yet known. Marking is also gated on retirement ELIGIBILITY: an unresolved reservation may
+	// still belong to this durable, and once a save has omitted the entry a sibling sweep can delete
+	// it, which no local postponement prevents.
 	//
 	// Set under sess.mu inside the transition's own record transaction, cleared on its
 	// definite failure, and kept across an ambiguous one so the landed continuation owns
@@ -419,38 +145,6 @@ type mqttDrain struct {
 	// the decision that this drain's consumer is ended is that connection's, and its disposal is
 	// recorded under it or not at all (issue #107 7c-lc). Set and cleared with the mark.
 	removalEnt mqttOutboundEntitlement
-
-	// seqs is the ONE map of per-sequence state. There is deliberately no second
-	// "finalizing" map to fall out of sync with it.
-	seqs map[uint64]*drainSeq
-}
-
-// startedSeqs renders the drain's claimed sequences in persisted form.
-//
-// sess.mu must be held.
-func (d *mqttDrain) startedSeqs() []mqttPersistedDrainSeq {
-	if len(d.seqs) == 0 {
-		return nil
-	}
-	out := make([]mqttPersistedDrainSeq, 0, len(d.seqs))
-	for seq, st := range d.seqs {
-		// AN OUTSTANDING RELEASE IS SERIALIZED EVEN WHEN THE CLAIM IS ALREADY GONE, and
-		// this clause is L4's whole answer to the omission problem. Skipping unclaimed
-		// entries is what made a persisted claim removal erase the identifier and the
-		// exchange metadata with it; a positive release request must survive its own
-		// entry's unclaiming or the crash window simply moves one level down.
-		if !st.claimed && !st.rel.valid() {
-			continue
-		}
-		out = append(out, mqttPersistedDrainSeq{
-			Seq: seq, PubRel: st.intent, PI: st.pi, Attempt: st.attempt,
-			OwnerNonce: st.ownerNonce, Rel: st.rel,
-		})
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 // persisted renders the drain for the session record.
@@ -464,137 +158,29 @@ func (d *mqttDrain) persisted() *mqttPersistedDrain {
 		NoLocal: d.noLocal,
 		RAP:     d.rap,
 		SubID:   d.subID,
-		Started: d.startedSeqs(),
 	}
 }
 
-// mqttDrainFromPersisted rebuilds a drain from the session record. Restored drains
-// start uncharged (matching restored consumers, so no refund returns anything and
-// an adoption cannot double-charge) and every phase starts at drainPublish.
-// An intent with no usable exchange identity is RESTORED, and marked non-finalizable
-// rather than refused, and the reason is worth stating because I got it wrong first.
-//
-// Such a record cannot have been written by this broker: no drain records an intent any more. It
-// only exists if something else produced it. The documented answer for an unsupported
-// persisted shape is a read-only refusal of the WHOLE session record (issue #61's shape), and I
-// implemented it here by returning nil.
-//
-// A review caught that this does not refuse anything: restoreDrainsFromRecord passes the nil
-// to restoreDrainLocked, whose nil guard merely SKIPS the drain. The session was then accepted
-// WITHOUT its past-PUBREC drain, and a later save could erase the drain metadata while its
-// consumer and its pending exchange were stranded — strictly worse than restoring it.
-//
-// A real refusal needs an error propagated through normal restore, expiry, teardown and
-// fork-repair. That plumbing is not built, so the honest behaviour is: restore the drain, mark
-// the sequence NON-FINALIZABLE so nothing acts on evidence it cannot attribute, and say in
-// docs/CONFORMANCE.md that the whole-record refusal is unbuilt rather than claiming it.
+// mqttDrainFromPersisted rebuilds a drain from the session record. Restored drains start uncharged
+// (matching restored consumers, so no refund returns anything and an adoption cannot double-charge).
+// The record's decode refused any entry this format does not write (mqttUnsupportedDrainEntry).
 func mqttDrainFromPersisted(pd *mqttPersistedDrain) *mqttDrain {
 	if pd == nil || pd.Cons == nil {
 		return nil
 	}
-	d := &mqttDrain{
+	return &mqttDrain{
 		cc:      pd.Cons,
 		subject: pd.Subject,
 		qos:     pd.QoS,
 		noLocal: pd.NoLocal,
 		rap:     pd.RAP,
 		subID:   pd.SubID,
-		seqs:    make(map[uint64]*drainSeq, len(pd.Started)),
 	}
-	for _, s := range pd.Started {
-		if s.Seq == 0 {
-			continue
-		}
-		// The INTENT is what says this exchange is past PUBREC — never the mere
-		// presence of a packet identifier, which a PUBLISH-phase delivery also has.
-		//
-		// `PubRel` ALONE is that fact, and folding the identifier into it was a defect a
-		// review round found. The predicate used to be `PubRel && PI != 0`, so a record
-		// explicitly saying "past PUBREC" with a zero identifier read as NOT past PUBREC:
-		// neither quarantined nor visible to PUBREL recovery, restored as an ordinary
-		// claimed source, and therefore eligible to have its payload redelivered — a
-		// duplicate of an exchange the client has already answered. An unsupported shape
-		// must never be interpreted as the SAFE-looking one.
-		ds := &drainSeq{
-			claimed: true, intent: s.owesPubRel(), pi: s.PI, attempt: s.Attempt,
-			ownerNonce: s.OwnerNonce,
-		}
-		if s.Rel != nil {
-			// A Rel PRESENT BUT INCOMPLETE names no exchange, so it is an unsupported
-			// persisted shape. It is quarantined exactly as an unattributable intent is
-			// — never dropped, because dropping it would erase a release obligation and
-			// leave the absence this whole mechanism exists to stop being reasoned from.
-			if !s.Rel.valid() {
-				ds.ownerUnusable = true
-				ds.regAmbiguous = true
-			} else {
-				// REHYDRATED, and the target is carried forward EXACTLY: the retry may
-				// refresh its observations but never recapture the identity.
-				rel := *s.Rel
-				ds.rel = &rel
-			}
-		}
-		if ds.intent && (s.PI == 0 || !s.ownerNonceUsable()) {
-			ds.ownerUnusable = true
-			// Past PUBREC with nothing that can attribute it — no identifier, or no
-			// exchange identity: nothing may finalize on it. The same flag the
-			// duplicate-register case uses, and for the same reason — which one the client
-			// holds is unknowable, so NONE may be released and this delivery may not
-			// finalize. Convergence is at the next resume once an operator has removed the
-			// record.
-			ds.regAmbiguous = true
-		}
-		d.seqs[s.Seq] = ds
-	}
-	return d
-}
-
-// owesPubRel reports whether the record says this sequence's exchange is past
-// PUBREC, so its payload must never be resent and its PUBREL must be recreated if
-// missing. Derived from the PERSISTED intent, never from the absence of evidence.
-//
-// `PubRel` is the whole predicate. It deliberately does NOT test the identifier or the
-// owner nonce: those say whether the intent can be ACTED ON, which is a different question
-// from whether the exchange is past PUBREC, and answering the second with the first is how
-// an unsupported record came to be read as an ordinary pre-PUBREC delivery. The callers
-// quarantine what they cannot attribute; none of them may un-know the phase.
-func (s mqttPersistedDrainSeq) owesPubRel() bool { return s.PubRel }
-
-// ownerNonceUsable reports whether this intent carries the exchange identity a recreate
-// needs. DELIBERATELY separate from owesPubRel: a missing identity must never read as "no
-// PUBREL owed", because that would redeliver the payload of an exchange already past
-// PUBREC. It is asked where the intent is RESTORED, so an unsupported one is refused
-// rather than turned into a drain nothing can ever complete.
-func (s mqttPersistedDrainSeq) ownerNonceUsable() bool {
-	return mqttValidInflightNonce(s.OwnerNonce)
 }
 
 // ---------------------------------------------------------------------------
 // State transitions
 // ---------------------------------------------------------------------------
-
-// claimedExchangeQoSKnownLocked reports whether a drained sequence's own exchange QoS is
-// recoverable from this session's live state.
-//
-// The authority is the pending entry's qos, which recovery seeds from the in-flight
-// register — never the subscription's maximum, which describes a first transmission and
-// says nothing about an exchange already started.
-//
-// IDENTITY-MATCHED: a packet identifier is
-// reused by later exchanges, so an entry naming a different durable or a different
-// sequence is a different exchange and answers a question that was not asked. A zero qos
-// is "no evidence" and reads as unknown, which is the same meaning the send section gives
-// it.
-//
-// sess.mu must be held.
-func (sess *mqttSession) claimedExchangeQoSKnownLocked(jsDur string, sseq uint64) bool {
-	pi, ok := sess.cpending.lookup(jsDur, sseq)
-	if !ok || pi == 0 {
-		return false
-	}
-	ack := sess.pendingPublish[pi]
-	return ack != nil && ack.qos != 0 && ack.jsDur == jsDur && ack.sseq == sseq
-}
 
 // mqttDrainFilterSubject is the NATS subject a drain's durable filters on, which is what
 // every reader of d.subject actually wants: restoreDrains passes it to
@@ -622,292 +208,86 @@ func mqttDrainFilterSubject(cc *ConsumerConfig) string {
 	return strings.TrimPrefix(cc.FilterSubject, mqttStreamSubjectPrefix)
 }
 
-// stageDrain converts a consumer whose membership this packet is removing — an
-// UNSUBSCRIBE, or a re-SUBSCRIBE that downgrades the filter to QoS 0 — into a drain, when
-// and only when it still holds started deliveries.
+// stageDrain converts a consumer whose membership this packet is removing - an
+// UNSUBSCRIBE, or a re-SUBSCRIBE that downgrades the filter to QoS 0 - into a drain, when
+// and only when something may still need it.
 //
 // It moves cons[sid] into drains[sid] (I7), registers drainByDur so the delivery
-// callback can find it, and drops this durable's withheld-attempt markers, which are
-// not drained (I5). It does NOT mark the
-// subscription closed, does NOT purge pendingPublish/cpending, and does NOT delete
-// the durable — that is the whole point.
+// callback can find it, withdraws the durable's proven-unsent fast allocations, and drops its
+// withheld-attempt markers (I5). It does NOT mark the subscription closed, does NOT purge a
+// started delivery, and does NOT delete the durable: that is the whole point.
 //
-// Returns false when there is nothing started, in which case the caller performs
-// today's immediate teardown.
-//
-// sess.mu must be held.
-// mqttDrainClaimDisposition is what becomes of one of a durable's pending deliveries when
-// its membership goes away. It answers a single protocol question — is this delivery still
-// owed to the client under [MQTT-3.10.4-3]? — and it is shared by every operation that has
-// to answer it: UNSUBSCRIBE staging, the recovery claim floor, and a SUBSCRIBE rollback
-// reactivating a drain.
-//
-// It is a CLASSIFICATION, not an authority decision, and the difference is deliberate:
-// recovery only reads it, because it is reconstructing obligations, while staging and
-// rollback must also perform the cancel and withdraw SIDE EFFECTS, because they change live
-// delivery ownership.
-type mqttDrainClaimDisposition uint8
-
-const (
-	// drainClaimEnrol: transmitted, or POSSIBLY attempted — the marker is gone, or its
-	// intent delete was ambiguous. The client may hold the identifier, so the delivery is
-	// owed and the drain claims it.
-	drainClaimEnrol mqttDrainClaimDisposition = iota
-	// drainClaimCancel: allocated with its register store still in flight, so THIS
-	// allocation was not transmitted (R1). Cancelled rather than skipped — the callback
-	// waiting in the admission would otherwise confirm and transmit after this operation
-	// committed, leaving the client holding an exchange nothing on this side remembers.
-	// What the cancellation says nothing about is an INHERITED occupant: a register-only
-	// replacement that lands for this allocation continues an exchange that may already be
-	// on the wire, and confirmInflightRegister preserves it rather than destroying it
-	// (issue #90 WP3 edit 5, staged: its drain re-enrolment waits on W5c).
-	drainClaimCancel
-	// drainClaimWithdraw: confirmed and PROVABLY never transmitted — the unsent marker is
-	// still there and no intent is unresolved — so [MQTT-3.10.4-3] does not cover it.
-	drainClaimWithdraw
-)
-
-// drainClaimDispositionLocked classifies ONE eligible, non-nil PUBLISH entry.
-//
-// Eligibility is the CALLER's, not this function's, and that split is load-bearing: no
-// single *mqttPending can carry the phase, because an exchange past PUBREC can hold its SOURCE
-// under the same cpending map while pendingPublish[pi] is nil for it. A caller that has not established eligibility must not ask.
-// See drainClaimEligibleLocked.
+// Returns false when nothing of the durable was started, in which case the caller performs
+// today's immediate teardown. "Nothing was started" has to be a FACT for that: a mapping that is no
+// fast allocation, or an unresolved reservation that may name the durable, is completeness unknown,
+// and the durable is staged rather than destroyed. Nothing then acts on the drain while the unknown
+// stands (durableRestrictedLocked), and it retires once it is resolved.
 //
 // sess.mu must be held.
-func (sess *mqttSession) drainClaimDispositionLocked(ack *mqttPending) mqttDrainClaimDisposition {
-	if ack.regPending {
-		return drainClaimCancel
-	}
-	if sess.provenUnsentReleasableLocked(ack) {
-		return drainClaimWithdraw
-	}
-	return drainClaimEnrol
-}
-
-// drainClaimEligibleLocked reports whether a (durable, sequence) mapping in cpending is an
-// eligible PUBLISH entry for the classification above, and returns that entry.
-//
-// cpending carries PUBREL source reservations too — untrackPubRel deletes from the same map
-// — so a mapping whose identifier is a live PUBREL obligation is NOT a PUBLISH entry to
-// classify. It is positively identified, its own machinery owns it, and it restricts
-// nothing: treating it as unknown withheld the callback for an exchange recovery had fully
-// classified.
-//
-// A mapping with no entry at all and no PUBREL obligation is UNRESOLVED, and the caller
-// fails closed on it.
-//
-// sess.mu must be held.
-func (sess *mqttSession) drainClaimEligibleLocked(pi uint16, recovery ...*mqttDisposal) (ack *mqttPending, eligible, knownPubRel bool) {
-	if sess.recoveryPIHeldLocked(pi) {
-		return nil, false, false
-	}
-	if _, ok := sess.pendingPubRel[pi]; ok {
-		return nil, false, true
-	}
-	ack = sess.pendingPublish[pi]
-	if ack == nil || (!ack.acts() && !ack.regPending) {
-		// A reservation is no delivery a drain may claim. An ALLOCATION whose store is in flight
-		// is the one Hold classified here, and only ever to be cancelled (drainClaimCancel).
-		return nil, false, false
-	}
-	if sess.disposalPILocked(pi) && !sess.disposalRecoveryFloorLocked(pi, recovery) {
-		// Its durable abandonment is in flight (issue #107 row 5, consult 35): unresolved, never
-		// claimed — a claim beside a landing abandonment would own a register its finalizer
-		// can never release.
-		return nil, false, false
-	}
-	return ack, true, false
-}
-
-func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscription, lic mqttDestroyLicence) bool {
+func (sess *mqttSession) stageDrain(sid string, cc *ConsumerConfig, sub *subscription) bool {
 	if cc == nil || cc.DeliverGroup != _EMPTY_ {
 		return false // shared consumers are out of scope
 	}
-	seqPis := sess.cpending.entries(cc.Durable)
-	// A QUARANTINED drain already under this sid is NOT overwritten, and this closes the
-	// second-order bypass a review found in the adoption refusal.
-	//
-	// Refusing adoption keeps the quarantined drain in sess.drains[sid] but lets a fresh
-	// live consumer be provisioned under that same sid. A second UNSUBSCRIBE would then
-	// stage a NEW drain into the same map slot, leaving the quarantined one reachable only
-	// through drainByDur — and because the record serializes drains by the sid map, the
-	// next successful save omitted the marker-less intent entirely. After a restart its
-	// source looked like an ordinary delivery and could be retransmitted despite durable
-	// evidence it was past PUBREC.
-	//
-	// So the older, held drain wins the slot and this consumer takes the ordinary
-	// immediate teardown instead. That is the same disposition draining-not-allowed already
-	// uses, and it keeps one owner per sid.
+	// A HELD drain already under this sid is NOT overwritten: it may be reachable only through this
+	// slot, and the record serializes drains by sid. Adoption refuses a held drain and lets a fresh
+	// consumer be provisioned beside it, so a second UNSUBSCRIBE meets one here. The older drain keeps
+	// the slot and this consumer takes the ordinary immediate teardown.
 	if sess.drainSidHoldLocked(sid) != mqttDrainNotHeld {
 		return false
 	}
-	// Nothing MAPPED for this durable. That is only "nothing was started" when the mapping
-	// set is complete: an opaque recovered reservation loses its cpending mapping while
-	// keeping its source identity, so an empty set can equally mean "an obligation exists
-	// and recovery could not place it". The teardown below is destructive, so the two must
-	// not be conflated — see stageIncompleteLocked.
-	if len(seqPis) == 0 {
-		if sess.durableRestrictedLocked(cc.Durable) {
-			return sess.stageIncompleteLocked(sid, cc, sub)
-		}
+	seqPis := sess.cpending.entries(cc.Durable)
+	if len(seqPis) == 0 && !sess.durableRestrictedLocked(cc.Durable) {
 		return false // nothing was started; ordinary teardown
 	}
 
 	d := &mqttDrain{
 		cc:      cc,
+		subject: mqttDrainFilterSubject(cc),
 		staged:  true,
 		charged: sess.consCharged[cc.Durable] > 0,
-		seqs:    make(map[uint64]*drainSeq, len(seqPis)),
 	}
-	d.subject = mqttDrainFilterSubject(cc)
 	if sub != nil && sub.mqtt != nil {
 		d.qos = sub.mqtt.qos
 		d.noLocal = sub.mqtt.noLocal
 		d.rap = sub.mqtt.retainAsPublished
 		d.subID = sub.mqtt.subID
 	}
-	// The started set is exactly the durable's pending deliveries: each is a
-	// sequence that was put on the wire and has not been acknowledged.
-	//
-	// cancelled collects the sequences whose registration was still in flight, with the
-	// ack subject each was last offered on, so their withheld markers can be (re)installed
-	// AFTER the I5 drop below rather than being deleted by it.
+	// cancelled collects the withdrawn sources with the ack subject each was last offered on, so
+	// their withheld markers can be (re)installed AFTER the drop below rather than being deleted by it.
 	cancelled := map[mqttDeferredKey]string{}
-	// unresolvedSeen records that at least one of this durable's mappings could not be
-	// classified at all. It is what turns an empty result into "nothing DEMONSTRABLY owed,
-	// completeness unknown" rather than "nothing owed", which is the difference between
-	// converting and destroying. See the incomplete return below.
 	var unresolvedSeen bool
 	for sseq, pi := range seqPis {
-		ack, eligible, knownPubRel := sess.drainClaimEligibleLocked(pi)
-		if !eligible {
-			// A positively identified PUBREL source reservation is its own machinery's and
-			// restricts nothing. Anything else with no entry is unresolved: fail closed.
-			if !knownPubRel {
-				unresolvedSeen = true
-			}
+		ack := sess.pendingPublish[pi]
+		if ack == nil || ack.kind != mqttPendingFast {
+			unresolvedSeen = true // what it stands for is unknown: fail closed
 			continue
 		}
-		if ack.kind == mqttPendingFast {
-			sess.drainFastEntryLocked(d, cancelled, cc.Durable, sseq, pi, ack)
-			continue
-		}
-		switch sess.drainClaimDispositionLocked(ack) {
-		case drainClaimCancel:
-			// Allocated, but its in-flight register is not yet confirmed, so it has NOT
-			// been transmitted (R1, inflight_register.go). [MQTT-3.10.4-3] covers started
-			// deliveries only — the same rule as the withheld ones below.
-			//
-			// CANCELLED, not merely skipped. Skipping leaves the entry in place, and the
-			// delivery callback still waiting in runInflightAdmission would then confirm
-			// its CAS and enqueue the PUBLISH — after this UNSUBSCRIBE has committed and
-			// given up this membership's tracking, leaving the client holding an exchange
-			// nothing on this side remembers. (The consumer itself may SURVIVE, as a drain
-			// keeping its durable; what ends either way is this membership's claim on the
-			// delivery.) Removing the entry hands the decision to
-			// that callback's own ownership revalidation: confirmInflightRegister finds the
-			// allocation cancelled, refuses the send, and disposes of the register by what
-			// landed (see its cancelled arm).
-			//
-			// It is also recorded as WITHHELD, below, so that if this staging is rolled back
-			// a freed slot can NAK the redelivery forward instead of waiting out AckWait —
-			// exactly the state, and the marker, that a delivery withheld at the in-flight cap
-			// has. Its eventual first transmission carries DUP=0 regardless: since issue #76
-			// DUP is the entry's own transmitted bit, never the delivery count.
-			cancelled[mqttDeferredKey{cc.Durable, sseq}] = ack.jsAckSubject
-			// The cancellation is recorded DURABLY too, keyed by the allocation's nonce.
-			// The handoff above is in-memory only, and this packet is about to persist the
-			// removal of this membership — tearing the consumer down, or converting it to a
-			// drain — while that store may still be on the wire: if the CAS lands and this
-			// broker dies before the confirmation runs, nothing written anywhere says the
-			// delivery was never transmitted. Being inside this packet's own record
-			// transaction is what makes it durable before that removal lands.
-			// See cancelRegPendingLocked. A refused staging is not this connection's decision
-			// any more (issue #107 7b): nothing is cancelled and the entry stands.
-			if !sess.cancelRegPendingLocked(ack, lic) {
-				delete(cancelled, mqttDeferredKey{cc.Durable, sseq})
-				continue
-			}
-			// THE ENTRY STILL GOES — its removal is this site's own contract, since
-			// cancelRegPendingLocked records only a nonce verdict and confirmInflightRegister
-			// would otherwise admit the returning store on regPending and let the callback
-			// transmit a delivery this drain does not claim. What is handed off is the
-			// IDENTIFIER's exclusion: the store is in flight and its register may still land,
-			// so nothing may allocate here until that slot is confirmed gone (issue #100).
-			sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), ack.regNonce)
-			sess.untrackPublishEntry(pi, mqttUntrackUnanswered) // a pending store: no binding
-		case drainClaimWithdraw:
-			// Confirmed, and PROVEN never transmitted — the pair still holds its marker, no
-			// intent is unresolved: the PUBLISH never reached the client, so
-			// [MQTT-3.10.4-3] does not cover it either. A possibly-attempted entry (marker
-			// gone, or its intent delete ambiguous) is ENROLLED instead, like a transmitted
-			// one: it may have reached the client, who may hold the identifier. Enrolling it
-			// would make the drain redeliver, as a "started" delivery with DUP=1, a payload
-			// the client has never seen. It is WITHDRAWN instead (N-7.7): untracked here,
-			// its NAK marker kept exactly as a cancelled registration's is, its verdict
-			// recorded now, and its register and marker deleted as never transmitted once
-			// this packet's save is confirmed. An entry whose section is still writing is
-			// enrolled: the write may reach the client, and endPublishSend will say so.
-			if !sess.stageVoidVerdictLocked(lic, ack.regNonce) {
-				continue // not this connection's decision any more (issue #107 7b): the entry stands
-			}
-			cancelled[mqttDeferredKey{cc.Durable, sseq}] = ack.jsAckSubject
-			d.withdrawn = append(d.withdrawn, mqttVoidedReg{
-				seq: ack.regSeq, nonce: ack.regNonce, pi: pi, dur: cc.Durable, sseq: sseq,
-			})
-			// Withdrawn on a LOCAL classification, which is an observation rather than
-			// exclusion against the next acquisition: the register survives until this
-			// packet's save is confirmed and its delete lands. The identifier is excluded
-			// until then (issue #100); the entry's removal and its capacity release are unchanged.
-			sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), ack.regNonce)
-			sess.untrackPublishEntry(pi, mqttUntrackUnanswered) // marker standing: no binding
-		default:
-			// A transmitted delivery: the drain releases the register its pi names when the
-			// exchange completes (finalizeDrainDelivery).
-			d.seqs[sseq] = &drainSeq{claimed: true, pi: pi, ack: ack.jsAckSubject}
-		}
+		sess.drainFastEntryLocked(cancelled, cc.Durable, sseq, pi, ack)
 	}
-	// The withheld-attempt markers are dropped, not enrolled (I5): enrolment above came
-	// from the started set, and a marker records only that an attempt was withheld. A
-	// marker never names an enrolled sequence — markers name unmapped sources
-	// (recordWithheldAttemptLocked, issue #162) — so the drop touches no started exchange.
 	for k := range sess.deferred {
 		if k.jsDur == cc.Durable {
 			sess.dropMarkerLocked(k)
 		}
 	}
-	// The cancelled registrations go in AFTER that drop, which is why they were collected
-	// rather than recorded in place. They are withheld in exactly the I5 sense — never
-	// transmitted — and the marker is what lets a freed slot NAK them forward if this
-	// staging is rolled back. (Their first transmission carries DUP=0 either way: since
-	// issue #76 DUP is the entry's transmitted bit.)
+	// The withdrawn allocations go in AFTER that drop. They were never transmitted, and the marker is
+	// what lets a freed slot NAK them forward if this staging is rolled back.
 	//
-	// A CALLER may own further live markers this drop also removed and this loop cannot
-	// rediscover — one cancelled before the call, or one for a delivery withheld at the
-	// in-flight cap, which never had a registration. Re-installing those is the caller's,
-	// and convertDowngradeCandidatesLocked does it by snapshotting the durable's live set
-	// around this whole call. A COMMITTED teardown drops them again, in
-	// commitDrains for a staged drain and in purgeConsumerPendingLocked otherwise, because
-	// the staging is settled and the marker has nothing left to NAK forward.
+	// A CALLER may own further live markers this drop also removed and this loop cannot rediscover,
+	// like one for a delivery withheld at the in-flight cap. Re-installing those is the caller's
+	// (stageDrainKeepingMarksLocked). A COMMITTED teardown drops them again, in commitDrains for a
+	// staged drain and in purgeConsumerPendingLocked otherwise.
 	//
-	// BEFORE the "nothing staged" return below, not after: when every entry was cancelled
+	// BEFORE the "nothing staged" return below, not after: when every allocation was withdrawn
 	// there is no drain to stage, but the marker rule is unchanged.
 	for k, ackSubject := range cancelled {
 		// An empty subject records nothing: there is nothing to NAK, and it must never
 		// reach sendMsg.
 		sess.recordWithheldAttemptLocked(k.jsDur, k.sseq, ackSubject, mqttOfferOrigin{})
 	}
-	if len(d.seqs) == 0 && !unresolvedSeen && !sess.durableRestrictedLocked(cc.Durable) {
-		// Nothing provably started. Same distinction as the empty-mapping return above: if
-		// any mapping here could not be classified, or an unresolved reservation or fast
-		// state still names this durable, the emptiness is not a fact and the teardown must
-		// not run. Ordinary teardown otherwise: the withdrawn entries' verdicts stand — the
-		// ordinary teardown's own void pass finds them already voided.
-		return false
+	if !unresolvedSeen && !sess.durableRestrictedLocked(cc.Durable) {
+		return false // everything mapped was proven unsent: ordinary teardown
 	}
-	// Staged, claims or not: an empty drain is staged as THIS object, so the withdrawals and
-	// cancellation markers recorded on it above commit or roll back with it.
+	// On the drain itself, so the markers commit or roll back with the staging that made them.
 	d.cancelled = cancelled
 
 	if sess.drains == nil {
@@ -968,105 +348,16 @@ func (sess *mqttSession) settleAdoptedRetentionsLocked() {
 	}
 }
 
-// enrolFloorClaimsLocked treats a restored drain's persisted Started set as a FLOOR, and
-// adds the claims that set could not have carried.
-//
-// The defect it closes: after an adoption the consumer is ordinary, so a delivery it starts
-// is tracked by the ordinary in-flight machinery and nothing adds it to the retained drain's
-// claims. On the next resume the drain does not claim that sequence, the callback's
-// unclaimed arm acks the SOURCE away on an interest-retained stream, and the recovered
-// register is installed holding its identifier with no future delivery that could ever
-// discharge it. The message is destroyed and the identifier is held for the life of the
-// session.
-//
-// What licenses adding a claim is issue #76's durable discriminator, not an inference: a
-// possibly-attempted entry may have reached the client, so the delivery is owed, while a
-// proven-unsent one demonstrably was not and adds nothing. That is the same classification
-// staging applies, through the same function — recovery only READS it, because it is
-// reconstructing obligations rather than changing live delivery ownership, so it performs
-// none of the cancel or withdraw side effects.
-//
-// Keyed on the INSTALLED source mapping, never on the register scan. RECOVERY's own
-// possibly-attempted reservation over a source it routed COMPLETE is retained with no
-// mapping, and enrolling it would manufacture a claim for a payload that can never be
-// delivered again; walking cpending is what keeps those out without a second exclusion
-// rule to keep in step.
-//
-// TWO shapes are exceptions and both are deliberate. The LIVE resume reap reserves the
-// same classification but KEEPS the mapping, because unlike recovery it runs after source
-// interest exists, and a callback already holding that payload would otherwise be given a
-// SECOND identifier for one source (issue #102). Recovery's own reservation over a source it
-// routed LOST keeps its mapping for the same reason: a completed consumer lookup does not
-// retract a payload already dispatched. So this pass can enrol a vanished source from
-// either. That
-// is why it runs before recoverDrains — see the call site — which gives such a claim a
-// pruning OPPORTUNITY in the same resume. Not a guarantee: that pass skips a
-// barrier-unresolved durable, retains a claim on an indeterminate lookup, and restores what
-// it staged when the save definitely fails. A claim staged by a LIVE UNSUBSCRIBE after the
-// reap has no opportunity at all before the next resume.
-//
-// Runs after the apply phase and before any drain can deliver — a record-restored drain has
-// no delivery subscription until restoreDrains installs one — so nothing observes a
-// half-built claim set.
-//
-// sess.mu must be held.
-func (sess *mqttSession) enrolFloorClaimsLocked(recovery ...*mqttDisposal) {
-	for _, d := range sess.drains {
-		if d == nil || d.cc == nil || d.retired {
-			continue
-		}
-		for sseq, pi := range sess.cpending.entries(d.cc.Durable) {
-			if st := d.seqs[sseq]; st != nil {
-				continue // already claimed, or already accounted for: annotation is not enrolment
-			}
-			ack, eligible, _ := sess.drainClaimEligibleLocked(pi, recovery...)
-			if !eligible || ack.kind == mqttPendingFast {
-				continue // a fast allocation is the checkpoint's, never a drain claim
-			}
-			if sess.drainClaimDispositionLocked(ack) != drainClaimEnrol {
-				continue
-			}
-			if d.seqs == nil {
-				d.seqs = make(map[uint64]*drainSeq, 1)
-			}
-			// Built from the ENTRY's own identity rather than from the annotation pass,
-			// which runs before the marker classification and whose view is therefore the
-			// wrong one to enrol on.
-			d.seqs[sseq] = &drainSeq{
-				claimed: true, pi: pi, ack: ack.jsAckSubject,
-			}
-			for _, w := range recovery {
-				if sess.disposalCurrentLocked(w) && w.key.pi == pi &&
-					w.recovery.drain == d {
-					w.recovery.floor = d.seqs[sseq]
-				}
-			}
-		}
-	}
-}
-
 // reclassifyReactivatedDrainsLocked completes the sequence-level transition for the drains a
 // SUBSCRIBE rollback has just handed their durables back.
 //
-// The snapshot is shallow, so the object restored is the PRE-ADOPTION drain: it claims
-// nothing the ordinary consumer started after the adoption, and from the restoration onward
-// that drain is live and its callback will meet those deliveries. Three dispositions, the
-// same three staging applies and through the same classification, because it is the same
-// protocol fact:
-//
-//   - ENROL, so the drain claims a delivery it owes and does not ack it away;
-//   - CANCEL, and this half is what a "skip" would have got wrong: a callback parked in
-//     runInflightAdmission confirms against the pending ENTRY's identity, not against drain
-//     membership, so leaving the entry in place lets it transmit a sequence the reactivated
-//     drain does not claim. Recording only the nonce verdict is not enough either — the
-//     entry has to go;
-//   - WITHDRAW, returned to the caller rather than parked on d.withdrawn, because
-//     commitDrains collects that field from STAGED drains only and a snapshot-restored drain
-//     is not staged. The caller settles them on its save's classified outcome.
+// The snapshot is shallow, so the object restored is the PRE-ADOPTION drain, and the ordinary
+// consumer may have allocated deliveries since. Staging's rule applies to them, because it is the same
+// protocol fact: one proven unsent is withdrawn, with a marker so that a freed slot can NAK it
+// forward, and one that may have been sent stands as the checkpoint's and keeps the drain.
 //
 // sess.mu must be held.
-func (sess *mqttSession) reclassifyReactivatedDrainsLocked(durables []string, lic mqttDestroyLicence) []mqttVoidedReg {
-	var withdrawn []mqttVoidedReg
+func (sess *mqttSession) reclassifyReactivatedDrainsLocked(durables []string) {
 	for _, dur := range durables {
 		d := sess.drainByDur[dur]
 		if d == nil || d.cc == nil || d.retired {
@@ -1074,113 +365,29 @@ func (sess *mqttSession) reclassifyReactivatedDrainsLocked(durables []string, li
 		}
 		cancelled := map[mqttDeferredKey]string{}
 		for sseq, pi := range sess.cpending.entries(dur) {
-			if st := d.seqs[sseq]; st != nil {
-				continue
-			}
-			ack, eligible, _ := sess.drainClaimEligibleLocked(pi)
-			if !eligible {
-				continue
-			}
-			if ack.kind == mqttPendingFast {
-				if d.seqs == nil {
-					d.seqs = make(map[uint64]*drainSeq, 1)
-				}
-				sess.drainFastEntryLocked(d, cancelled, dur, sseq, pi, ack)
-				continue
-			}
-			switch sess.drainClaimDispositionLocked(ack) {
-			case drainClaimCancel:
-				if !sess.cancelRegPendingLocked(ack, lic) {
-					continue // not this connection's decision any more (issue #107 7b)
-				}
-				cancelled[mqttDeferredKey{dur, sseq}] = ack.jsAckSubject
-				// The adoption path's twin of the staging site above, and it owes the same
-				// handoff for the same reason (issue #100).
-				sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), ack.regNonce)
-				sess.untrackPublishEntry(pi, mqttUntrackUnanswered) // a pending store: no binding
-			case drainClaimWithdraw:
-				if !sess.stageVoidVerdictLocked(lic, ack.regNonce) {
-					continue
-				}
-				cancelled[mqttDeferredKey{dur, sseq}] = ack.jsAckSubject
-				withdrawn = append(withdrawn, mqttVoidedReg{
-					seq: ack.regSeq, nonce: ack.regNonce, pi: pi, dur: dur, sseq: sseq,
-				})
-				sess.excludeIdentifierLocked(pi, sess.inflightSubjectLocked(pi), ack.regNonce)
-				sess.untrackPublishEntry(pi, mqttUntrackUnanswered) // marker standing: no binding
-			default:
-				if d.seqs == nil {
-					d.seqs = make(map[uint64]*drainSeq, 1)
-				}
-				d.seqs[sseq] = &drainSeq{
-					claimed: true, pi: pi, ack: ack.jsAckSubject,
-				}
+			if ack := sess.pendingPublish[pi]; ack != nil && ack.kind == mqttPendingFast {
+				sess.drainFastEntryLocked(cancelled, dur, sseq, pi, ack)
 			}
 		}
-		// The withheld markers, so a freed slot can NAK a delivery that does eventually go
-		// out forward. Same rule and same reason as staging's.
 		for k, ackSubject := range cancelled {
 			sess.recordWithheldAttemptLocked(k.jsDur, k.sseq, ackSubject, mqttOfferOrigin{})
 		}
 	}
-	return withdrawn
 }
 
-// drainFastEntryLocked is how EVERY drain claim producer (UNSUBSCRIBE staging, a rolled-back
-// adoption's reclassification) takes a fast allocation (qos1_fast.go): proven unsent is withdrawn
-// with nothing durable to void; otherwise it is NOT claimed. A drain record never names a fast
-// delivery: the QoS 1 checkpoint owns it, and the drain over its durable is restricted while fast
-// state names it (fastHeldDurableLocked), so its re-offer resends through the standing entry.
+// drainFastEntryLocked is how a drain's making (UNSUBSCRIBE staging, a rolled-back adoption's
+// reclassification) takes a fast allocation (qos1_fast.go): proven unsent it is withdrawn, with nothing
+// durable to void, and recorded in cancelled; otherwise it stays as it is. The QoS 1 checkpoint owns
+// it, and the drain over its durable is restricted while fast state names it (fastHeldDurableLocked),
+// so its re-offer resends through the standing entry.
 //
 // sess.mu must be held.
-func (sess *mqttSession) drainFastEntryLocked(d *mqttDrain, cancelled map[mqttDeferredKey]string, dur string,
+func (sess *mqttSession) drainFastEntryLocked(cancelled map[mqttDeferredKey]string, dur string,
 	sseq uint64, pi uint16, ack *mqttPending) {
 	if sess.provenUnsentReleasableLocked(ack) {
 		cancelled[mqttDeferredKey{dur, sseq}] = ack.jsAckSubject
 		sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 	}
-}
-
-// stageIncompleteLocked stages an EMPTY drain for the one case that is neither "staged" nor
-// "nothing owed": no demonstrated claim, completeness unknown.
-//
-// It adds no mechanism. The record builder already names an empty drain, because omission is
-// owned by the retirement transition rather than by the claim count — so the durable stays
-// referenced and no sibling sweep can take it. And the restriction that made this path fire
-// already suppresses this drain's unclaimed acks and its retirement, so nothing acts on the
-// empty claim set either. The next resume, with the identifier space reconstructed, enrols
-// the real claims through the recovery floor or retires the drain through its owned
-// transition.
-//
-// Reported as STAGED to the caller, which is what stops the destructive teardown: the
-// membership removal persists alongside this drain in one record, exactly as it does for an
-// ordinary staged one (I4).
-//
-// sess.mu must be held.
-func (sess *mqttSession) stageIncompleteLocked(sid string, cc *ConsumerConfig, sub *subscription) bool {
-	d := &mqttDrain{
-		cc:      cc,
-		staged:  true,
-		charged: sess.consCharged[cc.Durable] > 0,
-		seqs:    make(map[uint64]*drainSeq),
-	}
-	d.subject = mqttDrainFilterSubject(cc)
-	if sub != nil && sub.mqtt != nil {
-		d.qos = sub.mqtt.qos
-		d.noLocal = sub.mqtt.noLocal
-		d.rap = sub.mqtt.retainAsPublished
-		d.subID = sub.mqtt.subID
-	}
-	if sess.drains == nil {
-		sess.drains = make(map[string]*mqttDrain)
-	}
-	if sess.drainByDur == nil {
-		sess.drainByDur = make(map[string]*mqttDrain)
-	}
-	sess.drains[sid] = d
-	sess.drainByDur[cc.Durable] = d
-	delete(sess.cons, sid)
-	return true
 }
 
 // commitDrains marks every staged drain committed, after the packet's save has
@@ -1193,7 +400,7 @@ func (sess *mqttSession) stageIncompleteLocked(sid string, cc *ConsumerConfig, s
 // staged set is always exactly the calling packet's.
 //
 // sess.mu must be held.
-func (sess *mqttSession) commitDrains() (withdrawn []mqttVoidedReg) {
+func (sess *mqttSession) commitDrains() {
 	for _, d := range sess.drains {
 		if !d.staged {
 			continue
@@ -1202,24 +409,19 @@ func (sess *mqttSession) commitDrains() (withdrawn []mqttVoidedReg) {
 		if d.cc != nil {
 			sess.withdrawWindowLocked(d.cc.Durable)
 		}
-		// The withdrawn never-transmitted pairs are the caller's to delete now that the
-		// verdicts naming them are durable in this packet's record (N-7.7).
-		withdrawn = append(withdrawn, d.withdrawn...)
-		d.withdrawn = nil
 		// The teardown is committed, so the staging these markers serve is settled and
 		// they have nothing left to NAK forward; they would otherwise linger. Only
 		// a rollback keeps them.
 		//
 		// Deliberately NOT "the consumer is gone and nothing will re-offer them": this drain
 		// KEEPS its consumer, which is the whole point of draining, and an unacknowledged
-		// withheld sequence can still be re-offered — the delivery callback's unclaimed arm
+		// withheld sequence can still be re-offered — the delivery callback's drain arm
 		// acknowledges it there. What ends is the marker's purpose, not the re-offer.
 		for k := range d.cancelled {
 			sess.dropMarkerLocked(k)
 		}
 		d.cancelled = nil
 	}
-	return withdrawn
 }
 
 // rollbackStagedDrains undoes staging when the packet's save failed: the drains
@@ -1235,16 +437,6 @@ func (sess *mqttSession) rollbackStagedDrains() {
 	for sid, d := range sess.drains {
 		if !d.staged {
 			continue
-		}
-		// Nothing was persisted, so the withdrawn entries' verdicts go back too; their
-		// pairs still stand and the source's next offer takes them over at its store.
-		if len(d.withdrawn) > 0 {
-			nonces := make([]string, 0, len(d.withdrawn))
-			for _, w := range d.withdrawn {
-				nonces = append(nonces, w.nonce)
-			}
-			sess.unvoidRegNoncesLocked(nonces)
-			d.withdrawn = nil
 		}
 		delete(sess.drains, sid)
 		delete(sess.drainByDur, d.cc.Durable)
@@ -1308,8 +500,8 @@ func (sess *mqttSession) restoreDrainLocked(sid string, d *mqttDrain) {
 	// Terminal retirement, refused at the door. DEFENSIVE, and labelled so rather than
 	// presented as a live route: no production schedule reaches here with a retired object
 	// today — the fork-repair and record-restore callers all mint fresh objects through
-	// mqttDrainFromPersisted, and undoPlans restores only when p.sid is non-empty, which
-	// dropDrainLocked returns empty for an already-retired object. The guard is here
+	// mqttDrainFromPersisted, and recoverDrains restores under the sid dropDrainLocked
+	// returned, which is empty for an already-retired object. The guard is here
 	// because this is the package's only re-insertion of an EXISTING drain object into both
 	// maps, and a terminal invariant belongs at that one door. (stageDrain writes both maps
 	// too, but for a freshly staged drain built from a live consumer, which can never be a
@@ -1328,716 +520,8 @@ func (sess *mqttSession) restoreDrainLocked(sid string, d *mqttDrain) {
 }
 
 // ---------------------------------------------------------------------------
-// Completion (I1: persist before ack)
+// Retirement
 // ---------------------------------------------------------------------------
-
-// drainOwnsSource reports whether a drain owns removed's source delivery — the question the
-// PUBACK path asks to decide whether the drain's finalize, and not the handler, completes it —
-// without finalizing anything.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) drainOwnsSource(removed *mqttPending) bool {
-	if removed == nil || removed.jsDur == _EMPTY_ {
-		return false
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	return sess.drainByDur[removed.jsDur] != nil
-}
-
-// drainReleaseRequestFor returns a COPY of the persisted release request one drained
-// sequence carries, or nil. A copy, because the caller compares against it across JetStream
-// round trips and must not see a concurrent retirement mutate it underneath.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) drainReleaseRequestFor(jsDur string, sseq uint64) *mqttPersistedDrainRelease {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	st := sess.drainSeqLocked(jsDur, sseq)
-	if st == nil || st.rel == nil {
-		return nil
-	}
-	cp := *st.rel
-	return &cp
-}
-
-// retireDrainReleaseRequest retires EXACTLY the request old names, and nothing newer.
-//
-// A superseded request discharges only itself. It is compared field by field before it is
-// cleared, so a retirement racing a later attempt that recorded a NEWER request cannot erase
-// that one — the newer request is a different obligation and it stands. The in-memory clear
-// is persisted by the finalize's own save, which serializes the entry without it; until that
-// save lands a crash leaves the old request, and the next pass retires it again on the same
-// comparison.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) retireDrainReleaseRequest(jsDur string, sseq uint64, old *mqttPersistedDrainRelease) {
-	if old == nil {
-		return
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	st := sess.drainSeqLocked(jsDur, sseq)
-	if st == nil || st.rel == nil {
-		return
-	}
-	if st.rel.Subject == old.Subject && st.rel.Nonce == old.Nonce && st.rel.Acq == old.Acq {
-		st.rel = nil
-	}
-}
-
-// recordDrainReleaseRequest persists the POSITIVE, identity-bound record that this
-// drained delivery has release work outstanding against one exact exchange, and CONFIRMS
-// the save before returning true (L4, issue #100).
-//
-// It captures the target from the slot ITSELF rather than from anything remembered: the
-// subject the identifier names, and the nonce and transmission counter the occupant
-// currently carries. The drain remembers no register sequence: a remembered one may never
-// select or authorize a deletion (issue #38).
-//
-// AN AMBIGUOUS SAVE RETAINS THE REQUEST, and the retry may never RECAPTURE the identity.
-// It re-attempts the originally captured target even if the slot has since moved, because
-// recapturing would silently convert an unresolved old request into a fresh request
-// against a stranger's exchange. A moved target is settled by supersession, not by
-// re-aiming.
-//
-// Returns false when nothing durable was recorded, which withholds the whole finalize.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) recordDrainReleaseRequest(c *client, jsDur string, sseq uint64,
-	subject string, cur *mqttInflightRecord) bool {
-
-	if subject == _EMPTY_ || cur == nil {
-		return false
-	}
-	sess.mu.Lock()
-	d := sess.drainForDurableLocked(jsDur)
-	if d == nil || d.seqs[sseq] == nil {
-		// NOT A DRAINED DELIVERY. This release has no drain entry to carry a request on,
-		// so there is no claim for a crash to leave inconsistent with it: the whole
-		// hazard L4 addresses is the gap between a persisted CLAIM and the register the
-		// claim's owner is releasing. Nothing to record, and nothing to withhold for.
-		sess.mu.Unlock()
-		return true
-	}
-	if sess.jsa == nil {
-		// NO RECORD LAYER AT ALL, so this drain's claim was never persisted either.
-		// Same reasoning as above: the request protects the consistency between a
-		// persisted claim and the register, and with nothing persisted there is no
-		// inconsistency a crash could produce.
-		sess.mu.Unlock()
-		return true
-	}
-	if existing := d.seqs[sseq].rel; existing.valid() {
-		// ALREADY RECORDED by an earlier attempt of this same finalize. The captured
-		// target stands; re-deriving it here is the recapture the retry rule forbids.
-		sess.mu.Unlock()
-		return true
-	}
-	sess.mu.Unlock()
-
-	req := &mqttPersistedDrainRelease{Subject: subject, Nonce: cur.Nonce, Acq: cur.Acq}
-	tok, ok := sess.tryBeginRecordTx()
-	if !ok {
-		return false // the fence is unavailable; the redelivery retries
-	}
-	resolve := false
-	defer func() {
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		if resolve {
-			// AFTER THE FENCE IS RELEASED, never inside it: resolution takes the fence for
-			// the whole decide-clear-reconcile transition, so an attempt from within this
-			// transaction is refused outright. Without this the uncertainty this save
-			// created has no continuation of its own — every later save on the session is
-			// refused while it stands, and the drain's completion waits behind it.
-			sess.resolveUncertainNow(c)
-		}
-	}()
-	sess.mu.Lock()
-	st := d.seqs[sseq]
-	if st == nil || sess.drainForDurableLocked(jsDur) != d {
-		sess.mu.Unlock()
-		return false
-	}
-	st.rel = req
-	st.attempt++
-	req.Attempt = st.attempt
-	sess.mu.Unlock()
-	// CLASSIFIED, because the three outcomes owe three different things and collapsing
-	// them into "err != nil" cost this path its continuation entirely.
-	outcome, err := sess.saveClassified(tok)
-	switch outcome {
-	case saveLanded:
-		return true
-	case saveDefinitelyFailed:
-		// NOTHING WAS STORED. The in-memory request is withdrawn rather than left
-		// standing: an unconfirmed request would block this drain's retirement and its
-		// acknowledgement on a record nothing can see.
-		sess.mu.Lock()
-		if cur := d.seqs[sseq]; cur != nil && cur.rel == req {
-			cur.rel = nil
-		}
-		sess.mu.Unlock()
-	case saveMaybeLanded:
-		// THE REQUEST MAY BE DURABLE, so it is KEPT — withdrawing it would leave the
-		// record claiming an obligation this object no longer knows about, which is the
-		// exact inconsistency L4 exists to prevent.
-		//
-		// And the withheld half gets the same continuation the removal's own uncertain
-		// save uses: when the resolver PROVES the write landed, the finalize is
-		// re-attempted at once. Without it the completion waits on a timer for an event
-		// that has already happened, which is what made a fixture see a settled write
-		// beside a claim still standing.
-		sess.retainOnLanded(func(recordTx) {
-			// Scheduled rather than run here: this continuation executes INSIDE the
-			// resolver's transaction, and a finalize opens its own.
-			sess.scheduleDrainFinalizeRetryIn(c, jsDur, sseq, sess.drainAckSubject(jsDur, sseq),
-				mqttDrainFinalizePromptDelay)
-		})
-	}
-	if err != nil {
-		mqttWarnf(c, "MQTT: could not record the release request for drained sequence %d of "+
-			"client %q: %v", sseq, sess.id, err)
-		resolve = outcome == saveMaybeLanded
-		return false
-	}
-	return true
-}
-
-// mqttDrainFinalizePromptDelay is the delay used when the event the completion was waiting
-// for has ALREADY happened and the only reason not to act inline is that the caller holds
-// the record transaction a finalize needs.
-const mqttDrainFinalizePromptDelay = 5 * time.Millisecond
-
-// drainAckSubject returns the JetStream ack subject currently outstanding for one drained
-// sequence, or empty.
-func (sess *mqttSession) drainAckSubject(jsDur string, sseq uint64) string {
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if st := sess.drainSeqLocked(jsDur, sseq); st != nil {
-		return st.ack
-	}
-	return _EMPTY_
-}
-
-// scheduleDrainFinalizeRetry gives a WITHHELD drain completion the continuation it
-// otherwise has none of.
-//
-// Every other withholding arm in finalizeDrainDelivery is paced by a redelivery, and that
-// is a real clock for them: they are reached while the delivery is still outstanding. The
-// completion path is different — it runs on the client's PUBACK or PUBCOMP, and the client
-// sends exactly one. So a register release that could not be resolved, or a release
-// REQUEST whose save was uncertain, leaves the claim standing, the source unacked and every
-// later save on the session refused, with nothing to try again.
-//
-// AN UNRESOLVED WRITE IS RESOLVED FIRST. The commonest cause of a withheld completion is
-// the session's own record write being in an unknown state, and while it stands no save can
-// succeed — so re-attempting the finalize without resolving it first would fail identically
-// every time.
-//
-// UNLIMITED ATTEMPTS WITH A CAPPED DELAY, shutdown-gated, and it stops the moment the work
-// is DONE rather than on a budget: an entry that is gone, or no longer claimed and carrying
-// no outstanding release request, owes nothing further.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) scheduleDrainFinalizeRetry(c *client, jsDur string, sseq uint64, ackSubject string) {
-	sess.scheduleDrainFinalizeRetryIn(c, jsDur, sseq, ackSubject, mqttActionReconcileDelay)
-}
-
-// scheduleDrainFinalizeRetryIn is scheduleDrainFinalizeRetry with an explicit delay.
-func (sess *mqttSession) scheduleDrainFinalizeRetryIn(c *client, jsDur string, sseq uint64,
-	ackSubject string, delay time.Duration) {
-
-	if jsDur == _EMPTY_ || sseq == 0 {
-		return
-	}
-	sess.mu.Lock()
-	d := sess.drainForDurableLocked(jsDur)
-	st := (*drainSeq)(nil)
-	if d != nil {
-		st = d.seqs[sseq]
-	}
-	if st == nil || st.finalizeRetry {
-		// Nothing outstanding, or a chain is already running for this sequence.
-		sess.mu.Unlock()
-		return
-	}
-	st.finalizeRetry = true
-	gen := sess.gen
-	sess.mu.Unlock()
-	var srv *Server
-	if c != nil {
-		srv = c.srv
-	}
-	if srv == nil || !srv.admitWillWorker() {
-		// Shutting down. The claim is durable, so the next resume re-derives the
-		// obligation from the record; releasing the in-memory latch keeps a later attempt
-		// on this object from being refused as a duplicate chain.
-		sess.mu.Lock()
-		if st := sess.drainSeqLocked(jsDur, sseq); st != nil {
-			st.finalizeRetry = false
-		}
-		sess.mu.Unlock()
-		return
-	}
-	time.AfterFunc(delay, func() {
-		defer srv.willWorkerWG.Done()
-		sess.mu.Lock()
-		st := sess.drainSeqLocked(jsDur, sseq)
-		stop := st == nil || sess.gen != gen
-		if st != nil {
-			st.finalizeRetry = false
-		}
-		if st != nil && !st.claimed && st.rel == nil {
-			stop = true
-		}
-		sess.mu.Unlock()
-		if stop {
-			return
-		}
-		if sess.isSeqUncertain() {
-			sess.resolveUncertainNow(c)
-		}
-		if !sess.finalizeDrainDelivery(c, jsDur, sseq, ackSubject) {
-			// Not this durable's delivery any more; nothing is owed.
-			return
-		}
-		sess.mu.Lock()
-		st = sess.drainSeqLocked(jsDur, sseq)
-		again := st != nil && (st.claimed || st.rel != nil)
-		sess.mu.Unlock()
-		if again {
-			sess.scheduleDrainFinalizeRetry(c, jsDur, sseq, ackSubject)
-		}
-	})
-}
-
-// drainForDurableLocked finds a drain by its durable, falling back to the sid map when the
-// delivery index does not hold it.
-//
-// drainByDur is the DELIVERY path's index, and restoreDrains removes the entry when the
-// subscription cannot be created — a drain whose consumer is gone has no delivery path and
-// belongs out of it. Its RELEASE obligations do not go away with its deliveries, though: a
-// persisted request names a register that may still be holding an identifier the client owns,
-// and the settlement has to reach it (L4; holistic review round 3, finding 2).
-//
-// sess.mu must be held.
-func (sess *mqttSession) drainForDurableLocked(jsDur string) *mqttDrain {
-	if d := sess.drainByDur[jsDur]; d != nil {
-		return d
-	}
-	for _, d := range sess.drains {
-		if d != nil && d.cc != nil && d.cc.Durable == jsDur {
-			return d
-		}
-	}
-	return nil
-}
-
-// enrolRecoveredDrainReleases gives every RECOVERED release request a clock (L4, issue #100;
-// holistic review round 3, finding 2).
-//
-// A persisted request is an obligation to the CLIENT's identifier, which is why recovery counts
-// it as owed and prunes neither its claim nor its drain. But every event that drives a finalize
-// is source-side — a redelivery, a PUBREL correlation, or an in-memory retry chain a restart
-// loses — so an expired source or a deleted consumer leaves the obligation with nothing to
-// settle it, and the drain stays outstanding for the life of the session while storage is
-// healthy and no token is live.
-//
-// Session lock NOT held on entry.
-func (sess *mqttSession) enrolRecoveredDrainReleases(c *client) {
-	type owedRelease struct {
-		dur  string
-		sseq uint64
-		ack  string
-	}
-	var work []owedRelease
-	sess.mu.Lock()
-	for _, d := range sess.drains {
-		if d == nil || d.cc == nil {
-			continue
-		}
-		for sseq, st := range d.seqs {
-			if st != nil && st.rel.valid() {
-				work = append(work, owedRelease{dur: d.cc.Durable, sseq: sseq, ack: st.ack})
-			}
-		}
-	}
-	sess.mu.Unlock()
-	for _, w := range work {
-		sess.scheduleDrainFinalizeRetryIn(c, w.dur, w.sseq, w.ack, mqttDrainFinalizePromptDelay)
-	}
-}
-
-// drainSeqLocked returns the in-memory drain entry for one source sequence, or nil.
-//
-// Session lock HELD on entry.
-func (sess *mqttSession) drainSeqLocked(jsDur string, sseq uint64) *drainSeq {
-	d := sess.drainForDurableLocked(jsDur)
-	if d == nil {
-		return nil
-	}
-	return d.seqs[sseq]
-}
-
-// finalizeDrainDelivery is the SINGLE ack gate for a claimed sequence: it clears
-// the claim, persists that, and only then acks JetStream. There is no bare
-// sendAck on a claimed sequence anywhere.
-//
-// handled=false means this durable is not draining, so the caller acks normally.
-//
-// A refused fence or a failed save restores the claim and acks NOTHING — the
-// message stays pending and is redelivered, which is the whole point: the ack must
-// never outrun the record. The off-readLoop fence form is used deliberately, so a
-// finalizer can neither block the readLoop nor observe a half-applied transaction.
-//
-// No lock held on entry.
-func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uint64, ackSubject string) (handled bool) {
-	// The deciding connection's entitlement, read before any session lock: a removal this
-	// transaction marks is that connection's decision (issue #107 7c-lc).
-	removalEnt, _ := c.outboundEntitlement()
-	sess.mu.Lock()
-	d := sess.drainForDurableLocked(jsDur)
-	if d == nil {
-		sess.mu.Unlock()
-		return false
-	}
-	st := d.seqs[sseq]
-	if st == nil || !st.claimed {
-		// Already finalized — but only ack if that removal is DURABLE. An
-		// unconfirmed one may not be in the record at all, and acking would then
-		// destroy a message nothing claims (I1). Leave it pending instead; the
-		// readback resolves the sequence and AckWait re-offers it.
-		//
-		// AN OUTSTANDING RELEASE WITHHOLDS THE ACKNOWLEDGEMENT TOO (L4, issue #100). An
-		// unclaimed entry reads as finalized here, and acknowledging on that basis
-		// destroys the delivery while this drain still owes release work against a
-		// named exchange — the obligation would survive only in a record nothing
-		// redelivers to. The delivery stays pending and its redelivery is what drives
-		// the release to settlement.
-		if st != nil && st.rel.valid() {
-			sess.mu.Unlock()
-			return true
-		}
-		unconfirmed := st != nil && st.unclaimUnconfirmed
-		sess.mu.Unlock()
-		if unconfirmed {
-			// This delivery IS a retry clock, and it may be the ONLY recurring event on
-			// the session. Retry the readback here or such a drain may never resolve.
-			sess.resolveUncertainNow(c)
-			return true
-		}
-		if ackSubject != _EMPTY_ {
-			_, _ = sess.submitSourceAck(ackSubject, false, nil)
-		}
-		return true
-	}
-	if ackSubject != _EMPTY_ {
-		st.ack = ackSubject
-	}
-	ack := st.ack
-	sess.mu.Unlock()
-
-	// Release this delivery's in-flight register FIRST, and confirm it. The drain owns
-	// that register from staging (stageDrain) until here, because the ordinary
-	// terminal-path delete cannot run for a drained QoS 2 source: its claim is held until
-	// the PUBREL is proven, so nothing else reaches this point. Left behind, the register
-	// outlives the drain consumer that finishDrainIfEmpty deletes below, and the next
-	// resume — finding a register whose consumer is gone, which is deliberately NOT read
-	// as "complete" — reserves its identifier for the life of the session. Under a Receive
-	// Maximum of 1 that stops the session receiving anything at all.
-	//
-	// Before the claim removal, the source ack and the PUBREL forward, for the reason every
-	// ordering here has: an unconfirmed delete followed by a completed exchange is exactly
-	// the state that leaves a phantom behind. A failure withholds the whole finalize, so
-	// the next redelivery retries it — nothing is acked and nothing is lost.
-	// Addressed by SUBJECT, never by a remembered sequence (issue #38).
-	//
-	// A remembered register sequence used to address this delete directly, and that was the
-	// defect: the store path's replacement branch rewrites a register for the same
-	// (Dur, Seq) at a NEW sequence, and after the stream is recreated the recorded
-	// sequence names an unrelated register belonging to another session. Deleting there
-	// destroyed it — which issue #70's table had already recorded, assigning the
-	// consequence to "that mechanism's owner", i.e. here.
-	//
-	// The subject is derived from this delivery's own packet identifier, which the record
-	// persists for every started entry, so the drain persists no register sequence at all
-	// (issue #71).
-	//
-	// A MISMATCH is not a failure. It means the occupant belongs to another exchange —
-	// commonly a later one on the same identifier — so it is preserved and this drain has
-	// nothing to release. Only an unreadable or indeterminate occupant withholds the
-	// finalize, on the same reasoning every ordering here has: an unconfirmed disposal
-	// followed by a completed exchange is what leaves a phantom behind.
-	// The register release is gated on the regAmbiguous OBSERVATION, never on the absence
-	// of a remembered register: issue #38's review found a nonzero-sequence guard skipping
-	// classification for exactly the ambiguous duplicate-register case.
-	// Captured inside the release block below and re-checked after the fence, so they are
-	// declared here. capturedIdentity is false only when there is no account manager and
-	// hence no register to release; the drain-currency half of the second check still runs.
-	var capIDHash, capGen string
-	capturedIdentity := false
-	if sess.asm != nil {
-		// The one seam in the pre-release window; see testDrainBeforeRegisterRelease.
-		sess.asm.mu.RLock()
-		beforeRelease := sess.asm.testDrainBeforeRegisterRelease
-		sess.asm.mu.RUnlock()
-		if beforeRelease != nil {
-			beforeRelease()
-		}
-		// The incarnation identity is captured in the SAME critical section that proves
-		// this drain is still the session's, and holistic review round 23 found the
-		// defect that makes both halves necessary. This function captures d and st at
-		// its head, unlocks, and does JetStream work; a concurrent clear() nils
-		// drainByDur, RE-MINTS the generation, and resets last_pi to 0 so a reused
-		// object reallocates the same low identifiers. Reading sess.gen here without
-		// re-proving the drain therefore pairs the OLD delivery's packet identifier with
-		// the NEW generation — and releaseInflightRegisterByIdentity matches on
-		// (subject, durable, source sequence), where shared group durables are named
-		// deterministically. The fresh incarnation's register is then a full match and
-		// gets deleted while its client may still hold that identifier. The record fence
-		// below cannot prevent it: the release happens first.
-		sess.mu.Lock()
-		current := sess.drainForDurableLocked(jsDur) == d && d.seqs[sseq] == st
-		idHash, gen, pi, ambiguous := sess.idHash, sess.gen, uint16(0), false
-		pastPubRec := false
-		if cur := d.seqs[sseq]; cur != nil {
-			pi, ambiguous = cur.pi, cur.regAmbiguous || cur.ownerUnusable
-			// A recorded intent is the durable fact that this exchange is past PUBREC and
-			// owes a PUBREL, so its in-flight register is now the owner SLOT and owns the
-			// exchange for its whole life (§10.5). Releasing it here — as this path did
-			// before — leaves the recreated PUBREL naming a slot admission can no longer
-			// find, which fail-closes forever: the exact stranding the two upstream drain
-			// tests reproduce. The slot is released once, at PUBCOMP terminal cleanup,
-			// addressed through the identifier the record persists.
-			pastPubRec = cur.intent
-		}
-		sess.mu.Unlock()
-		capIDHash, capGen, capturedIdentity = idHash, gen, true
-		if !current {
-			// This object was cleared and possibly reused while we were off-lock, so the
-			// captured drain is a retired incarnation's. Same disposition as finding no
-			// drain at all on entry: nothing here is ours to finalize.
-			return false
-		}
-		switch {
-		case ambiguous:
-			// Two or more registers name this one delivery on different identifiers, and
-			// a stream sequence orders the writes rather than the sends, so which one the
-			// client holds is unknowable. Releasing either could free an identifier the
-			// client is holding; completing without releasing either strands both. So
-			// neither: this delivery does not finalize.
-			mqttWarnf(c, "MQTT: withholding the completion of drained sequence %d for client %q: "+
-				"more than one in-flight register names it, so none may be released", sseq, sess.id)
-			return true
-		case pi == 0:
-			// No identifier was allocated for this delivery, so no register was ever written
-			// for it. Nothing to release, and nothing to withhold for.
-		case pastPubRec:
-			// §10.5: a past-PUBREC exchange's register is the owner slot and is NOT
-			// released here. The phase gate independently refuses its deletion in every
-			// past-PUBREC state, so this is enforced, not merely chosen. The claim/intent
-			// removal below still runs (I10), the source is acknowledged, and the PUBREL
-			// forwards; PUBCOMP terminal cleanup performs the one release.
-		case idHash == _EMPTY_ || gen == _EMPTY_:
-			// A real session always carries both. Withhold rather than fall back to
-			// addressing by a remembered sequence: falling back IS the defect.
-			mqttWarnf(c, "MQTT: withholding the completion of drained sequence %d for client %q: "+
-				"its in-flight register cannot be named (idHash=%q gen=%q)", sseq, sess.id, idHash, gen)
-			return true
-		default:
-			// Addressed by the identifier. Pinned on the production path
-			// by TestFinalizeDrainDeliveryAddressesByPacketIdentifier.
-			subject := mqttInflightSubject(idHash, gen, pi)
-			// THE POSITIVE RELEASE REQUEST is recorded INSIDE the release, from the
-			// record it has already loaded and matched (L4, issue #100). Recording it here
-			// instead would cost a second read AND open a window between capturing the
-			// target's identity and acting on it — the release would then be bound to a
-			// transmission the slot may no longer carry, which is the staleness C-I
-			// exists to refuse.
-			switch sess.asm.releaseInflightRegisterByIdentity(c, sess, subject, d.cc.Durable, sseq) {
-			case mqttInflightUndecided:
-				mqttWarnf(c, "MQTT: withholding the completion of drained sequence %d for client %q: "+
-					"its in-flight register on %q could not be resolved", sseq, sess.id, subject)
-				// AND IT IS RETRIED, because nothing else will. The comments on the
-				// fence-unavailable arms below say "retried on redelivery", and for those
-				// it is true; it is NOT true here. A finalize runs on the CLIENT'S
-				// acknowledgement, and the client acknowledges once — so a completion
-				// withheld on an unresolved register has no clock at all. Measured, not
-				// assumed: a probe on the delivery callback's drain branch counted ZERO
-				// re-entries after a withheld finalize.
-				sess.scheduleDrainFinalizeRetry(c, jsDur, sseq, ackSubject)
-				return true
-			case mqttInflightReleased, mqttInflightAlreadyGone:
-				// Released, or provably not ours. Either way this drain owes nothing
-				// further on that register, so the progress below is authorized.
-			}
-			// THE REQUEST IS NOT CONSUMED HERE. It is cleared with the claim removal, inside
-			// the transaction below, and RESTORED with it on a definite failure (holistic
-			// review round 4, finding 1). Clearing it at this point survives neither a fence
-			// refusal nor a rollback: the claim stays, the retry finds no request, binds to
-			// whatever occupies the subject — a SUCCESSOR this very call preserved — and
-			// persists a new request against it. That is the retargeting the request exists
-			// to forbid, reached through its own absence.
-		}
-	}
-
-	tok, ok := sess.tryBeginRecordTx()
-	if !ok {
-		// Fence unavailable — held, or free but reserved for an announced blocking writer
-		// (see sess_recordtx.go): stays claimed and unacked.
-		//
-		// AND IT IS RETRIED HERE, because "retried on redelivery" is not true of every
-		// caller. A finalize driven by the client's acknowledgement — and by the send
-		// settlement that acknowledgement parks — runs ONCE; two drains settling on two
-		// delivery goroutines contend for this fence, and the loser used to withhold with no
-		// clock at all, leaving its drain unretired for the life of the session. Contention
-		// clears as soon as the holder's transaction ends, so the retry is prompt.
-		sess.scheduleDrainFinalizeRetryIn(c, jsDur, sseq, ackSubject, mqttDrainFinalizePromptDelay)
-		return true
-	}
-	// Revalidated AFTER the release and AFTER the fence, which is a second window and not
-	// a repetition of the first: clear() can finish during the register round trips above,
-	// and this tryBeginRecordTx then opens legitimately against the NEW record epoch while
-	// every local below still refers to the RETIRED incarnation's st. Mutating, saving or
-	// acking on that would carry a retired delivery's decisions into a fresh session's
-	// record. The token is released and the delivery withheld rather than undone, because
-	// the register release above is already irreversible.
-	sess.mu.Lock()
-	stillOurs := sess.drainForDurableLocked(jsDur) == d && d.seqs[sseq] == st && st.claimed
-	if stillOurs && capturedIdentity {
-		stillOurs = sess.idHash == capIDHash && sess.gen == capGen
-	}
-	sess.mu.Unlock()
-	if !stillOurs {
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		mqttWarnf(c, "MQTT: withholding the completion of drained sequence %d for client %q: "+
-			"the session was cleared while its in-flight register was being released", sseq, sess.id)
-		return true
-	}
-	// AMBIGUITY IS RE-READ UNDER THE FENCE, because the read above may be older than the
-	// observation it relies on. A retry can read the flag before a resume's census apply
-	// installs it, stall in the release, and take the fence only once that resume's accept
-	// transaction has ended — and removing the claim then would finalize over a register set
-	// the session now knows is ambiguous (issue #71). The release above cannot be undone, but
-	// withholding keeps the claim and leaves the source unacknowledged, so the surviving
-	// registers stay reserved.
-	sess.mu.Lock()
-	nowAmbiguous := st.regAmbiguous || st.ownerUnusable
-	sess.mu.Unlock()
-	if nowAmbiguous {
-		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-			c.Errorf("MQTT: %v", terr)
-		}
-		mqttWarnf(c, "MQTT: withholding the completion of drained sequence %d for client %q: "+
-			"more than one in-flight register names it, so none may be released", sseq, sess.id)
-		return true
-	}
-	// The guard goes on WITH the mutation, not after the save. A delivery callback
-	// can run at any point during the save, and would
-	// otherwise observe claimed=false with no guard set — reading a removal whose
-	// outcome is not yet known as durable, and acking or forwarding on it.
-	sess.mu.Lock()
-	st.claimed = false
-	st.unclaimUnconfirmed = true
-	// The settled request is omitted by THIS save, the one that removes the claim, and put
-	// back by the rollback below: the identity a retry binds to may not change while the
-	// removal is unproven.
-	omittedRel := st.rel
-	st.rel = nil
-	// THIS save is the one that may also omit the reference, and marking here rather than
-	// issuing a second save afterwards is what preserves the retry that already exists: a
-	// definite failure below restores the claim and the redelivery follows, whereas a later
-	// fallible save runs after the source has been acked and has no fallback at all — the
-	// already-unclaimed arm acks and returns without retrying retirement, and nothing else
-	// revisits it for the life of the connection.
-	//
-	// Eligibility, not emptiness: this attempt's own removal is discounted, every other
-	// guard is kept, and an unresolved reservation still naming this durable refuses. Where
-	// it refuses, this save simply RETAINS the empty reference and retirement is owed to the
-	// already-empty transition.
-	marked := sess.markRemovalIfEligibleLocked(d, map[uint64]bool{sseq: true}, removalEnt)
-	sess.mu.Unlock()
-
-	definiteFailure := false
-	outcome, err := sess.saveClassified(tok)
-	switch outcome {
-	case saveLanded:
-		// Proven durable: the guard comes off and the ack below is authorized.
-		sess.mu.Lock()
-		st.unclaimUnconfirmed = false
-		st.disposing = false
-		sess.mu.Unlock()
-	case saveDefinitelyFailed:
-		definiteFailure = true
-		// Nothing was stored: put the claim back — INSIDE the transaction, so no
-		// other writer can persist the removal this one is undoing — and ack
-		// nothing. The message stays pending and is redelivered.
-		sess.mu.Lock()
-		st.claimed = true
-		st.unclaimUnconfirmed = false
-		st.rel = omittedRel // the identity stands with the claim it arrived with
-		if marked {
-			// The omission did not land either, so the reference stands and the drain
-			// is fully live again — including servable, since the hold goes with it.
-			sess.clearRemovalMarkLocked(d)
-		}
-		sess.mu.Unlock()
-	case saveMaybeLanded:
-		// The removal MAY be durable, and the guard is already set. What the resolver
-		// owes is the half that was withheld for want of PROOF: clear the guard and
-		// perform the ack and the teardown. Without it a removal the resolver makes
-		// durable would stay permanently unacked and its drain never torn down.
-		sess.retainOnLanded(func(recordTx) {
-			sess.mu.Lock()
-			st.unclaimUnconfirmed = false
-			st.disposing = false
-			ackNow := st.ack
-			sess.mu.Unlock()
-			if ackNow != _EMPTY_ {
-				_, _ = sess.submitSourceAck(ackNow, false, nil)
-			}
-			sess.finishDrainIfEmptyInTx(c, d)
-		})
-	}
-	if terr := sess.endRecordTx(tok); terr != nil && c != nil {
-		c.Errorf("MQTT: %v", terr)
-	}
-	if definiteFailure {
-		// AND IT IS RETRIED, after the deferred endRecordTx above releases the fence (holistic
-		// review round 5, finding 2). "The message stays pending and is redelivered" holds only
-		// while the source can still be delivered: the register is already released, so an
-		// expired source would otherwise leave this drain with a restored claim and a restored
-		// request that nothing settles — and retirement refuses while a request stands.
-		sess.scheduleDrainFinalizeRetry(c, jsDur, sseq, ack)
-	}
-	if err != nil {
-		// Nothing is acked on either failure: the ack must never outrun a removal
-		// that is not known to be durable (I1).
-		if c != nil {
-			c.Debugf("MQTT: unable to persist the completion of drained sequence %v: %v", sseq, err)
-		}
-		if outcome == saveMaybeLanded {
-			// Resolve it HERE rather than waiting for the periodic pass: an unresolved
-			// sequence is neither restored nor acked, and every further save on the
-			// session is refused meanwhile, so the sooner it settles the shorter that
-			// window is. Redeliveries retry if this attempt is refused.
-			sess.resolveUncertainNow(c)
-		}
-		return true
-	}
-
-	if ack != _EMPTY_ {
-		_, _ = sess.submitSourceAck(ack, false, nil)
-	}
-	// The last claim gone means the durable is unreferenced and may be torn down.
-	sess.finishDrainIfEmpty(c, d)
-	return true
-}
 
 // retireDrainLocked is retirement's whole no-request half: it releases the sid AND closes
 // the delivery path, both under ONE sess.mu hold, and marks the object terminally retired.
@@ -2051,18 +535,10 @@ func (sess *mqttSession) finalizeDrainDelivery(c *client, jsDur string, sseq uin
 //
 // sess.mu must be held.
 func (sess *mqttSession) retireDrainLocked(c *client, d *mqttDrain) (durable string, ok bool) {
-	// DURABLY empty. claimedCount() alone was the test, and it is not enough: it counts
-	// st.claimed only, so a sequence whose removal is still unconfirmed read as gone and
-	// retirement tore the durable down on a write whose outcome was unknown.
-	if !d.retirable() {
-		return _EMPTY_, false
-	}
 	// Ownership is proven through the SID, not through drainByDur, and that is issue #96's
 	// repair rather than a simplification. restoreDrains deletes the drainByDur entry when a
 	// delivery subscription fails to restore while sess.drains[sid] survives, so a
-	// drainByDur-keyed guard could never retire such a drain — and with the hold widened to
-	// every past-PUBREC intent, a drain nothing can retire is a sid refused for the life of
-	// the session.
+	// drainByDur-keyed guard could never retire such a drain.
 	//
 	// It is REPLACED, not removed: the guard exists to stop a stale call acting on a
 	// replacement, and scanning by durable and then requiring pointer equality still rejects
@@ -2080,8 +556,8 @@ func (sess *mqttSession) retireDrainLocked(c *client, d *mqttDrain) (durable str
 	// sub.mqtt.closed and only THEN looks the drain up, both under one acquisition of this
 	// same lock (mqttDeliverMsgCbQoS12). Setting closed here means no interleaving can
 	// observe closed==false together with an absent drain, which is the state that let such
-	// a callback fall through to ordinary PUBLISH processing and retransmit a past-PUBREC
-	// source under a fresh identifier. processUnsub alone does not reach it: it removes the
+	// a callback fall through to ordinary PUBLISH processing and send the source under a fresh
+	// identifier. processUnsub alone does not reach it: it removes the
 	// subscription from c.subs while the *subscription the callback already holds stays
 	// valid, which is why execDeferredConsumerDeleteClassified and
 	// closeSharedGroupTargetDeliveryLocked both set this flag IN ADDITION to unsubscribing.
@@ -2106,7 +582,7 @@ func (sess *mqttSession) retireDrainLocked(c *client, d *mqttDrain) (durable str
 // disposeRetiredDrainConsumer hands a retired drain's consumer to the retirement owner (issue #107
 // 7c-lc): the drain's confirmed omission is the decision that its consumer is ended, taken under
 // ent, the entitlement of the connection whose transaction carried the omission. It is never
-// deleted here: an obligation the drain no longer claims may still hold it, and a delete that
+// deleted here: a delivery may still hold it, and a delete that
 // found it was no route's to make before those holds are released. The owner retires it, its
 // name with it, and records the classified delete; a decision with no entitlement is not recorded
 // and the consumer is left for recovery.
@@ -2127,19 +603,18 @@ func (sess *mqttSession) disposeRetiredDrainConsumer(c *client, durable string, 
 	sess.handSourceDisposal(gen, durable, _EMPTY_, mqttDisposalDrainRetired, ent, "drain-retired")
 }
 
-// finishDrainIfEmpty tears a drain down once it claims nothing: the record entry
-// is already gone — buildPersistedSessionLocked omits a drain that claims nothing,
-// so the very save that cleared the last claim also removed the entry — which is
-// what makes the durable unreferenced before it is deleted (I3).
+// finishDrainIfEmpty tears a drain down once nothing needs its consumer: a save that omits its
+// record entry first, which is what makes the durable unreferenced before it is deleted (I3), then
+// the retirement.
 //
-// Deleting the durable also discards any still-unacked copy of an
-// already-finalized sequence. That is intended: those exchanges are complete.
+// Deleting the durable also discards any still-unacked copy of a settled source. That is
+// intended: those exchanges are complete.
 //
-// Retirement is now two halves. retireDrainLocked releases the sid and closes the delivery
+// Retirement is two halves. retireDrainLocked releases the sid and closes the delivery
 // barrier together under one sess.mu hold, so nothing that was already dispatched can
 // deliver afterwards; then the consumer delete is CLASSIFIED rather than assumed. This form
-// disposes INLINE, so it is only for callers holding no record transaction — the other three
-// go through finishDrainIfEmptyInTx.
+// disposes INLINE, so it is only for callers holding no record transaction — a landed
+// continuation goes through finishDrainIfEmptyInTx.
 //
 // No lock held on entry, and no record transaction held by this goroutine.
 func (sess *mqttSession) finishDrainIfEmpty(c *client, d *mqttDrain) {
@@ -2163,14 +638,10 @@ func (sess *mqttSession) finishDrainIfEmpty(c *client, d *mqttDrain) {
 			return
 		}
 	}
-	// An owning save has already carried this drain's omission, so the durable is
-	// unreferenced and the disposal decision may go — HEAD's ordering exactly, and no save here.
-	//
-	// Otherwise this drain is ALREADY EMPTY and still referenced: it arrived that way from
-	// the record, or its last-claim save was ineligible to omit it. There is no
-	// claim-clearing save left to ride on, so the removal needs its own transaction before
-	// anything is deleted, or a crash strands a reference to a durable that no longer
-	// exists.
+	// A save has already carried this drain's omission, so the durable is unreferenced and the
+	// disposal decision may go, with no save here. Otherwise the drain is still referenced: the
+	// removal needs its own transaction before anything is deleted, or a crash strands a reference
+	// to a durable that no longer exists.
 	if !marked && !sess.removeEmptyDrainReference(c, d) {
 		return
 	}
@@ -2205,11 +676,11 @@ func (sess *mqttSession) removeEmptyDrainReference(c *client, d *mqttDrain) bool
 	removalEnt, _ := c.outboundEntitlement()
 	tok := sess.beginRecordTx()
 	sess.mu.Lock()
-	marked := sess.markRemovalIfEligibleLocked(d, nil, removalEnt)
+	marked := sess.markRemovalIfEligibleLocked(d, removalEnt)
 	sess.mu.Unlock()
 	if !marked {
-		// Not eligible — an unresolved reservation still names this durable, or the drain
-		// owes something after all. Leave the reference, and say nothing was removed.
+		// Not eligible: a delivery or an unresolved reservation still names this durable.
+		// Leave the reference, and say nothing was removed.
 		if terr := sess.endRecordTx(tok); terr != nil && c != nil {
 			c.Errorf("MQTT: %v", terr)
 		}
@@ -2317,26 +788,6 @@ func (sess *mqttSession) retireDrain(c *client, d *mqttDrain) (durable string, o
 		}
 	}
 	return durable, true
-}
-
-// finalizeDrainSource is the convenience form of finalizeDrainDelivery for the
-// terminal paths that already hold the delivery's pending entry: PUBACK, a FAILED
-// PUBREC (the receiver rejected the message, so the exchange ends there), the
-// Message Expiry discard and the Maximum Packet Size discard.
-//
-// Returns false when the delivery is not from a draining consumer, so the caller
-// acks normally.
-//
-// A SUCCESSFUL PUBREC deliberately does not come here: for QoS 2 the source claim
-// may only be removed once its PUBREL is CONFIRMED, which is the delivery
-// callback's job (I2).
-//
-// No lock held on entry.
-func (sess *mqttSession) finalizeDrainSource(c *client, removed *mqttPending) bool {
-	if removed == nil || removed.jsDur == _EMPTY_ {
-		return false
-	}
-	return sess.finalizeDrainDelivery(c, removed.jsDur, removed.sseq, removed.jsAckSubject)
 }
 
 // drainDurablesLocked lists the draining durables, for teardown paths that must delete
@@ -2447,44 +898,25 @@ func (sess *mqttSession) restoreDrains(c *client) {
 	}
 }
 
-// recoverDrains reconciles each restored drain against CONSUMER PENDING STATE,
-// which is the authority for what is still deliverable. Stream absence only ever
-// PRUNES; it never adds a claim.
+// recoverDrains reconciles the restored drains at a resume: it retires each one nothing needs any
+// more, and drops each one whose consumer is PROVEN gone.
 //
-// Convergence comes from I1 (persist before ack), not from here: this is the
-// safety net for TTL reaping and out-of-band consumer deletion.
+// Only an authoritative not-found says a consumer is gone. Deliberately NOT a rule: "the consumer
+// reports nothing pending". This runs before source interest is re-established, and a push consumer
+// whose deliver subject has no subscriber reports NumAckPending == 0 for deliveries that were merely
+// reset to not-yet-delivered.
 //
-// The consumer being GONE is reported as LOSS, not completion — its started
-// deliveries went with it, because the messages stream is interest-retained — and
-// the log names the client, the durable and each lost sequence.
+// The retirement comes first and asks the session alone (retireEmptyDrains), whatever the lookup
+// said. What is left is restricted, and a consumer that is gone is a fact about it that the
+// session's own state cannot supply: a restored fast allocation no frame on this binding carried can
+// never be offered again, so its obligation ends here, and with it the drain's last restriction. A
+// delivery the client may hold keeps its identifier and the drain.
 //
-// It runs AFTER the past-PUBREC barrier and skips every durable the barrier could
-// not resolve, because past PUBREC a claim no longer depends on its source message
-// at all: what the client is owed there is a PUBREL, and the persisted intent is
-// the only record of that obligation. So an intent-bearing claim is never pruned
-// here, on any of the paths below (I11) — dropping one because its consumer
-// vanished would abandon an exchange the client is still holding open.
-//
-// Only a POSITIVE fact about a specific sequence may prune it: its ack floor has
-// passed it, its message is provably gone from the stream, or its consumer no
-// longer exists. Deliberately NOT a rule: "the consumer reports nothing pending".
-// This runs before source interest is re-established, and a push consumer whose
-// deliver subject has no subscriber reports NumAckPending == 0 for deliveries that
-// were merely reset to not-yet-delivered — so treating that as "nothing is owed"
-// deleted every claim, and the durable with it, on every broker restart. An
-// aggregate count is not evidence about an individual sequence.
-//
-// Every lookup happens BEFORE the record transaction opens, the transaction opens
-// BEFORE the first mutation (I8), and a failed save restores exactly what was
-// changed — so no other writer can observe or persist a half-applied
-// reconciliation, and a reconciliation that does not land does not linger in
-// memory as if it had.
+// Every lookup happens BEFORE the record transaction opens, the transaction opens BEFORE the first
+// mutation (I8), and a failed save restores the drains it dropped.
 //
 // No lock held on entry.
 func (sess *mqttSession) recoverDrains(c *client) {
-	// The deciding connection's entitlement, read before any session lock: a removal this
-	// transaction marks is that connection's decision (issue #107 7c-lc).
-	removalEnt, _ := c.outboundEntitlement()
 	sess.mu.Lock()
 	drains := make([]*mqttDrain, 0, len(sess.drains))
 	for _, d := range sess.drains {
@@ -2499,201 +931,71 @@ func (sess *mqttSession) recoverDrains(c *client) {
 		return
 	}
 
-	var firstSeq uint64
-	if si, err := sess.jsa.lookupStream(mqttStreamName); err == nil && si != nil {
-		firstSeq = si.State.FirstSeq
-	}
-
-	// Phase 1: decide, mutating nothing.
-	type drainPlan struct {
-		d       *mqttDrain
-		sid     string
-		drop    bool
-		unclaim []uint64
-		lost    []uint64
-		// marked records that this plan's save also carries the omission of its drain's
-		// reference, so undoPlans knows to take the mark back off.
-		marked bool
-	}
-	var plans []drainPlan
+	var gone []*mqttDrain
 	for _, d := range drains {
-		ci, err := sess.jsa.lookupConsumer(mqttStreamName, d.cc.Durable)
-		if (err != nil && isErrorOtherThan(err, JSConsumerNotFoundErr)) || (err == nil && ci == nil) {
-			// Indeterminate: keep every claim. Nothing may be pruned on a lookup we
-			// could not complete, nor on one that succeeded saying nothing: only an
-			// authoritative not-found says the consumer is gone.
-			continue
-		}
-		sess.mu.Lock()
-		claimed := make([]uint64, 0, len(d.seqs))
-		var owed int
-		for seq, st := range d.seqs {
-			if !st.claimed {
-				continue
-			}
-			if st.intent {
-				owed++ // past PUBREC: the PUBREL obligation outlives its source
-				continue
-			}
-			if st.rel.valid() {
-				// AN OUTSTANDING RELEASE IS NOT SOURCE-PRUNABLE (L4, issue #100). Its
-				// obligation is to the CLIENT's identifier, not to the source: whether
-				// the source can still be delivered says nothing about whether a
-				// register is still holding an identifier the receiver may own. Counted
-				// as owed, exactly as a PUBREL intent is, so the drain is neither
-				// unclaimed out from under it nor dropped.
-				owed++
-				continue
-			}
-			claimed = append(claimed, seq)
-		}
-		sess.mu.Unlock()
-
-		p := drainPlan{d: d}
-		if ci == nil {
-			// The consumer is gone, so its started deliveries are LOST, not
-			// completed: nothing can deliver or ack them now. The drain itself only
-			// goes away if it owes no PUBREL.
-			p.lost, p.unclaim, p.drop = claimed, claimed, owed == 0
-		} else {
-			for _, seq := range claimed {
-				switch {
-				case ci.AckFloor.Stream >= seq:
-					p.unclaim = append(p.unclaim, seq) // already acked
-				case firstSeq > 0 && seq < firstSeq:
-					p.unclaim = append(p.unclaim, seq) // reaped off the head
-				default:
-					// Per-message expiry leaves holes ABOVE the first sequence, so
-					// below-first is not the only way a message can be gone. Only an
-					// exact lookup that CONFIRMS absence prunes; an unreadable one
-					// leaves the claim alone.
-					if _, lerr := sess.jsa.loadMsg(mqttStreamName, seq); lerr != nil && !isErrorOtherThan(lerr, JSNoMessageFoundErr) {
-						p.unclaim = append(p.unclaim, seq)
-					}
-				}
-			}
-		}
-		if p.drop || len(p.unclaim) > 0 {
-			plans = append(plans, p)
+		if ci, err := sess.jsa.lookupConsumer(mqttStreamName, d.cc.Durable); ci == nil && err != nil &&
+			!isErrorOtherThan(err, JSConsumerNotFoundErr) {
+			gone = append(gone, d)
 		}
 	}
-	// The ALREADY-EMPTY sweep, and it runs before the early return below because that is
-	// the drain it exists for. A drain that owed nothing on entry produces no plan at all,
-	// so the post-save sweep at the end of this function never sees it — and since issue #96
-	// widened the hold to every past-PUBREC intent, such a drain refuses its filter until
-	// something retires it. The reachable shape is a restore whose delivery subscription
-	// failed: restoreDrains drops the drainByDur entry and keeps sess.drains[sid].
-	//
-	// This does NOT replace the post-save sweep. Moving that one here instead of adding
-	// this one loses a trigger: a drain emptied by THIS pass's own pruning is still claimed
-	// at this point, so only a sweep after the save can retire it.
 	sess.retireEmptyDrains(c, drains)
-
-	if len(plans) == 0 {
+	if len(gone) == 0 {
 		return
 	}
 
-	// Phase 2: apply inside the transaction, and undo exactly this if it fails.
+	type droppedDrain struct {
+		d   *mqttDrain
+		sid string
+	}
+	var dropped []droppedDrain
 	tok := sess.beginRecordTx()
 	sess.mu.Lock()
-	for i := range plans {
-		p := &plans[i]
-		for _, seq := range p.unclaim {
-			if st := p.d.seqs[seq]; st != nil {
-				// Guard set WITH the release, so a delivery arriving during the save
-				// cannot read it as durable. Cleared below on a proven outcome.
-				st.claimed = false
-				st.unclaimUnconfirmed = true
+	for _, d := range gone {
+		dur := d.cc.Durable
+		if sid, ok := sess.drainSidForDurable(dur); !ok || sess.drains[sid] != d {
+			continue // retired above
+		}
+		// The obligation of a restored fast allocation ends here as the floor observer ends it on the
+		// same proof (releaseRestoredBelowFloor): the deletion proves every source of it settled.
+		var proven []uint64
+		sess.recEach(func(rec *mqttRecEntry) {
+			if rec.e.U == dur && rec.state != mqttRecProven {
+				proven = append(proven, rec.e.Q)
+			}
+		})
+		for _, q := range proven {
+			sess.fastRecoveryProveSourceLocked(dur, q, 0, _EMPTY_)
+		}
+		for pi, ack := range sess.pendingPublish {
+			if mqttRestoredUntransmitted(ack) && ack.jsDur == dur && ack.sendNonce == _EMPTY_ {
+				sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
 			}
 		}
-		if p.drop {
-			// The consumer is PROVEN deleted: a restored fast allocation of it that no frame on this
-			// binding carried can never be offered again, so its obligation ends here, as the floor
-			// observer ends it on the same proof (releaseRestoredBelowFloor).
-			dur := p.d.cc.Durable
-			var proven []uint64
-			sess.recEach(func(rec *mqttRecEntry) {
-				if rec.e.U == dur && rec.state != mqttRecProven {
-					proven = append(proven, rec.e.Q)
-				}
-			})
-			for _, q := range proven {
-				sess.fastRecoveryProveSourceLocked(dur, q, 0, _EMPTY_) // the deletion proves every source of it settled
-			}
-			for pi, ack := range sess.pendingPublish {
-				if mqttRestoredUntransmitted(ack) && ack.jsDur == dur && ack.sendNonce == _EMPTY_ {
-					sess.untrackPublishEntry(pi, mqttUntrackUnanswered)
-				}
-			}
+		if sess.durableRestrictedLocked(dur) {
+			// Fast state (or an unresolved reservation) still names the durable: the drain is the
+			// checkpoint delivery's route, and its retirement follows the last fast owner
+			// (wakeFastHeldDrains).
+			continue
 		}
-		if p.drop && sess.durableRestrictedLocked(p.d.cc.Durable) {
-			// Fast state (or an unresolved reservation) still names the durable: the QoS 1
-			// checkpoint's delivery needs this drain as its route, so it is not dropped here; its
-			// retirement follows the last fast owner (wakeFastHeldDrains).
-			p.drop = false
-		}
-		if p.drop {
-			p.sid = sess.dropDrainLocked(p.d)
-			continue // dropped outright: there is no reference left for a mark to govern
-		}
-		// Same rule as ordinary finalization: THIS save may also carry the omission, so
-		// the mark goes on before it and its established undo carries the reversal. The
-		// sequences this pass is pruning are discounted; nothing else is.
-		removing := make(map[uint64]bool, len(p.unclaim))
-		for _, seq := range p.unclaim {
-			removing[seq] = true
-		}
-		p.marked = sess.markRemovalIfEligibleLocked(p.d, removing, removalEnt)
+		dropped = append(dropped, droppedDrain{d: d, sid: sess.dropDrainLocked(d)})
 	}
 	sess.mu.Unlock()
+	if len(dropped) == 0 {
+		if terr := sess.endRecordTx(tok); terr != nil {
+			c.Errorf("MQTT: %v", terr)
+		}
+		return
+	}
 
 	outcome, err := sess.saveClassified(tok)
-	undoPlans := func() {
-		sess.mu.Lock()
-		for i := range plans {
-			p := &plans[i]
-			if p.marked {
-				sess.clearRemovalMarkLocked(p.d)
-			}
-			for _, seq := range p.unclaim {
-				if st := p.d.seqs[seq]; st != nil {
-					st.claimed = true
-					st.unclaimUnconfirmed = false
-				}
-			}
-			if p.drop && p.sid != _EMPTY_ {
-				sess.restoreDrainLocked(p.sid, p.d)
-			}
-		}
-		sess.mu.Unlock()
-	}
-	// landed is what a PROVEN save owes, stated once and used by both landed arms: clear
-	// the unconfirmed-removal guards, and refund the local consumer charge of every drain
-	// this pass removed.
-	//
-	// The refund belongs HERE and not at the drop, which is the whole reason this is a
-	// helper. A charge released at the drop would be released for a removal that never
-	// landed, and saveDefinitelyFailed restores the object through undoPlans STILL CHARGED
-	// — so there would be nothing to re-charge and no honest way to re-establish it.
-	// Refunding on proof needs neither a recorded amount nor an idempotent re-charge.
-	//
-	// finishDrainIfEmpty's own refund cannot cover this: the consumer-absent arm removes
-	// the drain through p.drop without ever reaching retirement, which is the live leak —
-	// such a drain is charged by stageDrain, survives into a resume, and sess.tmaxack is
-	// otherwise reset only by clear(), so the session's consumer budget shrinks until
-	// SUBSCRIBEs are refused against mqttMaxAckTotalLimit. Double refunding is not a
-	// hazard: refundConsumerChargeLocked returns early when the entry is gone, which is
-	// also why an already-empty drain retired by this same pass cannot be refunded twice.
+	// What a PROVEN save owes, for both landed arms: the local charge of every drain dropped here.
+	// HERE and not at the drop, because a definite failure puts the drain back STILL CHARGED and there
+	// is no honest way to charge it again. Retirement's own refund cannot cover these: they never
+	// reach it. A second refund is a no-op (refundConsumerChargeLocked).
 	landed := func() {
 		sess.mu.Lock()
-		for i := range plans {
-			p := &plans[i]
-			for _, seq := range p.unclaim {
-				if st := p.d.seqs[seq]; st != nil {
-					st.unclaimUnconfirmed = false
-				}
-			}
-			if p.drop && p.d.charged && p.d.cc != nil {
+		for _, p := range dropped {
+			if p.d.charged {
 				sess.refundConsumerChargeLocked(p.d.cc.Durable)
 			}
 		}
@@ -2703,20 +1005,16 @@ func (sess *mqttSession) recoverDrains(c *client) {
 	case saveLanded:
 		landed()
 	case saveDefinitelyFailed:
-		// Undo exactly what was changed, still inside the transaction. The restored drain
-		// is still charged, which is what makes landed()'s refund the only one.
-		undoPlans()
+		// Undo exactly what was changed, still inside the transaction.
+		sess.mu.Lock()
+		for _, p := range dropped {
+			sess.restoreDrainLocked(p.sid, p.d)
+		}
+		sess.mu.Unlock()
 	case saveMaybeLanded:
-		// The record may already carry the reconciliation, so keep it — the guards are
-		// already set — and the resolver settles it by re-attempting those exact bytes.
-		sess.retainOnLanded(func(recordTx) {
-			// Proven durable: the reconciliation stands, so discharge exactly what the
-			// immediate landed arm discharges, then tear down whatever it emptied.
-			landed()
-			for i := range plans {
-				sess.finishDrainIfEmptyInTx(c, plans[i].d)
-			}
-		})
+		// The record may already carry the drop, so keep it, and the resolver settles it by
+		// re-attempting those exact bytes.
+		sess.retainOnLanded(func(recordTx) { landed() })
 	}
 	if terr := sess.endRecordTx(tok); terr != nil {
 		c.Errorf("MQTT: %v", terr)
@@ -2728,32 +1026,11 @@ func (sess *mqttSession) recoverDrains(c *client) {
 			// reconciliation to the periodic pass's next tick.
 			sess.resolveUncertainNow(c)
 		}
-		return
 	}
-
-	// Persisted, so the losses are real: report them naming the client, the durable
-	// and every sequence that went with it.
-	for i := range plans {
-		if p := &plans[i]; len(p.lost) > 0 {
-			c.Errorf("MQTT: drained consumer %q of client %q disappeared; %d started QoS 1/2 delivery(ies) are LOST: %v",
-				p.d.cc.Durable, id, len(p.lost), p.lost)
-		}
-	}
-	// Pruning to empty tears the drain down through the normal path.
-	sess.retireEmptyDrains(c, drains)
 }
 
-// retireEmptyDrains hands every drain that owes nothing to the ordinary retirement path.
-//
-// Called TWICE from recoverDrains, and both calls are load-bearing. Before the early return
-// it catches a drain that was already empty on entry, which produces no pruning plan and
-// would otherwise never be visited; after the save it catches one this pass's own pruning
-// emptied, which was still claimed when the first call ran. A review round found that
-// collapsing the two into one relocated sweep silently drops the second case.
-//
-// The candidate set is the CALLER's, which is what keeps the skip-set exclusion: recoverDrains
-// builds it having already dropped every barrier-unresolved durable, whose PUBREL state is
-// unknown and about which nothing may be pruned or retired.
+// retireEmptyDrains hands each of drains that nothing needs to the ordinary retirement path: one that
+// arrived that way from the record, or whose delivery subscription failed to restore.
 //
 // No lock held on entry.
 func (sess *mqttSession) retireEmptyDrains(c *client, drains []*mqttDrain) {
@@ -2763,13 +1040,11 @@ func (sess *mqttSession) retireEmptyDrains(c *client, drains []*mqttDrain) {
 		// Ownership by SID, matching finishDrainIfEmpty's own guard: a drainByDur test here
 		// would skip exactly the drain whose delivery subscription failed to restore.
 		sid, ok := sess.drainSidForDurable(d.cc.Durable)
-		if !ok || sess.drains[sid] != d || !d.retirable() {
+		if !ok || sess.drains[sid] != d {
 			continue
 		}
-		// "Owes nothing" is an inference from an absent claim, so it is only sound over a
-		// complete view: an unresolved reservation still naming this durable means the
-		// claim floor could not place an obligation, and retiring here would delete the
-		// consumer that obligation belongs to. Waits for a resume instead.
+		// A delivery the checkpoint holds, or an unresolved reservation that may name this durable:
+		// retiring here would delete the consumer it belongs to.
 		if sess.durableRestrictedLocked(d.cc.Durable) {
 			continue
 		}
@@ -2787,32 +1062,12 @@ func mqttPubRelSourceKey(dur string, seq uint64) string {
 	return dur + "/" + strconv.FormatUint(seq, 10)
 }
 
-// adoptDrainLocked reclaims a draining consumer for a re-SUBSCRIBE of the same
-// filter: the drain becomes an ordinary membership again, keeping its durable, its
-// delivery subscription and — crucially — its started deliveries, which the client
-// is still owed and which simply resume being delivered normally.
-//
-// No consumer is created, so nothing is charged: the drain's existing charge (if
-// this process made one) carries straight back, which is why it cannot
-// double-charge.
-//
-// Returns true when a drain was adopted.
-//
-// sess.mu must be held.
 // mqttDrainHold is WHY a drain owns its sid exclusively. Any value other than
-// mqttDrainNotHeld means held; the reason exists to tell the two apart in a log line,
-// never to let a caller act on one and not the other.
+// mqttDrainNotHeld means held.
 type mqttDrainHold uint8
 
 const (
 	mqttDrainNotHeld mqttDrainHold = iota
-	// mqttDrainHeldUnusableIdentity: a past-PUBREC intent carrying no usable exchange
-	// identity. Nothing may act on it and nothing may take its place, so it is released
-	// only when an operator removes the record.
-	mqttDrainHeldUnusableIdentity
-	// mqttDrainHeldPastPubRecIntent: the drain carries a past-PUBREC intent. Released
-	// when the drain is RETIRED — see mqttDrain.retirable and the two sweeps.
-	mqttDrainHeldPastPubRecIntent
 	// mqttDrainHeldRemovalOutstanding: an owned retirement transition has marked this
 	// drain's reference for omission and its save has not been proven either way. The
 	// omission may already be durable, so REUSING this durable is the one thing the
@@ -2820,184 +1075,41 @@ const (
 	// durable no record names, and a sibling sweep acts on exactly that. A definite failure
 	// clears the mark and the filter is servable again.
 	mqttDrainHeldRemovalOutstanding
-	// mqttDrainHeldReleaseOutstanding: a claimed delivery's register release is outstanding (a
-	// proven-unsent discard handed it to the finalizer, or a release request stands). An adoption
-	// would take the claim, and with it the finalizer's lookup, so the register would outlive
-	// every owner. Released when the claim's removal lands.
-	mqttDrainHeldReleaseOutstanding
 )
 
-// reason renders the hold for the two refusal messages. It is load-bearing rather than
-// decoration: before issue #96 both sites said "an unusable exchange identity ... remove that
-// record to restore the filter" for EVERY refusal, which for an ordinary past-PUBREC intent
-// is false twice over — the identity is usable, and the release is the drain's own
-// retirement rather than an operator.
+// reason renders the hold for the refusal messages.
 func (h mqttDrainHold) reason() string {
-	switch h {
-	case mqttDrainHeldUnusableIdentity:
-		return "is past PUBREC with an unusable exchange identity, so nothing may act on it " +
-			"and nothing may take its place; remove that record to restore the filter"
-	case mqttDrainHeldPastPubRecIntent:
-		// Deliberately does NOT promise release "once that exchange completes". The hold is
-		// unqualified, so it also covers an intent whose own exchange is already finalized
-		// while another sequence on the same drain is still outstanding — and there the
-		// named exchange owes nothing and completing it releases nothing. What actually
-		// frees the sid is the DRAIN being retired, so that is what the operator is told.
-		return "carries past-PUBREC evidence that adoption would erase, letting the source " +
-			"be sent again; the filter stays held until that drain is retired"
-	case mqttDrainHeldRemovalOutstanding:
+	if h == mqttDrainHeldRemovalOutstanding {
 		return "has an outstanding reference-removal write, so its durable may already be " +
 			"unreferenced and must not be reused; the filter is servable again once that " +
 			"write is resolved"
-	case mqttDrainHeldReleaseOutstanding:
-		return "has a claimed delivery whose in-flight register release is outstanding; the " +
-			"filter is servable again once that release and the claim's removal land"
 	}
 	return _EMPTY_
 }
 
-// drainSidHoldLocked reports whether a drain under sid holds evidence no subscription cycle
-// may take, and why.
-//
-// This is the PROPERTY three review rounds converged on, and stating it once is the point.
-// Each round found the same bypass one subscription cycle further out — adoption erased the
-// quarantine, then a second UNSUBSCRIBE took its sid, then the dual drain-and-consumer state
-// it left was lossy under fork repair. Each was a symptom of the same thing: the quarantine
-// did not OWN its sid exclusively. So it does now, and every path that would occupy or
-// provision under that sid asks this one question rather than re-deriving the condition.
-//
-// issue #96 WIDENED it from the unusable-identity case to EVERY past-PUBREC intent, and the
-// predicate is deliberately unqualified — no claim flag joins it. Two narrower shapes were
-// tried and both were refuted, so neither may come back:
-//
-//   - `intent && (claimed || unclaimUnconfirmed)`, per sequence. finalizeDrainDelivery
-//     clears unclaimUnconfirmed in its saveLanded arm BEFORE sending the source
-//     acknowledgement, and that send is fire-and-forget. So a finalized intent whose source
-//     ack was lost was adoptable, and the live path cannot rebuild the suppression: PUBREC
-//     already removed the source's cpending link, so the re-offer allocates a DIFFERENT
-//     identifier and sends the payload of an exchange the client has answered.
-//   - The same test hoisted to drain level — an intent anywhere plus any outstanding
-//     sequence. It fails at the LAST outstanding sequence: the claim removal lands, the
-//     guard clears, endRecordTx releases before the ack and the teardown, and a
-//     re-SUBSCRIBE in that gap sees nothing outstanding. Those flags describe claim-removal
-//     DURABILITY, not whether the retained consumer can still re-offer.
-//
-// What the hold establishes is exactly one thing: while an intent-bearing drain exists, no
-// adoption and no destructive fork-repair row can erase that intent. It is deliberately NOT
-// the claim that nothing can re-offer the source. What excludes a re-offer is retirement's
-// own delivery barrier and its classified disposal (see retireDrainLocked and
-// disposeRetiredDrainConsumer), which are a separate mechanism from this hold; issue #96 does
-// not supply them. What remains is stated in docs/CONFORMANCE.md: disposal is confirmed for
-// this session object, but an indeterminate delete is reclaimed by the orphan sweep rather
-// than retried, and a fork sibling can rebuild the drain on a fresh object.
+// drainSidHoldLocked reports whether the drain under sid may not be taken by a subscription
+// cycle, and why. Every path that would adopt it, or occupy or provision under its sid, asks this one
+// question rather than re-deriving the condition.
 //
 // Session lock held on entry.
 func (sess *mqttSession) drainSidHoldLocked(sid string) mqttDrainHold {
-	d := sess.drains[sid]
-	if d == nil {
-		return mqttDrainNotHeld
-	}
-	if d.removalMarked {
-		// Ranked above the per-sequence holds: this one is about the DURABLE being
-		// unreferenced rather than about an exchange, so no sequence state can clear it.
+	if d := sess.drains[sid]; d != nil && d.removalMarked {
 		return mqttDrainHeldRemovalOutstanding
 	}
-	hold := mqttDrainNotHeld
-	for _, st := range d.seqs {
-		if st == nil {
-			continue
-		}
-		if st.ownerUnusable {
-			// The stronger condition, and the one naming an operator action, so it wins
-			// outright rather than depending on map traversal order.
-			return mqttDrainHeldUnusableIdentity
-		}
-		if st.intent {
-			hold = mqttDrainHeldPastPubRecIntent
-		}
-		if (st.disposing || st.rel != nil) && hold == mqttDrainNotHeld {
-			hold = mqttDrainHeldReleaseOutstanding
-		}
-	}
-	return hold
+	return mqttDrainNotHeld
 }
 
-// retirable reports whether a drain owes nothing further, so retiring it takes
-// nothing with it.
-//
-// DURABLY empty, not merely unclaimed, and the difference is the whole reason this is not
-// claimedCount() == 0. claimedCount counts st.claimed alone, so a sequence mid-saveMaybeLanded
-// — claimed already false, unclaimUnconfirmed still true — reads as gone while the RECORD may
-// still carry its claim. Retiring there would tear down the durable on a removal whose
-// outcome is unknown, which is I1 read backwards.
-//
-// sess.mu must be held.
-func (d *mqttDrain) retirable() bool {
-	return d.retirableExcept(nil)
-}
-
-// retirableExcept is retirable() with the sequences THIS attempt is removing treated as
-// already gone.
-//
-// It exists because the owning transition has to decide, before its own save, whether that
-// save may also carry the omission — and by then it has already set unclaimUnconfirmed on
-// the claim it is removing, which retirable() rejects. Calling the plain predicate there
-// always answers "not retirable", so the pre-save mark would never be set and no ordinary
-// drain would ever be retired.
-//
-// Every OTHER guard is kept: a different claim, or a different sequence whose removal is
-// still unconfirmed, still refuses. Only this attempt's own removals are discounted, and
-// only because the same save that clears them is the one being classified.
-func (d *mqttDrain) retirableExcept(removing map[uint64]bool) bool {
-	for seq, st := range d.seqs {
-		if st == nil {
-			continue
-		}
-		// AN OUTSTANDING RELEASE OVERRIDES THE REMOVAL DISCOUNT, and it is checked
-		// BEFORE the discount rather than after (L4, issue #100).
-		//
-		// The discount exists because the save clearing a claim is the same save being
-		// classified, so counting that claim would refuse every ordinary retirement. A
-		// pending RELEASE is not that: it is work this drain still owes against a
-		// specific exchange, and it does not go away because the claim it arrived with
-		// is being removed in the same transaction. Discounting it would let the drain
-		// be retired — and a sibling sweep then delete its durable — with a release
-		// request that nothing will ever settle.
-		if st.rel.valid() {
-			return false
-		}
-		if removing[seq] {
-			continue
-		}
-		if st.claimed || st.unclaimUnconfirmed {
-			return false
-		}
-	}
-	return true
-}
-
-// markRemovalIfEligibleLocked decides whether this attempt's save may also OMIT the drain's
+// markRemovalIfEligibleLocked decides whether this attempt's save may OMIT the drain's
 // reference, and marks the object if so. It reports whether it marked.
 //
-// Two conditions, and the second is the one a claim count cannot see:
-//
-//   - the drain owes nothing once this attempt's own removals are discounted; and
-//   - no unresolved reservation restricts this durable, so "owes nothing" is a fact rather
-//     than an inference from an incomplete view.
-//
-// Skipping the second is a cross-broker loss, not a local untidiness: once a save has
-// omitted the entry, a sibling's orphan sweep may delete the durable, and declining to
-// retire locally afterwards does not reach that sweep.
-//
-// Where it does not mark, the caller's save still proceeds and simply RETAINS the empty
-// reference; retirement is owed later, through the already-empty transition.
+// Nothing may still need the durable (durableRestrictedLocked), a delivery the checkpoint holds or an
+// unresolved reservation that may name it. Skipping that is a cross-broker loss, not a local
+// untidiness: once a save has omitted the entry, a sibling's orphan sweep may delete the durable, and
+// declining to retire locally afterwards does not reach that sweep.
 //
 // sess.mu must be held.
-func (sess *mqttSession) markRemovalIfEligibleLocked(d *mqttDrain, removing map[uint64]bool, ent mqttOutboundEntitlement) bool {
+func (sess *mqttSession) markRemovalIfEligibleLocked(d *mqttDrain, ent mqttOutboundEntitlement) bool {
 	if d == nil || d.cc == nil || d.retired || d.removalMarked {
-		return false
-	}
-	if !d.retirableExcept(removing) {
 		return false
 	}
 	if sess.durableRestrictedLocked(d.cc.Durable) {
@@ -3039,8 +1151,8 @@ func (sess *mqttSession) clearRemovalMarkLocked(d *mqttDrain) {
 // Installing with the DRAIN's terms and letting processJSConsumer's refresh correct
 // them afterwards is WRONG, because that refresh runs after this lock is released:
 // the callback can select with the old terms against a backlog this very call made
-// available. A drain carrying noLocal=true, an unclaimed pending message from this
-// session, and a re-SUBSCRIBE asking noLocal=false is enough — the callback acks
+// available. A drain carrying noLocal=true, a message from this very session that was
+// never started, and a re-SUBSCRIBE asking noLocal=false is enough — the callback acks
 // that message away where the unrepaired broker leaves it pending. There is no
 // window to close if the terms are right at install.
 //
@@ -3111,22 +1223,26 @@ func (sess *mqttSession) reclaimDrainDeliveryLocked(c *client, subject, sid stri
 	return d, nil
 }
 
+// adoptDrainLocked reclaims a draining consumer for a re-SUBSCRIBE of the same
+// filter: the drain becomes an ordinary membership again, keeping its durable, its
+// delivery subscription and — crucially — its started deliveries, which the client
+// is still owed and which simply resume being delivered normally.
+//
+// No consumer is created, so nothing is charged: the drain's existing charge (if
+// this process made one) carries straight back, which is why it cannot
+// double-charge.
+//
+// Returns true when a drain was adopted.
+//
+// sess.mu must be held.
 func (sess *mqttSession) adoptDrainLocked(sid string) bool {
 	d := sess.drains[sid]
 	if d == nil {
 		return false
 	}
-	// A HELD sequence REFUSES adoption, and a review found why that matters: this is
-	// reached by any ordinary QoS>0 re-SUBSCRIBE (and again by fork repair), and it removes
-	// the drain from both maps and turns its consumer back into a plain membership. That
-	// erased the intent by routine client behaviour — a successful save then omits it
-	// entirely, so the unacknowledged source, no longer suppressed by any drain, is re-offered at AckWait and
-	// sent as a FRESH PUBLISH of an exchange the client has already answered (issue #96).
-	//
-	// Refusing keeps the drain, its consumer and its persisted intent exactly where they
-	// are. The caller reads false as "no drain to adopt" and provisions afresh, which is
-	// what it already does for a filter that never had one — so the refusal costs a
-	// consumer, not correctness.
+	// A HELD drain REFUSES adoption: its omission may already be durable. Refusing keeps the drain and
+	// its consumer exactly where they are. The caller reads false as "no drain to adopt" and provisions
+	// afresh, which is what it already does for a filter that never had one.
 	if sess.drainSidHoldLocked(sid) != mqttDrainNotHeld {
 		return false
 	}
@@ -3157,7 +1273,7 @@ func (sess *mqttSession) adoptDrainLocked(sid string) bool {
 // membership key.
 //
 // Keyed by sid, and holding the OBJECT rather than the durable name, because the builder
-// must be able to serialize the drain's own claims and to confirm that the retention
+// must be able to serialize the drain's terms and to confirm that the retention
 // describes the consumer sess.cons[sid] currently names.
 //
 // sess.mu must be held.
@@ -3176,7 +1292,7 @@ func (sess *mqttSession) retainAdoptedDrainLocked(sid string, d *mqttDrain) {
 //
 // The EXACT consumer identity is the test, not the sid alone: a retention whose cc is no
 // longer the one cons[sid] names describes a consumer that has been replaced or deleted,
-// and serializing its claims would name a durable this session no longer holds under that
+// and serializing it would name a durable this session no longer holds under that
 // sid. Identity, never presence.
 //
 // sess.mu must be held.
@@ -3285,13 +1401,6 @@ func (sess *mqttSession) drainingVerdictOf(c *client) mqttDrainingVerdict {
 // it, and the un-convert has to name exactly what to put back.
 type mqttDowngradeConversion struct {
 	drains []mqttConvertedDrain
-	// cancels are the tombstones the FALLBACK arm produced — a candidate stageDrain
-	// refused, whose registrations are voided into this same record. They join the
-	// packet's own staged cancellations.
-	cancels []mqttRegCancellation
-	// voided are the transmitted-register verdicts that fallback recorded, so a rollback
-	// can withdraw them exactly as it withdraws a staging's.
-	voided []string
 }
 
 // mqttConvertedDrain pairs a converted drain with the delivery subscription its STAGING
@@ -3301,7 +1410,7 @@ type mqttDowngradeConversion struct {
 // on the subscription.
 type mqttConvertedDrain struct {
 	d *mqttDrain
-	// sub is what stageDeferredDeleteLocked closed. nil when there was nothing to close —
+	// sub is what the staging closed (closeTeardownDeliveryLocked). nil when there was nothing to close —
 	// including the case where the subscription was ALREADY closed — and that is not an
 	// invitation to reopen whatever is installed instead: the completion requires exact
 	// equality, so a nil capture reopens nothing.
@@ -3309,7 +1418,7 @@ type mqttConvertedDrain struct {
 }
 
 func (conv mqttDowngradeConversion) any() bool {
-	return len(conv.drains) > 0 || len(conv.cancels) > 0 || len(conv.voided) > 0
+	return len(conv.drains) > 0
 }
 
 // convertDowngradeCandidatesLocked turns this packet's eligible QoS 0 downgrades into
@@ -3323,19 +1432,14 @@ func (conv mqttDowngradeConversion) any() bool {
 //
 // THE WITHHELD MARKERS ARE TRANSFERRED AROUND stageDrain, and that is the subtle part.
 // stageDrain owns sess.deferred for its durable: it drops every entry (I5 — a withheld
-// marker is not drained) and re-installs only the
-// cancellations it discovered itself in cpending. Two kinds of live marker are therefore
-// invisible to it and would be destroyed:
-//
-//   - one this packet's own staging cancelled, whose sequence is already out of cpending;
-//   - one for a delivery withheld at the in-flight CAP, which never had a registration at
-//     all. HEAD's downgrade teardown performs no I5 drop, so losing this one would be a
-//     regression introduced by the conversion rather than an inherited drain behavior.
+// marker is not drained) and re-installs only those of
+// the allocations it withdrew itself. The marker of a delivery withheld at the in-flight CAP,
+// which never had an allocation at all, is therefore invisible to it and would be destroyed.
 //
 // A marker is what lets a freed slot NAK that delivery forward rather than leave it to
 // AckWait (DUP is not its concern: since issue #76 it is the entry's transmitted bit). Every
 // live marker names an unmapped source, and stageDrain maps nothing, so the re-install can
-// never stand beside a sequence the drain enrolled (issue #162). So the durable's LIVE
+// never stand beside a started delivery (issue #162). So the durable's LIVE
 // marker set is snapshotted before the call and re-installed after it — the live map,
 // never a descriptor's history, because history is neither complete (the cap case) nor
 // attributable to the converting occurrence (a packet carrying the same filter at 0, then
@@ -3384,15 +1488,10 @@ func (sess *mqttSession) convertDowngradeCandidatesLocked(c *client, dels []*mqt
 		sub := c.subs[dd.cc.DeliverSubject]
 		c.mu.Unlock()
 
-		staged, marks := sess.stageDrainKeepingMarksLocked(dd.sid, dd.cc, sub, mqttLicenceOf(c))
+		staged, marks := sess.stageDrainKeepingMarksLocked(dd.sid, dd.cc, sub)
 		if !staged {
 			// Nothing provably started, or a held drain owns this sid. The ordinary
-			// destructive teardown stands, and its transmitted-register verdicts belong
-			// in THIS record — the one that removes the membership.
-			cancels, voided := sess.voidRegistrationsLocked(dd.cc.Durable, mqttLicenceOf(c))
-			conv.cancels = append(conv.cancels, cancels...)
-			conv.voided = append(conv.voided, voided...)
-			dd.voided = append(dd.voided, voided...)
+			// destructive teardown stands.
 			continue
 		}
 		d := sess.drains[dd.sid]
@@ -3409,7 +1508,7 @@ func (sess *mqttSession) convertDowngradeCandidatesLocked(c *client, dels []*mqt
 		// qos is a subscription fact, an exchange's QoS lives on its own pending entry,
 		// and inventing a drain-wide maximum retransmits an exchange at a QoS its grant
 		// never allowed. No Local is deliberately NOT filled either: it decides whether a
-		// message is forwarded at all, and for a claimed sequence that decision was taken
+		// message is forwarded at all, and for a started delivery that decision was taken
 		// at its first transmission under a grant this membership may not be.
 		if sub == nil {
 			key := mqttFilterForSid(dd.sid)
@@ -3439,15 +1538,6 @@ func (sess *mqttSession) convertDowngradeCandidatesLocked(c *client, dels []*mqt
 // resolver proving an ambiguous write durable. Registered with retainOnLanded in the second
 // case, which is why every record write it could make takes the CALLER's token.
 //
-// It deliberately does NOT secure the cancellation tombstones. That matches the path it
-// replaces — the inline arm secures them through the packet's own
-// secureRegCancellationsClassified and the ambiguous arm already returns before it — and it
-// is what keeps this continuation unable to re-arm uncertainty: securing them can reach
-// proveVoidedRegs, which saves. What discharges them instead is the record itself, which
-// already carries the nonces: the landed credit releases settled reservations, a late store
-// settling takes confirmInflightRegister's cancelled branch, and recoverInflightRegisters
-// reaps a surviving nonce on resume.
-//
 // No lock held on entry.
 func (sess *mqttSession) finishDowngradeDrains(c *client, conv mqttDowngradeConversion) {
 	if len(conv.drains) == 0 {
@@ -3459,7 +1549,7 @@ func (sess *mqttSession) finishDowngradeDrains(c *client, conv mqttDowngradeConv
 	// as an assumption: the session is serialized by its locked-map entry and every other
 	// stager commits or rolls back inside its own packet, so this packet's drains are the
 	// only staged ones outstanding.
-	withdrawn := sess.commitDrains()
+	sess.commitDrains()
 	// Delivery was closed at staging so nothing would allocate behind the snapshot. A
 	// committed drain must deliver again — the QoS 1/2 callback tests sub.mqtt.closed
 	// BEFORE it looks for a drain, so a drain whose subscription stays closed can never
@@ -3520,10 +1610,6 @@ func (sess *mqttSession) finishDowngradeDrains(c *client, conv mqttDowngradeConv
 		sess.subsMu.Unlock()
 	}
 	sess.mu.Unlock()
-	// The withdrawn never-transmitted pairs (N-7.7), deleted now that the save carrying
-	// their verdicts is confirmed. Stream-only ladder: the record already holds the nonces,
-	// and this continuation must not save (see above).
-	sess.voidRegistersOnStream(c, withdrawn, mqttLicenceOf(c))
 }
 
 // unconvertDowngradeDrainsLocked puts this packet's converted consumers back, and it must

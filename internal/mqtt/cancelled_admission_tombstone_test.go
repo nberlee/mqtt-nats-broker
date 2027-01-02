@@ -362,9 +362,9 @@ func TestOwnOccupantCancellationIsTheOnlyAdoptedRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := mqttInflightSlotRef{name: *name, seq: 5, nonce: "n1", state: mqttInflightPublish, dur: "SRC", sseq: 41}
+	ref := mqttInflightSlotRef{name: *name, seq: 5, nonce: "n1", state: mqttInflightPublish, dur: testSharedSrcDur, sseq: 41}
 	own := func() *mqttInflightRecord {
-		return &mqttInflightRecord{PI: 7, Dur: "SRC", Seq: 41, QoS: 1, State: mqttInflightPublish, Nonce: "n1", Lin: "n1",
+		return &mqttInflightRecord{PI: 7, Dur: testSharedSrcDur, Seq: 41, QoS: 1, State: mqttInflightPublish, Nonce: "n1", Lin: "n1",
 			Cancelled: true, CancelOrigin: mqttCancelOriginOccupant}
 	}
 	if !mqttOwnOccupantCancellation(ref, own()) {

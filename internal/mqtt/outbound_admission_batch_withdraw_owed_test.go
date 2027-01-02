@@ -26,11 +26,10 @@ import (
 // dispatcher, which ends the exchange only on re-verified evidence; a live item queues nothing.
 
 // testCancelledUnreadBatch runs a two-delivery batch whose second item is cancelled while the batch
-// write is in flight, by cancel, and whose read-back and every re-read fail. The custody dispatcher
+// write is in flight, and whose read-back and every re-read fail. The custody dispatcher
 // is held from before the batch; release lets it run. It returns the batch, the second item, its
 // subject, its lineage and the release.
-func testCancelledUnreadBatch(t *testing.T, clientID string, durable bool,
-	cancel func(e *testInflightEnv, it *mqttBatchAdmission, lic mqttDestroyLicence)) (*testReadBackBatch, *mqttBatchAdmission, string, string, func()) {
+func testCancelledUnreadBatch(t *testing.T, clientID string, durable bool) (*testReadBackBatch, *mqttBatchAdmission, string, string, func()) {
 	t.Helper()
 	b := testNewReadBackBatch(t, clientID)
 	e, second := b.e, b.items[1]
@@ -40,7 +39,7 @@ func testCancelledUnreadBatch(t *testing.T, clientID string, durable bool,
 	_, failures := b.failReadBack(t, second, 1+mqttInflightStoreAttempts, nil)
 	saved := !durable
 	b.admit(t, func(write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
-		cancel(e, second, lic)
+		testCancelWithHold(e, second, lic)
 		out, err := write()
 		if durable {
 			saved = e.sess.persistVoidedRegs(e.c)
@@ -93,18 +92,13 @@ func testOccupancy(e *testInflightEnv) int {
 func TestACancelledBatchItemWhoseReadsNeverResolveIsWithdrawnByTheDispatcher(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		durable bool
-		parked  bool // the cancelled reservation stays parked until the verdict's save
-		cancel  func(*testInflightEnv, *mqttBatchAdmission, mqttDestroyLicence)
+		durable bool // false: the cancelled reservation stays parked until the verdict's save
 	}{
-		{name: "the verdict is staged", parked: true, cancel: testCancelWithHold},
-		{name: "the verdict is durable", durable: true, cancel: testCancelWithHold},
-		// A drain's staging leaves no entry at all; the verdict alone names the cancellation.
-		// Mutation m7: the verdict arm dropped -> no retry is recorded.
-		{name: "a drain staged the cancellation", cancel: testCancelAsDrainStaging},
+		{name: "the verdict is staged"},
+		{name: "the verdict is durable", durable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b, second, subject, lin, release := testCancelledUnreadBatch(t, "batch-owed-withdraw", tc.durable, tc.cancel)
+			b, second, subject, lin, release := testCancelledUnreadBatch(t, "batch-owed-withdraw", tc.durable)
 			e := b.e
 			w := testOwedWithdrawal(e, lin)
 			if w == nil || w.nonce != second.nonce || w.subject != subject || w.gen != b.gen || w.regSeq != 0 ||
@@ -132,7 +126,7 @@ func TestACancelledBatchItemWhoseReadsNeverResolveIsWithdrawnByTheDispatcher(t *
 				defer e.sess.mu.Unlock()
 				return !e.sess.custody.chargesPI(second.pi)
 			})
-			if tc.parked {
+			if !tc.durable {
 				// The ledger's charge is gone, but the parked reservation still counts until the
 				// verdict's save releases it: the identifier is not handed back early.
 				e.sess.mu.Lock()

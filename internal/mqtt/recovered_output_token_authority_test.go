@@ -181,7 +181,7 @@ func TestGenuineMarkerStandingCancellationStaysFenced(t *testing.T) {
 // A BOUNDARY TEST, NOT PRODUCTION REACH: the removal is a direct untrackPublishEntry(...,
 // mqttUntrackUnanswered). The non-drain routes do not remove this entry — the consumer-teardown
 // purge RETAINS a possibly-attempted entry (purgeConsumerPendingModeLocked's `continue`) and
-// Message Expiry drops only a proven-unsent one — and the drain-owned ACL deny
+// Message Expiry drops only a proven-unsent one — and the ACL deny
 // (releaseTransmittedIdentifier) is keyed on the source mapping, which this rig's recovered entry
 // does not carry (its source classifies complete), so it removes nothing here.
 //

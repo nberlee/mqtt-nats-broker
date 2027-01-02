@@ -559,7 +559,7 @@ func TestNoReinstallOrDropOverAFastOwner(t *testing.T) {
 	if got != restored {
 		t.Fatalf("a PUBREC rollback reinstalled over the restored fast allocation at 4390: %+v", got)
 	}
-	if !sess.dropProvenUnsentEntryFor(4391, nil, mqttDestroyLicence{}, false, nil).kept {
+	if !sess.dropProvenUnsentEntryFor(4391, nil, mqttDestroyLicence{}, nil).kept {
 		t.Fatal("a proven-unsent drop removed a Fast Hold")
 	}
 	sess.mu.Lock()

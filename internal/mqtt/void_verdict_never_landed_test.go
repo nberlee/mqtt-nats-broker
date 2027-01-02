@@ -19,8 +19,6 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
-
-	"github.com/nats-io/nuid"
 )
 
 // A void verdict names an allocation whose register may exist or may still land. Once the
@@ -182,14 +180,11 @@ func TestARetiredScopeIsNotProofThatAnAdmissionNeverLanded(t *testing.T) {
 	}
 }
 
-// testStageDrainOf cancels f's allocation the way an UNSUBSCRIBE's drain staging does.
-func testStageDrainOf(f *t36Fix) {
-	const sid = "foo"
-	cc := &ConsumerConfig{Durable: f.dur, DeliverSubject: mqttSubPrefix + nuid.Next()}
+// testPurgeOf cancels f's allocation and takes its entry, the way the end of its group's consumer does.
+func testPurgeOf(f *t36Fix) {
 	f.e.sess.mu.Lock()
 	defer f.e.sess.mu.Unlock()
-	f.e.sess.cons = map[string]*ConsumerConfig{sid: cc}
-	f.e.sess.stageDrain(sid, cc, nil, mqttLicenceOf(f.e.c))
+	f.e.sess.purgeConsumerPendingLocked(f.dur, mqttLicenceOf(f.e.c))
 }
 
 func testTeardownOf(f *t36Fix) {
@@ -198,19 +193,19 @@ func testTeardownOf(f *t36Fix) {
 	f.e.sess.voidRegistrationsLocked(f.dur, mqttLicenceOf(f.e.c))
 }
 
-// TestADrainAfterTheReservationOpenedLeavesNoVerdict: the drain untracks the entry between the
+// TestAPurgeAfterTheReservationOpenedLeavesNoVerdict: the purge untracks the entry between the
 // opening and the first write. Its verdict is staged, since a write could have been out, and goes
 // when the admission returns having submitted nothing.
 //
 // Mutation M1: finishAdmissionCustody does not retire the verdict -> it stays.
-func TestADrainAfterTheReservationOpenedLeavesNoVerdict(t *testing.T) {
-	f := newT36Fix(t, "void-drain-after-open")
+func TestAPurgeAfterTheReservationOpenedLeavesNoVerdict(t *testing.T) {
+	f := newT36Fix(t, "void-purge-after-open")
 	writes := testCountAdmitWrites(t, f.e, nil)
 	var staged atomic.Bool
 	f.e.asm.mu.Lock()
 	f.e.asm.testAdmitReserved = func(_ *mqttSession, n string) {
 		if n == f.nonce {
-			testStageDrainOf(f)
+			testPurgeOf(f)
 			staged.Store(testVoidVerdict(f.e.sess, f.nonce))
 		}
 	}
@@ -240,13 +235,8 @@ func TestACancellationBeforeTheReservationOpensStagesNoVerdict(t *testing.T) {
 		name   string
 		cancel func(*t36Fix)
 	}{
-		{"drain", testStageDrainOf},
 		{"teardown", testTeardownOf},
-		{"consumer purge", func(f *t36Fix) {
-			f.e.sess.mu.Lock()
-			defer f.e.sess.mu.Unlock()
-			f.e.sess.purgeConsumerPendingLocked(f.dur, mqttLicenceOf(f.e.c))
-		}},
+		{"consumer purge", testPurgeOf},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newT36Fix(t, "void-before-open")
@@ -294,7 +284,7 @@ func TestADiscardThatLosesItsEntryToATeardownLeavesNoReservation(t *testing.T) {
 	})
 	t.Cleanup(func() { mqttTestDiscardDecidedHook.Set(nil) })
 	before := testOccupancy(f.e)
-	f.e.sess.discardUnsentDelivery(f.e.c, f.pi, &mqttEntryIdentity{jsDur: f.dur, sseq: f.sseq, nonce: f.nonce},
+	f.e.sess.discardUnsentDelivery(f.pi, &mqttEntryIdentity{jsDur: f.dur, sseq: f.sseq, nonce: f.nonce},
 		mqttLicenceOf(f.e.c), testInflightAckSubject(f.dur, f.sseq, 1))
 	if testEntryStands(f.e.sess, f.pi) {
 		t.Error("the cancelled reservation has nobody left to settle it")
@@ -313,7 +303,7 @@ func TestADiscardThatLosesItsEntryToATeardownLeavesNoReservation(t *testing.T) {
 }
 
 // TestARefusedBatchLeavesNoVerdictOfItsCancelledDeliveries: both deliveries of a batch are cancelled
-// while its write is out, one leaving a cancelled hold and one untracked by a drain, and the write
+// while its write is out, one leaving a cancelled hold and one only its verdict, and the write
 // is refused unsent.
 //
 // Mutation M1: finishAdmissionCustody does not retire the verdict -> the untracked one's stays (the
@@ -323,7 +313,7 @@ func TestARefusedBatchLeavesNoVerdictOfItsCancelledDeliveries(t *testing.T) {
 	lic := mqttLicenceOf(b.e.c)
 	b.admit(t, func(write func() (mqttOpOutcome, error)) (mqttOpOutcome, error) {
 		testCancelWithHold(b.e, b.items[0], lic)
-		testCancelAsDrainStaging(b.e, b.items[1], lic)
+		testCancelLeavingOnlyTheVerdict(b.e, b.items[1], lic)
 		for _, it := range b.items {
 			if !testVoidVerdict(b.e.sess, it.nonce) {
 				t.Error("fixture: a cancellation under an open reservation must stage its verdict")

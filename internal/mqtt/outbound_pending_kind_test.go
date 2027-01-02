@@ -352,19 +352,6 @@ func TestPendingClosureAHoldActsForNothing(t *testing.T) {
 				t.Fatalf("mqttPendingRedeliverable=%v for a %s", got, label)
 			}
 		})
-		t.Run("drainClaimEligibleLocked/"+label, func(t *testing.T) {
-			t.Parallel()
-			e, pi, _ := admitted(t, "pending-t3-drain")
-			if hold {
-				testHoldCopy(t, e, mqttPendingPublishMap, pi)
-			}
-			e.sess.mu.Lock()
-			_, eligible, _ := e.sess.drainClaimEligibleLocked(pi)
-			e.sess.mu.Unlock()
-			if eligible == hold {
-				t.Fatalf("drainClaimEligibleLocked eligible=%v for a %s", eligible, label)
-			}
-		})
 		t.Run("resume replay/"+label, func(t *testing.T) {
 			t.Parallel()
 			e := testNewInflightEnv(t, "pending-t3-resume")

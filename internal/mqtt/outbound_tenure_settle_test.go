@@ -143,7 +143,7 @@ func TestProvisioningStampsItsTenure(t *testing.T) {
 	moved := *src
 	moved.ProvTenure = "another-tenure"
 	a := &mqttTransitionAttempt{Txn: "txn-t1"}
-	if err := mqttCheckResourceStep(a, src, &moved, nil, nil, nil, nil, nil, nil); err == nil ||
+	if err := mqttCheckResourceStep(a, src, &moved, nil, nil, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "provisioning tenure") {
 		t.Fatalf("a step rewriting the provisioning tenure must be refused, got %v", err)
 	}
@@ -426,42 +426,6 @@ func TestDisplacedItemDoesNotSwallowTheSuccessors(t *testing.T) {
 		reason: mqttDisposalTenureSuperseded, ent: ent})
 	close(hold)
 	testAwaitRetired(t, e, target.gen, target.inc, target.name, mqttDisposalTenureSuperseded, ent.Tenure)
-}
-
-// T11: a settled consumer still held by an obligation is decided but not authorized.
-func TestSettledHeldConsumerWaitsOnItsHolds(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "settle-t11")
-	cl := testClaimedSourceConsumer(t, e, "settle.t11")
-	// The hold, planted raw: an edge only an admission writes. This test is about what the owner
-	// does with one, not about how it got there.
-	jsa := &e.asm.jsa
-	cur, curSeq, _ := jsa.loadOutboundResource(e.sess.id, e.asm.sessStreamEpoch, cl.gen, cl.inc)
-	held := *cur
-	held.Deps = []mqttResourceEdge{{Nonce: "lin-held", Role: mqttRoleSourceReplay}}
-	b, _ := json.Marshal(&held)
-	msg, hdr := mqttFrameBatchWrite(curSeq, b, _EMPTY_, 0, false)
-	if _, err := jsa.storeMsg(mqttResourceSubject(getHash(e.sess.id), cl.gen, cl.inc), hdr, msg); err != nil {
-		t.Fatalf("planting the hold: %v", err)
-	}
-	ent := testResumeUnderNewTenure(t, e)
-	if c := testSettleClasses(t, e, ent)[cl.name]; c != mqttSettleSupersededUndecide {
-		t.Fatalf("got %q", c)
-	}
-	checkFor(t, 10*time.Second, 25*time.Millisecond, func() error {
-		r := testLoadResource(t, e, cl.gen, cl.inc)
-		if r.Disposal == nil {
-			return errors.New("not yet decided")
-		}
-		return nil
-	})
-	time.Sleep(500 * time.Millisecond)
-	if r := testLoadResource(t, e, cl.gen, cl.inc); r.State != mqttResourceLive || len(r.Deps) != 1 {
-		t.Fatalf("a held consumer must stay LIVE and held, got %+v", r)
-	}
-	if !testConsumerPresent(t, e, cl.name) {
-		t.Fatal("a held consumer was deleted")
-	}
 }
 
 // T17 (M14): a SUBSCRIBE's claim is made under its connection's entitlement, so a connection a

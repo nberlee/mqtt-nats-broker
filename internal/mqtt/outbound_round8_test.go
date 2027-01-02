@@ -54,7 +54,6 @@ func TestRefusedPublishReceivedHasAnEndingOfItsOwn(t *testing.T) {
 		t.Fatalf("assembling the rejection failed: %v", aerr)
 	}
 	adv = testWithSlotMember(t, &e.asm.jsa, adv, testGen, nonce, mqttExchangeRejected)
-	adv = testWithHoldReleases(t, e, adv, cur, mqttExchangeRejected)
 	if _, cerr := e.asm.jsa.commitAuthorityTransition(adv); cerr != nil {
 		t.Fatalf("a refused PUBREC could not end its exchange: %v", cerr)
 	}

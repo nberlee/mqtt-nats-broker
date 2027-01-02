@@ -67,9 +67,6 @@ func TestMQTTStoredPubRelIsDeliveredWithoutASubscription(t *testing.T) {
 	if subs != 0 || cons != 0 || drains != 1 {
 		t.Fatalf("this test needs a session with no subscription, got %d subscriptions, %d consumers, %d drains", subs, cons, drains)
 	}
-	if n := testDrainClaims(sess); n != 0 {
-		t.Fatalf("this test needs a drain that claims nothing, got %d claims", n)
-	}
 	if state := testWindowState(sess, pi); state != mqttQoS2WinReleased {
 		t.Fatalf("this test needs an exchange past its PUBREC, the window holds it at %q", state)
 	}

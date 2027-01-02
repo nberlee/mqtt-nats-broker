@@ -126,10 +126,9 @@ const (
 	// The four kinds of a DISCARDED generation's retirement (issue #107 7d), each licensed by the
 	// generation's committed discarding closure rather than by an entitlement:
 	//
-	// mqttDutyWorkDiscardEnd: an obligation that has not released its holds is ended
-	// (discard-exchange), its holds released in the same batch.
+	// mqttDutyWorkDiscardEnd: an obligation that has not ended is ended (discard-exchange).
 	mqttDutyWorkDiscardEnd
-	// mqttDutyWorkDiscardCleanup: an obligation that released its holds still has its canonical
+	// mqttDutyWorkDiscardCleanup: an obligation that ended still has its canonical
 	// PUBREL (`rel`) or its own register standing; owed: delete them, the rel first.
 	mqttDutyWorkDiscardCleanup
 	// mqttDutyWorkDispose: a source consumer nothing decided about; owed: the

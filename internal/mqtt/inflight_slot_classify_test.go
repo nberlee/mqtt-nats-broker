@@ -32,7 +32,7 @@ import (
 // that made the extraction worth doing.
 
 const (
-	testSlotOurDur   = "$MQTT_ours"
+	testSlotOurDur   = mqttSharedConsumerDurablePrefix + "ours"
 	testSlotOurSeq   = uint64(41)
 	testSlotOurNonce = "nonce-ours"
 )
@@ -371,7 +371,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		var planted uint64
 		e, subject, ok := drive(t, "slot-live-mismatch", func(e *testInflightEnv, subject string, pi uint16) {
 			seq, err := e.asm.jsa.storeInflightCAS(subject, 0, freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: pi + 1, Dur: e.sess.idHash + "_x", Seq: 7700, QoS: 1,
+				State: mqttInflightPublish, PI: pi + 1, Dur: testSharedSrcDur, Seq: 7700, QoS: 1,
 				Nonce: mqttNewInflightNonce(),
 			}))
 			if err != nil {
@@ -392,7 +392,7 @@ func TestSlotClassifierDrivesTheLiveLadder(t *testing.T) {
 		var planted uint64
 		e, subject, ok := drive(t, "slot-live-other", func(e *testInflightEnv, subject string, pi uint16) {
 			seq, err := e.asm.jsa.storeInflightCAS(subject, 0, freshRegisterLineage(&mqttInflightRecord{
-				State: mqttInflightPublish, PI: pi, Dur: e.sess.idHash + "_live", Seq: 9100, QoS: 1,
+				State: mqttInflightPublish, PI: pi, Dur: testSharedSrcDur, Seq: 9100, QoS: 1,
 				Nonce: mqttNewInflightNonce(),
 			}))
 			if err != nil {

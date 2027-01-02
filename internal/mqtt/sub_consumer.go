@@ -191,7 +191,7 @@ func (sess *mqttSession) processJSConsumer(c *client, tok recordTx, subject, sid
 	if qos > 0 {
 		sess.adoptDrainLocked(sid)
 	}
-	// A QUARANTINED drain owns its sid EXCLUSIVELY. The refusal is enforced per FILTER in
+	// A HELD drain owns its sid EXCLUSIVELY. The refusal is enforced per FILTER in
 	// processSubs, before anything is adopted, because a wildcard owns two sids and a
 	// per-sid refusal here left the main drain adopted while the companion failed. This
 	// second line stays because provisioning is reached from more than one caller.
@@ -502,10 +502,10 @@ func (sess *mqttSession) execDeferredConsumerDeleteClassified(c *client, tok rec
 			"are not durably recorded yet; their identifiers stay reserved until the cleanup "+
 			"is discharged", cc.Durable, sess.id)
 	}
-	// THE CONSUMER IS NOT DELETED HERE (issue #107 7c-lc). An admitted obligation may still hold it —
-	// a delivery outstanding when the drain was refused, a delivery admitted before the
-	// membership save — and its replay depends on that physical name. The route decides; the
-	// retirement owner retires the consumer once its holds are released, retiring its name in
+	// THE CONSUMER IS NOT DELETED HERE (issue #107 7c-lc). A delivery may still hold it — one
+	// outstanding when the drain was refused, one started before the membership save — and its replay
+	// depends on that physical name. The route decides; the retirement owner retires the consumer once
+	// nothing of the checkpoint or the window holds it (fastSourceHeldLocked), retiring its name in
 	// the same batch, and records the classified delete. Handed off, never awaited: this runs
 	// under the record transaction (deviation D1).
 	sess.disposeSourceConsumer(c, cc, reason, "deferred-delete:"+reason)
@@ -1049,16 +1049,13 @@ func (sess *mqttSession) sharedPendingDurablesLocked() []string {
 		seen[durable] = struct{}{}
 		out = append(out, durable)
 	}
-	// The same three sources collectSharedPendingPurge walks, for the same reason: every map
+	// The same two sources collectSharedPendingPurge walks, for the same reason: every map
 	// purgeConsumerPendingLocked removes from is a source of targets.
 	for _, durable := range sess.cpending.durables() {
 		add(durable)
 	}
 	for k := range sess.deferred {
 		add(k.jsDur)
-	}
-	for key := range sess.srcAckOwed {
-		add(key.jsDur)
 	}
 	return out
 }
@@ -1087,17 +1084,13 @@ func (sess *mqttSession) collectSharedPendingPurge(lic mqttDestroyLicence) ([]mq
 		cancels = append(cancels, pcancels...)
 	}
 	// Every map purgeConsumerPendingLocked removes from is a source of targets, so no
-	// pending entry it would drop is out of the collection's reach. A retirement has no
-	// cpending entry by construction, and a withheld first transmission may outlive the
-	// emptying of its consumer's cpending bucket.
+	// pending entry it would drop is out of the collection's reach. A withheld first transmission
+	// may outlive the emptying of its consumer's cpending bucket.
 	for _, durable := range sess.cpending.durables() {
 		purge(durable)
 	}
 	for k := range sess.deferred {
 		purge(k.jsDur)
-	}
-	for key := range sess.srcAckOwed {
-		purge(key.jsDur)
 	}
 	sess.mu.Unlock()
 	return regs, cancels

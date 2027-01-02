@@ -221,12 +221,7 @@ func TestRegisterOnlyReplacementChargesOnce(t *testing.T) {
 //
 // Mutations: L4 the ladder's reset arm keeps the stale occupant's Lin - opAdmitPublish's lineage
 // agreement refuses before composing, so no create reaches the seam. L4b, the same with that
-// agreement removed, does NOT reach the seam either: the stale-lineage create names E1's
-// dependency edge, which already stands on the source resource, so mqttResourceTakeDependency
-// refuses it by edge identity ("dependency source-replay:... already stands on resource") before
-// any commit. This test therefore does not kill L4b; the lineage property on a raw create is
-// killed by TestMQTTFailedInheritingReplacementDoesNotCarryItsLineage (inflight_lineage_test.go),
-// on the shared ladder's create-only fallback.
+// agreement removed - the create reaches the seam under E1's lineage.
 func TestFailedRegisterOnlyAttemptRetriesOnAFreshLineage(t *testing.T) {
 	t.Parallel()
 	f := testWithdrawAdmitted(t, "w2-l4-retry", 1)
@@ -490,10 +485,10 @@ func TestAReplacementRespectsAThirdStandingExchange(t *testing.T) {
 		t.Fatalf("fixture: no serving authority: %v", aerr)
 	}
 	cNonce := mqttNewInflightNonce()
-	body, merr := json.Marshal(&mqttOutboundExchange{
+	body, merr := json.Marshal(testPaired(&mqttOutboundExchange{
 		ID: sess.id, Epoch: epoch, Gen: f.gen, Nonce: cNonce, PI: f.pi, QoS: 1,
 		Phase: mqttExchangePublish, AdmitTxn: mqttNewInflightNonce(), Tenure: auth.Tenure,
-	})
+	}))
 	if merr != nil {
 		t.Fatalf("encoding the planted exchange: %v", merr)
 	}

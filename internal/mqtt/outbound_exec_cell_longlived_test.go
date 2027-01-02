@@ -233,9 +233,6 @@ func (l *testLongLived) s4s2(t *testing.T, first bool) {
 			t.Fatal("S2: the acquired action did not become the PUBREL entry")
 		}
 		ticket, ok := e.sess.enterPubRelWriteLocked(act, e.c)
-		if ok {
-			e.sess.markPubRelEnteredLocked(seed.pi, sendTok)
-		}
 		e.sess.mu.Unlock()
 		if !ok {
 			t.Fatal("S2: the live PUBREL holder did not enter its write")
@@ -587,14 +584,9 @@ var testLongLivedBoundedContainers = map[string]int{
 //     startCustodyDispatcher), hinted by the acknowledgement advances (advanceExchangeAck,
 //     completeExchangeDrain): done when
 //     sess.custodyObserving is false and no hint is left.
-//   - outbound_release_holds.go noteReleaseOwed, the PACED hold release: an acknowledgement ending
-//     enters sess.releaseOwed and, below mqttReleaseOwedThreshold, runs as a batch only once
-//     mqttReleaseOwedDelay has passed, from a dispatcher tick that has no goroutine until it fires,
-//     so neither custodyObserving nor the goroutine scan sees it pending: done when
-//     sess.releaseOwed is empty.
 //   - outbound_custody_dispatcher.go noteCustodyReadLocked, a custody read that came back
 //     indeterminate: it queues a paced retry in sess.custodyRetry and the dispatcher can exit
-//     with the retry still due later, again with no goroutine and no hint left: done when
+//     with the retry still due later, with no goroutine and no hint left: done when
 //     sess.custodyRetry is empty.
 //   - the continuations armed only on a failed, refused or unresolved step (an action reconcile, an
 //     unresolved PUBLISH drain, an unresolved PUBREC intent, an owed PUBCOMP completion, a disposal,
@@ -616,8 +608,7 @@ func (l *testLongLived) awaitQuiescent(t *testing.T, phase string) {
 		for name, n := range map[string]int{
 			"sess.terminalRetries": len(sess.terminalRetries), "sess.terminalSources": len(sess.terminalSources),
 			"sess.custodyHints": len(sess.custodyHints), "sess.pubCompOwed": len(sess.pubCompOwed),
-			"sess.disposals": len(sess.disposals), "sess.srcAckOwed": len(sess.srcAckOwed),
-			"sess.releaseOwed": len(sess.releaseOwed), "sess.custodyRetry": len(sess.custodyRetry),
+			"sess.disposals": len(sess.disposals), "sess.custodyRetry": len(sess.custodyRetry),
 		} {
 			if n != 0 {
 				why = append(why, fmt.Sprintf("%s=%d", name, n))

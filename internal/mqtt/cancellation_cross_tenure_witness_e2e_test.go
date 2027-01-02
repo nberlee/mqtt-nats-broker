@@ -1827,8 +1827,8 @@ func testRecoveredDrainRun(t *testing.T, p *testWindowPair, refuse bool) {
 			if s != sb {
 				return nil
 			}
+			d := s.drainOf(dur)
 			s.mu.Lock()
-			d := s.drainForDurableLocked(dur)
 			omits := d != nil && d.removalMarked
 			s.mu.Unlock()
 			if !omits || !refused.CompareAndSwap(0, 1) {

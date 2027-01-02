@@ -1355,8 +1355,6 @@ restoreSession:
 		// is about a LIVE debt, while this deletes only what the predicate has already
 		// proved reserves nothing — a write token is owner-independent and survives here.
 		es.sweepDeadSendHoldsLocked()
-		// And every released delivery whose PUBCOMP only the predecessor could have answered.
-		es.retireReleasedDeliveriesLocked()
 		// The connection's EXPECTED incarnation, captured in the same critical section
 		// as the binding: every packet, delivery and effect of this connection owns
 		// against THIS tracker for the rest of its life. Ordered after the sweep so the
@@ -2346,11 +2344,6 @@ restoreSession:
 		// allocations were never transmitted" (voidRegistrationsLocked). Left to the commit, a
 		// crash in between would leave a live register with no VoidedRegs entry and NO
 		// membership able to trigger another leave — recovery would then reserve it forever.
-		//
-		// srcAckOwed retirements are NOT voided, and voidRegistrationsLocked skips them for its
-		// own stated reason: a retirement is the durable suppression of a completed exchange,
-		// not a claim on an identifier, and voiding it would have recovery drop the suppression
-		// and re-offer a completed payload as a QoS 2 duplicate.
 		for _, dur := range es.sharedPendingDurablesLocked() {
 			voidLeave(dur)
 		}
@@ -2790,9 +2783,6 @@ restoreSession:
 	//     subscription that exists.
 	es.recoverDrains(c)
 	es.restoreDrains(c)
-	// And every release request the record carried: its obligation is to the client's
-	// identifier, so it may not wait for a source delivery that no longer has to come.
-	es.enrolRecoveredDrainReleases(c)
 
 	asm.beforeResumeNaks(cid)
 	// Re-send unacked QoS 1/2 messages (and reconcile any that expired while

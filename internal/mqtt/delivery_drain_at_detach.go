@@ -188,8 +188,7 @@ type mqttRecordSelection struct {
 // Drains: every drain, staged ones included — the staging packet's save is what commits a
 // staged drain, carrying the membership change and the drain that replaces the consumer in one
 // record (I4) — except one whose RETIREMENT TRANSITION marked it for removal (d.removalMarked,
-// the only thing that authorizes omission: I3's "the save that clears the last claim removes
-// the entry" is that transition's property, not the claim count's). The retained adoptions are
+// the only thing that authorizes omission, I3). The retained adoptions are
 // named beside the active drains, never instead of them: an adopted sid is absent from
 // sess.drains by construction.
 //

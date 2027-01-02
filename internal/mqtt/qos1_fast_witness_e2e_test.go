@@ -2357,7 +2357,7 @@ func TestQoS1FastUnsentDropRechecksUnderItsOwnLock(t *testing.T) {
 	mqttTestSourceAckObserver.Store(&obs)
 	t.Cleanup(func() { mqttTestSourceAckObserver.Store(nil) })
 	cc := testMQTTGetClient(t, rig.s, rig.id)
-	sess.discardUnsentDelivery(cc, pi, &mqttEntryIdentity{jsDur: ack.jsDur, sseq: ack.sseq, nonce: ack.regNonce}, mqttLicenceOf(cc), ack.jsAckSubject)
+	sess.discardUnsentDelivery(pi, &mqttEntryIdentity{jsDur: ack.jsDur, sseq: ack.sseq, nonce: ack.regNonce}, mqttLicenceOf(cc), ack.jsAckSubject)
 	sess.mu.Lock()
 	got := sess.pendingPublish[pi]
 	sess.mu.Unlock()
@@ -2393,7 +2393,7 @@ func TestQoS1FastStaleUnsentDiscardLeavesAnotherDeliverysHold(t *testing.T) {
 	}
 	cc := testMQTTGetClient(t, rig.s, rig.id)
 	stale := &mqttEntryIdentity{jsDur: y.jsDur, sseq: y.sseq + 100, nonce: "stale-x"}
-	sess.discardUnsentDelivery(cc, pi, stale, mqttLicenceOf(cc), "$JS.ACK.stale")
+	sess.discardUnsentDelivery(pi, stale, mqttLicenceOf(cc), "$JS.ACK.stale")
 	sess.mu.Lock()
 	got := sess.pendingPublish[pi]
 	sess.mu.Unlock()

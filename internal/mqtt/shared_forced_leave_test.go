@@ -118,11 +118,9 @@ func TestForcedLeavePendingDerivationIgnoresPlainDurables(t *testing.T) {
 
 	// The plain consumer's own delivery, tracked as the fast path tracks it: an entry, no register.
 	e.sess.mu.Lock()
-	pi, isNew := e.sess.trackPublish(plainDur, testInflightAckSubject(plainDur, 1, 1), mqttOfferOrigin{})
+	pi := e.sess.bumpPI()
 	e.sess.mu.Unlock()
-	if pi == 0 || !isNew {
-		t.Fatalf("fixture: the plain consumer's delivery was not tracked: pi=%d new=%v", pi, isNew)
-	}
+	testFastDelivery(e.sess, plainDur, 1, pi, false)
 
 	e.sess.mu.Lock()
 	if !slices.Contains(e.sess.cpending.durables(), plainDur) {
@@ -139,7 +137,7 @@ func TestForcedLeavePendingDerivationIgnoresPlainDurables(t *testing.T) {
 	}
 }
 
-// TestForcedLeavePendingDerivationIsDeduplicated: cpending, deferred and srcAckOwed can each
+// TestForcedLeavePendingDerivationIsDeduplicated: cpending and deferred can each
 // name the same durable, and the caller voids per target. A duplicate would void twice, which
 // is harmless in itself, but the derivation is also the delete-candidate EXCLUSION set, and a
 // caller reasoning about set membership deserves a set.
@@ -304,60 +302,6 @@ func TestForcedLeavePendingOnlyTargetIsPurgedButNotDeleted(t *testing.T) {
 	t.Fatalf("the group durable %q was deleted for a target discovered only through the pending "+
 		"maps: pending state does not prove this session was its last holder, and deleting it "+
 		"destroys the backlog of every member that still is", dur)
-}
-
-// TestForcedLeaveStagingDoesNotVoidARetirement pins the ONE exemption in the staging derivation,
-// and the reason it is an exemption rather than an oversight.
-//
-// The pending derivation deliberately reaches srcAckOwed, because a retirement's durable can be
-// reachable through no other map. But voidRegistrationsLocked must NOT void it, and its own
-// comment gives the reason: Retired proves the source crossed PUBREC, so voiding it would
-// falsely say the delivery was never transmitted. It does not itself encode the slot phase;
-// a stored PUBREL and the explicit phase govern admission. The source suppression may go
-// with its consumer, but teardown's never-transmitted ladder may not consume the slot.
-//
-// So this asserts an ABSENCE, paired with the positive half in the same test: the retirement's
-// durable IS discovered by the derivation, and then deliberately not voided.
-func TestForcedLeaveStagingDoesNotVoidARetirement(t *testing.T) {
-	t.Parallel()
-	e := testNewInflightEnv(t, "client-fl-retirement")
-	const group, filter = "g", "fl.retired"
-	_, _, retDur := mqttSharedNames(group, filter, 1)
-
-	retSseq := e.publishSourceGroup(t, retDur, group, filter, filter)
-	retPi := e.track(t, retDur, retSseq, 1)
-	e.sess.mu.Lock()
-	retAck := e.sess.pendingPublish[retPi]
-	retNonce := retAck.regNonce
-	e.sess.untrackPublishEntry(retPi, testUntrackNoBinding)
-	delete(e.sess.cpending, retDur)
-	e.sess.retireSourceLocked(retDur, retSseq, &mqttRetiredSource{
-		pi: retPi, nonce: retNonce,
-	})
-	targets := e.sess.sharedPendingDurablesLocked()
-	found := false
-	for _, d := range targets {
-		if d == retDur {
-			found = true
-		}
-	}
-	for _, d := range targets {
-		e.sess.voidRegistrationsLocked(d, mqttTestLicenceLocked(e.sess, nil))
-	}
-	_, voided := e.sess.voidedRegNonces[retNonce]
-	e.sess.mu.Unlock()
-
-	if !found {
-		t.Fatalf("the retirement's durable %q was not discovered by the pending derivation "+
-			"(targets %v): srcAckOwed can be the only map naming it, so missing it here means "+
-			"the staging half cannot see it at all", retDur, targets)
-	}
-	if voided {
-		t.Fatalf("the retirement's register nonce %q was VOIDED: a retirement suppresses a "+
-			"completed QoS 2 exchange rather than claiming an identifier, so voiding it makes "+
-			"recovery drop the suppression, the source live and re-offerable, and the completed "+
-			"payload a duplicate", retNonce)
-	}
 }
 
 // TestVoidVerdictsDurableIgnoresRetirement pins the accounting the predicate must NOT use.

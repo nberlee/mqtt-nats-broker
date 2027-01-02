@@ -22,8 +22,8 @@ import (
 
 // The decisions that join the QoS 1 fast path and the drains, and the question each must ask
 // (qos1_drain_view.go). A drain record never names a fast delivery, so the fast path asks the drains
-// only at fresh admission, and every drain decision that would act on a source's absence from its
-// claims (acknowledge it away, remove or retire the drain, delete its consumer) asks the FAST-HELD
+// only at fresh admission, and every drain decision that would act on a source nothing else holds
+// (acknowledge it away, remove or retire the drain, delete its consumer) asks the FAST-HELD
 // question through the two restriction predicates.
 var mqttFastDrainDecisions = map[string]struct {
 	file  string
@@ -82,7 +82,7 @@ func TestFastPathDrainDecisionsAskTheStoredView(t *testing.T) {
 			continue
 		}
 		if got := calls(decl, want.query); got != want.calls {
-			t.Errorf("%s: %s asks %s at %d site(s), want %d: a decision about a drain claim was added or dropped",
+			t.Errorf("%s: %s asks %s at %d site(s), want %d: a decision about a drained source was added or dropped",
 				want.file, fn, want.query, got, want.calls)
 		}
 	}
@@ -96,7 +96,7 @@ func TestFastPathDrainDecisionsAskTheStoredView(t *testing.T) {
 				switch x := n.(type) {
 				case *ast.SelectorExpr:
 					switch x.Sel.Name {
-					case "drainByDur", "seqs", "drainForDurableLocked", "drainSeqLocked", "drains", "adoptedDrains":
+					case "drainByDur", "drains", "adoptedDrains":
 						t.Errorf("%s: %s reads drain state (%s) outside the stored view", name, fd.Name.Name, x.Sel.Name)
 					}
 				}

@@ -65,14 +65,11 @@ func TestMQTTQoS0ReSubscribeKeepsAStartedFastQoS1Delivery(t *testing.T) {
 
 	sess.mu.Lock()
 	_, stillCons := sess.cons[sid]
-	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
+	drains := len(sess.drains)
 	held := sess.pendingPublish[pi]
 	sess.mu.Unlock()
 	if stillCons || drains != 1 {
 		t.Fatalf("the downgrade must convert its consumer into a drain (cons kept %v, %d drains)", stillCons, drains)
-	}
-	if claims != 0 {
-		t.Fatalf("a drain never claims a fast delivery, got %d claims", claims)
 	}
 	if held == nil || held.kind != mqttPendingFast {
 		t.Fatalf("the started delivery must keep its identifier %d: %+v", pi, held)
@@ -123,14 +120,11 @@ func TestMQTTQoS0ReSubscribeOverAFastDeliveryDeliversFreshMessagesOnceAtQoS0(t *
 	testMQTTExpectNothing(t, conn.r)
 
 	sess.mu.Lock()
-	drains, claims := len(sess.drains), testDrainClaimsLocked(sess)
+	drains := len(sess.drains)
 	held := sess.pendingPublish[pi]
 	sess.mu.Unlock()
 	if drains != 1 {
 		t.Fatalf("the drain must still be draining while the raw QoS 0 subscription serves, got %d", drains)
-	}
-	if claims != 0 {
-		t.Fatalf("the drain claims neither the fast delivery nor the fresh one, got %d claims", claims)
 	}
 	if held == nil || held.kind != mqttPendingFast {
 		t.Fatalf("the started fast delivery must still hold %d: %+v", pi, held)
@@ -511,13 +505,9 @@ func TestMQTTDrainOverAFastDeliveryDiscardsWithheldDeliveries(t *testing.T) {
 	testMQTTFlush(t, c, nil, r)
 
 	sess.mu.Lock()
-	claims := testDrainClaimsLocked(sess)
 	withheldAfter := len(sess.deferred) + len(sess.deferredFast)
 	held := sess.pendingPublish[pi]
 	sess.mu.Unlock()
-	if claims != 0 {
-		t.Fatalf("a drain never claims a fast delivery, got %d claims", claims)
-	}
 	if withheldAfter != 0 {
 		t.Errorf("%d withheld delivery(ies) still tracked; they were never sent and must be dropped", withheldAfter)
 	}

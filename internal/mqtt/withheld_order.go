@@ -87,8 +87,8 @@ func (sess *mqttSession) withheldExpiredLocked(k mqttDeferredKey, now time.Time)
 }
 
 // noteWithheldExpiryLocked keeps when source k's message expires, for as long as something may give its
-// offer a place (withheldExpiryKeptLocked): an allocation taken back (a cancellation, a drain's
-// withdrawal, an abandonment) leaves a marker whose writer has no message to read it from. Entries of
+// offer a place (withheldExpiryKeptLocked): an allocation taken back (a drain's withdrawal, an
+// abandonment) leaves a marker whose writer has no message to read it from. Entries of
 // other sources are never read, only carried: they go when the map has doubled since that was last done.
 //
 // Session lock held on entry.

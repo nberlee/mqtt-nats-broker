@@ -373,52 +373,6 @@ func TestUnitCAbandonmentCASAndVettedAcq(t *testing.T) {
 	f.requireAbandoned(t)
 }
 
-func TestUnitCDrainProposalExclusion(t *testing.T) {
-	for _, only := range []bool{false, true} {
-		for _, unconfirmed := range []bool{false, true} {
-			t.Run(fmt.Sprintf("drains-only%v/unconfirmed%v", only, unconfirmed), func(t *testing.T) {
-				f := testAbandonAdmitted(t, "c67-drain", 1)
-				e := f.e
-				e.s.closeWillDispatch()
-				e.s.willWorkerWG.Wait()
-				ev := testAbandonEvidence(t, e, f.pi, f.subject)
-				ev.Reply = f.reply
-				e.sess.mu.Lock()
-				e.sess.restoreDrainLocked("c67", mqttDrainFromPersisted(&mqttPersistedDrain{
-					Cons: &ConsumerConfig{Durable: ev.Dur}, QoS: 1,
-					Started: []mqttPersistedDrainSeq{{Seq: ev.Seq, PI: ev.PI}},
-				}))
-				st := e.sess.drainSeqLocked(ev.Dur, ev.Seq)
-				if st == nil {
-					e.sess.mu.Unlock()
-					t.Fatal("drain sequence was not restored")
-				}
-				st.claimed, st.unclaimUnconfirmed = !unconfirmed, unconfirmed
-				if only {
-					delete(e.sess.drainByDur, ev.Dur)
-				}
-				// Call installation directly: releaseTransmittedIdentifier's own
-				// earlier drain guard cannot mask either installation mutation.
-				w := e.sess.installDisposalLocked(e.c, ev)
-				e.sess.mu.Unlock()
-				if w != nil {
-					t.Fatal("claimed/unconfirmed drain admitted an abandonment proposal")
-				}
-				e.sess.mu.Lock()
-				st.claimed, st.unclaimUnconfirmed = false, false
-				control := e.sess.installDisposalLocked(e.c, ev)
-				e.sess.mu.Unlock()
-				if control == nil {
-					t.Fatal("another premise masks the drain exclusion")
-				}
-				if f.exchange(t).Phase != mqttExchangePublish {
-					t.Fatal("proposal test changed durable exchange")
-				}
-			})
-		}
-	}
-}
-
 func TestUnitCDisposalSubmissionConcurrency(t *testing.T) {
 	f, w := testUnitCOfferedDisposal(t, 1)
 	f.e.s.willWorkerWG.Wait()

@@ -29,31 +29,20 @@ import (
 // that the pieces added up.
 
 // TestObligationSurvivesRetirementAndCompletes walks two obligations from admission, through a
-// closure while both are outstanding, to settlement: a QoS 1 one, whose resources must outlive it
-// and only then go, and a stored QoS 2 one, which completes its whole protocol under the closed
+// closure while both are outstanding, to settlement: a QoS 1 one, whose copy must outlive it and only
+// then go, and a stored QoS 2 one, which completes its whole protocol under the closed
 // authority on an action acquired before the closure.
 func TestObligationSurvivesRetirementAndCompletes(t *testing.T) {
 	e, done := testNewEnv(t, "f105-lifecycle")
 	defer done()
 
-	// (1) A serving authority, and two source consumers the QoS 1 obligation depends on.
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	src2, src2Seq := testPlantResource(t, e, "inc-src2", mqttResourceSourceConsumer)
+	// (1) A serving authority, and a source consumer beside the obligations.
+	auth, _ := e.bootstrap(t, "txn-1")
+	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 
-	// (2) ADMIT the obligation, with its dependencies, in one transaction; and the stored one.
-	adm := testAdmission(e, auth, authSeq, "txn-adm", 7, []mqttResourceDependency{
-		{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay},
-		{Resource: src2, Seq: src2Seq, Role: mqttRoleSourceReplay},
-	})
-	adm.Register.QoS, adm.Exchange.QoS = 1, 1
-	atr, err := mqttAdmitPublishTransition(adm)
-	if err != nil {
-		t.Fatalf("assembling the admission failed: %v", err)
-	}
-	if _, err := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, atr)); err != nil {
-		t.Fatalf("the admission was refused: %v", err)
-	}
+	// (2) ADMIT the QoS 1 obligation, which depends on the copy it replays, in one transaction; and the
+	// stored QoS 2 one.
+	replayed, incCopy := testAdmitStored(t, e, "replayed", 7, 1)
 	const storedPI = uint16(8)
 	stored, _, _, _ := testAdmitQoS(t, e, "txn-stored", storedPI, 2)
 
@@ -75,17 +64,15 @@ func TestObligationSurvivesRetirementAndCompletes(t *testing.T) {
 		t.Fatalf("the acquisition was refused: %v", err)
 	}
 
-	// (3b) THE ROUTES THAT END BOTH CONSUMERS DECIDE, while the generation still serves (issue #107
+	// (3b) THE ROUTE THAT ENDS THE CONSUMER DECIDES, while the generation still serves (issue #107
 	// 7c-lc): a consumer is retired only on such a decision, and the decision is taken under the
-	// serving entitlement. Retirement then continues under whatever authority stands — here the
+	// serving entitlement. Retirement then continues under whatever authority stands, here the
 	// CLOSED one.
-	for _, inc := range []string{"inc-src", "inc-src2"} {
-		if _, derr := e.asm.jsa.opRequestDisposal(&mqttRequestDisposalRequest{
-			ID: e.id, Epoch: e.epoch, Txn: "txn-disp-dec-" + inc, Gen: testGen, Inc: inc,
-			Reason: mqttDisposalUnsubscribed, Entitlement: mqttOutboundEntitlement{Gen: testGen, Tenure: auth.Tenure},
-		}); derr != nil {
-			t.Fatalf("disposing of %q was refused: %v", inc, derr)
-		}
+	if _, derr := e.asm.jsa.opRequestDisposal(&mqttRequestDisposalRequest{
+		ID: e.id, Epoch: e.epoch, Txn: "txn-disp-dec", Gen: testGen, Inc: "inc-src",
+		Reason: mqttDisposalUnsubscribed, Entitlement: mqttOutboundEntitlement{Gen: testGen, Tenure: auth.Tenure},
+	}); derr != nil {
+		t.Fatalf("disposing of the consumer was refused: %v", derr)
 	}
 	pre := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
 
@@ -110,26 +97,21 @@ func TestObligationSurvivesRetirementAndCompletes(t *testing.T) {
 	for _, x := range obs.exchanges {
 		survived[x.Nonce] = x
 	}
-	if len(obs.exchanges) != 2 || survived[adm.Exchange.Nonce] == nil || survived[stored] == nil {
+	if len(obs.exchanges) != 2 || survived[replayed] == nil || survived[stored] == nil {
 		t.Fatalf("the admitted exchanges did not both survive the closure: %d found", len(obs.exchanges))
 	}
 	if len(obs.actions) != 1 || obs.actions[0].Acq != 1 {
 		t.Fatalf("the acquired action did not survive the closure: %d found", len(obs.actions))
 	}
-	for _, inc := range []string{"inc-src", "inc-src2"} {
-		rmsg, rerr := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-			mqttResourceSubject(getHash(e.id), testGen, inc))
-		if rerr != nil {
-			t.Fatalf("resource %q did not survive the closure: %v", inc, rerr)
-		}
-		got, _ := mqttDecodeOutboundResource(rmsg.Data, e.id, e.epoch, testGen, inc)
-		if len(got.Deps) != 1 || got.Deps[0].Nonce != adm.Exchange.Nonce {
-			t.Fatalf("resource %q is needed by %v after the closure, want the admitted "+
-				"obligation", inc, got.Deps)
-		}
-		if mqttResourceDeletable(got) {
-			t.Fatalf("resource %q became deletable while the obligation still depends on it", inc)
-		}
+	copyOwner, _ := testBoundaryLoadResource(t, e, incCopy)
+	if len(copyOwner.Deps) != 1 || copyOwner.Deps[0].Nonce != replayed {
+		t.Fatalf("the copy is needed by %v after the closure, want the admitted obligation", copyOwner.Deps)
+	}
+	if mqttResourceDeletable(copyOwner) {
+		t.Fatal("the copy became deletable while the obligation still depends on it")
+	}
+	if consumer, _ := testBoundaryLoadResource(t, e, "inc-src"); consumer.State != mqttResourceLive {
+		t.Fatalf("the closure moved the consumer to state %d", consumer.State)
 	}
 
 	// (6) COMPLETION STILL WORKS under the closed authority. New work does not.
@@ -204,24 +186,24 @@ func TestObligationSurvivesRetirementAndCompletes(t *testing.T) {
 		t.Fatalf("recording the completed drain was refused: %v", cerr)
 	}
 
-	// (9) THE QoS 1 OBLIGATION ENDS TOO, on its PUBACK, and only now may the resources go: the
-	// ending leaves both holds release-owed, a release-holds batch over the stored ending releases
-	// them, and the disposal is authorized, all under the CLOSED authority, which is when this work
-	// actually runs.
-	if _, cerr := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, adm.Exchange.Nonce, mqttExchangeTerminal); cerr != nil {
+	// (9) THE QoS 1 OBLIGATION ENDS TOO, on its PUBACK, and only now may its copy go: the manifest is
+	// closed over the stored ending, the edge released, the owner sealed and its deletion authorized, all
+	// under the CLOSED authority, which is when this work actually runs.
+	if _, cerr := testAdvanceLive(t, &e.asm.jsa, e.id, e.epoch, testGen, replayed, mqttExchangeTerminal); cerr != nil {
 		t.Fatalf("the PUBACK was refused under the closed authority: %v", cerr)
 	}
-	testReleaseOwed(t, e, adm.Exchange.Nonce)
+	if r, _ := testBoundaryLoadResource(t, e, incCopy); len(r.Deps) != 1 {
+		t.Fatalf("the ending changed the copy's dependents to %v: only a release removes an edge", r.Deps)
+	}
+	testSealCopy(t, e, incCopy)
+	if err := testReleaseDependency(t, e, incCopy, replayed, "txn-rel"); err != nil {
+		t.Fatalf("releasing the copy from its ended obligation was refused: %v", err)
+	}
+	if r, _ := testBoundaryLoadResource(t, e, incCopy); len(r.Deps) != 0 {
+		t.Fatalf("the copy is still needed by %v after its only obligation ended", r.Deps)
+	}
 
-	authNow = e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
-	for _, inc := range []string{"inc-src", "inc-src2"} {
-		rmsg, _ := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-			mqttResourceSubject(getHash(e.id), testGen, inc))
-		cleared, _ := mqttDecodeOutboundResource(rmsg.Data, e.id, e.epoch, testGen, inc)
-		// The release took this obligation's hold: nothing depends on the resource.
-		if len(cleared.Deps) != 0 {
-			t.Fatalf("resource %q is still needed by %v after its only obligation ended", inc, cleared.Deps)
-		}
+	for _, inc := range []string{"inc-src", incCopy} {
 		// Through the paired production operation: the authorization retires the name in the
 		// same batch (issue #107 7c-lc).
 		if _, cerr := e.asm.jsa.opAuthorizeDeletion(e.id, e.epoch, "txn-disp-"+inc, "op-disp-"+inc,
@@ -254,27 +236,34 @@ func TestClosureBeforeAdmissionRefusesTheObligation(t *testing.T) {
 	e, done := testNewEnv(t, "f105-lifecycle-race")
 	defer done()
 
-	auth, authSeq := e.bootstrap(t, "txn-1")
-	src, srcSeq := testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
+	auth, _ := e.bootstrap(t, "txn-1")
+	m, mSeq := testRetainedMaterialize(t, e, auth, "pay-1", "inc-1", []byte("stored"), 1)
 
-	// The admission is composed against the authority as it stands...
-	adm := testAdmission(e, auth, authSeq, "txn-late", 7, []mqttResourceDependency{
-		{Resource: src, Seq: srcSeq, Role: mqttRoleSourceReplay},
+	// The admission is composed against the authority as it stands, and the closure lands first.
+	closed := false
+	hook := func(_ *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
+		if !closed {
+			closed = true
+			al := e.asm.jsa.loadOutboundAuthority(e.id, e.epoch)
+			closing := testClosure(e, al.rec, al.seq, "txn-close")
+			if _, err := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing)); err != nil {
+				t.Errorf("the closure was refused: %v", err)
+			}
+		}
+		return send()
+	}
+	e.asm.jsa.testTransitionCommit.Store(&hook)
+	reg := testRetainedRegister(7, m)
+	_, err := e.asm.jsa.opAdmitRetained(&mqttAdmitRetainedRequest{
+		ID: e.id, Epoch: e.epoch, Txn: "txn-late", Op: "op-late",
+		Gen: auth.Gen, Tenure: auth.Tenure, Register: reg, Manifest: m, ManifestSeq: mSeq,
 	})
-	adm.Register.QoS, adm.Exchange.QoS = 1, 1
-	late, err := mqttAdmitPublishTransition(adm)
-	if err != nil {
-		t.Fatalf("assembling the admission failed: %v", err)
-	}
-
-	// ...and the closure lands first.
-	closing := testClosure(e, auth, authSeq, "txn-close")
-	if _, err := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, closing)); err != nil {
-		t.Fatalf("the closure was refused: %v", err)
-	}
-
-	if _, err := e.asm.jsa.commitAuthorityTransition(testEnrolClosing(t, e, late)); err == nil {
+	e.asm.jsa.testTransitionCommit.Store(nil)
+	if err == nil {
 		t.Fatalf("an obligation was admitted AFTER its generation closed")
+	}
+	if !closed {
+		t.Fatalf("the admission was refused before the closure landed: %v", err)
 	}
 
 	// And it left nothing: no exchange, no register, no marker, and no dependency the
@@ -283,16 +272,13 @@ func TestClosureBeforeAdmissionRefusesTheObligation(t *testing.T) {
 	for name, subj := range map[string]string{
 		"register": regSubj,
 		"marker":   regSubj + "." + mqttInflightMarkerSuffix,
-		"exchange": mqttExchangeSubject(getHash(e.id), testGen, adm.Exchange.Nonce),
+		"exchange": mqttExchangeSubject(getHash(e.id), testGen, reg.Lin),
 	} {
 		if _, err := e.asm.jsa.loadLastMsgFor(mqttSessStreamName, subj); err == nil {
 			t.Fatalf("the refused post-closure admission installed its %s", name)
 		}
 	}
-	rmsg, _ := e.asm.jsa.loadLastMsgFor(mqttSessStreamName,
-		mqttResourceSubject(getHash(e.id), testGen, "inc-src"))
-	got, _ := mqttDecodeOutboundResource(rmsg.Data, e.id, e.epoch, testGen, "inc-src")
-	if len(got.Deps) != 0 {
+	if got, _ := testBoundaryLoadResource(t, e, "inc-1"); len(got.Deps) != 0 {
 		t.Fatalf("the refused admission left %v depending on the resource, which would block "+
 			"cleanup forever for an obligation that does not exist", got.Deps)
 	}

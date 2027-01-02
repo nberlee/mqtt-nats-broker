@@ -24,8 +24,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // issue #90 / issue #99 WP2 (plan rev 20): a late acknowledgement is BOUND before it arrives. These tests
@@ -33,8 +31,7 @@ import (
 // routing the client's answer to the existing completion owners.
 
 // testLateAckFix is an obligation that was TRANSMITTED (a real send section on the session's own
-// connection). At QoS 1 it is a shared subscription's, with a drain claiming its delivery so an ACL
-// deny takes the drain-owned untrack rather than an abandonment; at QoS 2 it is a stored delivery's
+// connection). At QoS 1 it is a shared subscription's; at QoS 2 it is a stored delivery's
 // (testStoredTransmitted), with no source and no reply.
 type testLateAckFix struct {
 	*testWithdrawFix
@@ -102,28 +99,14 @@ func testStoredAdmitMore(t *testing.T, e *testInflightEnv) *testWithdrawFix {
 	return f
 }
 
-// claimByDrain restores a drain that claims the delivery, as UNSUBSCRIBE's drain does.
-func (f *testLateAckFix) claimByDrain(t *testing.T) {
+// untrackUnanswered removes the transmitted entry while its exchange still waits for its answer.
+func (f *testLateAckFix) untrackUnanswered(t *testing.T) {
 	t.Helper()
-	sess := f.e.sess
-	sess.mu.Lock()
-	sess.restoreDrainLocked("sid-late-ack", mqttDrainFromPersisted(&mqttPersistedDrain{
-		Cons: &ConsumerConfig{Durable: testSharedSrcDur}, QoS: 1,
-		Started: []mqttPersistedDrainSeq{{Seq: f.sseq, PI: f.pi}},
-	}))
-	st := sess.drainSeqLocked(testSharedSrcDur, f.sseq)
-	sess.mu.Unlock()
-	if st == nil || !st.claimed {
-		t.Fatal("fixture: the drain must claim the delivery")
-	}
-}
-
-// untrackByDeny is the drain-owned ACL deny: the transmitted entry is untracked UNANSWERED.
-func (f *testLateAckFix) untrackByDeny(t *testing.T) {
-	t.Helper()
-	f.claimByDrain(t)
-	if r := f.e.sess.releaseTransmittedIdentifier(f.e.c, testSharedSrcDur, f.reply); r != mqttAbandonNone {
-		t.Fatalf("a drain-claimed deny must take the untrack, got %v", r)
+	f.e.sess.mu.Lock()
+	removed := f.e.sess.untrackPublishEntry(f.pi, mqttUntrackUnanswered)
+	f.e.sess.mu.Unlock()
+	if removed == nil {
+		t.Fatal("fixture: no entry was tracked")
 	}
 }
 
@@ -139,7 +122,7 @@ func (f *testLateAckFix) entry() *mqttPending {
 	return f.e.sess.pendingPublish[f.pi]
 }
 
-// T4. The drain-owned deny untracks a TRANSMITTED entry: its AckRoute is installed in the same
+// T4. An UNANSWERED removal untracks a TRANSMITTED entry: its AckRoute is installed in the same
 // section, its register is preserved at publish, and the client's PUBACK on the same connection
 // ends the exchange (Terminal), cleans the register and releases the charge.
 //
@@ -148,9 +131,9 @@ func (f *testLateAckFix) entry() *mqttPending {
 func TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange(t *testing.T) {
 	t.Parallel()
 	f := testLateAckTransmitted(t, "f088-t4", 1)
-	f.untrackByDeny(t)
+	f.untrackUnanswered(t)
 	if f.entry() != nil {
-		t.Fatal("fixture: the deny must untrack the entry")
+		t.Fatal("fixture: the removal must untrack the entry")
 	}
 	b := f.binding()
 	// Non-fatal: the install is the mechanism; the target (M5) is the late PUBACK ending the
@@ -191,7 +174,7 @@ func TestUntrackedTransmittedDeliveryLatePubAckEndsTheExchange(t *testing.T) {
 func TestPreservedRegisterLatePubAckAfterColdPeerResume(t *testing.T) {
 	t.Parallel()
 	f := testLateAckTransmitted(t, "f088-t5", 1)
-	f.untrackByDeny(t)
+	f.untrackUnanswered(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand on A, got %+v", b)
 	}
@@ -253,7 +236,7 @@ func TestEndedLineageIsNotReboundOnIdentifierReuse(t *testing.T) {
 	}
 	f.e.transmit(t, f2.pi, testSharedSrcDur, f2.sseq, true)
 	l2 := &testLateAckFix{testWithdrawFix: f2, reply: testInflightAckSubject(testSharedSrcDur, f2.sseq, 2)}
-	l2.untrackByDeny(t)
+	l2.untrackUnanswered(t)
 	b := l2.binding()
 	if b == nil || b.role != mqttAckRoleAckRoute || b.ev.lin != f2.lin {
 		t.Fatalf("L2's AckRoute must name L2, got %+v", b)
@@ -341,7 +324,7 @@ func TestEndedLineageObservedWhileTrackedIsNotRebound(t *testing.T) {
 	if b := l2.binding(); b != nil {
 		t.Logf("binding standing at L2's install: lineage %q (L1 %q)", b.ev.lin, l1)
 	}
-	l2.untrackByDeny(t)
+	l2.untrackUnanswered(t)
 	if b := l2.binding(); b == nil || b.role != mqttAckRoleAckRoute || b.ev.lin != f2.lin {
 		t.Errorf("L2's AckRoute must name L2, got %+v", b)
 	}
@@ -384,17 +367,15 @@ func TestMarkerStandingRemovalInstallsNoBinding(t *testing.T) {
 	}
 }
 
-// T9b, the DRAIN route (M7's target). The removal above is purgeConsumerPendingLocked's direct
+// T9b, the DROP route (M7's target). The removal above is purgeConsumerPendingLocked's direct
 // delete (T13's census class "proven-unsent purge"), which never reaches the binding install. The
-// removal that DOES carry a marker-standing entry into the install is the UNSUBSCRIBE drain's
-// withdraw arm (stageDrain, drainClaimWithdraw): it untracks the never-sent entry UNANSWERED, and
+// removal that DOES carry a marker-standing entry into the install is the proven-unsent drop
+// (dropProvenUnsentEntryFor): it untracks the never-sent entry UNANSWERED, and
 // the evidence enum must keep MarkerStanding from installing an AckRoute.
-func TestMarkerStandingDrainWithdrawInstallsNoBinding(t *testing.T) {
+func TestMarkerStandingDropInstallsNoBinding(t *testing.T) {
 	t.Parallel()
-	f := testWithdrawAdmitted(t, "f088-t9b-drain", 1)
+	f := testWithdrawAdmitted(t, "f088-t9b-drop", 1)
 	sess := f.e.sess
-	const sid = "sid-t9b-drain"
-	cc := &ConsumerConfig{Durable: testSharedSrcDur}
 	sess.mu.Lock()
 	ent := sess.pendingPublish[f.pi]
 	mapped := sess.cpending[testSharedSrcDur][f.sseq] == f.pi
@@ -403,18 +384,14 @@ func TestMarkerStandingDrainWithdrawInstallsNoBinding(t *testing.T) {
 		t.Fatalf("fixture: a never-sent entry holding its marker, mapped for its source, is required (mapped %v): %+v",
 			mapped, ent)
 	}
+	removed := sess.dropProvenUnsentEntryFor(f.pi, nil, mqttTestLicence(sess, nil), nil).removed
 	sess.mu.Lock()
-	sess.cons = map[string]*ConsumerConfig{sid: cc}
-	disposition := sess.drainClaimDispositionLocked(ent)
-	sess.stageDrain(sid, cc, nil, mqttTestLicenceLocked(sess, nil))
 	_, kept := sess.pendingPublish[f.pi]
 	bound := sess.abandonedAcks[mqttAbandonedAckIndex{gen: f.gen, pi: f.pi}]
 	sess.mu.Unlock()
-	// REACH: the drain classified the entry for withdrawal and untracked it (the Unanswered
-	// removal of a marker-standing entry).
-	if disposition != drainClaimWithdraw || kept {
-		t.Fatalf("witness: the drain's withdraw arm must untrack the never-sent entry (disposition %v, kept %v)",
-			disposition, kept)
+	// REACH: the drop untracked the entry (the Unanswered removal of a marker-standing entry).
+	if removed != ent || kept {
+		t.Fatalf("witness: the drop must untrack the never-sent entry (removed %+v, kept %v)", removed, kept)
 	}
 	// TARGET (M7).
 	if bound != nil {
@@ -486,7 +463,7 @@ func testLateAckUnitBinding(sess *mqttSession, role mqttAllocationAckBindingRole
 func TestBindingRefusesTheWrongAcknowledgement(t *testing.T) {
 	t.Parallel()
 	f := testLateAckTransmitted(t, "f088-t7", 1)
-	f.untrackByDeny(t)
+	f.untrackUnanswered(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand, got %+v", b)
 	}
@@ -659,7 +636,7 @@ func TestMQTTSlotAuthorityCancellationIsNotNonTransmission(t *testing.T) {
 		{"marker indeterminate", false, mqttSlotMarkerIndeterminate, mqttSlotWithhold},
 		{"Cancelled, marker indeterminate", true, mqttSlotMarkerIndeterminate, mqttSlotWithhold},
 	} {
-		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: "dur", Seq: 4, QoS: 1,
+		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: testSharedSrcDur, Seq: 4, QoS: 1,
 			Nonce: "n3", Acq: 1})
 		if tc.cancelled {
 			rec.Cancelled, rec.CancelOrigin = true, mqttCancelOriginOccupant
@@ -680,7 +657,7 @@ func TestMQTTSlotAuthorityCancellationIsNotNonTransmission(t *testing.T) {
 		sess := testLateAckUnitSess()
 		sess.asm.testInflightMarkerLoad = func(string) (*StoredMsg, error) { return nil, nil } // absent
 		vsubject := mqttInflightSubject(sess.idHash, sess.gen, 3)
-		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: "dur", Seq: 4, QoS: 1,
+		rec := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: testSharedSrcDur, Seq: 4, QoS: 1,
 			Nonce: "n3v", Acq: 1})
 		sess.mu.Lock()
 		sess.voidedRegNonces = map[string]uint64{rec.Nonce: 5}
@@ -706,7 +683,7 @@ func TestMQTTSlotAuthorityCancellationIsNotNonTransmission(t *testing.T) {
 // requires the marker to read authoritatively absent.
 func TestMQTTAckArrowClearsAKnownFalseCancellation(t *testing.T) {
 	t.Parallel()
-	cur := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: "dur", Seq: 4, QoS: 1,
+	cur := freshRegisterLineage(&mqttInflightRecord{State: mqttInflightPublish, PI: 3, Dur: testSharedSrcDur, Seq: 4, QoS: 1,
 		Nonce: "n3", Acq: 1, Cancelled: true, CancelOrigin: mqttCancelOriginOccupant})
 	t.Run("recogniser", func(t *testing.T) {
 		cleared := *cur
@@ -1048,7 +1025,7 @@ func TestPreservedQoS2CompletesAcrossColdResume(t *testing.T) {
 func TestRecoveryHandoffRetiresTheAckRoute(t *testing.T) {
 	t.Parallel()
 	f := testLateAckTransmitted(t, "f088-handoff", 1)
-	f.untrackByDeny(t)
+	f.untrackUnanswered(t)
 	if b := f.binding(); b == nil || b.role != mqttAckRoleAckRoute {
 		t.Fatalf("fixture: the AckRoute must stand, got %+v", b)
 	}
@@ -1434,7 +1411,7 @@ func TestEveryDestructiveRouteEndsOrPreserves(t *testing.T) {
 	t.Parallel()
 	callers := testProductionCallers(t, map[string]bool{"reapLoadedRegister": true, "reapRegisterGatedOutcome": true})
 	for callee, want := range map[string][]string{
-		"reapLoadedRegister":       {"reapObservedRegister", "reclaimPendingFenceStep", "releaseBoundInflightRegister"},
+		"reapLoadedRegister":       {"reapObservedRegister", "reclaimPendingFenceStep"},
 		"reapRegisterGatedOutcome": {"deleteInflightRegisterWith", "reapRegisterWithVerdictGated", "recoverPublishTerminalSlot", "withdrawRetainedOnce"},
 	} {
 		if strings.Join(callers[callee], ",") != strings.Join(want, ",") {
@@ -2139,7 +2116,7 @@ func TestMarkerlessCancelledOccupantIsReplacedRegisterOnly(t *testing.T) {
 		e := testNewInflightEnv(t, "f088-t22-fence")
 		e.acceptUnderServingAuthority(t)
 		ent, _ := e.c.outboundEntitlement()
-		dur := e.sess.idHash + "_" + nuid.Next()
+		dur := e.sharedDur(t)
 		e.sess.mu.Lock()
 		pi := e.sess.bumpPI()
 		e.sess.mu.Unlock()

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -344,9 +345,9 @@ func TestALostFloorReplyIsReadSingly(t *testing.T) {
 	e, done := testFloorEnv(t, "floor-lost-reply")
 	defer done()
 	jsa := &e.asm.jsa
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
 	hash := getHash(e.id)
-	// Three positions share the source; the middle one's register still names its lineage.
+	// Three positions share one resource; the middle one's register still names its lineage.
+	testPlantResource(t, e, "inc-copy", mqttResourceRetainedPayload)
 	var nonces []string
 	for pi := uint16(1); pi <= 3; pi++ {
 		nonce := testFloorAdmit(t, e, pi)
@@ -361,14 +362,12 @@ func TestALostFloorReplyIsReadSingly(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reading exchange %d: %v", pi, err)
 		}
-		if len(x.Holds) == 0 {
-			// The admission fixture takes no source hold: name the shared resource on the record.
-			x.Holds = []mqttExchangeHold{{Inc: "inc-src", Role: mqttRoleSourceReplay}}
-			b, _ := json.Marshal(x)
-			msg, hdr := mqttFrameBatchWrite(seq, b, _EMPTY_, 0, false)
-			if _, err := jsa.storeMsg(mqttExchangeSubject(hash, testGen, nonce), hdr, msg); err != nil {
-				t.Fatalf("naming the source on exchange %d: %v", pi, err)
-			}
+		// The record of a stored delivery instead, which names its copy's owner.
+		x.SharedAcq, x.PubQoS, x.RetainedOwner = nil, 0, "inc-copy"
+		b, _ := json.Marshal(x)
+		msg, hdr := mqttFrameBatchWrite(seq, b, _EMPTY_, 0, false)
+		if _, err := jsa.storeMsg(mqttExchangeSubject(hash, testGen, nonce), hdr, msg); err != nil {
+			t.Fatalf("naming the copy's owner on exchange %d: %v", pi, err)
 		}
 		nonces = append(nonces, nonce)
 	}
@@ -399,7 +398,7 @@ func TestALostFloorReplyIsReadSingly(t *testing.T) {
 		{"duty", mqttDutySubject(hash, testGen, 2), "1:true"},
 		{"exchange", mqttExchangeSubject(hash, testGen, nonces[1]), "1:true"},
 		{"register", mqttInflightSubject(hash, testGen, 2), "1:true"},
-		{"shared-resource", mqttResourceSubject(hash, testGen, "inc-src"), ""},
+		{"shared-resource", mqttResourceSubject(hash, testGen, "inc-copy"), ""},
 	} {
 		for _, answered := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/single-read-%v", tc.name, answered), func(t *testing.T) {
@@ -666,5 +665,153 @@ func TestAnAllocationDefeatsALateFloorAdvance(t *testing.T) {
 				t.Fatal("the allocated position is not in the inventory after the next advance")
 			}
 		})
+	}
+}
+
+// testFloorRig is one subscriber whose session's floor is held, so nothing advances it before the test
+// lets it.
+type testFloorRig struct {
+	s     *Server
+	sub   net.Conn
+	subr  *mqttReader
+	pub   net.Conn
+	pubr  *mqttReader
+	asm   *mqttAccountSessionManager
+	sess  *mqttSession
+	ended int // obligations endObligations planted
+}
+
+func testFloorRigUp(t *testing.T, cid string) *testFloorRig {
+	t.Helper()
+	o := testMQTTDefaultOptions()
+	g := &testFloorRig{s: testMQTTRunServer(t, o)}
+	t.Cleanup(func() { testMQTTShutdownServer(g.s) })
+	g.sub, g.subr = testMQTTConnectFor(t, "$share/floor/bar", &mqttConnInfo{clientID: cid, cleanSess: false}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { g.sub.Close() })
+	testMQTTCheckConnAck(t, g.subr, mqttConnAckRCConnectionAccepted, false)
+	g.asm = testMQTTGetAccountSessionManager(t, g.s, cid)
+	g.asm.mu.RLock()
+	g.sess = g.asm.sessions[cid]
+	g.asm.mu.RUnlock()
+	if g.sess == nil {
+		t.Fatal("no resident session for the subscriber")
+	}
+	g.sess.mu.Lock()
+	if g.sess.testCustodyDriver == nil {
+		g.sess.testCustodyDriver = &mqttCustodyDriverSeams{}
+	}
+	g.sess.testCustodyDriver.floorHeld = func(string) bool { return true }
+	g.sess.mu.Unlock()
+	testMQTTSub(t, 1, g.sub, g.subr, []*mqttFilter{{filter: "foo", qos: 2}}, []byte{2})
+	testMQTTFlush(t, g.sub, nil, g.subr)
+	g.pub, g.pubr = testMQTTConnect(t, &mqttConnInfo{clientID: cid + "-pub", cleanSess: true}, o.MQTT.Host, o.MQTT.Port)
+	t.Cleanup(func() { g.pub.Close() })
+	testMQTTCheckConnAck(t, g.pubr, mqttConnAckRCConnectionAccepted, false)
+	return g
+}
+
+// endObligations admits and ends n QoS 1 obligations of the session's generation, their slots cleared and
+// their duties left pending. They are planted through the operations, as a connection that is gone leaves
+// them. An admission another writer of the authority overtook is composed again, as the broker's are.
+func (g *testFloorRig) endObligations(t *testing.T, n int) {
+	t.Helper()
+	jsa, id, epoch := &g.asm.jsa, g.sess.id, g.asm.sessStreamEpoch
+	for i := 0; i < n; i++ {
+		g.ended++
+		var x *mqttOutboundExchange
+		for deadline := time.Now().Add(10 * time.Second); ; {
+			auth, authSeq, err := jsa.servingAuthority(id, epoch)
+			if err != nil {
+				t.Fatalf("the session's authority: %v", err)
+			}
+			txn := mqttNewInflightNonce()
+			x = &mqttOutboundExchange{ID: id, Epoch: epoch, Gen: auth.Gen, Nonce: mqttNewInflightNonce(),
+				PI: uint16(20000 + g.ended), QoS: 1, Phase: mqttExchangePublish, AdmitTxn: txn, Tenure: auth.Tenure}
+			tr, err := testAdmitPublishTr(t, jsa, auth, authSeq, txn, "op-admit", x)
+			if err != nil {
+				t.Fatalf("composing obligation %d: %v", g.ended, err)
+			}
+			if _, err = jsa.commitAuthorityTransition(tr); err == nil {
+				break
+			}
+			if !mqttIsStaleExpectation(err) || time.Now().After(deadline) {
+				t.Fatalf("admitting obligation %d: %v", g.ended, err)
+			}
+		}
+		if _, err := testAdvanceLive(t, jsa, id, epoch, x.Gen, x.Nonce, mqttExchangeTerminal); err != nil {
+			t.Fatalf("completing obligation %d: %v", g.ended, err)
+		}
+		testDropEndedSlot(t, jsa, id, epoch, x.Gen, x.Nonce)
+	}
+}
+
+// THE FLOOR ADVANCES WHILE A FOREGROUND OPERATION STANDS: it never waits for one, so it makes its own
+// progress for as long as it is announced.
+//
+// Mutation: the floor waits for admission (admitBackgroundAuthority) -> the dispatcher is held for as long
+// as the foreground lasts and the floor does not move.
+func TestAnAnnouncedForegroundDoesNotHoldTheFloor(t *testing.T) {
+	g := testFloorRigUp(t, "floor-and-foreground")
+	g.endObligations(t, 2*mqttFloorSlack)
+	before := testSessLedger(t, g.sess)
+	if before == nil || before.Lo != 1 {
+		t.Fatalf("fixture: the held floor moved: %+v", before)
+	}
+	release := g.sess.announceForegroundAuthority().release
+	defer release()
+	g.sess.mu.Lock()
+	g.sess.testCustodyDriver.floorHeld = nil
+	g.sess.armFloorLocked(g.sess.gen, time.Time{})
+	g.sess.mu.Unlock()
+	go g.sess.startCustodyDispatcher()
+	checkFor(t, 20*time.Second, 50*time.Millisecond, func() error {
+		if led := testSessLedger(t, g.sess); led == nil || led.Lo == before.Lo {
+			return fmt.Errorf("under an announced foreground operation the ledger reads %+v", led)
+		}
+		return nil
+	})
+}
+
+// THE FLOOR FOLLOWS QoS 2 TRAFFIC THAT DOES NOT PAUSE (issue #319): with eight deliveries of a shared
+// group outstanding at a time and a foreground operation of the client announced throughout, the floor
+// passes the finished ones while they keep coming, and the inventory's span stays a small multiple of
+// what one advance needs instead of growing with the deliveries.
+//
+// Mutation: the floor yields to announced foreground operations -> Lo stays 1.
+func TestTheFloorFollowsQoS2TrafficThatDoesNotPause(t *testing.T) {
+	g := testFloorRigUp(t, "floor-under-traffic")
+	g.sess.mu.Lock()
+	g.sess.testCustodyDriver.floorHeld = nil
+	g.sess.mu.Unlock()
+	release := g.sess.announceForegroundAuthority().release
+	defer release()
+	// A shared QoS 2 delivery is an exchange of the inventory; an ordinary one is its session's window's.
+	testMQTTSub(t, 2, g.sub, g.subr, []*mqttFilter{{filter: "$share/floor/bar", qos: 2}}, []byte{2})
+	testMQTTFlush(t, g.sub, nil, g.subr)
+	const window, rounds = 8, 24
+	var widest uint64
+	stood := map[uint64]bool{}
+	r := 0
+	for ; r < rounds && len(stood) < 3; r++ {
+		for i := 0; i < window; i++ {
+			testMQTTPublish(t, g.pub, g.pubr, 2, false, false, "bar", uint16(i+1), []byte("m"))
+		}
+		var pis []uint16
+		for i := 0; i < window; i++ {
+			pis = append(pis, testMQTTCheckPubMsgNoAck(t, g.sub, g.subr, "bar", mqttPubQoS2, []byte("m")))
+		}
+		for _, pi := range pis {
+			testInflightCompleteQoS2(t, g.sub, g.subr, pi)
+		}
+		if led := testSessLedger(t, g.sess); led != nil {
+			widest = max(widest, mqttLedgerSpan(led))
+			stood[led.Lo] = true
+		}
+	}
+	if len(stood) < 3 {
+		t.Fatalf("the floor stood only at %v over %d deliveries without a pause", stood, window*r)
+	}
+	if widest > 3*mqttFloorMinReclaim {
+		t.Fatalf("the inventory grew to %d positions over %d deliveries", widest, window*r)
 	}
 }

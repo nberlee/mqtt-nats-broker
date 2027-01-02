@@ -399,15 +399,13 @@ func TestFailedProvisioningIsDisposed(t *testing.T) {
 	})
 }
 
-// T2b: an acknowledgement ending whose response is lost leaves the exchange ended and its hold
-// release-owed, with the pending duty that records the debt: never an ended obligation whose
-// release nothing durable remembers.
-func TestEndingLostResponseLeavesTheReleaseOwed(t *testing.T) {
-	e, done := testNewEnv(t, "f105-holds-lost")
+// T2b: an acknowledgement ending whose response is lost leaves the exchange ended and its delivery duty
+// pending, so the inventory resolves it with no memory of the lost response.
+func TestEndingLostResponseLeavesItsDutyPending(t *testing.T) {
+	e, done := testNewEnv(t, "ending-response-lost")
 	defer done()
 	e.bootstrap(t, "txn-1")
-	testPlantResource(t, e, "inc-src", mqttResourceSourceConsumer)
-	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1, "inc-src")
+	nonce, _, _, _ := testAdmitQoS(t, e, "txn-adm", 7, 1)
 	hook := func(tr *mqttAuthorityTransition, send func() (uint64, error)) (uint64, error) {
 		if tr.Attempt.Op == "op-ack" {
 			if _, err := send(); err != nil {
@@ -427,18 +425,17 @@ func TestEndingLostResponseLeavesTheReleaseOwed(t *testing.T) {
 	if x.Phase != mqttExchangeTerminal {
 		t.Fatalf("fixture: the ending must have landed, phase %d", x.Phase)
 	}
-	// RELEASE-OWED, and durably so: the hold stands and the duty that records the debt is still
-	// pending, so the inventory's resolution releases it with no memory of the lost response.
-	testRequireHolds(t, &e.asm.jsa, x, true)
 	duty := testDutyNaming(t, e, nonce)
 	if testDutyTerminal(t, e, duty) {
-		t.Fatal("the duty of a release-owed obligation stands terminal")
+		t.Fatal("the duty stands terminal before anything resolved it")
 	}
 	if err := e.asm.jsa.opResolveDuty(&mqttRecoveryRoot{ID: e.id, Epoch: e.epoch, Gen: testGen}, duty,
 		mqttNewInflightNonce()); err != nil {
 		t.Fatalf("resolving the owed duty: %v", err)
 	}
-	testRequireHolds(t, &e.asm.jsa, x, false)
+	if !testDutyTerminal(t, e, duty) {
+		t.Fatal("the resolution did not write the duty terminal")
+	}
 }
 
 // T7, the drain route: a drained delivery's PUBACK clears the drain's last claim, the drain retires,

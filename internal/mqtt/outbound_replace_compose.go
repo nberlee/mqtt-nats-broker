@@ -77,8 +77,6 @@ type mqttReplacingAdmission struct {
 	// Exchange is the fresh obligation a PAIR replacement admits. Nil for register-only, and
 	// an error if supplied there.
 	Exchange *mqttOutboundExchange
-	// Deps are the fresh obligation's dependencies, for a PAIR replacement only.
-	Deps []mqttResourceDependency
 	// Shared is the fresh obligation's shared dependency, for a PAIR replacement only. Its election
 	// names the fresh exchange: the displaced one's is gone with it.
 	Shared *mqttAdmitShared
@@ -128,13 +126,12 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 
 	// THE OCCUPANT'S QoS IS PRESERVED IN BOTH MODES. This writer cannot prove the occupant
 	// was never transmitted, and its QoS is the only durable trace of what the client may be
-	// holding; taking the caller's instead destroys that trace, and for 2 -> 1 it licenses
-	// the slot deletion that abandons the exactly-once handshake.
+	// holding.
 	rec := *r.Register
 	rec.QoS = r.Occupant.QoS
 	rec.SourceAckReply = r.Occupant.SourceAckReply
 
-	members := make([]mqttTransitionMember, 0, 4+len(r.Deps))
+	members := make([]mqttTransitionMember, 0, 4)
 	var elections []mqttTransitionMember
 	idHash := getHash(r.Auth.ID)
 
@@ -184,10 +181,9 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 		}
 
 	case mqttReplaceRegisterOnly:
-		if r.Exchange != nil || len(r.Deps) > 0 || r.Shared != nil {
+		if r.Exchange != nil || r.Shared != nil {
 			return nil, fmt.Errorf("a register-only replacement CONTINUES the occupant's " +
-				"obligation, so it admits no exchange and takes no dependency: the obligation " +
-				"already holds its edges, and a second set would duplicate its charge")
+				"obligation, so it admits no exchange and takes no dependency of its own")
 		}
 		if r.Predecessor != nil {
 			return nil, fmt.Errorf("a register-only replacement continues its predecessor and " +
@@ -226,9 +222,6 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 		members = append(members, mqttTransitionMember{
 			subj: r.RegSubj + "." + mqttInflightMarkerSuffix, expect: r.MarkerSeq, body: markerBody,
 		})
-		// The fresh obligation's holds index, derived from the edges this batch adds (as the
-		// admission's is): the boundary re-derives it.
-		r.Exchange.Holds = mqttHoldsForDeps(r.Deps)
 		xchBody, xerr := json.Marshal(r.Exchange)
 		if xerr != nil {
 			return nil, xerr
@@ -245,22 +238,6 @@ func mqttReplacePublishTransition(r *mqttReplacingAdmission) (*mqttAuthorityTran
 				return nil, fmt.Errorf("replacing a register: %w", eerr)
 			}
 			elections = append(elections, el)
-		}
-		for _, d := range r.Deps {
-			if d.Resource == nil || d.Seq == 0 {
-				return nil, fmt.Errorf("a replacement's dependency needs its record and its read sequence")
-			}
-			next, derr := mqttResourceTakeDependency(d.Resource, d.edgeFor(r.Exchange.Nonce))
-			if derr != nil {
-				return nil, fmt.Errorf("replacing a register: %w", derr)
-			}
-			body, berr := json.Marshal(next)
-			if berr != nil {
-				return nil, berr
-			}
-			members = append(members, mqttTransitionMember{
-				subj: mqttResourceSubject(idHash, next.Gen, next.Inc), expect: d.Seq, body: body,
-			})
 		}
 		// THE PREDECESSOR'S ENDING, when this batch is the one that ends it. Overwriting a
 		// register does not remove its exchange, and a predecessor left standing holds this

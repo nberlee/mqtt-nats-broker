@@ -1106,54 +1106,14 @@ func (sess *mqttSession) removeLineageProjectionsLocked(gen, lin string) {
 		if p == nil || p.ev.gen != gen || p.ev.lin != lin {
 			continue
 		}
-		switch {
-		case p.kind == mqttPendingHold && (mqttInflightTerminalPhase(p.slot.state) || p.awaitingPubCompOwner != 0):
+		if p.kind == mqttPendingHold && mqttInflightTerminalPhase(p.slot.state) {
 			// A TERMINAL-phase entry holds its identifier through the slot's cleanup, which the
 			// exchange's ending PRECEDES: its lifetime is nonce-keyed (releaseTerminalReservation,
 			// the PUBCOMP conversion), not the lineage's.
-		case p.kind == mqttPendingOrdinary && p.jsAckSubject != _EMPTY_ && sess.pubCompEmittableOwnerLocked(pi) != 0:
-			// A PUBREL this connection possibly transmitted and whose PUBCOMP it still owes: the
-			// ending revokes its authority, not the handler's ability to settle the slot through
-			// it. An open attempt that has not entered its write is not one — it can no longer
-			// emit once this entry is gone — so it alone never makes a released delivery (issue #118).
-			sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectExactly(p),
-				mqttNewReleasedDelivery(p, sess.pubCompEmittableOwnerLocked(pi)))
-		default:
-			sess.untrackPubRel(pi)
-		}
-	}
-}
-
-// retireReleasedDeliveriesLocked retires every released delivery whose PUBCOMP owner is no
-// longer live (issue #91's owner liveness: the bound connection, or one a two-phase retirement is
-// still detaching): no answer can reach it any more. A slot cleanup the completion worker still
-// owns keeps its identifier through the worker's terminal reservation; otherwise the entry and
-// its mapping go. Each retirement replaces exactly the entry it examined.
-//
-// Lock held on entry.
-func (sess *mqttSession) retireReleasedDeliveriesLocked() {
-	for pi, p := range sess.pendingPubRel {
-		if p == nil || p.awaitingPubCompOwner == 0 || sess.holdOwnerLiveLocked(p.awaitingPubCompOwner) {
 			continue
 		}
-		sess.retireReleasedDeliveryLocked(pi, p)
+		sess.untrackPubRel(pi)
 	}
-}
-
-// retireReleasedDeliveryLocked is the disposition of ONE released delivery no PUBCOMP will
-// answer: the owner is gone (above), or its last owed unit was an attempt whose frame never
-// left (endSendCore, issue #118). The keeping of the identifier through the worker's terminal
-// reservation is the same in both.
-//
-// Lock held on entry.
-func (sess *mqttSession) retireReleasedDeliveryLocked(pi uint16, p *mqttPending) {
-	if sess.pubCompOwed[mqttPubCompKey{pi: pi, nonce: p.regNonce}] != nil && sess.terminalRefOKLocked(p.slot) {
-		if sess.setPendingLocked(mqttPendingPubRelMap, pi, mqttExpectExactly(p), mqttNewTerminalReservation(p.slot, p)) {
-			sess.cpending.deleteIf(p.jsDur, p.sseq, pi)
-		}
-		return
-	}
-	sess.untrackPubRel(pi)
 }
 
 // ordinaryProjectionHeldLocked is the recovery gate (issue #107 7b): the VALIDATED register an

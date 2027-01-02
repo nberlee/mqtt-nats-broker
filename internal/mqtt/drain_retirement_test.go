@@ -18,9 +18,8 @@ import (
 	"time"
 )
 
-// issue #96's release side. The hold is unqualified — every past-PUBREC intent owns its sid —
-// so the hold lasts exactly as long as the DRAIN OBJECT does, and these pin that the drain
-// can always be retired.
+// issue #96's release side. A marked removal holds its sid for exactly as long as the DRAIN OBJECT
+// lives, and these pin that the drain can always be retired.
 //
 // Getting that wrong is not a theoretical risk: revision 2 of the plan shipped the widened
 // hold with the old retirement guards, and a review round found a reachable state where the
@@ -35,7 +34,7 @@ import (
 // within this resident session object's lifetime (docs/CONFORMANCE.md).
 
 // realDrainConsumer creates an actual durable so recovery's lookup finds it. Without one,
-// recoverDrains takes its consumer-absent arm and prunes through p.drop, bypassing the
+// recoverDrains takes its consumer-absent arm and drops the drain, bypassing the
 // ownership guard these tests exist to exercise.
 func realDrainConsumer(t *testing.T, sess *mqttSession, durable, filter string) *ConsumerConfig {
 	t.Helper()
@@ -58,11 +57,9 @@ func realDrainConsumer(t *testing.T, sess *mqttSession, durable, filter string) 
 }
 
 // testProvisionDrainSourceOwnership claims the issue #107 source name-ownership for a drain fixture's
-// durable, so that a delivery on it can be ADMITTED through the outbound obligation authority
-// (admitInflightPublishBatch's readiness proves LIVE ownership before it admits). Best-effort: a
-// fixture with no serving authority does not exercise the converted admission path, and a name
-// already provisioned is left alone — so this is safe to call from the shared consumer helper
-// without perturbing the many drain tests that never reach admission.
+// durable, which is what the retirement's disposal decision is recorded against. Best-effort: a
+// fixture with no serving authority has nothing to record it under, and a name already provisioned
+// is left alone.
 func testProvisionDrainSourceOwnership(t *testing.T, sess *mqttSession, durable string) {
 	t.Helper()
 	if sess.asm == nil {
@@ -83,35 +80,6 @@ func testProvisionDrainSourceOwnership(t *testing.T, sess *mqttSession, durable 
 	}
 }
 
-// TestRetirementRefusedWhileAnUnclaimIsUnconfirmed drives the real retirement path for a
-// drain whose last removal is mid-saveMaybeLanded.
-//
-// claimedCount() was the test and counts st.claimed alone, so this drain read as empty and
-// retirement tore its durable down on a write whose outcome nobody knew (I1 backwards).
-func TestRetirementRefusedWhileAnUnclaimIsUnconfirmed(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-retire-unconfirmed")
-
-	const dur = "dur-retire-unconfirmed"
-	d := addTestDrain(sess, "sid", dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: false, unclaimUnconfirmed: true, intent: true, pi: 7,
-			ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
-
-	sess.finishDrainIfEmpty(c, d)
-
-	if !drainRegistered(sess, dur) {
-		t.Fatal("retirement must be refused while a removal is unconfirmed: the record may " +
-			"still carry that claim, and the durable would be gone")
-	}
-	sess.mu.Lock()
-	stillHeld := sess.drainSidHoldLocked("sid")
-	sess.mu.Unlock()
-	if stillHeld != mqttDrainHeldPastPubRecIntent {
-		t.Fatalf("the sid must stay held while retirement is refused, got %v", stillHeld)
-	}
-}
-
 // TestRetirementProceedsWithoutADrainByDurEntry is the state that made revision 2's hold
 // unreleasable, and it is the test that proves the hold HAS a release.
 //
@@ -125,25 +93,24 @@ func TestRetirementProceedsWithoutADrainByDurEntry(t *testing.T) {
 	const dur, sid = "dur-retire-nobydur", "sid"
 	cfg := realDrainConsumer(t, sess, dur, "foo")
 
-	// Durably empty, with the intent still recorded: claim removed, guard clear.
-	d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: false, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	// Nothing needs it, and its own landed save omitted the reference: the mark stands.
+	d := addTestDrain(sess, sid, dur, "foo", 2)
 	sess.mu.Lock()
 	d.cc = cfg
+	d.removalMarked = true
 	// The restore failure: the reverse index is dropped, the sid mapping is kept.
 	delete(sess.drainByDur, dur)
 	sess.mu.Unlock()
 
 	// The premise, or this test passes for the wrong reason.
 	sess.mu.Lock()
-	held, retirable := sess.drainSidHoldLocked(sid), d.retirable()
+	held, needed := sess.drainSidHoldLocked(sid), sess.durableRestrictedLocked(dur)
 	sess.mu.Unlock()
-	if held != mqttDrainHeldPastPubRecIntent {
+	if held != mqttDrainHeldRemovalOutstanding {
 		t.Fatalf("the fixture must be HELD, or there is no release to prove, got %v", held)
 	}
-	if !retirable {
-		t.Fatal("the fixture must be durably empty")
+	if needed {
+		t.Fatal("nothing may still need the fixture's durable")
 	}
 
 	sess.finishDrainIfEmpty(c, d)
@@ -182,11 +149,9 @@ func TestStaleRetirementDoesNotDeleteAnAdoptedDurable(t *testing.T) {
 	const dur, sid = "dur-retire-adopted", "sid"
 	cfg := realDrainConsumer(t, sess, dur, "foo")
 
-	// Durably empty and NOT held, so adoption is allowed: the hold covers intents, and this
+	// NOT held, so adoption is allowed: the hold covers a marked removal, and this
 	// test is about what happens to an ordinary drain that was adopted away.
-	d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: false, pi: 7},
-	})
+	d := addTestDrain(sess, sid, dur, "foo", 2)
 	sess.mu.Lock()
 	d.cc = cfg
 	held := sess.drainSidHoldLocked(sid)
@@ -229,8 +194,8 @@ func TestStaleRetirementDoesNotDeleteAnAdoptedDurable(t *testing.T) {
 // TestResumeSweepVisitsAnAlreadyEmptyDrain covers the sweep that runs BEFORE reconciliation's
 // early return.
 //
-// A drain that owed nothing on entry produces no pruning plan, so `len(plans) == 0` returns
-// before the post-save sweep ever runs. The fixture establishes that zero-plan condition
+// A drain that owes nothing over a consumer that stands is none of reconciliation's business, so
+// only the sweep retires it. The fixture establishes that condition
 // positively rather than assuming it, and removes drainByDur too, so it discriminates both
 // the missing sweep and a drainByDur-keyed ownership guard.
 func TestResumeSweepVisitsAnAlreadyEmptyDrain(t *testing.T) {
@@ -240,19 +205,17 @@ func TestResumeSweepVisitsAnAlreadyEmptyDrain(t *testing.T) {
 	const dur, sid = "dur-sweep-empty", "sid"
 	cfg := realDrainConsumer(t, sess, dur, "foo")
 
-	d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: false, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	d := addTestDrain(sess, sid, dur, "foo", 2)
 	sess.mu.Lock()
 	d.cc = cfg
 	delete(sess.drainByDur, dur)
-	// Nothing is claimed, so reconciliation has nothing to unclaim and nothing to drop:
-	// this is the zero-plan condition, asserted rather than assumed.
-	zeroPlan := d.claimedCount() == 0 && d.retirable()
+	// Nothing needs the durable and its consumer stands, so reconciliation has nothing to drop:
+	// asserted rather than assumed.
+	needed := sess.durableRestrictedLocked(dur)
 	sess.mu.Unlock()
-	if !zeroPlan {
-		t.Fatal("the fixture must produce NO reconciliation plan, or it exercises the " +
-			"post-save sweep instead of the one under test")
+	if needed {
+		t.Fatal("the fixture must owe nothing, or it exercises the reconciliation instead of the " +
+			"sweep under test")
 	}
 
 	sess.recoverDrains(c)
@@ -261,62 +224,8 @@ func TestResumeSweepVisitsAnAlreadyEmptyDrain(t *testing.T) {
 	stillThere := sess.drains[sid]
 	sess.mu.Unlock()
 	if stillThere != nil {
-		t.Fatal("a resume must retire a drain that was already empty on entry: it yields no " +
-			"plan, so a sweep placed only after the early return never sees it")
-	}
-}
-
-// TestPostSaveSweepRetiresADrainReconciliationEmptied covers the OTHER sweep, and it is the
-// counterexample that stopped the two being collapsed into one relocated call.
-//
-// Here the drain is still claimed when the pre-return sweep runs, so only a sweep after
-// reconciliation's own successful pruning can retire it. Moving the existing collection
-// instead of adding a second one silently drops this case, and the sid stays held.
-func TestPostSaveSweepRetiresADrainReconciliationEmptied(t *testing.T) {
-	t.Parallel()
-	_, c, sess, _ := drainTestSession(t, "drain-sweep-postsave")
-
-	const dur, sid = "dur-sweep-postsave", "sid"
-	// A REAL consumer, deliberately. With none, reconciliation takes its consumer-absent arm
-	// and sets p.drop, so the drain is removed by the pruning itself and this test passes
-	// with the post-save sweep deleted — which is exactly what the mutation run caught.
-	// With a live consumer, p.drop is never set: the claim is UNCLAIMED and the now-empty
-	// drain can only be retired by the sweep that runs after the save.
-	cfg := realDrainConsumer(t, sess, dur, "foo")
-	d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		// A finalized intent: it keeps the sid HELD but owes nothing.
-		41: {claimed: false, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-		// Claimed, PUBLISH-phase, and naming a sequence the stream does not hold, so the
-		// exact-lookup arm CONFIRMS its absence and unclaims it.
-		999: {claimed: true, pi: 8},
-	})
-	sess.mu.Lock()
-	d.cc = cfg
-	sess.mu.Unlock()
-
-	sess.mu.Lock()
-	notYetRetirable := !d.retirable()
-	held := sess.drainSidHoldLocked(sid)
-	sess.mu.Unlock()
-	if !notYetRetirable {
-		t.Fatal("the fixture must still owe something when the pre-return sweep runs, or it " +
-			"tests the already-empty path instead")
-	}
-	if held != mqttDrainHeldPastPubRecIntent {
-		t.Fatalf("the fixture must be held by its intent, got %v", held)
-	}
-
-	sess.recoverDrains(c)
-
-	sess.mu.Lock()
-	stillThere, nowHeld := sess.drains[sid], sess.drainSidHoldLocked(sid)
-	sess.mu.Unlock()
-	if stillThere != nil {
-		t.Fatal("a drain this pass's own pruning emptied must be retired by the sweep that " +
-			"runs after the save: it was still claimed when the earlier sweep ran")
-	}
-	if nowHeld != mqttDrainNotHeld {
-		t.Fatalf("the sid must be free, got %v", nowHeld)
+		t.Fatal("a resume must retire a drain that was already empty on entry: its consumer " +
+			"stands, so a sweep placed only after the early return never sees it")
 	}
 }
 
@@ -335,11 +244,10 @@ func TestAdoptionRefusalIsReachedBelowTheProcessSubsPreflight(t *testing.T) {
 
 	const dur, sid = "dur-below-preflight", "sid"
 	cfg := realDrainConsumer(t, sess, dur, "foo")
-	d := addTestDrain(sess, sid, dur, "foo", 2, map[uint64]*drainSeq{
-		41: {claimed: true, intent: true, pi: 7, ownerNonce: "xxxxxxxxxxxxxxxxxxxxxx"},
-	})
+	d := addTestDrain(sess, sid, dur, "foo", 2)
 	sess.mu.Lock()
 	d.cc = cfg
+	d.removalMarked = true
 	sess.mu.Unlock()
 
 	// The provisioning entry point itself, with no processSubs above it.
@@ -361,7 +269,10 @@ func TestAdoptionRefusalIsReachedBelowTheProcessSubsPreflight(t *testing.T) {
 	if live != nil {
 		t.Fatal("a refused provision must install no consumer membership (I7)")
 	}
-	if st := d.seqs[41]; st == nil || !st.intent || !st.claimed {
-		t.Fatalf("the past-PUBREC intent must be untouched, got %+v", st)
+	sess.mu.Lock()
+	marked := d.removalMarked
+	sess.mu.Unlock()
+	if !marked {
+		t.Fatal("the outstanding removal must be untouched")
 	}
 }

@@ -74,9 +74,6 @@ func (sess *mqttSession) installDisposalLocked(c *client, ev mqttDenyEvidence) *
 		ev.Subject != sess.inflightSubjectLocked(ev.PI) || sess.pendingPubRel[ev.PI] != nil {
 		return nil
 	}
-	if st := sess.drainSeqLocked(ev.Dur, ev.Seq); st != nil && (st.claimed || st.unclaimUnconfirmed) {
-		return nil
-	}
 	key := mqttDisposalKey{sess.asm.sessStreamEpoch, ev.Gen, ev.Subject, ev.Nonce,
 		ev.Lin, ev.Dur, ev.Seq, ev.PI, cur.qos}
 	if old := sess.disposals[key]; old != nil {
@@ -207,7 +204,7 @@ func (sess *mqttSession) recoverExchangeRouteLocked(c *client, subject string, s
 		// until its register is proven deleted (7a, consult 83): the binding is reconstructed from
 		// the exchange's fact and carried by the terminal owner, whose deletion-proven exit is the
 		// only thing that removes it.
-		if f := x.Abandoned; f != nil && mqttIsSharedDurable(r.Dur) {
+		if f := x.Abandoned; f != nil {
 			b := newMQTTAbandonedAckBindingFromTerminal(sess, sess.asm.sessStreamEpoch, subject, r, x)
 			if b == nil || !sess.installAbandonedAckLocked(b) {
 				return false
@@ -230,13 +227,9 @@ func (sess *mqttSession) recoverExchangeRouteLocked(c *client, subject string, s
 		if w.srv == nil || sess.installDisposalInstanceLocked(w) == nil {
 			return false
 		}
-		if r.State == mqttInflightDeliveryAbandoned {
-			return sess.settleAbandonedDeliveryLocked(w.evidence, r)
-		}
-		sess.retireSourceLocked(r.Dur, r.Seq,
-			&mqttRetiredSource{pi: r.PI, nonce: r.Nonce})
+		return sess.settleAbandonedDeliveryLocked(w.evidence, r)
 	}
-	// Successful PUBREC and terminal successors must not retain a stale PUBLISH.
+	// A terminal successor must not retain a stale PUBLISH.
 	// The source owner above exists before either scheduling link disappears.
 	if cur := sess.pendingPublish[r.PI]; cur != nil {
 		delete(sess.pendingPublish, r.PI)
@@ -415,7 +408,7 @@ func (w *mqttDisposal) step() {
 				// Terminal exchange's fact and attached to the terminal owner BEFORE this owner
 				// leaves, or both inputs of the source-ACK gate's predicate would be gone and the
 				// terminal cleanup could acknowledge the group's message.
-				if x.Abandoned != nil && mqttIsSharedDurable(r.Dur) {
+				if x.Abandoned != nil {
 					b := newMQTTAbandonedAckBindingFromTerminal(sess, w.key.epoch, w.key.subject, r, x)
 					if b == nil || !sess.installAbandonedAckLocked(b) {
 						sess.mu.Unlock()
@@ -442,15 +435,14 @@ func (w *mqttDisposal) step() {
 			sess.mu.Unlock()
 			return
 		}
-		if x.Abandoned != nil || x.Phase == mqttExchangePubRecObserved ||
-			x.Phase == mqttExchangeTerminalPendingDrain || x.Phase == mqttExchangeTerminal {
+		if x.Abandoned != nil {
 			sess.mu.Lock()
 			hook := sess.testDisposalBeforeSettle
 			sess.mu.Unlock()
 			if hook != nil {
 				hook(w)
 			}
-			w.settleSource(r, msg.Sequence, x)
+			w.settleSource(r)
 			return
 		}
 		sess.mu.Lock()
@@ -590,8 +582,7 @@ func (w *mqttDisposal) endIfDisplacedAndSourceSettled() bool {
 func (w *mqttDisposal) sourceSettled() bool {
 	sess := w.sess
 	dur, seq := w.key.dur, w.key.seq
-	stream := mqttStreamName
-	infos, ok, err := sess.jsa.lookupConsumersMulti(stream, []string{dur})
+	infos, ok, err := sess.jsa.lookupConsumersMulti(mqttStreamName, []string{dur})
 	if err != nil || len(ok) != 1 || !ok[0] {
 		return false // the consumer could not be read: nothing is proven
 	}
@@ -599,23 +590,8 @@ func (w *mqttDisposal) sourceSettled() bool {
 		return ci.AckFloor.Stream >= seq
 	}
 	// AUTHORITATIVELY ABSENT. Absence alone proves nothing; retirement does.
-	if mqttIsSharedDurable(dur) {
-		disp, _, _ := sess.asm.classifySharedConsumer(dur)
-		return disp == mqttSharedConsumerRetired
-	}
-	if stream != mqttStreamName {
-		return false
-	}
-	o, _, err := sess.jsa.loadNameOwnership(sess.id, w.key.epoch, mqttOwnedStreamMsgs, dur)
-	if err != nil || o == nil || o.OwnerGen != w.key.gen || o.OwnerInc == _EMPTY_ {
-		return false
-	}
-	r, _, err := sess.jsa.loadOutboundResource(sess.id, w.key.epoch, o.OwnerGen, o.OwnerInc)
-	if err != nil || r == nil || r.Kind != mqttResourceSourceConsumer || r.Name != dur ||
-		r.Gen != w.key.gen || r.Inc != o.OwnerInc {
-		return false
-	}
-	return r.State == mqttResourceCleanupComplete || r.Disposal != nil
+	disp, _, _ := sess.asm.classifySharedConsumer(dur)
+	return disp == mqttSharedConsumerRetired
 }
 
 func (w *mqttDisposal) pairMatches(r *mqttInflightRecord, x *mqttOutboundExchange) bool {
@@ -637,64 +613,35 @@ func (w *mqttDisposal) pairMatches(r *mqttInflightRecord, x *mqttOutboundExchang
 	case mqttInflightDeliveryAbandoned:
 		return x.Phase == mqttExchangeDeliveryAbandoned && x.Abandoned != nil
 	case mqttInflightPublishTerminal:
-		return (r.QoS == 1 && x.Phase == mqttExchangeTerminal) ||
-			(r.QoS == 2 && x.Phase == mqttExchangeRejected)
-	case mqttInflightPubRelReady:
-		return r.QoS == 2 && x.Phase == mqttExchangePubRecObserved
-	case mqttInflightPubRelTerminal:
-		return r.QoS == 2 && (x.Phase == mqttExchangeTerminalPendingDrain || x.Phase == mqttExchangeTerminal)
+		return x.Phase == mqttExchangeTerminal
 	}
 	return false
 }
 
-// Source work remains owned here for unanswered abandonment and successful PUBREC.
-// Terminal PUBLISH cleanup is handed to C4 instead. No denial authority is needed
-// to finish the source of a positively established abandonment or client ending.
-func (w *mqttDisposal) settleSource(r *mqttInflightRecord, seq uint64, x *mqttOutboundExchange) {
+// Source work remains owned here for an unanswered abandonment. Terminal PUBLISH cleanup is
+// handed to C4 instead. No denial authority is needed to finish the source of a positively
+// established abandonment.
+//
+// THAT WORK IS THE HAND-BACK (7a, consults 82/83): one paced NAK on the offer, no positive
+// settlement, and this owner settles. The retained abandoned-ACK binding keeps the HandBack
+// standing for every later route (outbound_source_ack_gate.go), so nothing waits on the NAK:
+// AckWait re-offers to the group if it is lost.
+func (w *mqttDisposal) settleSource(r *mqttInflightRecord) {
 	sess := w.sess
 	sess.mu.Lock()
-	if !sess.disposalCurrentLocked(w) {
+	if !sess.disposalCurrentLocked(w) || !sess.settleAbandonedDeliveryLocked(w.evidence, r) {
 		sess.mu.Unlock()
 		return
 	}
-	if r.State == mqttInflightDeliveryAbandoned && !sess.settleAbandonedDeliveryLocked(w.evidence, r) {
-		sess.mu.Unlock()
-		return
-	}
-	w.landed = x.Abandoned != nil
+	w.landed = true
 	w.stage = mqttDisposalSource
-	reply := w.reply
-	// A SHARED abandonment's source work IS the hand-back (7a, consults 82/83): one paced NAK on
-	// the offer, no positive settlement, and this owner settles. The retained abandoned-ACK
-	// binding keeps the HandBack standing for every later route (outbound_source_ack_gate.go), so
-	// nothing waits on the NAK — AckWait re-offers to the group if it is lost.
-	if w.landed && mqttIsSharedDurable(w.key.dur) {
-		if reply != _EMPTY_ {
-			sess.handBackLocked(reply)
-		}
-		w.settled = true
-		sess.removeDisposalLocked(w)
-		sess.mu.Unlock()
-		sess.hintCustody(w.key.gen, w.key.lin)
-		return
-	}
-	retired := sess.srcAckOwed[mqttDeferredKey{w.key.dur, w.key.seq}]
-	sess.mu.Unlock()
-	sess.hintCustody(w.key.gen, w.key.lin)
-	proof := sess.completeSourceFor(w.key.subject, seq, r, true,
-		func() bool { return sess.disposalCurrentLocked(w) }, reply)
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	if !sess.disposalCurrentLocked(w) || !proof.permits(w.key.subject, seq, r) {
-		return
-	}
-	key := mqttDeferredKey{w.key.dur, w.key.seq}
-	if retired != nil && retired.nonce == w.key.nonce && retired.pi == w.key.pi &&
-		sess.srcAckOwed[key] == retired {
-		delete(sess.srcAckOwed, key)
+	if w.reply != _EMPTY_ {
+		sess.handBackLocked(w.reply)
 	}
 	w.settled = true
 	sess.removeDisposalLocked(w)
+	sess.mu.Unlock()
+	sess.hintCustody(w.key.gen, w.key.lin)
 }
 
 // Source settlement and destructive paths are blocked until classification;

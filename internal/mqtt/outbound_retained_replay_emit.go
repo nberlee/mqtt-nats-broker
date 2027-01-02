@@ -687,9 +687,6 @@ func (sess *mqttSession) emitRetainedPubRelOnce(c *client, pi uint16, nonce stri
 		return false
 	}
 	ticket, entered := sess.enterPubRelWriteLocked(act, c)
-	if entered {
-		sess.markPubRelEnteredLocked(pi, sendTok)
-	}
 	trace := c.trace
 	sess.mu.Unlock()
 	if !entered {

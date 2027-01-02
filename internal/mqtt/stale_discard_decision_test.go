@@ -23,7 +23,7 @@ import (
 // TestADiscardDecidedBeforeTheSendDropsNothing: a shared delivery stands unsent when its re-offer finds
 // the message expired, and its PUBLISH goes out before the discard acts. The client may hold it, so the
 // delivery stays: its entry and identifier are kept, its source is not acknowledged, and the next offer
-// is sent again rather than acknowledged in its place ([MQTT-4.4.0-1]).
+// reaches the send rather than being acknowledged in its place ([MQTT-4.4.0-1]).
 //
 // Mutation: the discard checks only that the entry is the one it sampled -> the entry goes, the late
 // acknowledgement's route is left over an unsettled source, and the next offer is acknowledged unsent.
@@ -71,7 +71,7 @@ func TestADiscardDecidedBeforeTheSendDropsNothing(t *testing.T) {
 		t.Errorf("the sent delivery was dropped by the earlier decision: present=%v transmitted=%v", present, transmitted)
 	}
 	e.sess.mu.Lock()
-	retired := e.sess.sourceRetiredLocked(r.dur, r.sseq)
+	retired := e.sess.sourceEndingHeldLocked(r.dur, r.sseq)
 	e.sess.mu.Unlock()
 	if retired {
 		t.Error("the source of a delivery the client has not answered counts as settled")
@@ -85,7 +85,7 @@ func TestADiscardDecidedBeforeTheSendDropsNothing(t *testing.T) {
 	defer restore()
 	offer(3)
 	if !reached {
-		t.Error("the next offer of the unanswered delivery was not sent again")
+		t.Error("the next offer of the unanswered delivery did not reach the send")
 	}
 	if positive, _ := acks.counts(); positive != 0 {
 		t.Errorf("the source was acknowledged %d time(s) while its delivery is unanswered", positive)

@@ -27,7 +27,7 @@ import (
 // can still land (void_verdict_absence.go).
 
 // testVerdictWithoutAProof leaves a verdict on the session record whose proof was never made, as a
-// crash inside the admission does: the delivery is cancelled as a drain does under its open
+// crash inside the admission does: the delivery is purged with its group's consumer under its open
 // reservation, the record is saved, and the session is restored under a new tenure with nothing in
 // memory. land runs before the crash.
 func testVerdictWithoutAProof(t *testing.T, clientID string, land bool) *t36Fix {
@@ -39,17 +39,17 @@ func testVerdictWithoutAProof(t *testing.T, clientID string, land bool) *t36Fix 
 	f.e.sess.mu.Lock()
 	testOpenAdmissionLocked(t, f.e.sess, f.pi)
 	f.e.sess.mu.Unlock()
-	testStageDrainOf(f)
-	f.e.sess.mu.Lock()
-	f.e.sess.cons, f.e.sess.drains = nil, nil // the filter is not what is under test
-	f.e.sess.mu.Unlock()
-	if !testVoidVerdict(f.e.sess, f.nonce) || testEntryStands(f.e.sess, f.pi) {
-		t.Fatal("fixture: the cancellation must leave a verdict and no entry")
+	testPurgeOf(f)
+	if !testVoidVerdict(f.e.sess, f.nonce) {
+		t.Fatal("fixture: the cancellation must leave a verdict")
 	}
 	if err := testSessSave(t, f.e.sess); err != nil {
 		t.Fatalf("persist the session record: %v", err)
 	}
 	testRestoreUnderNewTenure(t, f)
+	if testEntryStands(f.e.sess, f.pi) {
+		t.Fatal("fixture: the restored session must hold no entry of the delivery")
+	}
 	return f
 }
 
@@ -119,7 +119,7 @@ func TestAResumeRetiresAVerdictNoRegisterCanCarry(t *testing.T) {
 		}
 		if held == nil {
 			held = send
-			testStageDrainOf(f)
+			testPurgeOf(f)
 		}
 		return 0, errors.New("test: the batch is still on the wire")
 	}
@@ -128,9 +128,6 @@ func TestAResumeRetiresAVerdictNoRegisterCanCarry(t *testing.T) {
 	if f.admit(t) || held == nil {
 		t.Fatal("fixture: the admission must be cancelled with its batch out")
 	}
-	f.e.sess.mu.Lock()
-	f.e.sess.cons, f.e.sess.drains = nil, nil
-	f.e.sess.mu.Unlock()
 	if !testVoidVerdict(f.e.sess, f.nonce) {
 		t.Fatal("fixture: a batch that may land must keep its verdict")
 	}
@@ -358,14 +355,20 @@ func TestALadderThatFinishesDuringTheWalkKeepsItsVerdict(t *testing.T) {
 	f.e.sess.mu.Lock()
 	testOpenAdmissionLocked(t, f.e.sess, f.pi)
 	f.e.sess.mu.Unlock()
-	testStageDrainOf(f)
-	f.e.sess.mu.Lock()
-	f.e.sess.cons, f.e.sess.drains = nil, nil
-	f.e.sess.mu.Unlock()
+	testPurgeOf(f)
+	if err := testSessSave(t, f.e.sess); err != nil { // the save that carries the verdict
+		t.Fatalf("persist the session record: %v", err)
+	}
 	testResumeReachingApply(t, f, func(n int32, load mqttAuthorityLoad) mqttAuthorityLoad {
 		if n == 2 {
 			f.e.landAdmission(t, f.pi, f.qos, f.dur, f.sseq, f.nonce)
 			testAdmissionLandedAndReturned(f.e, f.nonce)
+			// The ladder settles its cancelled hold, which the landed verdict lets go.
+			f.e.sess.mu.Lock()
+			f.e.sess.pendingPublish[f.pi].regPending = false
+			f.e.sess.parkSettledVoidReservationLocked(f.nonce, f.pi)
+			f.e.sess.releaseSettledVoidReservationsLocked()
+			f.e.sess.mu.Unlock()
 			if testCustodyHasAdmission(f.e.sess, f.nonce) || testEntryStands(f.e.sess, f.pi) {
 				t.Error("fixture: nothing may be held at apply")
 			}

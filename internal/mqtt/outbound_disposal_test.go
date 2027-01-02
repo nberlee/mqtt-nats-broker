@@ -224,9 +224,6 @@ func TestUnitCDisposalRestrictions(t *testing.T) {
 		!sess.durableRestrictedLocked(w.key.dur) || sess.durableRestrictedLocked("unrelated") {
 		t.Fatal("disposal source/durable attribution is wrong")
 	}
-	if _, eligible, _ := sess.drainClaimEligibleLocked(f.pi); eligible {
-		t.Fatal("pending disposal became an actionable claim")
-	}
 	cur := sess.pendingPublish[f.pi]
 	cur.transmitted = true
 	if _, ok := sess.beginSendLocked(f.e.c, f.pi, w.key.dur, w.key.seq); ok {
