@@ -92,6 +92,9 @@ removed or given a new default, its replacement if any, and what an operator mus
 - **QoS 2 completion of a retained message:** when a reconnect could not read the record of
   a delivery that waited for PUBCOMP, and a later one could, the broker still did not send
   its PUBREL, and the exchange stayed open until the broker restarted or the session moved.
+- **Shared QoS 1 and Message Expiry:** a shared QoS 1 message whose expiry was decided while
+  it was being sent could lose its in-flight state. A message the client did not acknowledge
+  was then acknowledged to the stream instead of being sent again.
 
 ### Documentation
 

@@ -8232,7 +8232,9 @@ type mqttDiscardSource struct {
 // want is the allocation the caller sampled; nil only where the caller's own open send section holds
 // the entry, so nothing can have replaced it. A caller that decided under an earlier lock can find
 // its identifier reused by another delivery, a Fast Hold included: that entry is not its to remove
-// and its source not its to settle, so nothing is removed and the entry is reported kept.
+// and its source not its to settle, so nothing is removed and the entry is reported kept. So is the
+// sampled allocation itself once a PUBLISH of it may have gone out since: the client may hold it, and
+// its removal would leave its next offer acknowledged instead of sent.
 //
 // With handOff the caller settles a claimed source through its drain: an entry whose source a drain claims keeps its register, its
 // identifier excluded, and is marked on the claim as a disposal the drain finalizer completes
@@ -8249,7 +8251,8 @@ func (sess *mqttSession) dropProvenUnsentEntryFor(pi uint16, want *mqttEntryIden
 	src *mqttDiscardSource) (res mqttDropResult) {
 	sess.mu.Lock()
 	if want != nil {
-		if ack := sess.pendingPublish[pi]; ack == nil || ack.jsDur != want.jsDur || ack.sseq != want.sseq || ack.regNonce != want.nonce {
+		if ack := sess.pendingPublish[pi]; ack == nil || ack.jsDur != want.jsDur || ack.sseq != want.sseq || ack.regNonce != want.nonce ||
+			!sess.provenUnsentReleasableLocked(ack) {
 			sess.mu.Unlock()
 			return mqttDropResult{kept: true}
 		}
