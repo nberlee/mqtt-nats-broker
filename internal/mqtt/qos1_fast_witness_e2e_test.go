@@ -1593,9 +1593,13 @@ func TestQoS1FastRestoreDifferenceLandsAReplacementSnapshot(t *testing.T) {
 	t.Cleanup(func() { testMQTTShutdownServer(rig.s) })
 	rig.connect(true)
 	testQoS1FastWaitCheckpoint(t, rig.sess, func(ck *mqttQoS1Checkpoint) bool { return len(ck.E) == 0 })
-	if total, frame := testFastReservation(rig.sess); total != frame {
-		t.Fatalf("the reservation is %d bytes after the replacement landed, want the frame's %d", total, frame)
-	}
+	// The store shows the snapshot before the writer has read the answer to its write.
+	checkFor(t, 5*time.Second, 5*time.Millisecond, func() error {
+		if total, frame := testFastReservation(rig.sess); total != frame {
+			return fmt.Errorf("the reservation is %d bytes after the replacement landed, want the frame's %d", total, frame)
+		}
+		return nil
+	})
 }
 
 // TestQoS1FastRefusedLicenceWithdrawsOnlyItsOwnAllocation (round 2 R2-7): a send refused its licence

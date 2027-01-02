@@ -1168,11 +1168,10 @@ func TestMQTTInflightUnsentMarkerRedeliversWithoutDup(t *testing.T) {
 	if smsg, err := sess.jsa.loadLastMsgFor(mqttSessStreamName, markerSubj); err != nil || smsg == nil {
 		t.Fatalf("the unsent marker must survive an aborted send: msg=%v err=%v", smsg, err)
 	}
-	// Close the subscriber BEFORE restoring the hook: once the connection is gone no send
-	// section opens, so none can slip a PUBLISH out and delete the marker in the window between
-	// restore and close. The hook is still restored before the restart, so the post-resume
-	// transmission proceeds.
+	// The hook is restored only once the old broker has stopped: it can open one more send section
+	// after the client closed its connection, and that section would delete the marker.
 	sub.Close()
+	s.Shutdown()
 	restore()
 
 	s = testInflightRestart(t, s, o)
@@ -1496,7 +1495,10 @@ func TestMQTTInflightCrashDuringUnlandedIntentRedeliversWithoutDup(t *testing.T)
 		t.Fatal("no intent delete was attempted")
 	}
 	testMQTTExpectNothing(t, subr)
+	// The hook is restored only once the old broker has stopped: it can attempt the delivery once
+	// more after the client closed its connection, and that attempt's delete would land.
 	sub.Close()
+	s.Shutdown()
 	restore()
 
 	s = testInflightRestart(t, s, o)
